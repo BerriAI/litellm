@@ -3404,6 +3404,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         None,
         description="When true, a gateway-managed OAuth2 MCP server whose authorization server advertises Client ID Metadata Document support identifies itself with the gateway's public metadata document URL even when that authorization server also offers dynamic client registration. Requires a public HTTPS PROXY_BASE_URL the authorization server can fetch. Default false: dynamic client registration is used whenever the authorization server offers it, and the metadata document only when it does not.",
     )
+    mcp_restrict_client_redirect_uris: bool | None = Field(
+        None,
+        description="When true, the gateway dynamic client registration (/register) and authorization (/authorize) endpoints only accept redirect URIs that are loopback, same-origin with the proxy, a trusted native client callback, or listed in MCP_TRUSTED_REDIRECT_ORIGINS (plus an admin-connected hosted app callback on the proxy-API grant). Default false preserves open HTTPS client registration.",
+    )
     trusted_proxy_ranges: list[str] | None = Field(
         None,
         description="CIDR ranges of trusted reverse proxies allowed to provide identity headers for header-based auth paths such as enable_oauth2_proxy_auth and custom_ui_sso_sign_in_handler, and whose X-Forwarded-For is used to attribute Admin UI sign-in attempts to a source address. Set it to an empty list when clients connect directly, so the peer address is the source. Left unset, or containing an entry that is not an address or CIDR range, the per-source sign-in limit is off.",

@@ -58,6 +58,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict, assert_never
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy.auth.dpop import DPOP_ALGORITHM, DPOP_PROOF_WINDOW_SECONDS, DpopProof, open_dpop_proof
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_bearer_token,
@@ -79,6 +80,7 @@ from litellm.proxy.mcp_server.oauth_utils import (
     get_request_base_url,
     is_loopback_redirect_host,
     validate_redirect_uri_shape,
+    validate_trusted_redirect_uri,
 )
 from litellm.proxy.mcp_server.outbound_credentials.session_credentials import (
     SessionRefreshOpened,
@@ -559,8 +561,38 @@ def _bounded_redirect_uri_strings(raw_uris: Sequence[object]) -> tuple[str, ...]
     return uris if len(uris) == len(raw_uris) else None
 
 
+def _restrict_dcr_redirect_uris_enabled() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("mcp_restrict_client_redirect_uris") is True
+
+
+def _rejected_restricted_redirect_uri(request: Request, redirect_uri: str) -> Response | None:
+    if not _restrict_dcr_redirect_uris_enabled():
+        return None
+    try:
+        validate_trusted_redirect_uri(request, redirect_uri)
+    except HTTPException as exc:
+        detail_mapping: Final = as_str_mapping(exc.detail)
+        description: Final = (
+            str(detail_mapping.get("error_description") or detail_mapping.get("message") or exc.detail)
+            if detail_mapping is not None
+            else str(exc.detail)
+        )
+        return _oauth_error(400, "invalid_redirect_uri", description)
+    return None
+
+
+def _first_rejected_restricted_redirect_uri(request: Request, uris: Sequence[str]) -> Response | None:
+    rejections: Final = (_rejected_restricted_redirect_uri(request, uri) for uri in uris)
+    return next((rejection for rejection in rejections if rejection is not None), None)
+
+
 async def register_aggregate_client(
-    request: Request, request_body: Mapping[str, object], token_exchange_available: bool
+    request: Request,
+    request_body: Mapping[str, object],
+    token_exchange_available: bool,
+    lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]] | None = None,
 ) -> Response:
     """RFC 7591 dynamic registration against the gateway itself, statelessly.
 
@@ -577,11 +609,14 @@ async def register_aggregate_client(
     (``https://claude.ai@attacker.example/cb``) and backslash hosts are rejected exactly
     as they are on /authorize and /callback.
 
-    What this endpoint does decide is its own trust policy, which is deliberately wider
-    than :func:`validate_trusted_redirect_uri`'s: registration is *public*, so any https
+    What this endpoint does decide is its own trust policy, which by default is deliberately
+    wider than :func:`validate_trusted_redirect_uri`'s: registration is *public*, so any https
     client may register (that is what lets a hosted MCP client register at all), and the
     controls are mandatory S256 PKCE plus the consent screen showing the client origin.
-    http is confined to loopback per RFC 8252 section 7.3.
+    http is confined to loopback per RFC 8252 section 7.3. When
+    ``general_settings.mcp_restrict_client_redirect_uris`` is ``True``, the trust policy
+    tightens to :func:`validate_trusted_redirect_uri` plus the admin-connected hosted app
+    callback (``lookup_hosted_redirect_origin``).
     """
     raw_uris: Final = request_body.get("redirect_uris")
     if not isinstance(raw_uris, list) or not raw_uris or len(raw_uris) > MAX_REDIRECT_URIS:
@@ -613,6 +648,12 @@ async def register_aggregate_client(
             "invalid_redirect_uri",
             "each redirect URI must be https, http on a loopback host, or a registered native callback",
         )
+    if _restrict_dcr_redirect_uris_enabled():
+        first_rejection: Final = _first_rejected_restricted_redirect_uri(request, uris)
+        if first_rejection is not None:
+            hosted_lookup: Final = lookup_hosted_redirect_origin or _no_hosted_redirect_origin
+            if await _connected_app_for(uris, hosted_lookup) is None:
+                return first_rejection
     now: Final = datetime.now(timezone.utc)
     client_id: Final = _seal(
         GATEWAY_DCR_CLIENT_ID_PREFIX, GatewayDcrClient(redirect_uris=uris, iat=int(now.timestamp()))
@@ -763,7 +804,13 @@ def aggregate_authorize(
     RFC 6749 section 4.1.2.1.
     """
     rejected: Final = _rejected_authorize_request(
-        client_id, redirect_uri, state, code_challenge, code_challenge_method, response_type
+        client_id,
+        redirect_uri,
+        state,
+        code_challenge,
+        code_challenge_method,
+        response_type,
+        request=request,
     )
     if rejected is not None:
         return rejected
@@ -834,16 +881,35 @@ _MOYAI_NOT_CONNECTED: Final = "the Moyai deployment this sign-in was issued to i
 MOYAI_SIGN_IN_CALLBACK_PATH: Final = "/auth/litellm/callback"
 
 
+def _is_hosted_moyai_callback_candidate(uri: str) -> bool:
+    if not _origin_only(uri):
+        return False
+    if "?" in uri or "#" in uri or uri.endswith(";"):
+        return False
+    parsed: Final = urlparse(uri)
+    if parsed.params or parsed.query or parsed.fragment:
+        return False
+    if is_loopback_redirect_host(parsed):
+        return False
+    return parsed.path.endswith(MOYAI_SIGN_IN_CALLBACK_PATH)
+
+
 async def _connected_app_for(
     redirect_uris: Iterable[str], lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]]
 ) -> str | None:
     """The connected hosted app's URL when every one of ``redirect_uris`` is exactly that app's sign-in
     callback, so another deployment on the same host is not it. A sign-in does not record which
     callback it used, so a client that also lists any other address is not that app's."""
+    unique_uris: Final = frozenset(redirect_uris)
+    if len(unique_uris) != 1:
+        return None
+    sole_uri: Final = next(iter(unique_uris))
+    if not _is_hosted_moyai_callback_candidate(sole_uri):
+        return None
     connected: Final = (await lookup_hosted_redirect_origin() or "").rstrip("/")
     callback: Final = connected + MOYAI_SIGN_IN_CALLBACK_PATH
     exact: Final = urlparse(callback).path == urlparse(connected).path + MOYAI_SIGN_IN_CALLBACK_PATH
-    return connected if _origin_only(connected) and exact and set(redirect_uris) == {callback} else None
+    return connected if _origin_only(connected) and exact and sole_uri == callback else None
 
 
 async def native_client_authorize(
@@ -873,20 +939,41 @@ async def native_client_authorize(
     Nobody reviews a team picked that way, so those teams are read from the database row the minter
     re-checks instead of the cached user."""
     rejected: Final = _rejected_authorize_request(
-        client_id, redirect_uri, state, code_challenge, code_challenge_method, response_type
+        client_id,
+        redirect_uri,
+        state,
+        code_challenge,
+        code_challenge_method,
+        response_type,
+        request=request,
+        check_restricted_redirect=False,
     )
     if rejected is not None:
         return rejected
+    restricted_rejection: Final = _rejected_restricted_redirect_uri(request, redirect_uri)
+    prechecked_connected_app: Final = (
+        await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin)
+        if restricted_rejection is not None
+        else None
+    )
+    if restricted_rejection is not None and prechecked_connected_app is None:
+        return restricted_rejection
     base_url: Final = get_request_base_url(request)
     if session_user_id is None:
         return _login_redirect(base_url, request)
     hosted: Final = not is_loopback_redirect_host(urlparse(redirect_uri))
-    if hosted and await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin) is None:
-        return _oauth_error(
-            400,
-            "invalid_request",
-            "a proxy-API grant may only redirect to a loopback address or the Moyai deployment an admin connected",
+    if hosted:
+        connected_app: Final = (
+            prechecked_connected_app
+            if prechecked_connected_app is not None
+            else await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin)
         )
+        if connected_app is None:
+            return _oauth_error(
+                400,
+                "invalid_request",
+                "a proxy-API grant may only redirect to a loopback address or the Moyai deployment an admin connected",
+            )
     teams: Final = await (lookup_teams_from_database if hosted else lookup_consent_teams)(session_user_id)
     if not isinstance(teams, tuple):
         return _consent_lookup_failure_response(teams)
@@ -988,12 +1075,18 @@ def _rejected_authorize_request(
     code_challenge: str | None,
     code_challenge_method: str | None,
     response_type: str | None,
+    request: Request | None = None,
+    check_restricted_redirect: bool = True,
 ) -> Response | None:
     client: Final = open_gateway_dcr_client(client_id)
     if client is None:
         return _oauth_error(400, "invalid_client", "unknown or malformed client_id")
     if redirect_uri not in client.redirect_uris:
         return _oauth_error(400, "invalid_request", "redirect_uri is not registered for this client")
+    if request is not None and check_restricted_redirect:
+        restricted_rejection: Final = _rejected_restricted_redirect_uri(request, redirect_uri)
+        if restricted_rejection is not None:
+            return restricted_rejection
     if response_type != "code":
         return _oauth_error(400, "unsupported_response_type", "response_type must be 'code'")
     if not code_challenge or code_challenge_method != "S256":

@@ -119,6 +119,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "mcp_remove_single_server_prefix",
     "mcp_require_explicit_server_scope",
     "mcp_required_fields",
+    "mcp_restrict_client_redirect_uris",
     "mcp_trusted_proxy_ranges",
     "mcp_user_permissions_mode",
     "mcp_xff_num_trusted_hops",

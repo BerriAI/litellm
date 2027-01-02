@@ -4027,7 +4027,10 @@ async def register_client(request: Request, mcp_server_name: str | None = None):
 
     if not mcp_server_name and data.get("redirect_uris"):
         return await register_aggregate_client(
-            request=request, request_body=data, token_exchange_available=token_exchange_available()
+            request=request,
+            request_body=data,  # pyright: ignore[reportUnknownArgumentType]  # data comes from untyped read_request_body
+            token_exchange_available=token_exchange_available(),
+            lookup_hosted_redirect_origin=_connected_moyai_url,
         )
     client_application_type: Final = client_supplied_application_type(data.get("application_type"))
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
