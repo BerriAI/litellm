@@ -148,6 +148,7 @@ ANTHROPIC_ERROR_STATUS_CODE_MAP: Final = MappingProxyType(
         "authentication_error": 401,
         "permission_error": 403,
         "not_found_error": 404,
+        "request_too_large": 413,
         "rate_limit_error": 429,
         "api_error": 500,
         "overloaded_error": 503,

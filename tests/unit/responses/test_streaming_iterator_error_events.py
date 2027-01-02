@@ -4,9 +4,9 @@ raise instead of being returned as benign chunks, mirroring chat streaming
 semantics (_handle_stream_fallback_error). The event's code, type and status go
 through litellm.exception_type, so each event raises the same typed exception
 the non-streaming path raises for that provider error: non-retriable 4xx
-(except 429) raise that typed exception directly, so a context-length event
+(except 413 and 429) raise that typed exception directly, so a context-length event
 surfaces as ContextWindowExceededError(400) with no MidStreamFallbackError
-wrapping, while 429, 5xx and ContentPolicyViolationError are wrapped in
+wrapping, while 413, 429, 5xx and ContentPolicyViolationError are wrapped in
 MidStreamFallbackError so the Router's mid-stream fallback machinery fires and
 its content_policy_fallbacks dispatch sees the trigger it matches on.
 
@@ -38,7 +38,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.litellm_logging import _get_provider_request_id
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.proxy.common_utils.openai_error_payload import openai_error_param, relayed_provider_specific_fields
 from litellm.responses.streaming_iterator import (
     _ERROR_CODE_HTTP_STATUS,
@@ -47,6 +47,7 @@ from litellm.responses.streaming_iterator import (
     ResponsesWebSocketStreaming,
     SyncResponsesAPIStreamingIterator,
     _status_code_for_error_fields,
+    stream_error_status_and_message,
 )
 from litellm.utils import ProviderConfigManager
 from litellm.types.utils import StandardLoggingPayload
@@ -153,6 +154,90 @@ async def test_streamed_flex_outage_raises_rate_limit_like_the_non_streamed_path
     assert raised.value.status_code == 429, raised.value
     assert isinstance(raised.value.original_exception, litellm.RateLimitError), raised.value.original_exception
     assert "Flex processing is temporarily unavailable" in str(raised.value.original_exception)
+
+
+REQUEST_BODY_SIZE_MESSAGE: Final = (
+    "Request bodies must be at most 64 MiB. Please reduce the length of the messages or attachments, or run compaction."
+)
+CONTEXT_WINDOW_MESSAGE: Final = "Your input exceeds the context window of this model. Please adjust your input and try again."
+
+
+def _single_failed_event_sse(error: Mapping[str, str]) -> str:
+    event: Final = {
+        "type": "response.failed",
+        "sequence_number": 0,
+        "response": {"id": "resp_body_size", "object": "response", "status": "failed", "error": dict(error)},
+    }
+    return f"event: response.failed\ndata: {json.dumps(event, separators=(',', ':'))}\n\n"
+
+
+@pytest.mark.asyncio
+async def test_streamed_request_body_size_failure_is_a_413_not_a_context_window_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An OpenAI-compatible provider that rejects a request body over its byte limit with a response.failed
+    event coded context_length_exceeded must not raise ContextWindowExceededError, since a model with a larger
+    context window cannot take that body either (litellm#60584). It is a 413 the router's fallbacks may take
+    over, since another deployment may accept a larger body."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    sse: Final = _single_failed_event_sse({"code": "context_length_exceeded", "message": REQUEST_BODY_SIZE_MESSAGE})
+    async_client: Final = AsyncHTTPHandler(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
+        )
+    )
+    try:
+        stream: Final = await litellm.aresponses(
+            model="openai/gpt-5", input="hi", stream=True, api_key="<API_KEY>", client=async_client
+        )
+        with pytest.raises(MidStreamFallbackError) as raised:
+            _ = [event async for event in stream]
+    finally:
+        await async_client.close()
+    provider_error: Final = raised.value.original_exception
+    assert isinstance(provider_error, litellm.BadRequestError), provider_error
+    assert not isinstance(provider_error, litellm.ContextWindowExceededError), provider_error
+    assert (raised.value.status_code, provider_error.status_code) == (413, 413)
+    assert provider_error.code == "context_length_exceeded"
+    assert raised.value.is_pre_first_chunk is True
+    assert REQUEST_BODY_SIZE_MESSAGE in str(provider_error)
+
+
+def test_sync_streamed_request_body_size_failure_raises_the_413_itself() -> None:
+    """No sync caller takes a mid-stream fallback, so a sync stream raises the provider's 413 as is."""
+    sse: Final = _single_failed_event_sse({"code": "context_length_exceeded", "message": REQUEST_BODY_SIZE_MESSAGE})
+    sync_client: Final = HTTPHandler(
+        client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
+            )
+        )
+    )
+    stream: Final = litellm.responses(
+        model="openai/gpt-5", input="hi", stream=True, api_key="<API_KEY>", client=sync_client
+    )
+    with pytest.raises(litellm.BadRequestError) as raised:
+        _ = list(stream)
+    assert not isinstance(raised.value, litellm.ContextWindowExceededError), raised.value
+    assert raised.value.status_code == 413
+    assert raised.value.code == "context_length_exceeded"
+
+
+@pytest.mark.parametrize(
+    "code,message,status",
+    (
+        ("context_length_exceeded", REQUEST_BODY_SIZE_MESSAGE, 413),
+        ("context_length_exceeded", CONTEXT_WINDOW_MESSAGE, 400),
+        ("invalid_request_error", REQUEST_BODY_SIZE_MESSAGE, 400),
+        ("rate_limit_exceeded", REQUEST_BODY_SIZE_MESSAGE, 429),
+        ("server_error", REQUEST_BODY_SIZE_MESSAGE, 500),
+    ),
+)
+def test_stream_error_status_takes_the_body_size_message_over_the_context_length_code_only(
+    code: str, message: str, status: int
+) -> None:
+    assert stream_error_status_and_message({"code": code, "message": message}) == (status, message)
 
 
 @pytest.mark.parametrize("provider", ("openai", "azure", "bedrock"))
@@ -546,6 +631,15 @@ def test_response_failed_numeric_code_maps_to_its_http_status(code: int | str):
         iterator._maybe_raise_for_error_event(chunk)
     assert exc_info.value.status_code == 429
     assert isinstance(exc_info.value.original_exception, litellm.RateLimitError)
+
+
+def test_response_failed_413_without_a_body_size_message_is_not_handed_to_fallbacks() -> None:
+    iterator: Final = _make_iterator()
+    chunk: Final = _make_failed_chunk({"code": "413", "message": "upstream refused"})
+    with pytest.raises(litellm.APIError) as raised:
+        iterator._maybe_raise_for_error_event(chunk)
+    assert not isinstance(raised.value, MidStreamFallbackError), raised.value
+    assert raised.value.status_code == 413
 
 
 def test_response_failed_invalid_parameter_raises_bad_request_without_mid_stream_fallback():

@@ -115,6 +115,9 @@ pub struct StreamPolicy {
     pub context_window_fallback: bool,
     /// Whether a fallback the walk runs for a context window error still has a target.
     pub context_window_takeover: bool,
+    /// Whether a fallback the walk runs for an error with no fallback list of its own still has a
+    /// target, so a content policy list alone does not count.
+    pub regular_takeover: bool,
     /// `_stream_retry_budget` for the failure kind asked about: the budget, and whether a retry
     /// policy governs the retry.
     pub retry_budget: Option<(u32, bool)>,
@@ -312,6 +315,7 @@ impl Router {
             content_filter_fallback: content_filter_fallback_available(&snapshot, request, origin),
             context_window_fallback: context_window_fallback_available(&snapshot, request, origin),
             context_window_takeover: context_window_takeover_available(&snapshot, request, origin),
+            regular_takeover: regular_takeover_available(&snapshot, request, origin),
             retry_budget: kind.map(|kind| stream_retry_budget(&snapshot, request, origin, kind)),
         }
     }
@@ -776,6 +780,23 @@ fn stream_can_fall_back(
     request: &RouterRequest,
     origin: &StreamOrigin,
 ) -> bool {
+    if regular_takeover_available(snapshot, request, origin) {
+        return true;
+    }
+    if request.disable_fallbacks {
+        return false;
+    }
+    let lists = Lists::of(snapshot, request);
+    let lookup = origin.lookup(snapshot, request);
+    content_policy_targets(&lists, &lookup)
+        .is_some_and(|chain| origin.has_unattempted(request, chain))
+}
+
+fn regular_takeover_available(
+    snapshot: &RouterStateSnapshot,
+    request: &RouterRequest,
+    origin: &StreamOrigin,
+) -> bool {
     if request.disable_fallbacks {
         return false;
     }
@@ -786,11 +807,6 @@ fn stream_can_fall_back(
     }
     let lists = Lists::of(snapshot, request);
     let lookup = origin.lookup(snapshot, request);
-    if let Some(chain) = content_policy_targets(&lists, &lookup)
-        && origin.has_unattempted(request, chain)
-    {
-        return true;
-    }
     regular_fallback_available(snapshot, request, origin, &lists, &lookup)
 }
 

@@ -45,6 +45,7 @@ from litellm.constants import (
 )
 from litellm.cost.shared.response_usage import served_service_tier
 from litellm.exceptions import (
+    CONTEXT_LENGTH_EXCEEDED_CODE,
     MidStreamFallbackError,
     MissingResponsesMessageRoleError,
     RateLimitError,
@@ -66,7 +67,11 @@ from litellm.litellm_core_utils.core_helpers import (
     set_response_cost_in_hidden_params,
     stamp_litellm_bill_on_usage,
 )
-from litellm.litellm_core_utils.exception_mapping_utils import mapped_stream_exception, with_deployment_debug_info
+from litellm.litellm_core_utils.exception_mapping_utils import (
+    is_request_body_size_error_message,
+    mapped_stream_exception,
+    with_deployment_debug_info,
+)
 from litellm.litellm_core_utils.internal_call_metadata import (
     is_background_response,
     requests_background,
@@ -390,9 +395,19 @@ def _status_code_for_error_fields(error_type: str | None, error_code: str | None
     return next((status for status in map(_status_code_for_error_field, fields) if status is not None), 500)
 
 
+def _is_request_body_size_event(message: str, error_code: str | None) -> bool:
+    return error_code == CONTEXT_LENGTH_EXCEEDED_CODE and is_request_body_size_error_message(message)
+
+
+def _status_code_for_error_event(message: str, error_type: str | None, error_code: str | None) -> int:
+    if _is_request_body_size_event(message, error_code):
+        return 413
+    return _status_code_for_error_fields(error_type, error_code)
+
+
 def stream_error_status_and_message(error_obj: object) -> tuple[int, str]:
     message, error_type, error_code = _error_event_fields(error_obj)
-    return _status_code_for_error_fields(error_type, error_code), message
+    return _status_code_for_error_event(message, error_type, error_code), message
 
 
 def _provider_error_fields(error_obj: object) -> Mapping[str, object]:
@@ -411,7 +426,7 @@ def map_stream_error_to_exception(
     from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
     error_message, error_type, error_code = _error_event_fields(error_obj)
-    status_code: Final = _status_code_for_error_fields(error_type, error_code)
+    status_code: Final = _status_code_for_error_event(error_message, error_type, error_code)
     error_fields: Final = {"message": error_message, "type": error_type, "code": error_code}
     provider_exception: Final = BaseLLMException(
         status_code=status_code,
@@ -458,8 +473,8 @@ def _error_event_error_object(event: object) -> object:
     }
 
 
-def _mid_stream_fallback_eligible(mapped_exception: Exception) -> bool:
-    if isinstance(mapped_exception, litellm.ContentPolicyViolationError):
+def _mid_stream_fallback_eligible(mapped_exception: Exception, fallbacks_take_request_body_size: bool) -> bool:
+    if isinstance(mapped_exception, litellm.ContentPolicyViolationError) or fallbacks_take_request_body_size:
         return True
     status_code: Final = getattr(mapped_exception, "status_code", None)
     return not isinstance(status_code, int) or status_code >= 500 or status_code == 429
@@ -507,6 +522,7 @@ class BaseResponsesAPIStreamingIterator:
     _earlier_rounds_spend: BilledRoundsSpend | None = None
     _replays_stored_stream: bool = False
     _caches_incomplete_response: bool = False
+    _fallbacks_take_request_too_large: bool = True
     _relayed_web_search_calls: tuple[ResponseFunctionWebSearch, ...] = ()
 
     def __init__(
@@ -984,7 +1000,11 @@ class BaseResponsesAPIStreamingIterator:
         )
 
         mapped_exception: Final = self._map_error_event_exception(error_obj)
-        if not _mid_stream_fallback_eligible(mapped_exception):
+        message, _, error_code = _error_event_fields(error_obj)
+        if not _mid_stream_fallback_eligible(
+            mapped_exception,
+            self._fallbacks_take_request_too_large and _is_request_body_size_event(message, error_code),
+        ):
             raise mapped_exception
         mapped_status: Final[object] = getattr(mapped_exception, "status_code", None)
         raise MidStreamFallbackError(
@@ -1718,6 +1738,8 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
     """
     Synchronous iterator for processing streaming responses from the Responses API.
     """
+
+    _fallbacks_take_request_too_large: bool = False
 
     def __init__(
         self,
