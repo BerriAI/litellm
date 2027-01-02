@@ -92,6 +92,10 @@ _JSON_ENTRIES: Final = TypeAdapter(list[object])
 GAP_WORD_TOKENIZER: Final = re.compile(r"\b\w+\b")
 SENTENCE_TERMINATORS: Final = re.compile(r"[.!?]+")
 ESCAPED_LINE_BREAK: Final = re.compile(r"\\[nr]")
+UNSPACED_SCRIPT_LETTER: Final = re.compile(
+    r"(?!\d)[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3005-\u318f\u31a0-\u31ff\u3400-\u9fff\uac00-\ud7a3\uf900-\ufaff"
+    r"\uff66-\uffdc\U00020000-\U0003ffff]"
+)
 
 
 WORD_NUMBER_MAP: Final = {
@@ -137,6 +141,7 @@ class CompiledPatternEntry(TypedDict):
     action: ContentFilterAction
     keyword_regex: Pattern[str] | None
     allow_word_numbers: bool
+    prebuilt: ReadOnly[bool]
 
 
 class _PatternExtraLookup(TypedDict):
@@ -381,6 +386,19 @@ def _scan_views(text: str) -> tuple[str, ...]:
     """The text as written, then a same-length copy whose escaped line breaks are whitespace, when they differ."""
     unescaped: Final = ESCAPED_LINE_BREAK.sub(" \n", text)
     return (text,) if unescaped == text else (text, unescaped)
+
+
+def _pattern_views(text: str, *, prebuilt: bool) -> Iterator[tuple[str, str]]:
+    """Pair each scan view with the text to search for it.
+
+    Prebuilt patterns also search a same-length copy whose letters from scripts written without spaces (Japanese,
+    Chinese, Korean, Thai and so on) are non-word characters. People write a value right next to such a letter, and
+    there is no regex word boundary between the two.
+    """
+    for view in _scan_views(text):
+        yield view, view
+        if prebuilt and not view.isascii() and UNSPACED_SCRIPT_LETTER.search(view):
+            yield view, UNSPACED_SCRIPT_LETTER.sub("\0", view)
 
 
 def _without_edge_escapes(span: tuple[int, int], text: str, view: str) -> tuple[int, int]:
@@ -1019,6 +1037,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                     "action": pattern_config.action,
                     "keyword_regex": keyword_regex,
                     "allow_word_numbers": extra_config["allow_word_numbers"],
+                    "prebuilt": pattern_config.pattern_type == "prebuilt",
                 }
             )
             verbose_proxy_logger.debug("Added pattern: %s with action %s", pattern_name, pattern_config.action)
@@ -1079,47 +1098,50 @@ class ContentFilterGuardrail(CustomGuardrail):
         return self._merge_spans(
             list(
                 itertools.chain.from_iterable(
-                    self._find_pattern_spans_as_written(text, view, pattern_entry) for view in _scan_views(text)
+                    self._find_pattern_spans_as_written(text, view, searched, pattern_entry)
+                    for view, searched in _pattern_views(text, prebuilt=pattern_entry["prebuilt"])
                 )
             )
         )
 
     def _find_pattern_spans_as_written(
-        self, text: str, view: str, pattern_entry: CompiledPatternEntry
+        self, text: str, view: str, searched: str, pattern_entry: CompiledPatternEntry
     ) -> Sequence[tuple[int, int]]:
         spans: Final = (
             (span, _without_edge_escapes(span, text, view))
-            for span in self._find_pattern_spans_in_view(view, pattern_entry)
+            for span in self._find_pattern_spans_in_view(view, searched, pattern_entry)
         )
         return [trimmed if trimmed[0] < trimmed[1] else span for span, trimmed in spans]
 
-    def _find_pattern_spans_in_view(self, text: str, pattern_entry: CompiledPatternEntry) -> Sequence[tuple[int, int]]:
+    def _find_pattern_spans_in_view(
+        self, view: str, searched: str, pattern_entry: CompiledPatternEntry
+    ) -> Sequence[tuple[int, int]]:
         regex: Final[Pattern[str]] = pattern_entry["regex"]
         keyword_regex: Final[Pattern[str] | None] = pattern_entry.get("keyword_regex")
         allow_word_numbers: Final[bool] = pattern_entry.get("allow_word_numbers", False)
 
-        keyword_matches: Final = list(keyword_regex.finditer(text)) if keyword_regex is not None else None
+        keyword_matches: Final = list(keyword_regex.finditer(searched)) if keyword_regex is not None else None
         if keyword_matches is not None and not keyword_matches:
             return []
 
         match_spans: Final[list[tuple[int, int]]] = []
 
-        for match in regex.finditer(text):
+        for match in regex.finditer(searched):
             if keyword_matches is not None and not self._match_near_keyword(
-                match.start(), match.end(), keyword_matches, text
+                match.start(), match.end(), keyword_matches, view
             ):
                 continue
             match_spans.append((match.start(), match.end()))
 
         if allow_word_numbers:
-            for word_match in WORD_NUMBER_SEQUENCE_PATTERN.finditer(text):
+            for word_match in WORD_NUMBER_SEQUENCE_PATTERN.finditer(searched):
                 digits = self._convert_word_number_sequence(word_match.group())
                 if not digits:
                     continue
                 if not regex.fullmatch(digits):
                     continue
                 if keyword_matches is not None and not self._match_near_keyword(
-                    word_match.start(), word_match.end(), keyword_matches, text
+                    word_match.start(), word_match.end(), keyword_matches, view
                 ):
                     continue
                 match_spans.append((word_match.start(), word_match.end()))
