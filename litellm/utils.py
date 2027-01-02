@@ -104,7 +104,6 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     parse_allowed_tools_tool_choice_or_refuse,
 )
 from litellm.litellm_core_utils.attempt_settlement import mark_attempt_answered
-from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
     apply_best_effort_alias,
@@ -923,7 +922,7 @@ def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, obje
         {
             key: value
             for key, value in resolved.items()
-            if is_blank_credential(kwargs.get(key)) and key != "github_copilot_app_private_key"
+            if credential_accessor.is_unset(kwargs.get(key)) and key != "github_copilot_app_private_key"
         }
     )
 

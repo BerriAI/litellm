@@ -8728,6 +8728,36 @@ def test_load_credentials_from_list_fills_kwargs_from_the_loaded_credential_with
     assert _credential_warnings(caplog) == []
 
 
+@pytest.mark.parametrize("unset_value", [None, "", " \t"])
+@pytest.mark.parametrize("secret_reference", [False, True])
+def test_blank_deployment_params_use_the_named_credentials_endpoint_and_key(
+    monkeypatch: pytest.MonkeyPatch, unset_value: str | None, secret_reference: bool
+) -> None:
+    monkeypatch.setenv("RELAY_TOKEN", "stored-key")
+    api_key: Final = "oidc/env/RELAY_TOKEN" if secret_reference else "stored-key"
+    credential: Final = CredentialItem(
+        credential_name="relay",
+        credential_values={"api_base": "https://credential.example/v1", "api_key": api_key},
+        credential_info={},
+    )
+    monkeypatch.setattr(litellm, "credential_list", [credential])
+
+    with respx.mock(assert_all_called=True) as upstream:
+        upstream.post("https://credential.example/v1/chat/completions").respond(200, json=_MISTRAL_REPLY)
+        response: Final = litellm.completion(
+            model="openai/credential-test-model",
+            messages=[{"role": "user", "content": "ping"}],
+            litellm_credential_name="relay",
+            api_base=unset_value,
+            api_key=unset_value,
+        )
+        authorization: Final = upstream.calls.last.request.headers["Authorization"]
+
+    assert response.choices[0].message.content == "pong"
+    assert authorization == "Bearer stored-key"
+    assert credential.credential_values == {"api_base": "https://credential.example/v1", "api_key": api_key}
+
+
 @pytest.mark.parametrize("blank", [None, ""])
 def test_load_credentials_from_list_fills_a_blank_request_api_key_from_the_named_credential(
     monkeypatch: pytest.MonkeyPatch, blank: str | None
