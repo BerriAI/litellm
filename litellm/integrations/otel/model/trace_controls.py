@@ -48,19 +48,32 @@ def caller_trace_controls(
     if request is None:
         return TraceControls()
     proxy_request: Final = as_str_mapping(request.get("proxy_server_request"))
-    headers: Final = as_str_mapping(proxy_request.get("headers")) if proxy_request is not None else None
     user_metadata: Final = as_str_mapping(request.get("metadata")) or _NO_MAPPING
     model_metadata: Final = as_str_mapping(request.get("litellm_metadata")) or _NO_MAPPING
     bodies: Final = (user_metadata, model_metadata)
+    sources: Final = (*((proxy_request,) if proxy_request is not None else ()), *bodies)
+    header_maps: Final = tuple(
+        headers for source in sources if (headers := as_str_mapping(source.get("headers"))) is not None
+    )
 
     def scalar(control: str) -> str | None:
-        from_header: Final = as_str(headers.get(f"{LANGFUSE_HEADER_PREFIX}{control}")) if headers is not None else None
+        from_header: Final = next(
+            (
+                value
+                for headers in header_maps
+                if (value := as_str(headers.get(f"{LANGFUSE_HEADER_PREFIX}{control}"))) is not None
+            ),
+            None,
+        )
         if from_header:
             return from_header
         return next((value for body in bodies if (value := as_str(body.get(control)))), None)
 
     def flag(control: str) -> bool:
-        from_header: Final = headers.get(f"{LANGFUSE_HEADER_PREFIX}{control}") if headers is not None else None
+        from_header: Final = next(
+            (value for headers in header_maps if (value := headers.get(f"{LANGFUSE_HEADER_PREFIX}{control}")) is not None),
+            None,
+        )
         return any(_is_set(value) for value in (from_header, *(body.get(control) for body in bodies)))
 
     caller_tags: Final = next((tags for body in bodies if (tags := _str_items(body.get("tags")))), ())
