@@ -22,11 +22,10 @@ from fastapi import HTTPException
 from pydantic import TypeAdapter
 from typing_extensions import assert_never
 
-from litellm.exceptions import GuardrailRaisedException
-from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import SupportsGet, as_str_mapping, require_get, unpackable_mapping
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.exception_utils import is_content_block
 from litellm.types.llms.openai import BatchGuardrailRecord, BatchGuardrailReport
 from litellm.types.utils import CallTypes, CallTypesLiteral
 
@@ -224,29 +223,6 @@ def raise_nothing_to_submit() -> NoReturn:
     )
 
 
-def _is_content_block(exc: BaseException) -> bool:
-    """
-    Whether the guardrail judged the record, as opposed to failing to judge it.
-
-    Stricter than ``is_guardrail_intervention``, which answers a different question and counts
-    every ``GuardrailRaisedException`` as a block. Several integrations raise that same exception
-    for an unreachable backend or an unparseable response, and only when the operator configured
-    the guardrail to fail closed, so treating it as a block would turn "refuse this request" into
-    "drop this record and submit the rest", which is the silent loss of enforcement this whole
-    path exists to prevent. A guardrail that does not say it blocked content aborts the upload.
-
-    Guardrails that report a technical failure as an ``HTTPException`` carrying a block status
-    are caught by ``__cause__``: raising ``from`` the underlying error is a deliberate statement
-    that something else caused this, which a verdict on content never is. Implicit context is
-    left alone, since a block raised inside an unrelated ``except`` would read as a failure.
-    """
-    if isinstance(exc, GuardrailRaisedException):
-        return exc.blocked_content
-    if exc.__cause__ is not None:
-        return False
-    return is_guardrail_intervention(exc)
-
-
 def _naming_guardrail(exc: BaseException) -> str | None:
     """The guardrail that raised, from whichever place it recorded its own name."""
     named: Final = getattr(exc, "guardrail_name", None)
@@ -406,7 +382,7 @@ async def _scan_record(
         )
         scanned: Final[dict[str, object]] = await scan  # mutable-ok: the guardrails' own dict
     except Exception as exc:
-        if _is_content_block(exc):
+        if is_content_block(exc):
             return RecordDropped(line_number=record.line_number, custom_id=custom_id, guardrail=_naming_guardrail(exc))
         raise
 

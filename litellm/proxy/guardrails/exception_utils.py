@@ -2,6 +2,7 @@ from collections.abc import Collection
 from typing import Final
 
 from litellm.exceptions import GuardrailRaisedException
+from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.types.guardrails import Mode
 
 
@@ -11,6 +12,29 @@ def is_fastapi_http_exception(e: Exception, block_status_codes: Collection[int])
     except ImportError:
         return False
     return isinstance(e, HTTPException) and e.status_code in block_status_codes
+
+
+def is_content_block(exc: BaseException) -> bool:
+    """
+    Whether the guardrail judged the content, as opposed to failing to judge it.
+
+    Stricter than ``is_guardrail_intervention``, which answers a different question and counts
+    every ``GuardrailRaisedException`` as a block. Several integrations raise that same exception
+    for an unreachable backend or an unparseable response, and only when the operator configured
+    the guardrail to fail closed, so treating it as a block would turn "refuse this request" into
+    "drop this record and submit the rest", which is the silent loss of enforcement this whole
+    path exists to prevent. A guardrail that does not say it blocked content aborts the upload.
+
+    Guardrails that report a technical failure as an ``HTTPException`` carrying a block status
+    are caught by ``__cause__``: raising ``from`` the underlying error is a deliberate statement
+    that something else caused this, which a verdict on content never is. Implicit context is
+    left alone, since a block raised inside an unrelated ``except`` would read as a failure.
+    """
+    if isinstance(exc, GuardrailRaisedException):
+        return exc.blocked_content
+    if exc.__cause__ is not None:
+        return False
+    return is_guardrail_intervention(exc)
 
 
 def enrich_http_exception_with_guardrail_context(exc: BaseException, callback: object) -> None:

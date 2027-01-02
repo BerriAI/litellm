@@ -48,6 +48,7 @@ from litellm.proxy._types import CommonProxyErrors, ConfigGeneralSettings
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.common_utils.load_config_utils import get_config_from_bucket
 from litellm.proxy.config_resolvers.settings_store import SettingsStore, config_ownership_message
+from litellm.proxy.guardrails.anthropic_inference_hooks.settings import INFERENCE_HOOKS_REGISTRY
 from litellm.proxy.guardrails.guardrail_helpers import loaded_guardrail_names
 from litellm.proxy.guardrails.init_guardrails import GuardrailInitializationError
 from litellm.proxy.litellm_pre_call_utils import should_auto_drop_params_for_agentic_cli
@@ -3761,6 +3762,28 @@ async def test_bucket_config_reload_keeps_resource_discovery_as_it_started(
 
 
 @pytest.mark.asyncio
+async def test_bucket_config_reload_says_a_changed_inference_hooks_setting_needs_a_restart(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    monkeypatch.setattr(INFERENCE_HOOKS_REGISTRY, "_settings", None)
+    hooks: Final = {"signing_secret": "whsec_c3ludGhldGljLWtleS0x"}
+    bucket: Final = _FakeBucket({**_LUNA_V1, "general_settings": {"anthropic_inference_hooks": hooks}})
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    started_with: Final = INFERENCE_HOOKS_REGISTRY.get()
+
+    bucket.config = {
+        **_LUNA_V1,
+        "general_settings": {"anthropic_inference_hooks": {**hooks, "block_on_redaction": False}},
+    }
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+
+    (needing_restart,) = _reload_warnings(caplog, "proxy restart")
+    assert "['general_settings.anthropic_inference_hooks']" in needing_restart
+    assert INFERENCE_HOOKS_REGISTRY.get() is started_with
+
+
+@pytest.mark.asyncio
 async def test_bucket_config_reload_leaves_jwt_auth_off_until_a_restart_can_apply_its_restrictions(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -5840,6 +5863,73 @@ async def test_load_config_starts_without_a_guardrail_that_fails_to_initialize_b
     await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
 
     assert "panw-airs" not in loaded_guardrail_names()
+
+
+_INFERENCE_HOOKS_YAML: Final = (
+    "model_list: []\n"
+    "guardrails:\n"
+    "  - guardrail_name: words\n"
+    "    litellm_params:\n"
+    "      guardrail: litellm_content_filter\n"
+    "      mode: pre_call\n"
+    "      blocked_words: [{keyword: bluebird, action: BLOCK}]\n"
+    "general_settings:\n"
+    "  anthropic_inference_hooks:\n"
+    "    signing_secret: os.environ/INFERENCE_HOOK_SECRET\n"
+)
+
+
+@pytest.mark.asyncio
+async def test_load_config_turns_the_inference_hooks_route_on_and_a_config_without_it_turns_it_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    config_file: Final = tmp_path / "inference_hooks.yaml"
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    monkeypatch.setenv("INFERENCE_HOOK_SECRET", "whsec_c3ludGhldGljLWtleS0x")
+
+    config_file.write_text(_INFERENCE_HOOKS_YAML + "    guardrails: [words]\n")
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+    settings: Final = INFERENCE_HOOKS_REGISTRY.get()
+    assert settings is not None
+    assert (settings.signing_secrets, settings.guardrails) == (("whsec_c3ludGhldGljLWtleS0x",), ("words",))
+
+    config_file.write_text("model_list: []\n")
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+    assert INFERENCE_HOOKS_REGISTRY.get() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("secret", "rest", "reason"),
+    [
+        (
+            "whsec_c3ludGhldGljLWtleS0x",
+            "    guardrails: [words, wrods]\n  fail_startup_on_invalid_guardrail: true\n",
+            "'wrods' is not a guardrail loaded",
+        ),
+        ("whsec_c3ludGhldGljLWtleS0x", "    guardrails: [words, wrods]\n", None),
+        (None, "", "signing_secret"),
+    ],
+    ids=["unknown_guardrail", "unknown_guardrail_tolerated", "secret_missing_from_the_environment"],
+)
+async def test_load_config_refuses_an_inference_hooks_setting_it_cannot_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, secret: str | None, rest: str, reason: str | None
+):
+    config_file: Final = tmp_path / "inference_hooks.yaml"
+    config_file.write_text(_INFERENCE_HOOKS_YAML + rest)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    monkeypatch.delenv("INFERENCE_HOOK_SECRET", raising=False)
+    if secret is not None:
+        monkeypatch.setenv("INFERENCE_HOOK_SECRET", secret)
+
+    with pytest.raises(ValueError, match=reason) if reason else nullcontext():
+        await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+        settings: Final = INFERENCE_HOOKS_REGISTRY.get()
+        assert settings is not None and settings.guardrails == ("words", "wrods")
 
 
 @pytest.mark.asyncio

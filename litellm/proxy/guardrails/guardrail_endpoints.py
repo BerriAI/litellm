@@ -38,10 +38,8 @@ from litellm.exceptions import ModifyResponseException
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     GuardrailSetupError,
-    _append_slg_to_litellm_params,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # share the guardrail logging bridge, which takes a bare list
-    _sync_guardrail_info_to_logging_obj,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # share the guardrail logging bridge, which takes a bare dict
 )
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import get_masked_values, is_masked_value
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.untyped import as_fields
@@ -51,8 +49,15 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.callback_utils import CALLBACK_VAR_ENCRYPTED_PREFIX
 from litellm.proxy.common_utils.openai_error_payload import status_typed_proxy_exception
 from litellm.proxy.common_utils.path_utils import is_within, safe_join
+from litellm.proxy.guardrails.anthropic_inference_hooks.endpoints import router as anthropic_inference_hooks_router
 from litellm.proxy.guardrails.content_filter_data import CATEGORIES_DIR, DATA_ROOTS, category_dirs, find_category_file
 from litellm.proxy.guardrails.endpoint_image_scan import ignores_messages, scan_images
+from litellm.proxy.guardrails.endpoint_logging import (
+    GuardrailLoggingObj,
+    log_as_pass_through,
+    log_failure,
+    record_verdict_for_logging,
+)
 from litellm.proxy.guardrails.guardrail_hooks.custom_code.bounded_execution import (
     ExecutionTimeoutError,
     await_with_timeout,
@@ -2903,26 +2908,14 @@ async def _run_test_guardrail(execute_guardrail: Callable[[], object], timeout: 
 _RESPONSE: Final[TypeAdapter[GuardrailEndpointResponse]] = TypeAdapter(GuardrailEndpointResponse)
 
 
-class _GuardrailLoggingObj(Protocol):
-    call_type: str
-    model_call_details: dict[str, object]
-
-    @property
-    def update_messages(self) -> "Callable[..., object]": ...
-
-    @property
-    def async_success_handler(self) -> "Callable[..., Awaitable[object]]": ...
-
-
 class _GuardrailProxyLogging(Protocol):
     @property
     def post_call_success_hook(self) -> "Callable[..., Awaitable[object]]": ...
 
 
-def _patch_logging_obj_for_guardrail(litellm_logging_obj: _GuardrailLoggingObj, request: ApplyGuardrailRequest) -> None:
+def _patch_logging_obj_for_guardrail(litellm_logging_obj: GuardrailLoggingObj, request: ApplyGuardrailRequest) -> None:
     """Configure the logging object so Langfuse/OTEL extract input and output correctly."""
-    litellm_logging_obj.call_type = "pass_through_endpoint"
-    litellm_logging_obj.model_call_details["call_type"] = "pass_through_endpoint"
+    log_as_pass_through(litellm_logging_obj)
     litellm_logging_obj.update_messages(request.messages if request.messages else [_logged_user_message(request)])
 
 
@@ -2996,23 +2989,10 @@ async def _run_guardrail_answering_blocks(
         return {"texts": [block.message]}
 
 
-def _record_verdict_for_logging(
-    request_data: dict[str, object],  # mutable-ok: the logging bridge takes the request dict itself
-    data: dict[str, object],  # mutable-ok: the logged request receives the guardrail's verdict
-    litellm_logging_obj: object,
-) -> None:
-    metadata: Final = as_str_mapping(request_data.get("metadata")) or {}
-    records: Final = as_object_list(metadata.get("standard_logging_guardrail_information"))
-    if not records:
-        return
-    _append_slg_to_litellm_params(data, list(records))
-    _sync_guardrail_info_to_logging_obj(request_data, litellm_logging_obj)
-
-
 async def _emit_guardrail_success_logs(
     response_handler: StandardGuardrailResponseHandler,
     proxy_logging_obj: _GuardrailProxyLogging,
-    litellm_logging_obj: _GuardrailLoggingObj | None,
+    litellm_logging_obj: GuardrailLoggingObj | None,
     data: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
     response: GuardrailEndpointResponse,
@@ -3064,11 +3044,6 @@ async def apply_guardrail(
 
     This endpoint allows testing guardrails by applying them to custom text inputs.
     """
-    import traceback
-
-    from litellm.litellm_core_utils.thread_pool_executor import (
-        executor as thread_pool_executor,
-    )
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
     from litellm.proxy.proxy_server import (
         general_settings,
@@ -3076,11 +3051,7 @@ async def apply_guardrail(
         proxy_logging_obj,
         version,
     )
-    from litellm.proxy.utils import (
-        GUARDRAIL_ENDPOINT_FAILURE,
-        GUARDRAIL_ENDPOINT_FAILURE_KEY,
-        handle_exception_on_proxy,
-    )
+    from litellm.proxy.utils import handle_exception_on_proxy
 
     data: dict[str, object] = {
         "guardrail_name": request.guardrail_name,
@@ -3134,37 +3105,13 @@ async def apply_guardrail(
                 active_guardrail, request, request_data, input_type
             )
         finally:
-            _record_verdict_for_logging(request_data, data, litellm_logging_obj)
+            record_verdict_for_logging(request_data, data, litellm_logging_obj)
         response: Final = response_handler.build_response(request, guardrailed_inputs, request_data)
     except Exception as e:
-        if litellm_logging_obj is not None:
-            data[GUARDRAIL_ENDPOINT_FAILURE_KEY] = GUARDRAIL_ENDPOINT_FAILURE
-            try:
-                await litellm_logging_obj.async_failure_handler(
-                    exception=e,
-                    traceback_exception=traceback.format_exc(),
-                )
-            except Exception:
-                verbose_proxy_logger.exception("apply_guardrail: async_failure_handler failed")
-            try:
-                thread_pool_executor.submit(
-                    litellm_logging_obj.failure_handler,
-                    e,
-                    traceback.format_exc(),
-                )
-            except Exception:
-                verbose_proxy_logger.exception("apply_guardrail: failure_handler submit failed")
-        try:
-            transformed_exception: Final = await proxy_logging_obj.post_call_failure_hook(
-                user_api_key_dict=user_api_key_dict,
-                original_exception=e,
-                request_data=data,
-            )
-            if isinstance(transformed_exception, Exception):
-                e = transformed_exception
-        except Exception:
-            verbose_proxy_logger.exception("apply_guardrail: post_call_failure_hook failed")
-        raise handle_exception_on_proxy(status_typed_proxy_exception(e) if isinstance(e, HTTPException) else e)
+        error: Final = await log_failure(e, data, litellm_logging_obj, proxy_logging_obj, user_api_key_dict)
+        raise handle_exception_on_proxy(
+            status_typed_proxy_exception(error) if isinstance(error, HTTPException) else error
+        )
 
     # Success logging outside except so a hook error never triggers failure handlers.
     logged_response: Final = await _emit_guardrail_success_logs(
@@ -3181,3 +3128,4 @@ async def apply_guardrail(
 
 # Usage (dashboard) endpoints: overview, detail, logs
 router.include_router(guardrails_usage_router)
+router.include_router(anthropic_inference_hooks_router)

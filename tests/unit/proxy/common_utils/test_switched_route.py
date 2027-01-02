@@ -13,9 +13,12 @@ from litellm.proxy.agent_discovery.api import DiscoveryRoute
 from litellm.proxy.agent_endpoints.change_request_route import ChangeRequestGatedRoute
 from litellm.proxy.common_utils.switched_route import SwitchedRoute
 from litellm.proxy.control_plane.proxy.allowlist import DataplaneRoute, mounted_dataplane_routes, route_table
+from litellm.proxy.guardrails.anthropic_inference_hooks.endpoints import InferenceHooksRoute
+from litellm.proxy.guardrails.anthropic_inference_hooks.settings import INFERENCE_HOOKS_REGISTRY
 from litellm.proxy.management.roles.feature_flag import RolesGatedRoute
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import SafeRouteAdder
+from litellm.types.proxy.guardrails.anthropic_inference_hooks import AnthropicInferenceHooksSettings
 from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 from tests.unit.proxy.agent_endpoints.discovery_switch import switch_discovery
 from tests.unit.proxy.management.roles.role_switch import switch_roles
@@ -40,8 +43,14 @@ def _env_switch(variable: str) -> Callable[[pytest.MonkeyPatch, bool], None]:
     return turn
 
 
+def _switch_inference_hooks(monkeypatch: pytest.MonkeyPatch, on: bool) -> None:
+    settings: Final = AnthropicInferenceHooksSettings(signing_secret="whsec_c3ludGhldGljLWtleS0x") if on else None
+    monkeypatch.setattr(INFERENCE_HOOKS_REGISTRY, "_settings", settings)
+
+
 _SWITCHED: Final = (
     (_ThirdFeatureRoute, _env_switch(_THIRD_SWITCH)),
+    (InferenceHooksRoute, _switch_inference_hooks),
     (ChangeRequestGatedRoute, switch_change_requests),
     (RolesGatedRoute, switch_roles),
     (DiscoveryRoute, switch_discovery),

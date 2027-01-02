@@ -4,6 +4,7 @@ import types
 import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from datetime import datetime, timezone
 from types import MappingProxyType, ModuleType
@@ -2579,9 +2580,8 @@ async def test_apply_guardrail_execution_error(mocker):
 
     # Mock guardrail that raises an exception
     mock_guardrail = mocker.Mock()
-    mock_guardrail.apply_guardrail = AsyncMock(
-        side_effect=Exception("Bedrock guardrail failed: Violated guardrail policy")
-    )
+    failure: Final = Exception("Bedrock guardrail failed: Violated guardrail policy")
+    mock_guardrail.apply_guardrail = AsyncMock(side_effect=failure)
 
     # Mock the GUARDRAIL_REGISTRY
     mock_registry = mocker.Mock()
@@ -2605,7 +2605,6 @@ async def test_apply_guardrail_execution_error(mocker):
     mocker.patch("litellm.proxy.proxy_server.general_settings", {})
     mocker.patch("litellm.proxy.proxy_server.proxy_config", mocker.Mock())
     mocker.patch("litellm.proxy.proxy_server.version", "test")
-    mocker.patch("litellm.litellm_core_utils.thread_pool_executor.executor")
 
     # Create request
     request = ApplyGuardrailRequest(guardrail_name="test-guardrail", text="Test input text with forbidden content")
@@ -2614,15 +2613,18 @@ async def test_apply_guardrail_execution_error(mocker):
     mock_user_auth = UserAPIKeyAuth()
 
     # Call endpoint and expect ProxyException
-    with pytest.raises(ProxyException) as exc_info:
-        await apply_guardrail(
-            fastapi_request=mocker.Mock(),
-            request=request,
-            user_api_key_dict=mock_user_auth,
-        )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        mocker.patch("litellm.litellm_core_utils.thread_pool_executor.executor", executor)
+        with pytest.raises(ProxyException) as exc_info:
+            await apply_guardrail(
+                fastapi_request=mocker.Mock(),
+                request=request,
+                user_api_key_dict=mock_user_auth,
+            )
 
     # Verify error is properly handled
     assert "Bedrock guardrail failed" in str(exc_info.value.message)
+    mock_logging_obj.failure_handler.assert_called_once_with(failure, mocker.ANY)
 
 
 @pytest.mark.asyncio
