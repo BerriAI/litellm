@@ -1910,6 +1910,50 @@ async def _run_pre_call_hook(
         )
 
 
+async def _stream_with_post_call_guardrails(
+    stream: AsyncGenerator[bytes, None],
+    request_data: Mapping[str, object] | None,
+    user_api_key_dict: UserAPIKeyAuth,
+    url: httpx.URL | str | None,
+) -> AsyncGenerator[bytes, None]:
+    """Run post-call streaming guardrails on Anthropic Messages passthrough bytes.
+
+    ``/anthropic/v1/messages`` relays the upstream SSE through
+    ``PassThroughStreamingHandler`` and never entered
+    ``async_post_call_streaming_iterator_hook``, so ``output_parse_pii`` left
+    placeholders in the client stream.
+    """
+    messages_path: Final = urlparse(str(url)).path.rstrip("/") if url is not None else ""
+    if request_data is None or url is None or not messages_path.endswith("/v1/messages"):
+        async for chunk in stream:
+            yield chunk
+        return
+
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    if proxy_logging_obj is None or not proxy_logging_obj.needs_iterator_wrap():
+        async for chunk in stream:
+            yield chunk
+        return
+
+    # Scope: the whole upstream stream is handed to every post_call streaming guardrail as
+    # raw bytes, not a normalized ``ModelResponse``. Only a guardrail that parses Anthropic SSE
+    # (frames delimited by ``\n\n``, see Presidio's ``split_complete_sse_frames``) can act on it.
+    # Narrowing this wrap to those guardrails is an open design call for the maintainers.
+    guarded: Final = proxy_logging_obj.async_post_call_streaming_iterator_hook(
+        user_api_key_dict=user_api_key_dict,
+        response=stream,
+        request_data=request_data if isinstance(request_data, dict) else dict(request_data),
+    )
+    async for chunk in guarded:
+        if isinstance(chunk, bytes):
+            yield chunk
+        elif isinstance(chunk, str):
+            yield chunk.encode("utf-8")
+        elif isinstance(chunk, (bytearray, memoryview)):
+            yield bytes(chunk)
+
+
 async def pass_through_request(
     request: Request,
     target: str,
@@ -2458,14 +2502,19 @@ async def pass_through_request(
                 wrap_passthrough_sse_bytes_with_keepalive_pings(
                     stream=_own_streamed_managed_ids(
                         stream=_relay_reporting_failures(
-                            stream=PassThroughStreamingHandler.chunk_processor(
-                                response=relay_response,
-                                request_body=_parsed_body,
-                                litellm_logging_obj=logging_obj,
-                                endpoint_type=endpoint_type,
-                                start_time=start_time,
-                                passthrough_success_handler_obj=pass_through_endpoint_logging,
-                                url_route=str(url),
+                            stream=_stream_with_post_call_guardrails(
+                                stream=PassThroughStreamingHandler.chunk_processor(
+                                    response=relay_response,
+                                    request_body=_parsed_body,
+                                    litellm_logging_obj=logging_obj,
+                                    endpoint_type=endpoint_type,
+                                    start_time=start_time,
+                                    passthrough_success_handler_obj=pass_through_endpoint_logging,
+                                    url_route=str(url),
+                                ),
+                                request_data=_parsed_body,
+                                user_api_key_dict=user_api_key_dict,
+                                url=url,
                             ),
                             upstream_status=relay_response.status_code,
                             user_api_key_dict=user_api_key_dict,
@@ -2579,14 +2628,19 @@ async def pass_through_request(
                 wrap_passthrough_sse_bytes_with_keepalive_pings(
                     stream=_own_streamed_managed_ids(
                         stream=_relay_reporting_failures(
-                            stream=PassThroughStreamingHandler.chunk_processor(
-                                response=detected_relay_response,
-                                request_body=_parsed_body,
-                                litellm_logging_obj=logging_obj,
-                                endpoint_type=endpoint_type,
-                                start_time=start_time,
-                                passthrough_success_handler_obj=pass_through_endpoint_logging,
-                                url_route=str(url),
+                            stream=_stream_with_post_call_guardrails(
+                                stream=PassThroughStreamingHandler.chunk_processor(
+                                    response=detected_relay_response,
+                                    request_body=_parsed_body,
+                                    litellm_logging_obj=logging_obj,
+                                    endpoint_type=endpoint_type,
+                                    start_time=start_time,
+                                    passthrough_success_handler_obj=pass_through_endpoint_logging,
+                                    url_route=str(url),
+                                ),
+                                request_data=_parsed_body,
+                                user_api_key_dict=user_api_key_dict,
+                                url=url,
                             ),
                             upstream_status=detected_relay_response.status_code,
                             user_api_key_dict=user_api_key_dict,
