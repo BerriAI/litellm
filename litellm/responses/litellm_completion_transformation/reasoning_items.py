@@ -1,6 +1,7 @@
 import json
 import uuid
 from collections.abc import Mapping, Sequence
+from itertools import chain
 from types import MappingProxyType
 from typing import Final
 
@@ -154,3 +155,29 @@ def is_other_provider_reasoning_item(item: object) -> bool:
         or bool(fields.get("content"))
         or (isinstance(encrypted_content, str) and encrypted_content.startswith(WRAPPED_ENCRYPTED_CONTENT_PREFIX))
     )
+
+
+def _billable_minted_reasoning_parts(encrypted_content: str) -> tuple[object, ...]:
+    _, original = ResponsesAPIRequestUtils.unwrap_encrypted_content_with_model_id(encrypted_content)
+    thinking_blocks: Final = decode_thinking_blocks(original) or ()
+    thinking_texts: Final = tuple(text for block in thinking_blocks if (text := _thinking_text(block)))
+    hosted_tool_results: Final = decode_late_hosted_tool_results(original)
+    return (*thinking_texts, *hosted_tool_results)
+
+
+def _billable_reasoning_items(item: object) -> tuple[object, ...]:
+    fields: Final = _json_object(item)
+    if fields is None or fields.get("type") != "reasoning":
+        return (item,)
+    encrypted_content: Final = fields.get("encrypted_content")
+    if not isinstance(encrypted_content, str) or not encrypted_content:
+        return (item,)
+    without_encrypted: Final = {key: value for key, value in fields.items() if key != "encrypted_content"}
+    return (without_encrypted, *_billable_minted_reasoning_parts(encrypted_content))
+
+
+def without_opaque_reasoning_encrypted_content(input: object) -> object:
+    if not isinstance(input, list):
+        return input
+    items: Final = _JSON_LIST.validate_python(input)
+    return list(chain.from_iterable(map(_billable_reasoning_items, items)))

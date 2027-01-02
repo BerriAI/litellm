@@ -1,4 +1,5 @@
 import json
+from typing import Final
 
 import pytest
 
@@ -9,6 +10,7 @@ from litellm.responses.litellm_completion_transformation.reasoning_items import 
     is_minted_reasoning_item_id,
     is_other_provider_reasoning_item,
     mint_reasoning_item_id,
+    without_opaque_reasoning_encrypted_content,
 )
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -143,3 +145,93 @@ def test_signed_thinking_survives_the_model_id_wrap_on_its_way_back_to_the_chat_
     assert [message.get("thinking_blocks") for message in messages if message["role"] == "assistant"] == [
         [SIGNED_BLOCK]
     ]
+
+
+def test_without_opaque_reasoning_encrypted_content_drops_opaque_blobs_and_keeps_other_fields() -> None:
+    wrapped: Final = ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id(
+        A_PROVIDER_OWNED_ENCRYPTED_BLOB, "openai-deployment"
+    )
+    user_turn: Final = {"role": "user", "content": "hi"}
+    items: Final = [
+        user_turn,
+        {
+            "type": "reasoning",
+            "id": A_PROVIDER_OWNED_REASONING_ITEM_ID,
+            "summary": SUMMARY,
+            "encrypted_content": A_PROVIDER_OWNED_ENCRYPTED_BLOB,
+        },
+        {
+            "type": "reasoning",
+            "id": A_PROVIDER_OWNED_REASONING_ITEM_ID,
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": "Check the file."}],
+            "encrypted_content": wrapped,
+        },
+    ]
+
+    assert without_opaque_reasoning_encrypted_content(items) == [
+        user_turn,
+        {"type": "reasoning", "id": A_PROVIDER_OWNED_REASONING_ITEM_ID, "summary": SUMMARY},
+        {
+            "type": "reasoning",
+            "id": A_PROVIDER_OWNED_REASONING_ITEM_ID,
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": "Check the file."}],
+        },
+    ]
+
+
+@pytest.mark.parametrize("wrap", [False, True])
+def test_without_opaque_reasoning_encrypted_content_keeps_billable_minted_blocks(wrap: bool) -> None:
+    hosted_result: Final = {
+        "type": "web_search_tool_result",
+        "tool_use_id": "srvtoolu_1",
+        "content": [{"type": "web_search_result", "title": "Paris", "url": "https://example.com"}],
+    }
+    encoded: Final = encode_thinking_blocks([SIGNED_BLOCK, REDACTED_BLOCK], [hosted_result])
+    assert encoded is not None
+    payload: Final = (
+        ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id(encoded, "anthropic-deployment")
+        if wrap
+        else encoded
+    )
+    item: Final = {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": payload}
+
+    assert without_opaque_reasoning_encrypted_content([item]) == [
+        {"type": "reasoning", "id": "rs_1", "summary": []},
+        SIGNED_BLOCK["thinking"],
+        hosted_result,
+    ]
+
+
+@pytest.mark.parametrize(
+    "raw_input",
+    [
+        pytest.param("plain text", id="string"),
+        pytest.param({"type": "reasoning", "encrypted_content": A_PROVIDER_OWNED_ENCRYPTED_BLOB}, id="single-dict"),
+        pytest.param(
+            [{"type": "compaction", "id": "cmp_1", "encrypted_content": A_PROVIDER_OWNED_ENCRYPTED_BLOB}],
+            id="compaction-item",
+        ),
+        pytest.param(
+            [{"type": "reasoning", "id": "rs_1", "encrypted_content": ""}],
+            id="empty-encrypted-content",
+        ),
+        pytest.param(
+            [{"type": "reasoning", "id": "rs_1", "encrypted_content": {"nested": "text"}}],
+            id="non-string-encrypted-content",
+        ),
+        pytest.param(
+            [
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": [{"type": "reasoning", "encrypted_content": "nested payload"}],
+                }
+            ],
+            id="nested-in-tool-output",
+        ),
+    ],
+)
+def test_without_opaque_reasoning_encrypted_content_leaves_other_shapes_unchanged(raw_input: object) -> None:
+    assert without_opaque_reasoning_encrypted_content(raw_input) == raw_input

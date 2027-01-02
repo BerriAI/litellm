@@ -57,6 +57,8 @@ pub enum Unsupported {
     FloatText,
     #[error("content block type is counted by the python path")]
     ContentBlock,
+    #[error("structured reasoning encrypted_content is counted by the python path")]
+    ReasoningEncryptedContent,
     #[error("array parameter without items")]
     ArrayItems,
     #[error("text value could not be serialized")]

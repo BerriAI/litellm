@@ -48,6 +48,9 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
     billable_input_since_newest_compaction,
     holds_compaction_summary,
 )
+from litellm.responses.litellm_completion_transformation.reasoning_items import (
+    without_opaque_reasoning_encrypted_content,
+)
 from litellm.rust_bridge import runtime
 from litellm.rust_bridge.catalog import Route, RouteContext
 from litellm.rust_bridge.token_counter import (
@@ -297,7 +300,10 @@ def count_input_tokens_for_model(request_body: dict, model: str, served_models: 
             return _count_text_tokens(model=model, text=request_body.get("prompt"))
         if "input" in request_body:
             return _count_text_tokens(
-                model=model, text=billable_input_since_newest_compaction(request_body.get("input"))
+                model=model,
+                text=without_opaque_reasoning_encrypted_content(
+                    billable_input_since_newest_compaction(request_body.get("input"))
+                ),
             )
         if "query" in request_body or "documents" in request_body:
             query_tokens: Final = _count_text_tokens(model=model, text=request_body.get("query"))

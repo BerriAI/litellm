@@ -292,8 +292,38 @@ fn is_gemini_web_search_call(item: &Value) -> Out<bool> {
     )
 }
 
+/// `without_opaque_reasoning_encrypted_content` for one Responses input item.
+fn without_opaque_reasoning_encrypted_content(item: &Value) -> Out<Value> {
+    let Some(fields) = object(item)? else {
+        return Ok(item.clone());
+    };
+    if member_text(fields, "type", None)? != Some("reasoning") {
+        return Ok(item.clone());
+    }
+    let Some(encrypted) = member_text(fields, "encrypted_content", None)? else {
+        return Ok(item.clone());
+    };
+    if encrypted.is_empty() {
+        return Ok(item.clone());
+    }
+    if encrypted.trim_start().starts_with('[')
+        || without_affinity_wrap(encrypted)
+            .trim_start()
+            .starts_with('[')
+    {
+        return Err(PythonServed);
+    }
+    let stripped: Map<String, Value> = fields
+        .iter()
+        .filter(|(key, _)| key.as_str() != "encrypted_content")
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    Ok(Value::Object(stripped))
+}
+
 /// A list input from its newest compaction on, without Gemini web search calls, each compaction
-/// item replaced by its summary text; any other input unchanged.
+/// item replaced by its summary text and each reasoning item stripped of opaque encrypted content;
+/// any other input unchanged.
 pub fn billable_input(input: &Value) -> Out<Value> {
     let Py::List(items) = py(input)? else {
         return Ok(input.clone());
@@ -306,7 +336,7 @@ pub fn billable_input(input: &Value) -> Out<Value> {
         }
         billable.push(match summary(item)? {
             Some(summary) => Value::String(summary),
-            None => item.clone(),
+            None => without_opaque_reasoning_encrypted_content(item)?,
         });
     }
     Ok(Value::Array(billable))
@@ -450,6 +480,55 @@ mod tests {
         #[case] expected: Option<&str>,
     ) {
         assert_eq!(decoded_summary(encrypted), Ok(expected.map(str::to_owned)));
+    }
+
+    #[rstest]
+    #[case::raw_opaque("gAAAAABo-opaque-provider-blob")]
+    #[case::affinity_wrapped_opaque("litellm_enc:bW9kZWxfaWQ6YWJj;rsn_opaque_blob")]
+    fn opaque_reasoning_encrypted_content_is_removed(#[case] encrypted: &str) {
+        let input = json!([
+            {"role": "user", "content": "q"},
+            {
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [{"type": "summary_text", "text": "plan"}],
+                "encrypted_content": encrypted,
+            },
+        ]);
+        assert_eq!(
+            billable_input(&input),
+            Ok(json!([
+                {"role": "user", "content": "q"},
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [{"type": "summary_text", "text": "plan"}],
+                },
+            ]))
+        );
+    }
+
+    #[rstest]
+    #[case::raw_array("[{\"type\":\"thinking\",\"thinking\":\"hi\",\"signature\":\"s\"}]")]
+    #[case::wrapped_array(
+        "litellm_enc:bW9kZWxfaWQ6YWJj;[{\"type\":\"thinking\",\"thinking\":\"hi\",\"signature\":\"s\"}]"
+    )]
+    fn structured_reasoning_encrypted_content_falls_back_to_python(#[case] encrypted: &str) {
+        let input = json!([{"type": "reasoning", "id": "rs_1", "encrypted_content": encrypted}]);
+        assert_eq!(billable_input(&input), Err(PythonServed));
+    }
+
+    #[rstest]
+    #[case::empty_encrypted_content(json!({"type": "reasoning", "id": "rs_1", "encrypted_content": ""}))]
+    #[case::non_string_encrypted_content(
+        json!({"type": "reasoning", "id": "rs_1", "encrypted_content": {"nested": "x"}})
+    )]
+    #[case::non_reasoning_item(
+        json!({"type": "message", "role": "user", "encrypted_content": "opaque"})
+    )]
+    fn non_opaque_reasoning_shapes_are_kept(#[case] item: Value) {
+        let input = json!([item]);
+        assert_eq!(billable_input(&input), Ok(input));
     }
 
     #[rstest]

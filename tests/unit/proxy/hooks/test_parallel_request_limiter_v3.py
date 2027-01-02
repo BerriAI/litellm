@@ -3085,3 +3085,31 @@ async def test_success_tpm_accounting_ignores_a_client_supplied_model_group_with
 
     assert _tokens(handler, "model_per_key", f"{auth.api_key}:primary") - admitted == 150 - stash.reserved_tokens
     assert _tokens(handler, "model_per_key", f"{auth.api_key}:uncapped") == 0
+
+
+def test_responses_tpm_estimate_ignores_opaque_reasoning_encrypted_content() -> None:
+    opaque_blob: Final = "rsn_" + "Q9xZ7bK2mP4wN8vL" * 500
+    without_encrypted: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {"role": "user", "content": "Summarize the diff."},
+            {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Read diff."}]},
+        ],
+    }
+    with_encrypted: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {"role": "user", "content": "Summarize the diff."},
+            {
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [{"type": "summary_text", "text": "Read diff."}],
+                "encrypted_content": opaque_blob,
+            },
+        ],
+    }
+
+    assert (
+        estimate_tokens_and_unpriced_media(with_encrypted, call_type="aresponses").input_tokens
+        == estimate_tokens_and_unpriced_media(without_encrypted, call_type="aresponses").input_tokens
+    )
