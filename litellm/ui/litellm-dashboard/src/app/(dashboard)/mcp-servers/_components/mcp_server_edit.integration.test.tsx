@@ -117,8 +117,18 @@ const CASES: readonly Case[] = [
   },
   {
     label: "openapi swaps url for spec_path",
-    server: { ...BASE, transport: "openapi", url: null, spec_path: "https://example.com/openapi.json" },
-    expected: { ...without(["url"]), spec_path: "https://example.com/openapi.json" },
+    server: {
+      ...BASE,
+      transport: "openapi",
+      url: null,
+      spec_path: "https://example.com/openapi.json",
+      skills_url: "https://github.com/acme/api/tree/main/skills",
+    },
+    expected: {
+      ...without(["url"]),
+      spec_path: "https://example.com/openapi.json",
+      skills_url: "https://github.com/acme/api/tree/main/skills",
+    },
   },
   {
     label: "api_key sends only auth_value under credentials",

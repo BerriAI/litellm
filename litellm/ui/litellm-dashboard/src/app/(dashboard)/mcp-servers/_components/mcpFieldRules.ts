@@ -8,6 +8,12 @@ import type { MountedFieldControlProps, MountedFormValues } from "@/components/c
 
 type McpValidate = Validate<unknown, MountedFormValues>;
 
+/** Blank is fine, since the field is optional. The backend only accepts links, never a path. */
+export const isSkillsUrl = (value: unknown): boolean => {
+  const link = typeof value === "string" ? value.trim() : "";
+  return link === "" || (/^https?:\/\//i.test(link) && URL.canParse(link));
+};
+
 const ariaOf = (control: MountedFieldControlProps) => ({
   id: control.id,
   onBlur: control.onBlur,

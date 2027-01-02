@@ -157,6 +157,7 @@ describe("the settings the create and edit forms submit", () => {
         "extra_headers",
         "mcp_access_groups",
         "oauth_passthrough",
+        "skills_url",
         "spec_path",
         "stdio_config",
         "subject_token_type",

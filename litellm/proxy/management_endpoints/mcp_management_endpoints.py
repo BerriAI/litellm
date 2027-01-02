@@ -866,6 +866,7 @@ if MCP_AVAILABLE:
         # similar tokens in the OpenAPI spec URL.
         sanitized.url = None
         sanitized.spec_path = None
+        sanitized.skills_url = None
         sanitized.static_headers = None
         sanitized.extra_headers = []
         sanitized.env = {}
@@ -911,6 +912,7 @@ if MCP_AVAILABLE:
 
         # Remove potentially sensitive config + identity fields.
         sanitized.url = None
+        sanitized.skills_url = None
         sanitized.static_headers = None
         sanitized.env = {}
         sanitized.command = None

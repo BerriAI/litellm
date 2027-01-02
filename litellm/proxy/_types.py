@@ -81,6 +81,7 @@ from litellm.types.mcp import (
     MCPAuthType,
     MCPCredentials,
     MCPDisabledCapabilities,
+    MCPSkillsUrl,
     MCPTransport,
     MCPTransportType,
     MCPUpstreamProtocol,
@@ -1552,6 +1553,7 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     credentials: MCPCredentials | None = None
     url: str | None = None
     spec_path: str | None = None
+    skills_url: MCPSkillsUrl = None
     mcp_info: MCPInfo | None = None
     mcp_access_groups: list[str] = Field(default_factory=list)
     allowed_tools: list[str] | None = None
@@ -1676,6 +1678,7 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     credentials: MCPCredentials | None = None
     url: str | None = None
     spec_path: str | None = None
+    skills_url: MCPSkillsUrl = None
     mcp_info: MCPInfo | None = None
     mcp_access_groups: list[str] = Field(default_factory=list)
     allowed_tools: list[str] | None = None

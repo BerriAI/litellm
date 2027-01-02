@@ -13869,6 +13869,11 @@
         "description": "{{disabledMessage}}。在此之前，此服务器无法以 stdio 方式启动或保存。"
       }
     },
+    "skillsUrlField": {
+      "label": "技能链接",
+      "tooltip": "可选。此 API 的 Agent Skills 链接，可以是 GitHub 文件夹链接或 .zip 链接。每个技能都是一个包含 SKILL.md 文件的文件夹。MCP 客户端会在工具旁边看到这些技能。",
+      "invalid": "请输入以 http:// 或 https:// 开头的链接"
+    },
     "openApiFormSection": {
       "specUrl": {
         "label": "OpenAPI 规范 URL",
@@ -14635,6 +14640,7 @@
         "transport": "传输方式：",
         "submittedBy": "提交者：",
         "addressHidden": "地址已隐藏",
+        "skillsLink": "技能链接：{{link}}",
         "addressMayBeCut": "地址的部分内容可能已隐藏。此时只有代理管理员可以批准。",
         "rejectionReason": "拒绝原因：{{reason}}"
       },

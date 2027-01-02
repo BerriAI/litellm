@@ -1593,6 +1593,39 @@ describe("CreateMCPServer", () => {
       expect(payload.credentials?.client_secret).toBeUndefined();
     });
 
+    it("rejects a folder path as the skills link, then sends the corrected link", async () => {
+      vi.mocked(networking.createMCPServer).mockResolvedValue({
+        server_id: "orders",
+        server_name: "Orders",
+        alias: "Orders",
+        url: null,
+        transport: "http",
+        created_at: "2024-01-01T00:00:00Z",
+        created_by: "user-1",
+        updated_at: "2024-01-01T00:00:00Z",
+        updated_by: "user-1",
+      });
+      render(<CreateMCPServer {...defaultProps} />);
+      await selectOption("Transport Type", "OpenAPI Spec");
+      const specInput = await screen.findByPlaceholderText("https://petstore3.swagger.io/api/v3/openapi.json");
+      await selectOption("Authentication", "None");
+      fireEvent.change(document.getElementById("server_name") as HTMLInputElement, { target: { value: "Orders" } });
+      fireEvent.change(specInput, { target: { value: "https://a.example.com/openapi.json" } });
+      const skillsInput = screen.getByRole("textbox", { name: /Skills Link/ });
+      const submitButton = screen.getByRole("button", { name: "Add MCP Server" });
+
+      fireEvent.change(skillsInput, { target: { value: "./skills" } });
+      fireEvent.click(submitButton);
+      expect(await screen.findByText("Enter a link that starts with http:// or https://")).toBeInTheDocument();
+      expect(networking.createMCPServer).not.toHaveBeenCalled();
+
+      fireEvent.change(skillsInput, { target: { value: "https://github.com/acme/api/tree/main/skills" } });
+      fireEvent.click(submitButton);
+      await waitFor(() => expect(networking.createMCPServer).toHaveBeenCalledTimes(1));
+      const [, payload] = vi.mocked(networking.createMCPServer).mock.calls[0];
+      expect(payload.skills_url).toBe("https://github.com/acme/api/tree/main/skills");
+    });
+
     it("invalidates the DCR client and OAuth flow when the OpenAPI spec URL changes after Authorize & Fetch", async () => {
       render(<CreateMCPServer {...defaultProps} />);
       await selectOption("Transport Type", "OpenAPI Spec");

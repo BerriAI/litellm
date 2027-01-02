@@ -314,6 +314,17 @@ describe("MCPSubmissionsTab with roles", () => {
     expect(screen.queryAllByRole("button", { name: "Approve" })).toHaveLength(Number(approvable));
   });
 
+  it("shows the skills link a submission would add, so nobody approves it unseen", async () => {
+    vi.mocked(fetchMCPSubmissions).mockResolvedValue({
+      ...submittedBy("author"),
+      items: [{ ...pendingSubmission, submitted_by: "author", skills_url: "https://example.com/skills.zip" }],
+    });
+
+    renderTab(PROXY_ADMIN);
+
+    expect(await screen.findByText("Skills link: https://example.com/skills.zip")).toBeInTheDocument();
+  });
+
   it.each([
     { url: "https://tools.example", access: REVIEWER, shown: "https://tools.example", warned: true },
     { url: "[hidden]", access: REVIEWER, shown: "Address hidden", warned: true },

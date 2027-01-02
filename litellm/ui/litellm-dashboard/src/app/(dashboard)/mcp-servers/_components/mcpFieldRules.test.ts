@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { MountedFieldControlProps } from "@/components/common_components/MountedFormField";
-import { tagsControl } from "./mcpFieldRules";
+import { isSkillsUrl, tagsControl } from "./mcpFieldRules";
 
 const controlWith = (value: unknown, onChange = vi.fn()): MountedFieldControlProps =>
   ({ id: "field", name: "field", value, onChange, onBlur: vi.fn() }) as unknown as MountedFieldControlProps;
@@ -46,4 +46,20 @@ describe("tagsControl", () => {
   it("wraps a bare stored string into the single tag the antd field would have shown", () => {
     expect(tagsControl(controlWith("Authorization")).value).toStrictEqual(["Authorization"]);
   });
+});
+
+describe("isSkillsUrl", () => {
+  it.each(["", "  ", undefined, null, "https://github.com/acme/api/tree/main/skills", "http://example.com/skills.zip"])(
+    "accepts %j",
+    (value) => {
+      expect(isSkillsUrl(value)).toBe(true);
+    },
+  );
+
+  it.each(["./skills", "/etc/skills", "file:///etc/skills", "github.com/acme/api", "https://"])(
+    "rejects %j",
+    (value) => {
+      expect(isSkillsUrl(value)).toBe(false);
+    },
+  );
 });

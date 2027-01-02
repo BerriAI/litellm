@@ -117,7 +117,7 @@ _SECRET: Final = re.compile(
 _MCP_SECRET: Final = frozenset(
     {"auth_value", "static_headers", "env", "args", "command", "aws_secret_access_key", "health_check_error"}
 )
-_MCP_LOCATION: Final = ("url", "uri", "endpoint", "issuer", "spec_path")
+_MCP_LOCATION: Final = ("url", "uri", "endpoint", "issuer", "spec_path", "skills_url")
 _KEY_ID: Final = re.compile(r"[a-f0-9]{64}")
 _ARGUMENTS: Final[TypeAdapter[Mapping[str, JsonValue]]] = TypeAdapter(Mapping[str, JsonValue])
 _JSON: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)

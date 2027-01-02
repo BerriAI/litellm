@@ -316,6 +316,7 @@ class MCPServer(LiteLLMBaseModel):
     transport: MCPTransportType
     protocol_version: MCPUpstreamProtocol = "auto"
     spec_path: str | None = None
+    skills_url: str | None = None
     auth_type: MCPAuthType | None = None
     authentication_token: str | None = None
     instructions: str | None = None

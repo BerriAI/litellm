@@ -386,7 +386,7 @@ describe("edit root: exact mounted set per auth configuration", () => {
   it("openapi + none", () => {
     expectEditSets(
       { transport: "openapi", auth_type: "none" },
-      { root: [...ALWAYS, "spec_path", "auth_type", "env_vars", ...PERMS], credentials: [] },
+      { root: [...ALWAYS, "spec_path", "skills_url", "auth_type", "env_vars", ...PERMS], credentials: [] },
     );
   });
 });
@@ -407,6 +407,7 @@ describe("create root: exact mounted set per configuration", () => {
           ...ALWAYS,
           "source_url",
           "spec_path",
+          "skills_url",
           "is_byok",
           "byok_description",
           "byok_api_key_help_url",

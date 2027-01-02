@@ -599,7 +599,7 @@ if MCP_AVAILABLE:
     )
     from mcp_types.methods import CLIENT_REQUESTS, SPEC_CLIENT_METHODS
 
-    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server import operations, skills
     from litellm.proxy.mcp_server.auth_profile_selection import hold_last_grant_read, resolve_effective_servers
     from litellm.proxy.mcp_server.contracts import OperationContext
     from litellm.proxy.mcp_server.interactions import InteractionOperation
@@ -1177,6 +1177,18 @@ if MCP_AVAILABLE:
                 ReadResourceRequest(params=params), context
             )
 
+    async def list_skills(ctx: ServerRequestContext, params: PaginatedRequestParams) -> skills.ListSkillsResult:
+        if _mcp_proxy_mode.get():
+            _reject_mcp_proxy_operation()
+        async with _legacy_operation_context(ctx, trace=False) as context:
+            return await skills.list_skills(context, params)
+
+    async def get_skill(ctx: ServerRequestContext, params: skills.GetSkillRequestParams) -> skills.GetSkillResult:
+        if _mcp_proxy_mode.get():
+            _reject_mcp_proxy_operation()
+        async with _legacy_operation_context(ctx, trace=False) as context:
+            return await skills.get_skill(context, params)
+
     async def discover(ctx: ServerRequestContext, params: RequestParams) -> DiscoverResult:
         async with _legacy_operation_context(ctx, trace=False) as context:
             return await operations.GatewayOperations().execute(DiscoverRequest(params=params), context)
@@ -1308,6 +1320,8 @@ if MCP_AVAILABLE:
     server.add_request_handler("resources/list", PaginatedRequestParams, list_resources)
     server.add_request_handler("resources/templates/list", PaginatedRequestParams, list_resource_templates)
     server.add_request_handler("resources/read", ReadResourceRequestParams, read_resource)
+    server.add_request_handler("skills/list", PaginatedRequestParams, list_skills)
+    server.add_request_handler("skills/get", skills.GetSkillRequestParams, get_skill)
 
     ########################################################
     ############ End of MCP Server Routes ##################

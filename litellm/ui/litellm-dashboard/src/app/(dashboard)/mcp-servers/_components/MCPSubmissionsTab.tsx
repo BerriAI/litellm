@@ -520,6 +520,11 @@ function MCPServerCard(props: MCPServerCardProps) {
                 <code className="text-xs text-muted-foreground font-mono truncate">{address}</code>
               </div>
             )}
+            {server.skills_url && (
+              <p className="text-xs text-muted-foreground mt-1 break-all">
+                {t("mcpServers.submissionsTab.card.skillsLink", { link: server.skills_url })}
+              </p>
+            )}
             {addressMayBeCut && (
               <p className="text-xs text-muted-foreground mt-1">
                 {t("mcpServers.submissionsTab.card.addressMayBeCut")}

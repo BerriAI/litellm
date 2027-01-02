@@ -147,7 +147,7 @@ export const mountedEditFieldNames = (values: Record<string, unknown>): MountedF
     root: dedupe([
       ...ALWAYS_MOUNTED_ROOT,
       ...(isMcp ? ["url"] : []),
-      ...(isOpenApi ? ["spec_path"] : []),
+      ...(isOpenApi ? ["spec_path", "skills_url"] : []),
       ...(isStdio ? ["command", "args", "env_json", "stdio_config"] : ["auth_type"]),
       ...(isStdio ? [] : authSubtreeRoot(gates)),
       ...(!isStdio && isClientForwardedTokenMode(gates.authType) ? ["dcr_bridge"] : []),
@@ -174,7 +174,7 @@ export const mountedCreateFieldNames = (values: Record<string, unknown>): Mounte
       ...ALWAYS_MOUNTED_ROOT,
       "source_url",
       ...(transport === "http" || transport === "sse" ? ["url"] : []),
-      ...(isOpenApi ? ["spec_path", "is_byok"] : []),
+      ...(isOpenApi ? ["spec_path", "skills_url", "is_byok"] : []),
       ...(isOpenApi && values.is_byok ? ["byok_description", "byok_api_key_help_url"] : []),
       ...(authSectionMounted ? ["auth_type"] : []),
       ...(authSectionMounted ? authSubtreeRoot(gates) : []),
