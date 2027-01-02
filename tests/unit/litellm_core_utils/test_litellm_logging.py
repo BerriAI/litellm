@@ -20,6 +20,7 @@ import traceback
 import tracemalloc
 import types
 import uuid
+import warnings
 import wave
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
@@ -889,6 +890,57 @@ def test_input_events_reach_the_replacement_and_not_the_global_callback_it_repla
     logging_obj.post_call(original_response="ok", input="", api_key="")
 
     assert events == ["replacement pre", "replacement post"]
+
+
+@pytest.mark.asyncio
+async def test_async_pre_call_invokes_custom_logger_only_when_async_log_pre_api_call_is_overridden(
+    logging_obj: LitellmLogging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorded: Final = list[tuple[str, object, object]]()
+
+    class _OverridingAsyncPreLogger(CustomLogger):
+        async def async_log_pre_api_call(self, model: str, messages: object, kwargs: Mapping[str, object]) -> None:
+            recorded.append((model, messages, kwargs.get("log_event_type")))
+
+    class _NoOpPreLogger(CustomLogger):
+        pass
+
+    overriding: Final = _OverridingAsyncPreLogger()
+    noop: Final = _NoOpPreLogger()
+    monkeypatch.setattr(litellm, "_async_input_callback", [noop])
+    monkeypatch.setattr(litellm, "input_callback", [noop])
+    logging_obj.update_environment_variables(litellm_params={}, optional_params={})
+
+    assert logging_obj._async_input_callbacks() == ()
+    await logging_obj.async_pre_call()
+    assert recorded == []
+
+    monkeypatch.setattr(litellm, "_async_input_callback", [noop, overriding])
+    assert logging_obj._async_input_callbacks() == (overriding,)
+    await logging_obj.async_pre_call()
+
+    assert recorded == [(logging_obj.model, logging_obj.messages, "pre_api_call")]
+
+
+def test_pre_call_skips_async_callable_in_input_callback_without_unawaited_coroutine(
+    logging_obj: LitellmLogging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    called: Final = list[int]()
+
+    async def async_cb(kwargs: Mapping[str, object]) -> None:
+        called.append(1)
+
+    monkeypatch.setattr(litellm, "input_callback", [async_cb])
+    monkeypatch.setattr(litellm, "_async_input_callback", [])
+    logging_obj.update_environment_variables(litellm_params={}, optional_params={})
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        logging_obj.pre_call(input="hello", api_key="")
+
+    unawaited: Final = [w for w in caught if "was never awaited" in str(w.message)]
+    assert called == []
+    assert unawaited == []
 
 
 def test_a_request_param_named_call_type_does_not_change_the_call_type_callbacks_see(

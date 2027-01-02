@@ -55,7 +55,13 @@ import litellm
 
 # audio_utils.utils is lazy-loaded - only imported when needed for transcription calls
 import litellm.litellm_core_utils.json_validation_rule
-from litellm._internal_context import inside_retrying_call, is_internal_call, is_resent_failure, retrying_call
+from litellm._internal_context import (
+    active_async_input_call,
+    inside_retrying_call,
+    is_internal_call,
+    is_resent_failure,
+    retrying_call,
+)
 from litellm._lazy_imports import (
     _get_modified_max_tokens,
     get_message_has_media,
@@ -3144,10 +3150,13 @@ def client(original_function):
                 else kwargs
             )
             try:
-                async with github_copilot_shared_login_api_base(kwargs, model, call_type):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
-                    with retrying_call(retries_itself=retries_itself):
-                        result = await original_function(*args, **call_kwargs)
-                        await aopen_fallback_attempt_stream(call_kwargs, result)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+                with active_async_input_call(id(logging_obj)) as already_active:
+                    if not already_active:
+                        await logging_obj.async_pre_call()
+                    async with github_copilot_shared_login_api_base(kwargs, model, call_type):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+                        with retrying_call(retries_itself=retries_itself):
+                            result = await original_function(*args, **call_kwargs)  # rebind-ok: set before try
+                            await aopen_fallback_attempt_stream(call_kwargs, result)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
             except Exception as deployment_error:
                 _deployment_call_end_time = datetime.datetime.now()  # noqa: DTZ005  # matches the naive datetimes this whole function already times start_time/end_time with
                 try:

@@ -16,6 +16,7 @@ import re
 import threading
 import time
 import uuid
+import warnings
 import wave
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
@@ -5083,6 +5084,287 @@ class TestCallbackAsyncSyncSeparation:
         litellm.logging_callback_manager.add_litellm_input_callback(my_sync_cb)
         assert my_sync_cb in litellm.input_callback
         assert my_sync_cb not in litellm._async_input_callback
+
+
+def _reset_input_callbacks(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "input_callback", [])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    monkeypatch.setattr(litellm, "_async_input_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+
+
+@pytest.mark.asyncio
+async def test_acompletion_dispatches_async_input_callback_registered_via_manager(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _reset_input_callbacks(monkeypatch)
+    received: Final = list[Mapping[str, object]]()
+
+    async def on_input(kwargs: Mapping[str, object]) -> None:
+        received.append(kwargs)
+
+    litellm.logging_callback_manager.add_litellm_input_callback(on_input)
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    await litellm.acompletion(model="gpt-5-mini", messages=messages, mock_response="ok")
+
+    assert len(received) == 1
+    assert received[0]["model"] == "gpt-5-mini"
+    assert received[0]["messages"] == messages
+    assert received[0]["log_event_type"] == "pre_api_call"
+
+
+@pytest.mark.asyncio
+async def test_acompletion_dispatches_async_input_callback_from_input_callback_with_existing_logging_obj(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _reset_input_callbacks(monkeypatch)
+    received: Final = list[Mapping[str, object]]()
+
+    async def on_input(kwargs: Mapping[str, object]) -> None:
+        received.append(kwargs)
+
+    monkeypatch.setattr(litellm, "input_callback", [on_input])
+    messages: Final = [{"role": "user", "content": "direct"}]
+    logging_obj: Final = litellm_logging.Logging(
+        model="gpt-5-mini",
+        messages=messages,
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="call-direct-input",
+        function_id="fn-direct-input",
+    )
+
+    await litellm.acompletion(
+        model="gpt-5-mini",
+        messages=messages,
+        litellm_logging_obj=logging_obj,
+        mock_response="ok",
+    )
+
+    assert len(received) == 1
+    assert received[0]["model"] == "gpt-5-mini"
+    assert received[0]["messages"] == messages
+    assert received[0]["log_event_type"] == "pre_api_call"
+
+
+@pytest.mark.asyncio
+async def test_async_input_callback_completes_before_original_function_with_sync_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _reset_input_callbacks(monkeypatch)
+    order: Final = list[str]()
+
+    async def async_cb(kwargs: Mapping[str, object]) -> None:
+        await asyncio.sleep(0)
+        order.append("async_input")
+
+    def sync_cb(kwargs: Mapping[str, object]) -> None:
+        order.append("sync_input")
+
+    litellm.logging_callback_manager.add_litellm_input_callback(async_cb)
+    litellm.logging_callback_manager.add_litellm_input_callback(sync_cb)
+
+    @litellm.utils.client
+    async def acompletion(
+        model: str,
+        messages: list[Mapping[str, object]],  # mutable-ok: matches acompletion messages signature
+        litellm_logging_obj: litellm_logging.Logging | None = None,
+        **kwargs: object,  # kwargs-ok: client wrapper forwards request kwargs
+    ) -> str:
+        order.append("original_function")
+        if litellm_logging_obj is not None:
+            litellm_logging_obj.pre_call(input=messages, api_key="")
+        return "ok"
+
+    result: Final = await acompletion(model="gpt-5-mini", messages=[{"role": "user", "content": "order"}])
+
+    assert result == "ok"
+    assert order == ["async_input", "original_function", "sync_input"]
+
+
+@pytest.mark.asyncio
+async def test_async_input_callback_exception_is_non_blocking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _reset_input_callbacks(monkeypatch)
+    second_calls: Final = list[Mapping[str, object]]()
+    captured_errors: Final = list[BaseException]()
+
+    async def failing_cb(kwargs: Mapping[str, object]) -> None:
+        raise RuntimeError("boom")
+
+    async def second_cb(kwargs: Mapping[str, object]) -> None:
+        second_calls.append(kwargs)
+
+    monkeypatch.setattr(litellm_logging, "capture_exception", captured_errors.append)
+    litellm.logging_callback_manager.add_litellm_input_callback(failing_cb)
+    litellm.logging_callback_manager.add_litellm_input_callback(second_cb)
+
+    response: Final = await litellm.acompletion(
+        model="gpt-5-mini",
+        messages=[{"role": "user", "content": "resilient"}],
+        mock_response="ok",
+    )
+
+    assert response.choices[0].message.content == "ok"
+    assert len(second_calls) == 1
+    assert len(captured_errors) == 1
+    assert isinstance(captured_errors[0], RuntimeError)
+
+
+@pytest.mark.asyncio
+async def test_async_input_callback_mutation_is_isolated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _reset_input_callbacks(monkeypatch)
+    observed_by_second: Final = list[tuple[object, bool]]()
+
+    async def mutating_cb(kwargs: object) -> None:
+        assert isinstance(kwargs, dict)
+        payload: Final = kwargs
+        payload["model"] = "mutated-model"
+        payload["mutated_marker"] = True
+
+    async def inspecting_cb(kwargs: Mapping[str, object]) -> None:
+        observed_by_second.append((kwargs.get("model"), "mutated_marker" in kwargs))
+
+    litellm.logging_callback_manager.add_litellm_input_callback(mutating_cb)
+    litellm.logging_callback_manager.add_litellm_input_callback(inspecting_cb)
+    messages: Final = [{"role": "user", "content": "isolation"}]
+    logging_obj: Final = litellm_logging.Logging(
+        model="gpt-5-mini",
+        messages=messages,
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="call-isolation",
+        function_id="fn-isolation",
+    )
+
+    await litellm.acompletion(
+        model="gpt-5-mini",
+        messages=messages,
+        litellm_logging_obj=logging_obj,
+        mock_response="ok",
+    )
+
+    assert observed_by_second == [("gpt-5-mini", False)]
+    assert "mutated_marker" not in logging_obj.model_call_details
+
+
+@pytest.mark.asyncio
+async def test_async_input_callback_deduplicates_nested_and_duplicate_registrations_but_runs_on_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _reset_input_callbacks(monkeypatch)
+    call_count: Final = list[int]()
+
+    async def on_input(kwargs: Mapping[str, object]) -> None:
+        call_count.append(1)
+
+    monkeypatch.setattr(litellm, "_async_input_callback", [on_input])
+    monkeypatch.setattr(litellm, "input_callback", [on_input])
+
+    @litellm.utils.client
+    async def inner_call(
+        model: str,
+        messages: list[Mapping[str, object]],  # mutable-ok: matches acompletion messages signature
+        litellm_logging_obj: litellm_logging.Logging | None = None,
+        **kwargs: object,  # kwargs-ok: client wrapper forwards request kwargs
+    ) -> str:
+        return "inner"
+
+    @litellm.utils.client
+    async def outer_call(
+        model: str,
+        messages: list[Mapping[str, object]],  # mutable-ok: matches acompletion messages signature
+        litellm_logging_obj: litellm_logging.Logging | None = None,
+        **kwargs: object,  # kwargs-ok: client wrapper forwards request kwargs
+    ) -> str:
+        return await inner_call(
+            model=model,
+            messages=messages,
+            litellm_logging_obj=litellm_logging_obj,
+        )
+
+    messages: Final = [{"role": "user", "content": "dedup"}]
+    logging_obj: Final = litellm_logging.Logging(
+        model="gpt-5-mini",
+        messages=messages,
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="call-dedup",
+        function_id="fn-dedup",
+    )
+
+    await outer_call(model="gpt-5-mini", messages=messages, litellm_logging_obj=logging_obj)
+    assert len(call_count) == 1
+
+    await inner_call(model="gpt-5-mini", messages=messages, litellm_logging_obj=logging_obj)
+    assert len(call_count) == 2
+
+
+@pytest.mark.asyncio
+async def test_async_input_callback_not_called_on_cache_hit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _reset_input_callbacks(monkeypatch)
+    cache: Final = Cache(type="local")
+    monkeypatch.setattr(litellm, "cache", cache)
+    call_count: Final = list[int]()
+
+    async def on_input(kwargs: Mapping[str, object]) -> None:
+        call_count.append(1)
+
+    litellm.logging_callback_manager.add_litellm_input_callback(on_input)
+    messages: Final = [{"role": "user", "content": "cache-hit-check"}]
+
+    await litellm.acompletion(model="gpt-5-mini", messages=messages, mock_response="cached", caching=True)
+    # Cache writes run in an async post-call background task; yield until the entry is stored.
+    for _ in range(50):
+        if cache.cache.cache_dict:
+            break
+        await asyncio.sleep(0.01)
+    assert cache.cache.cache_dict
+
+    second_response: Final = await litellm.acompletion(
+        model="gpt-5-mini", messages=messages, mock_response="cached", caching=True
+    )
+
+    assert second_response._hidden_params.get("cache_hit") is True
+    assert len(call_count) == 1
+
+
+def test_sync_completion_ignores_async_input_callback_without_unawaited_coroutine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _reset_input_callbacks(monkeypatch)
+    called: Final = list[int]()
+
+    async def on_input(kwargs: Mapping[str, object]) -> None:
+        called.append(1)
+
+    monkeypatch.setattr(litellm, "input_callback", [on_input])
+    monkeypatch.setattr(litellm, "_async_input_callback", [on_input])
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        response: Final = litellm.completion(
+            model="gpt-5-mini",
+            messages=[{"role": "user", "content": "sync"}],
+            mock_response="ok",
+        )
+
+    unawaited: Final = [w for w in caught if "was never awaited" in str(w.message)]
+    assert response.choices[0].message.content == "ok"
+    assert called == []
+    assert unawaited == []
 
 
 class _DropsACallbackFromAnotherThreadWhenComparedToDynamodb:
