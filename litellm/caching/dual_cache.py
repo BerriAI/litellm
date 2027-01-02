@@ -164,6 +164,12 @@ class DualCache(BaseCache):
         except Exception as e:
             print_verbose(e)
 
+    def _remember_shared_counter(self, key: str, total: float | None, kwargs: Mapping[str, object]) -> None:
+        if self.in_memory_cache is None or total is None:
+            return
+        window: Final = {name: kwargs[name] for name in ("ttl", "replace_ttl") if name in kwargs}
+        self.in_memory_cache.set_cache(key, total, **window)
+
     def increment_cache(self, key: str, value: int, local_only: bool = False, **kwargs) -> int:
         """
         Key - the key in cache
@@ -179,6 +185,7 @@ class DualCache(BaseCache):
 
             if self.redis_cache is not None and local_only is False:
                 result = self.redis_cache.increment_cache(key, value, **kwargs)
+                self._remember_shared_counter(key, result, kwargs)
 
             return result
         except Exception as e:
@@ -551,6 +558,7 @@ class DualCache(BaseCache):
                     ttl=kwargs.get("ttl", None),
                     refresh_ttl=refresh_ttl,
                 )
+                self._remember_shared_counter(key, result, kwargs)
 
             return result
         except Exception as e:
@@ -578,10 +586,14 @@ class DualCache(BaseCache):
                 )
 
             if self.redis_cache is not None and local_only is False:
-                result = await self.redis_cache.async_increment_pipeline(
+                shared_totals: Final = await self.redis_cache.async_increment_pipeline(
                     increment_list=increment_list,
                     parent_otel_span=parent_otel_span,
                 )
+                if shared_totals is not None:
+                    result = shared_totals
+                    for operation, total in zip(increment_list, shared_totals):
+                        self._remember_shared_counter(operation["key"], total, {"ttl": operation["ttl"]})
 
             return result
         except Exception as e:

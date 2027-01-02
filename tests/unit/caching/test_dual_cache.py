@@ -902,6 +902,34 @@ async def test_local_only_increments_count_in_memory_without_touching_redis():
     redis_cache.async_increment.assert_not_called()
 
 
+def test_a_sync_increment_reads_back_the_shared_total_not_only_this_process() -> None:
+    dual_cache, redis_cache = _write_through_dual_cache()
+    redis_cache.increment_cache.return_value = 101
+    assert dual_cache.increment_cache("rpm-counter", 1, ttl=60) == 101
+    assert dual_cache.get_cache("rpm-counter") == 101
+    assert dual_cache.batch_get_cache(["rpm-counter"]) == [101]
+
+
+@pytest.mark.asyncio
+async def test_an_async_increment_reads_back_the_shared_total_not_only_this_process() -> None:
+    dual_cache, redis_cache = _write_through_dual_cache()
+    redis_cache.async_increment = AsyncMock(return_value=5250.0)
+    assert await dual_cache.async_increment_cache("tpm-counter", 250.0, ttl=60) == 5250.0
+    assert await dual_cache.async_get_cache("tpm-counter") == 5250.0
+
+
+@pytest.mark.asyncio
+async def test_a_pipeline_increment_reads_back_the_shared_totals_not_only_this_process() -> None:
+    dual_cache, redis_cache = _write_through_dual_cache()
+    redis_cache.async_increment_pipeline = AsyncMock(return_value=[11.0, 22.0])
+    increments: Final = [
+        RedisPipelineIncrementOperation(key="counter-a", increment_value=1.0, ttl=60),
+        RedisPipelineIncrementOperation(key="counter-b", increment_value=2.0, ttl=60),
+    ]
+    assert await dual_cache.async_increment_cache_pipeline(increments) == [11.0, 22.0]
+    assert dual_cache.batch_get_cache(["counter-a", "counter-b"]) == [11.0, 22.0]
+
+
 @pytest.mark.asyncio
 async def test_set_members_added_through_the_dual_cache_are_read_from_memory():
     dual_cache, redis_cache = _write_through_dual_cache()
