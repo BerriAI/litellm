@@ -78,6 +78,7 @@ from litellm.types.mcp import (
     MCPAdvertisedVersions,
     MCPAllowedClient,
     MCPAuth,
+    MCPAuthorizationServerURL,
     MCPAuthType,
     MCPCredentials,
     MCPDisabledCapabilities,
@@ -1585,6 +1586,7 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     dcr_bridge: bool | None = None
     per_server_oauth_discovery: bool = False
     forward_client_meta: bool = False
+    authorization_servers: Sequence[MCPAuthorizationServerURL] = ()
     is_byok: bool = False
     byok_description: list[str] = Field(default_factory=list)
     byok_api_key_help_url: str | None = None
@@ -1710,6 +1712,7 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     per_server_oauth_discovery: bool = False
     oauth_identity_binding: MCPOAuthIdentityBinding | None = None
     forward_client_meta: bool = False
+    authorization_servers: Sequence[MCPAuthorizationServerURL] = ()
     is_byok: bool = False
     byok_description: list[str] = Field(default_factory=list)
     byok_api_key_help_url: str | None = None

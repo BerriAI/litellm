@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { MountedFieldControlProps } from "@/components/common_components/MountedFormField";
-import { tagsControl } from "./mcpFieldRules";
+import { authorizationServerUrls, tagsControl } from "./mcpFieldRules";
 
 const controlWith = (value: unknown, onChange = vi.fn()): MountedFieldControlProps =>
   ({ id: "field", name: "field", value, onChange, onBlur: vi.fn() }) as unknown as MountedFieldControlProps;
@@ -45,5 +45,26 @@ describe("tagsControl", () => {
 
   it("wraps a bare stored string into the single tag the antd field would have shown", () => {
     expect(tagsControl(controlWith("Authorization")).value).toStrictEqual(["Authorization"]);
+  });
+});
+
+describe("authorizationServerUrls", () => {
+  const validate = (value: unknown) => authorizationServerUrls("invalid")(value, {});
+
+  it("accepts an empty list and absolute http and https URLs with a path or port", () => {
+    expect(validate(undefined)).toBe(true);
+    expect(validate([])).toBe(true);
+    expect(validate(["https://auth.example.com", "http://localhost:8080/realms/main"])).toBe(true);
+  });
+
+  it.each([
+    ["a query string", "https://auth.example.com/?tenant=a"],
+    ["a fragment", "https://auth.example.com/#top"],
+    ["another scheme", "ftp://auth.example.com"],
+    ["no scheme", "auth.example.com"],
+    ["no host", "https:///authorize"],
+    ["no slashes after the scheme", "https:auth.example.com"],
+  ])("rejects a URL with %s", (_reason, url) => {
+    expect(validate(["https://auth.example.com", url])).toBe("invalid");
   });
 });

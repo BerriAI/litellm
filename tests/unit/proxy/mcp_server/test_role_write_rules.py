@@ -7,7 +7,7 @@ from fastapi import HTTPException
 from litellm.models.mcp_server import LiteLLM_MCPServerTable
 from litellm.proxy._types import LitellmUserRoles, NewMCPServerRequest, UpdateMCPServerRequest, UserAPIKeyAuth
 from litellm.proxy.management.roles.permissions import NeedsPermissions, NeedsProxyAdmin, Permission
-from litellm.proxy.mcp_server.role_write_rules import add_needs, edit_needs
+from litellm.proxy.mcp_server.role_write_rules import add_needs, edit_needs, gateway_only
 from litellm.proxy.mcp_server.role_writes import prepare_role_edit
 
 LIMITS: Final = Permission.MCP_SERVER_LIMITS_UPDATE
@@ -31,7 +31,7 @@ ASKS: Final = {
         tool_name_to_display_name extra_headers static_headers env_vars command args env issuer authorization_url
         token_url registration_url oauth2_flow token_exchange_endpoint audience subject_token_type
         token_exchange_profile allow_all_keys available_on_public_internet delegate_auth_to_upstream
-        oauth_passthrough dcr_bridge per_server_oauth_discovery oauth_identity_binding is_byok
+        oauth_passthrough dcr_bridge per_server_oauth_discovery oauth_identity_binding is_byok authorization_servers
         preserve_explicit_oauth_settings
         auth_profiles""".split(),
         "admin",
@@ -176,6 +176,7 @@ def _new(**fields: object) -> NewMCPServerRequest:
         {"mcp_info": {"display_name": {"not": "text"}}},
         {"auth_type": "oauth2", "credentials": {"token_exchange_endpoint": "https://id.example.com/token"}},
         {"auth_type": "oauth2", "credentials": {"token_exchange_profile": "rfc8693"}},
+        {"authorization_servers": ["https://login.example.com/oauth2/front-end"]},
     ],
     ids=str,
 )
@@ -199,3 +200,15 @@ def test_adding_a_plain_remote_server_takes_only_the_create_permission() -> None
     )
 
     assert add_needs(sent) == NeedsPermissions(frozenset({Permission.MCP_SERVER_CREATE}))
+
+
+def test_authorization_servers_keeps_role_connection_edits_on_stored_server() -> None:
+    stored: Final = LiteLLM_MCPServerTable(
+        server_id="s",
+        transport="http",
+        auth_type="none",
+        authorization_servers=("https://login.example.com/oauth2/front-end",),
+    )
+
+    assert not gateway_only(stored)
+    assert edit_needs(frozenset({"timeout"}), stored=stored, merged=stored) is None

@@ -1035,6 +1035,37 @@ describe("CreateMCPServer", () => {
       expect(payload.credentials).toBeUndefined();
     });
 
+    it("sends the authorization servers typed for a no-auth server and blocks a URL with a query string", async () => {
+      await selectHttpTransport();
+      const user = userEvent.setup({ delay: null });
+      fireEvent.change(getServerNameInput(), { target: { value: "External_Auth_Server" } });
+      fireEvent.change(screen.getByPlaceholderText("https://your-mcp-server.com"), {
+        target: { value: "https://example.com/mcp" },
+      });
+      await selectOption("Authentication", "None");
+      vi.mocked(networking.createMCPServer).mockResolvedValue({ server_id: "new-server-1" });
+      const input = screen.getByRole("combobox", { name: "Add URLs, for example https://auth.example.com" });
+      const submitButton = screen.getByRole("button", { name: "Add MCP Server" });
+
+      await user.type(input, "https://auth.example.com/?tenant=a");
+      await user.click(await screen.findByText('Create "https://auth.example.com/?tenant=a"'));
+      await user.click(submitButton);
+
+      expect(
+        await screen.findByText("Each entry must be an http or https URL with a host and no query string or fragment."),
+      ).toBeInTheDocument();
+      expect(networking.createMCPServer).not.toHaveBeenCalled();
+
+      await user.click(screen.getByRole("button", { name: "Clear all" }));
+      await user.type(input, "https://auth.example.com");
+      await user.click(await screen.findByText('Create "https://auth.example.com"'));
+      await user.click(submitButton);
+
+      await waitFor(() => expect(networking.createMCPServer).toHaveBeenCalledTimes(1));
+      const [, payload] = vi.mocked(networking.createMCPServer).mock.calls[0];
+      expect(payload.authorization_servers).toStrictEqual(["https://auth.example.com"]);
+    });
+
     it("shows the token-exchange fields only for the OAuth Token Exchange (OBO) auth type", async () => {
       await selectHttpTransport();
 

@@ -18014,3 +18014,183 @@ async def test_a_save_that_loses_to_another_sign_in_reuses_the_replica_copy_when
     )
 
     assert (result, server.client_id) == ("reused", "winner")
+
+
+_EXTERNAL_AUTHORIZATION_SERVERS = ("https://login.example.com/oauth2/front-end", "https://backup-login.example.com")
+
+
+def _server_with_authorization_servers(name, **fields):
+    from litellm.proxy._types import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    return MCPServer(
+        server_id=name,
+        name=name,
+        server_name=name,
+        alias=name,
+        url="https://upstream.example.com/mcp",
+        transport=MCPTransport.http,
+        authorization_servers=_EXTERNAL_AUTHORIZATION_SERVERS,
+        **fields,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"auth_type": "none"},
+        {"auth_type": "api_key", "authentication_token": "upstream-credential"},
+        {
+            "auth_type": "oauth2",
+            "authorization_url": "https://idp.example.com/authorize",
+            "token_url": "https://idp.example.com/token",
+            "scopes": ["read"],
+        },
+        {
+            "auth_type": "oauth2",
+            "authorization_url": "https://idp.example.com/authorize",
+            "token_url": "https://idp.example.com/token",
+            "per_server_oauth_discovery": True,
+        },
+        {
+            "auth_type": "oauth2",
+            "authorization_url": "https://idp.example.com/authorize",
+            "token_url": "https://idp.example.com/token",
+            "delegate_auth_to_upstream": True,
+        },
+        {"auth_type": "oauth2_token_exchange"},
+    ],
+    ids=["none", "api-key", "oauth2-interactive", "oauth2-relay", "oauth2-legacy-delegate", "token-exchange"],
+)
+@pytest.mark.parametrize("use_standard_pattern", [True, False])
+async def test_configured_authorization_servers_replace_the_gateway_authored_value(fields, use_standard_pattern):
+    from litellm.proxy.mcp_server.discoverable_endpoints import _build_oauth_protected_resource_response
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    mock_request = MagicMock(spec=Request)
+    mock_request.base_url = "https://litellm.example.com/"
+    mock_request.headers = {}
+    server = _server_with_authorization_servers("external_as", **fields)
+    default = server.model_copy(update={"authorization_servers": ()})
+
+    global_mcp_server_manager.registry.clear()
+    try:
+        global_mcp_server_manager.registry[server.server_id] = server
+        with patch(_PATCH_ISSUERS, return_value=["https://jwt-issuer.example.com"]):
+            response = await _build_oauth_protected_resource_response(
+                request=mock_request, mcp_server_name="external_as", use_standard_pattern=use_standard_pattern
+            )
+            global_mcp_server_manager.registry[server.server_id] = default
+            default_response = await _build_oauth_protected_resource_response(
+                request=mock_request, mcp_server_name="external_as", use_standard_pattern=use_standard_pattern
+            )
+    finally:
+        global_mcp_server_manager.registry.clear()
+
+    assert response["authorization_servers"] == list(_EXTERNAL_AUTHORIZATION_SERVERS)
+    assert default_response["authorization_servers"] not in ([], list(_EXTERNAL_AUTHORIZATION_SERVERS))
+    assert {**response, "authorization_servers": None} == {**default_response, "authorization_servers": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({"auth_type": "true_passthrough"}, "https://upstream-idp.example.com"),
+        ({"auth_type": "oauth_delegate"}, "https://upstream-idp.example.com"),
+        ({"auth_type": "true_passthrough", "dcr_bridge": True}, "https://litellm.example.com/relayed"),
+    ],
+    ids=["true-passthrough", "oauth-delegate", "dcr-bridge"],
+)
+async def test_client_forwarded_token_servers_ignore_configured_authorization_servers(fields, expected):
+    from litellm.proxy.mcp_server.discoverable_endpoints import _build_oauth_protected_resource_response
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    mock_request = MagicMock(spec=Request)
+    mock_request.base_url = "https://litellm.example.com/"
+    mock_request.headers = {}
+    server = _server_with_authorization_servers("relayed", **fields)
+    upstream = {
+        "authorization_servers": ["https://upstream-idp.example.com"],
+        "resource": "https://upstream.example.com/mcp",
+    }
+
+    global_mcp_server_manager.registry.clear()
+    try:
+        global_mcp_server_manager.registry[server.server_id] = server
+        with patch(
+            "litellm.proxy.mcp_server.discoverable_endpoints.fetch_upstream_oauth_protected_resource",
+            new=AsyncMock(return_value=upstream),
+        ):
+            response = await _build_oauth_protected_resource_response(
+                request=mock_request, mcp_server_name="relayed", use_standard_pattern=True
+            )
+    finally:
+        global_mcp_server_manager.registry.clear()
+
+    assert response["authorization_servers"] == [expected]
+
+
+@pytest.mark.asyncio
+async def test_authorization_servers_load_from_config_and_database_and_reach_the_api_response(
+    config_only_mcp_manager_factory,
+):
+    from litellm.proxy._types import MCPTransport
+
+    manager = config_only_mcp_manager_factory()
+    await manager.load_servers_from_config(
+        {
+            "srv": {
+                "url": "https://example.com/mcp",
+                "transport": "http",
+                "authorization_servers": list(_EXTERNAL_AUTHORIZATION_SERVERS),
+            },
+            "plain": {"url": "https://example.com/plain", "transport": "http"},
+        }
+    )
+    from_config = {server.server_name: server for server in manager.config_mcp_servers.values()}
+    from_database = await manager.build_mcp_server_from_table(
+        LiteLLM_MCPServerTable(
+            server_id="db",
+            server_name="db",
+            url="https://example.com/mcp",
+            transport=MCPTransport.http,
+            auth_type=MCPAuth.none,
+            authorization_servers=list(_EXTERNAL_AUTHORIZATION_SERVERS),
+        )
+    )
+
+    assert from_config["srv"].authorization_servers == _EXTERNAL_AUTHORIZATION_SERVERS
+    assert from_config["plain"].authorization_servers == ()
+    assert from_database.authorization_servers == _EXTERNAL_AUTHORIZATION_SERVERS
+    assert manager.build_mcp_server_table(from_database).authorization_servers == _EXTERNAL_AUTHORIZATION_SERVERS
+    assert manager._build_mcp_server_table(from_config["srv"]).authorization_servers == _EXTERNAL_AUTHORIZATION_SERVERS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "login.example.com",
+        "ftp://login.example.com",
+        "https://",
+        "https://login.example.com/as?tenant=a",
+        "https://login.example.com/as#frag",
+        "https://auth.example.com:abc",
+        "https://auth.example.com:99999",
+    ],
+)
+async def test_config_and_api_reject_an_invalid_authorization_server_url(invalid, config_only_mcp_manager_factory):
+    from litellm.proxy._types import NewMCPServerRequest, UpdateMCPServerRequest
+
+    manager = config_only_mcp_manager_factory()
+    with pytest.raises(ValueError, match="authorization_servers"):
+        await manager.load_servers_from_config(
+            {"srv": {"url": "https://example.com/mcp", "transport": "http", "authorization_servers": [invalid]}}
+        )
+    assert not manager.config_mcp_servers
+    with pytest.raises(ValueError, match="authorization_servers"):
+        NewMCPServerRequest(server_name="srv", url="https://example.com/mcp", authorization_servers=[invalid])
+    with pytest.raises(ValueError, match="authorization_servers"):
+        UpdateMCPServerRequest(server_id="srv", authorization_servers=[invalid])

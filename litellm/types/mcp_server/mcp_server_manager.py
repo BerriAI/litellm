@@ -21,6 +21,7 @@ from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.mcp import (
     DEFAULT_SUBJECT_TOKEN_TYPE,
     MCPAuth,
+    MCPAuthorizationServerURL,
     MCPAuthType,
     MCPTokenEndpointAuthMethod,
     MCPTransportType,
@@ -459,6 +460,7 @@ class MCPServer(LiteLLMBaseModel):
     required_scopes: tuple[str, ...] = Field(default_factory=tuple)
     scopes_jwt_field: JwtClaimPath = None
     per_server_oauth_discovery: bool = False
+    authorization_servers: tuple[MCPAuthorizationServerURL, ...] = Field(default_factory=tuple)
     is_byok: bool = False
     byok_description: list[str] = Field(default=[])
     byok_api_key_help_url: str | None = None

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, TypeAlias
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import ConfigDict, Field, StringConstraints
+from pydantic import AfterValidator, ConfigDict, Field, StringConstraints
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.litellm_core_utils.url_utils import redirect_keeps_credentials
@@ -170,6 +170,27 @@ class MCPToolSearchSettings(LiteLLMBaseModel):
 
 # OAuth 2.0 token-endpoint client authentication method (RFC 6749 section 2.3.1).
 MCPTokenEndpointAuthMethod = Literal["client_secret_basic", "client_secret_post"]
+
+
+def _validate_authorization_server_url(value: str) -> str:
+    try:
+        parts: Final = urlsplit(value)
+        _ = parts.port
+    except ValueError as err:
+        raise ValueError(
+            "authorization_servers entries must be absolute http(s) URLs with no query string or fragment "
+            f"(got {value!r})."
+        ) from err
+    is_http_url: Final = parts.scheme in ("http", "https") and bool(parts.hostname)
+    if not is_http_url or parts.query or parts.fragment:
+        raise ValueError(
+            "authorization_servers entries must be absolute http(s) URLs with no query string or fragment "
+            f"(got {value!r})."
+        )
+    return value
+
+
+MCPAuthorizationServerURL: TypeAlias = Annotated[str, AfterValidator(_validate_authorization_server_url)]
 
 
 class MCPCredentials(TypedDict, total=False):

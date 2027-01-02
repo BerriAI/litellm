@@ -822,3 +822,108 @@ def test_enforced_binding_rolls_back_an_edit_that_changes_the_inferred_grant(
         assert result.status_code == 400, result.text
         assert "oauth_identity_binding" in result.json()["detail"]
         assert read_rows(snapshot, (server_id,)) == before
+
+
+_EXTERNAL_AUTHORIZATION_SERVERS: Final = ("https://login.example.com/oauth2/front-end", "http://127.0.0.1:9/idp")
+
+
+def _protected_resource_metadata(gateway: Gateway, path: str) -> dict[str, object]:
+    response: Final = gateway.client.get(f"/.well-known/oauth-protected-resource/{path}")
+    assert response.status_code == 200, response.text
+    return _response_object(response)
+
+
+def _eventually_advertises_on_both_routes(gateway: Gateway, alias: str, expected: list[str]) -> None:
+    for path in (f"mcp/{alias}", f"{alias}/mcp"):
+        eventually(
+            lambda path=path: gateway.client.get(f"/.well-known/oauth-protected-resource/{path}"),
+            lambda response: response.status_code == 200 and response.json()["authorization_servers"] == expected,
+            seconds=40,
+        )
+
+
+def _gateway_authorization_server(gateway: Gateway, alias: str) -> str:
+    (standard,) = TypeAdapter(list[str]).validate_python(
+        _protected_resource_metadata(gateway, f"mcp/{alias}")["authorization_servers"]
+    )
+    assert standard.startswith(str(gateway.client.base_url).rstrip("/") + "/"), standard
+    assert _protected_resource_metadata(gateway, f"{alias}/mcp")["authorization_servers"] == [standard]
+    return standard
+
+
+@pytest.mark.parametrize(
+    "auth_fields",
+    (
+        {"auth_type": "none"},
+        {
+            "auth_type": "oauth2",
+            "oauth2_flow": "authorization_code",
+            "authorization_url": "https://upstream.example.com/authorize",
+            "token_url": "https://upstream.example.com/token",
+            "credentials": {"client_id": "synthetic-oauth-client"},
+        },
+    ),
+    ids=("auth-none", "oauth2-authorization-code"),
+)
+def test_configured_authorization_servers_replace_the_gateway_in_protected_resource_metadata(
+    gateway: Gateway, peer: Gateway, auth_fields: dict[str, object]
+) -> None:
+    external: Final = list(_EXTERNAL_AUTHORIZATION_SERVERS)
+    base: Final = str(gateway.client.base_url).rstrip("/")
+    with mcp_peer() as upstream, gateway.scenario() as scenario:
+        alias: Final = "as" + uuid.uuid4().hex[:8]
+        identity: Final = register_mcp(scenario, upstream, alias, authorization_servers=external, **auth_fields)
+        standard: Final = _protected_resource_metadata(gateway, f"mcp/{alias}")
+        legacy: Final = _protected_resource_metadata(gateway, f"{alias}/mcp")
+        assert standard["authorization_servers"] == external
+        assert legacy["authorization_servers"] == external
+        assert standard["resource"] == f"{base}/mcp/{alias}"
+        assert legacy["resource"] == f"{base}/{alias}/mcp"
+        _eventually_advertises_on_both_routes(peer, alias, external)
+
+        unrelated: Final = gateway.request("PUT", "/v1/mcp/server", {"server_id": identity, "description": "renamed"})
+        assert unrelated.status_code == 202, unrelated.text
+        assert unrelated.json()["authorization_servers"] == external
+        assert _protected_resource_metadata(gateway, f"mcp/{alias}")["authorization_servers"] == external
+
+        cleared: Final = gateway.request("PUT", "/v1/mcp/server", {"server_id": identity, "authorization_servers": []})
+        assert cleared.status_code == 202, cleared.text
+        _gateway_authorization_server(gateway, alias)
+        eventually(
+            lambda: _protected_resource_metadata(peer, f"mcp/{alias}")["authorization_servers"],
+            lambda advertised: advertised != external,
+            seconds=40,
+        )
+        _gateway_authorization_server(peer, alias)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    (
+        "login.example.com",
+        "ftp://login.example.com",
+        "https://",
+        "https://login.example.com/as?tenant=a",
+        "https://login.example.com/as#frag",
+    ),
+)
+def test_an_invalid_authorization_server_url_is_rejected_and_not_stored(gateway: Gateway, invalid: str) -> None:
+    with mcp_peer() as upstream, gateway.scenario() as scenario:
+        alias: Final = "as" + uuid.uuid4().hex[:8]
+        created: Final = gateway.request(
+            "POST",
+            "/v1/mcp/server",
+            {"server_name": alias, "alias": alias, **upstream.registration(), "authorization_servers": [invalid]},
+        )
+        assert created.status_code == 422, created.text
+        assert "authorization_servers" in created.text
+        assert read_rows('SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE alias = %s', (alias,)) == []
+
+        identity: Final = register_mcp(scenario, upstream, alias, authorization_servers=["https://login.example.com"])
+        edited: Final = gateway.request(
+            "PUT", "/v1/mcp/server", {"server_id": identity, "authorization_servers": [invalid]}
+        )
+        assert edited.status_code == 422, edited.text
+        assert read_rows(
+            'SELECT authorization_servers FROM "LiteLLM_MCPServerTable" WHERE server_id = %s', (identity,)
+        ) == [{"authorization_servers": ["https://login.example.com"]}]

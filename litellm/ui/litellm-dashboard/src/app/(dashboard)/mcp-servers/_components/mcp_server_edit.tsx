@@ -51,6 +51,7 @@ import { StdioDisabledBanner, TransportSelectItems } from "./StdioAvailability";
 import TokenExchangeFormFields from "./TokenExchangeFormFields";
 import IdJagFormFields from "./IdJagFormFields";
 import OAuthFormFields from "./OAuthFormFields";
+import AuthorizationServersField from "./AuthorizationServersField";
 import MCPLogoSelector from "./MCPLogoSelector";
 import { ApiError } from "@/lib/http/client";
 import { EditableGroupsProvider, LockableSection } from "./LockableSection";
@@ -1322,6 +1323,8 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
                     </MountedFormField>
                   </>
                 )}
+
+                {!isStdioTransport && !isClientForwardedTokenMode(authType) && <AuthorizationServersField />}
 
                 {/* Environment Variables Section */}
                 <div className="mt-6">

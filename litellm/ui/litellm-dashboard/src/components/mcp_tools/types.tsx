@@ -469,6 +469,7 @@ export interface MCPServer {
   authorization_url?: string | null;
   token_url?: string | null;
   registration_url?: string | null;
+  authorization_servers?: string[] | null;
   token_exchange_endpoint?: string | null;
   audience?: string | null;
   subject_token_type?: string | null;

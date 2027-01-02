@@ -14513,6 +14513,12 @@
       "label": "令牌请求头（可选）",
       "tooltip": "LiteLLM 为此服务获取的令牌应放入哪个上游请求头。留空时使用默认的 Authorization: Bearer <token>，大多数服务都接受此格式。若上游要求其他位置，请填写请求头名称，例如由 API 网关通过 esb-oauth 验证凭据，而静态请求头中的另一个 Authorization 则透传给后方服务。"
     },
+    "authorizationServersField": {
+      "label": "授权服务器（可选）",
+      "tooltip": "在此服务器的 OAuth 受保护资源元数据（/.well-known/oauth-protected-resource/mcp/<server>）中公布的授权服务器 URL。留空时公布 LiteLLM。当 MCP 客户端需要通过您自己的 OAuth 授权服务器登录时使用。",
+      "placeholder": "添加 URL，例如 https://auth.example.com",
+      "invalid": "每一项都必须是带主机名的 http 或 https URL，且不能包含查询字符串或片段。"
+    },
     "dcrBridgeToggle": {
       "label": "网关托管登录（DCR 桥接）",
       "tooltip": "允许 Claude Desktop 等仅支持 OAuth 的客户端通过网关注册和登录。关闭后改为转发上游服务的 OAuth 元数据，适用于已在上游 IdP 预注册的客户端。"
@@ -15375,6 +15381,7 @@
           "transport": "传输方式",
           "authentication": "身份认证",
           "extraHeaders": "额外请求头",
+          "authorizationServers": "授权服务器",
           "allowAllKeys": "允许所有密钥",
           "networkAccess": "网络访问",
           "delegateAuth": "将认证委托给上游",

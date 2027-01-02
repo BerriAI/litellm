@@ -75,6 +75,11 @@ export const reduceStaticHeaders = (list: unknown): Record<string, string> => {
   }, {});
 };
 
+export const normalizeAuthorizationServers = (list: unknown): readonly string[] =>
+  Array.isArray(list)
+    ? list.flatMap((entry: unknown) => (typeof entry === "string" && entry.trim() !== "" ? [entry.trim()] : []))
+    : [];
+
 // Accepts both the full `{"mcpServers": {"name": {...}}}` shape a user copies out of a client config
 // and a bare `{"command": ..., "args": ..., "env": ...}`. A non-object JSON body (null, a number)
 // falls through to the invalid branch, which is what the caller surfaces to the admin.
@@ -146,8 +151,10 @@ export const buildCreateServerPayload = (
     oauth_passthrough: oauthPassthroughRaw,
     dcr_bridge: dcrBridgeRaw,
     token_validation_json: rawTokenValidationJson,
+    authorization_servers: rawAuthorizationServers,
     ...restValues
   } = values;
+  const authorizationServers = normalizeAuthorizationServers(rawAuthorizationServers);
 
   const stdio: StdioParseResult =
     rawStdioConfig && ui.transportType === "stdio"
@@ -228,6 +235,7 @@ export const buildCreateServerPayload = (
       static_headers: reduceStaticHeaders(staticHeadersList),
       env_vars: normalizeEnvVars(envVarsList),
       ...(tokenValidation !== null && { token_validation: tokenValidation }),
+      ...(authorizationServers.length > 0 ? { authorization_servers: authorizationServers } : {}),
       ...(credentials === undefined ? {} : { credentials }),
     },
   };

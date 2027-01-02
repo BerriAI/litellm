@@ -46,6 +46,7 @@ import { readCreateUiSnapshot, writeCreateUiSnapshot } from "./createOAuthUiStat
 import AwsSigV4Fields from "./AwsSigV4Fields";
 import OpenApiByokFields from "./OpenApiByokFields";
 import OAuthFormFields from "./OAuthFormFields";
+import AuthorizationServersField from "./AuthorizationServersField";
 import TruePassthroughWarning from "./TruePassthroughWarning";
 import PassthroughAuthorizeSection from "./PassthroughAuthorizeSection";
 import TokenExchangeFormFields from "./TokenExchangeFormFields";
@@ -1023,6 +1024,8 @@ const CreateMCPServerForm: React.FC<CreateMCPServerProps> = ({
                         {isTokenExchangeAuthType && <TokenExchangeFormFields />}
 
                         {isIdJagAuthType && <IdJagFormFields />}
+
+                        {!isClientForwardedTokenMode(authType) && <AuthorizationServersField />}
                       </CollapsibleContent>
                     </Collapsible>
                   )}

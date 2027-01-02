@@ -14,7 +14,11 @@ import {
   isClientForwardedTokenMode,
   preservedAdminCredentials,
 } from "@/components/mcp_tools/types";
-import { AUTH_TYPES_REQUIRING_CREDENTIALS, reduceStaticHeaders } from "./createServerPayload";
+import {
+  AUTH_TYPES_REQUIRING_CREDENTIALS,
+  normalizeAuthorizationServers,
+  reduceStaticHeaders,
+} from "./createServerPayload";
 import { TOOL_DISPLAY_NAME_PATTERN, normalizeEnvVars } from "./utils";
 
 export type MCPAccessGroupValue = string | { readonly name?: string };
@@ -300,6 +304,7 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
     oauth_passthrough: oauthPassthroughRaw,
     dcr_bridge: dcrBridgeRaw,
     token_validation_json: rawTokenValidationJson,
+    authorization_servers: rawAuthorizationServers,
     ...rawRestValues
   } = values;
 
@@ -323,6 +328,7 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
   const restValues =
     rawRestValues.transport === TRANSPORT.OPENAPI ? { ...rawRestValues, transport: "http" } : rawRestValues;
 
+  const authorizationServers = normalizeAuthorizationServers(rawAuthorizationServers);
   const tokenValidation = ((): TokenValidationResult => {
     if (!rawTokenValidationJson || rawTokenValidationJson.trim() === "") return { kind: "ok", value: null };
     try {
@@ -427,6 +433,10 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
     // Include token_validation when it is set (non-null) or when clearing an existing value
     ...(tokenValidation.value !== null || mcpServer.token_validation
       ? { token_validation: tokenValidation.value }
+      : {}),
+    ...(Array.isArray(rawAuthorizationServers) &&
+    (authorizationServers.length > 0 || (mcpServer.authorization_servers ?? []).length > 0)
+      ? { authorization_servers: authorizationServers }
       : {}),
     ...credentialsEntry,
   };

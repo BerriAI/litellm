@@ -276,6 +276,27 @@ describe("buildCreateServerPayload flags", () => {
   );
 });
 
+describe("buildCreateServerPayload authorization servers", () => {
+  it("omits the key when the admin entered no URL", () => {
+    expect("authorization_servers" in payloadOf(build({ auth_type: "none" }))).toBe(false);
+    expect("authorization_servers" in payloadOf(build({ auth_type: "none", authorization_servers: [] }))).toBe(false);
+    expect("authorization_servers" in payloadOf(build({ auth_type: "none", authorization_servers: ["  "] }))).toBe(
+      false,
+    );
+  });
+
+  it("sends the entered URLs trimmed and without blank entries", () => {
+    const payload = payloadOf(
+      build({
+        auth_type: "none",
+        authorization_servers: ["  https://auth.example.com  ", "", "https://b.example.com"],
+      }),
+    );
+
+    expect(payload.authorization_servers).toStrictEqual(["https://auth.example.com", "https://b.example.com"]);
+  });
+});
+
 describe("buildCreateServerPayload tool allowlist", () => {
   it("marks the allowlist enforced once the admin has touched it, even with nothing selected", () => {
     const payload = payloadOf(build({ auth_type: "none" }, { hasToolAllowlistInteraction: true }));

@@ -3628,7 +3628,7 @@ async def _build_oauth_protected_resource_response(
     ]
     if mcp_server is not None and mcp_server.advertises_gateway_authorization_server:
         return {
-            "authorization_servers": [f"{request_base_url}/mcp"],
+            "authorization_servers": _authorization_servers(mcp_server, f"{request_base_url}/mcp"),
             "resource": resource_url,
             "scopes_supported": resource_scopes,
         }
@@ -3637,12 +3637,18 @@ async def _build_oauth_protected_resource_response(
         _raise_unless_oauth2_discovery_server(mcp_server, mcp_server_name, "not an OAuth-protected resource")
 
     return {
-        "authorization_servers": [
-            (f"{request_base_url}/{mcp_server_name}" if mcp_server_name else f"{request_base_url}")
-        ],
+        "authorization_servers": _authorization_servers(
+            mcp_server, f"{request_base_url}/{mcp_server_name}" if mcp_server_name else f"{request_base_url}"
+        ),
         "resource": resource_url,
         "scopes_supported": resource_scopes,
     }
+
+
+def _authorization_servers(mcp_server: MCPServer | None, gateway_default: str) -> Sequence[str]:
+    if mcp_server is not None and mcp_server.authorization_servers:
+        return list(mcp_server.authorization_servers)
+    return [gateway_default]
 
 
 def _obo_protected_resource_response(mcp_server: MCPServer | None, resource_url: str) -> dict[str, object] | None:
@@ -3655,7 +3661,7 @@ def _obo_protected_resource_response(mcp_server: MCPServer | None, resource_url:
     """
     if mcp_server is None or mcp_server.auth_type != MCPAuth.oauth2_token_exchange:
         return None
-    issuers: Final = _jwt_auth_issuers()
+    issuers: Final = list(mcp_server.authorization_servers) or _jwt_auth_issuers()
     if not issuers:
         return None
     return {

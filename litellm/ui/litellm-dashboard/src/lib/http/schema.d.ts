@@ -29071,6 +29071,11 @@ export interface components {
             auth_profiles?: components["schemas"]["JsonValue"];
             /** Auth Type */
             auth_type?: ("none" | "api_key" | "bearer_token" | "basic" | "authorization" | "oauth2" | "aws_sigv4" | "token" | "oauth2_token_exchange" | "oauth2_id_jag" | "true_passthrough" | "oauth_delegate") | null;
+            /**
+             * Authorization Servers
+             * @default []
+             */
+            authorization_servers: string[];
             /** Authorization Url */
             authorization_url?: string | null;
             /**
@@ -41241,6 +41246,11 @@ export interface components {
             auth_profiles?: components["schemas"]["ProfileView"][] | "unreadable" | null;
             /** Auth Type */
             auth_type?: ("none" | "api_key" | "bearer_token" | "basic" | "authorization" | "oauth2" | "aws_sigv4" | "token" | "oauth2_token_exchange" | "oauth2_id_jag" | "true_passthrough" | "oauth_delegate") | null;
+            /**
+             * Authorization Servers
+             * @default []
+             */
+            authorization_servers: string[];
             /** Authorization Url */
             authorization_url?: string | null;
             /**
@@ -46130,6 +46140,11 @@ export interface components {
             auth_profiles?: components["schemas"]["JsonValue"];
             /** Auth Type */
             auth_type?: ("none" | "api_key" | "bearer_token" | "basic" | "authorization" | "oauth2" | "aws_sigv4" | "token" | "oauth2_token_exchange" | "oauth2_id_jag" | "true_passthrough" | "oauth_delegate") | null;
+            /**
+             * Authorization Servers
+             * @default []
+             */
+            authorization_servers: string[];
             /** Authorization Url */
             authorization_url?: string | null;
             /**
@@ -58062,6 +58077,11 @@ export interface components {
             auth_profiles?: components["schemas"]["JsonValue"];
             /** Auth Type */
             auth_type?: ("none" | "api_key" | "bearer_token" | "basic" | "authorization" | "oauth2" | "aws_sigv4" | "token" | "oauth2_token_exchange" | "oauth2_id_jag" | "true_passthrough" | "oauth_delegate") | null;
+            /**
+             * Authorization Servers
+             * @default []
+             */
+            authorization_servers: string[];
             /** Authorization Url */
             authorization_url?: string | null;
             /**

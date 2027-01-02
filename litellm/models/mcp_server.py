@@ -7,7 +7,7 @@ Canonical definition for ``litellm_mcpservertable``. Re-exported from
 
 import enum
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -139,6 +139,7 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
     per_server_oauth_discovery: bool = False
     oauth_identity_binding: MCPOAuthIdentityBinding | None = None
     forward_client_meta: bool = False
+    authorization_servers: Sequence[str] = ()
     is_byok: bool = False
     byok_description: list[str] = Field(default_factory=list)
     byok_api_key_help_url: str | None = None

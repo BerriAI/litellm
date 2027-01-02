@@ -151,6 +151,7 @@ describe("the settings the create and edit forms submit", () => {
       proxy_admin: [
         "allow_all_keys",
         "args",
+        "authorization_servers",
         "command",
         "delegate_auth_to_upstream",
         "env_json",

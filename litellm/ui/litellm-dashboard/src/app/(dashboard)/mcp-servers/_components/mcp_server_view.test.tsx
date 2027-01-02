@@ -401,6 +401,21 @@ describe("MCPServerView", () => {
     expect(screen.queryByText("All tools enabled")).not.toBeInTheDocument();
   });
 
+  it("lists the configured authorization servers and leaves the row out when none are set", async () => {
+    const { unmount } = renderView({ authorization_servers: ["https://auth.example.com", "https://b.example.com"] });
+    await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+
+    expect(await screen.findByText("https://auth.example.com, https://b.example.com")).toBeInTheDocument();
+    expect(screen.getByText("Authorization Servers")).toBeInTheDocument();
+
+    unmount();
+    renderView({ authorization_servers: [] });
+    await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+
+    expect(await screen.findByText("Extra Headers")).toBeInTheDocument();
+    expect(screen.queryByText("Authorization Servers")).not.toBeInTheDocument();
+  });
+
   it("says all tools are enabled when no allowlist is stored", async () => {
     renderView({ allowed_tools: [] });
     await userEvent.click(screen.getByRole("tab", { name: "Settings" }));

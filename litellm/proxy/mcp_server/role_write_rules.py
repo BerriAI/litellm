@@ -258,7 +258,12 @@ def beyond_any_role(server: NewMCPServerRequest) -> bool:
     return (
         gateway_only(server)
         or server.auth_type in _SENDS_CALLERS_TOKEN
-        or bool(server.delegate_auth_to_upstream or server.extra_headers or server.tool_name_to_display_name)
+        or bool(
+            server.delegate_auth_to_upstream
+            or server.extra_headers
+            or server.tool_name_to_display_name
+            or server.authorization_servers
+        )
         # A Host header can route a call to another site behind the same address.
         or any(name.strip().lower() == "host" for name in (*(server.static_headers or {}), token_header))
     )

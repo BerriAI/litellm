@@ -52,8 +52,8 @@ _SEEN_WITH_READ: Final = frozenset(
     """server_id is_config server_name alias description transport auth_type instructions created_at created_by
     updated_at updated_by teams mcp_access_groups allowed_tools tool_name_to_display_name tool_name_to_description
     status last_health_check oauth2_flow allow_all_keys available_on_public_internet delegate_auth_to_upstream
-    oauth_passthrough dcr_bridge per_server_oauth_discovery forward_client_meta is_byok byok_description
-    byok_api_key_help_url has_user_credential connected_app_reachable source_url timeout max_concurrent_requests
+    oauth_passthrough dcr_bridge per_server_oauth_discovery forward_client_meta authorization_servers is_byok
+    byok_description byok_api_key_help_url has_user_credential connected_app_reachable source_url timeout max_concurrent_requests
     rpm events approval_status submitted_by submitted_at reviewed_at review_notes""".split()
 )
 _SEEN_WITH_CONFIG_READ: Final = frozenset(
@@ -124,6 +124,7 @@ _FILLED: Final = {
     "per_server_oauth_discovery": True,
     "oauth_identity_binding": {"issuer": "https://id.example.com", "audiences": ["a"]},
     "forward_client_meta": True,
+    "authorization_servers": ["https://login.example.com"],
     "is_byok": True,
     "byok_description": ["y"],
     "byok_api_key_help_url": "https://help.example.com",
@@ -206,6 +207,8 @@ def test_a_role_fills_what_today_hides_and_replaces_nothing_it_shows() -> None:
     assert (both.url, both.description, both.rpm) == ("https://mcp.example.com/mcp", "searches things", 60)
     blank: Final = today.model_copy(update={"description": ""})
     assert server_shown(_server(), READ, today=blank).description == "searches things"
+    external: Final = ["https://login.example.com"]
+    assert server_shown(_server(authorization_servers=external), READ, today=today).authorization_servers == external
     reduced: Final = today.model_copy(update={"mcp_info": {"is_public": False, "description": "today"}})
     role: Final = _server(mcp_info={"description": "role", "logo_url": "https://example.com/a.png"})
     assert server_shown(role, READ, today=reduced).mcp_info == {

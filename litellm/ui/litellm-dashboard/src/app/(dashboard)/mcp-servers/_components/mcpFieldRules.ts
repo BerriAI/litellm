@@ -112,6 +112,17 @@ export const parsesAsJsonObject =
     }
   };
 
+const isAuthorizationServerUrl = (value: unknown): boolean => {
+  if (typeof value !== "string" || !/^https?:\/\/[^/?#]/i.test(value) || !URL.canParse(value)) return false;
+  const { search, hash } = new URL(value);
+  return search === "" && hash === "";
+};
+
+export const authorizationServerUrls =
+  (message: string): McpValidate =>
+  (value) =>
+    Array.isArray(value) && !value.every(isAuthorizationServerUrl) ? message : true;
+
 export const matchesPattern =
   (pattern: RegExp, message: string): McpValidate =>
   (value) =>

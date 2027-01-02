@@ -505,6 +505,7 @@ class MCPServerConfig(TypedDict, total=False):
     required_scopes: ReadOnly[_StringList]
     scopes_jwt_field: ReadOnly[object]
     per_server_oauth_discovery: ReadOnly[object]
+    authorization_servers: ReadOnly[_StringList]
     extra_headers: _StringList
     allowed_tools: _StringList
     disallowed_tools: _StringList
@@ -3526,6 +3527,7 @@ class MCPServerManager:
                 required_scopes=config_required_scopes,
                 scopes_jwt_field=config_scopes_jwt_field,
                 per_server_oauth_discovery=config_per_server_oauth_discovery,
+                authorization_servers=tuple(server_config.get("authorization_servers") or ()),
                 # AWS SigV4 fields
                 aws_access_key_id=server_config.get("aws_access_key_id", None),
                 aws_secret_access_key=server_config.get("aws_secret_access_key", None),
@@ -4151,6 +4153,7 @@ class MCPServerManager:
             per_server_oauth_discovery=bool(getattr(mcp_server, "per_server_oauth_discovery", False)),
             oauth_identity_binding=mcp_server.oauth_identity_binding,
             forward_client_meta=bool(getattr(mcp_server, "forward_client_meta", False)),
+            authorization_servers=tuple(getattr(mcp_server, "authorization_servers", None) or ()),
             created_at=getattr(mcp_server, "created_at", None),
             updated_at=getattr(mcp_server, "updated_at", None),
             tool_name_to_display_name=_deserialize_json_dict(getattr(mcp_server, "tool_name_to_display_name", None)),
@@ -9027,6 +9030,7 @@ class MCPServerManager:
             per_server_oauth_discovery=server.per_server_oauth_discovery,
             oauth_identity_binding=server.oauth_identity_binding,
             forward_client_meta=server.forward_client_meta,
+            authorization_servers=server.authorization_servers,
             token_exchange_endpoint=server.token_exchange_endpoint,
             audience=server.audience,
             subject_token_type=server.subject_token_type,
@@ -9155,6 +9159,7 @@ class MCPServerManager:
             per_server_oauth_discovery=server.per_server_oauth_discovery,
             oauth_identity_binding=server.oauth_identity_binding,
             forward_client_meta=server.forward_client_meta,
+            authorization_servers=server.authorization_servers,
             is_byok=server.is_byok,
             byok_description=server.byok_description,
             byok_api_key_help_url=server.byok_api_key_help_url,

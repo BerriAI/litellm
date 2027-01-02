@@ -14819,6 +14819,12 @@
       "label": "Token Header (optional)",
       "tooltip": "Which upstream header carries the token LiteLLM resolves for this server. Leave blank to send it as 'Authorization: Bearer <token>', which is the default and what most servers expect. Set a header name when the upstream expects it elsewhere, for example an API gateway that terminates its own credential on 'esb-oauth' while a separate Authorization from Static Headers passes through to the server behind it."
     },
+    "authorizationServersField": {
+      "label": "Authorization Servers (optional)",
+      "tooltip": "Authorization server URLs to advertise in this server's OAuth protected resource metadata (/.well-known/oauth-protected-resource/mcp/<server>). Leave empty to advertise LiteLLM. Use this when MCP clients should sign in through your own OAuth authorization server.",
+      "placeholder": "Add URLs, for example https://auth.example.com",
+      "invalid": "Each entry must be an http or https URL with a host and no query string or fragment."
+    },
     "dcrBridgeToggle": {
       "label": "Gateway-hosted sign-in (DCR bridge)",
       "tooltip": "Lets OAuth-only clients like Claude Desktop register and sign in through the gateway. Turn off to relay the upstream server's own OAuth metadata instead (for clients pre-registered with the upstream IdP)."
@@ -15681,6 +15687,7 @@
           "transport": "Transport",
           "authentication": "Authentication",
           "extraHeaders": "Extra Headers",
+          "authorizationServers": "Authorization Servers",
           "allowAllKeys": "Allow All Keys",
           "networkAccess": "Network access",
           "delegateAuth": "Delegate Auth to Upstream",
