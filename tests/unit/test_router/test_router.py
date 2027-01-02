@@ -10559,6 +10559,9 @@ class TestClaudeCodeSubagentSessionRouterBinding:
         cls,
         cheap_response: str = "cheap response",
         fallbacks: list[dict[str, list[str]]] | None = None,
+        expensive_response: str = "expensive response",
+        honors_requested_model: bool | str | None = None,
+        model_group_alias: dict[str, str] | None = None,
     ) -> "litellm.Router":
         from litellm.types.router import TaggedPreRoutingStrategy
 
@@ -10570,11 +10573,17 @@ class TestClaudeCodeSubagentSessionRouterBinding:
                 },
                 {
                     "model_name": "expensive-model",
-                    "litellm_params": {"model": "openai/gpt-4o", "mock_response": "expensive response"},
+                    "litellm_params": {"model": "openai/gpt-4o", "mock_response": expensive_response},
                 },
             ],
             fallbacks=fallbacks,
             num_retries=0,
+            **(
+                {}
+                if honors_requested_model is None
+                else {"claude_code_session_router_honors_requested_model": honors_requested_model}
+            ),
+            **({} if model_group_alias is None else {"model_group_alias": model_group_alias}),
         )
         router.complexity_routers = {
             "smart-router": (TaggedPreRoutingStrategy(tags=(), strategy=cls._RewriteStrategy()),),
@@ -10880,6 +10889,207 @@ class TestClaudeCodeSubagentSessionRouterBinding:
         )
 
         assert response is None
+
+    @pytest.mark.asyncio
+    async def test_the_flagged_router_skips_the_session_binding_without_cache_traffic(self):
+        router = self._router(honors_requested_model=True)
+        redis_cache = redis_cache_double()
+        redis_cache.async_get_cache = AsyncMock(return_value="smart-router")
+        redis_cache.async_set_cache = AsyncMock()
+        redis_cache.async_delete_cache = AsyncMock()
+        router.update_redis_cache(cache=redis_cache)
+
+        main_response = await router.async_pre_routing_hook(model="smart-router", request_kwargs=self._request_kwargs())
+        subagent_response = await router.async_pre_routing_hook(
+            model="expensive-model",
+            request_kwargs=self._request_kwargs(agent_id="agent-1234"),
+        )
+
+        assert main_response is not None
+        assert main_response.model == "cheap-model"
+        assert subagent_response is None
+        redis_cache.async_get_cache.assert_not_awaited()
+        redis_cache.async_set_cache.assert_not_awaited()
+        redis_cache.async_delete_cache.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_subagent_stays_on_the_model_group_it_requested(self):
+        router = self._router(honors_requested_model=True)
+
+        await router.acompletion(
+            model="smart-router",
+            messages=[{"role": "user", "content": "main turn"}],
+            **self._request_kwargs(),
+        )
+        subagent_kwargs = self._request_kwargs(agent_id="agent-1234")
+
+        response = await router.acompletion(
+            model="expensive-model",
+            messages=[{"role": "user", "content": "subagent turn"}],
+            **subagent_kwargs,
+        )
+
+        assert response.choices[0].message.content == "expensive response"
+        assert subagent_kwargs["metadata"]["model_group"] == "expensive-model"
+
+    @pytest.mark.asyncio
+    async def test_an_anthropic_subagent_keeps_the_model_group_it_requested(self):
+        from litellm.types.router import TaggedPreRoutingStrategy
+
+        router = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "cheap-model",
+                    "litellm_params": {
+                        "model": "anthropic/claude-3-haiku-20240307",
+                        "mock_response": "cheap response",
+                    },
+                },
+                {
+                    "model_name": "expensive-model",
+                    "litellm_params": {
+                        "model": "anthropic/claude-3-haiku-20240307",
+                        "mock_response": "expensive response",
+                    },
+                },
+            ],
+            claude_code_session_router_honors_requested_model=True,
+            num_retries=0,
+        )
+        router.complexity_routers = {
+            "smart-router": (TaggedPreRoutingStrategy(tags=(), strategy=self._RewriteStrategy()),)
+        }
+        main_kwargs = self._request_kwargs()
+        main_kwargs["litellm_metadata"] = main_kwargs.pop("metadata")
+        await router.async_pre_routing_hook(model="smart-router", request_kwargs=main_kwargs)
+        subagent_kwargs = self._request_kwargs(agent_id="agent-1234")
+        subagent_kwargs["litellm_metadata"] = subagent_kwargs.pop("metadata")
+
+        response = await router.aanthropic_messages(
+            model="expensive-model",
+            messages=[{"role": "user", "content": "subagent turn"}],
+            max_tokens=64,
+            **subagent_kwargs,
+        )
+
+        assert response["content"][0]["text"] == "expensive response"
+
+    @pytest.mark.asyncio
+    async def test_a_subagent_falls_back_inside_the_chain_of_the_model_it_requested(self):
+        router = self._router(
+            expensive_response="litellm.RateLimitError",
+            fallbacks=[{"expensive-model": ["cheap-model"]}],
+            honors_requested_model=True,
+        )
+
+        await router.acompletion(
+            model="smart-router",
+            messages=[{"role": "user", "content": "main turn"}],
+            **self._request_kwargs(),
+        )
+        subagent_kwargs = self._request_kwargs(agent_id="agent-1234")
+
+        response = await router.acompletion(
+            model="expensive-model",
+            messages=[{"role": "user", "content": "subagent turn"}],
+            **subagent_kwargs,
+        )
+
+        assert response.choices[0].message.content == "cheap response"
+        assert subagent_kwargs["metadata"]["model_group"] == "expensive-model"
+
+    @pytest.mark.asyncio
+    async def test_a_subagent_follows_an_alias_for_the_model_group_it_requested(self):
+        router = self._router(honors_requested_model=True, model_group_alias={"expensive-alias": "expensive-model"})
+
+        await router.acompletion(
+            model="smart-router",
+            messages=[{"role": "user", "content": "main turn"}],
+            **self._request_kwargs(),
+        )
+        subagent_kwargs = self._request_kwargs(agent_id="agent-1234")
+
+        response = await router.acompletion(
+            model="expensive-alias",
+            messages=[{"role": "user", "content": "subagent turn"}],
+            **subagent_kwargs,
+        )
+
+        assert response.choices[0].message.content == "expensive response"
+        assert subagent_kwargs["metadata"]["model_group"] == "expensive-alias"
+
+    @pytest.mark.asyncio
+    async def test_a_subagent_requesting_a_router_group_runs_that_groups_strategy(self):
+        router = self._router(honors_requested_model=True)
+
+        await router.acompletion(
+            model="smart-router",
+            messages=[{"role": "user", "content": "main turn"}],
+            **self._request_kwargs(),
+        )
+        subagent_kwargs = self._request_kwargs(agent_id="agent-1234")
+
+        response = await router.acompletion(
+            model="premium-router",
+            messages=[{"role": "user", "content": "subagent turn"}],
+            **subagent_kwargs,
+        )
+
+        assert response.choices[0].message.content == "expensive response"
+        assert subagent_kwargs["metadata"]["model_group"] == "premium-router"
+
+    @pytest.mark.asyncio
+    async def test_an_alias_to_a_router_group_runs_that_groups_strategy(self):
+        router = self._router(honors_requested_model=True, model_group_alias={"premium-alias": "premium-router"})
+
+        await router.acompletion(
+            model="smart-router",
+            messages=[{"role": "user", "content": "main turn"}],
+            **self._request_kwargs(),
+        )
+        subagent_kwargs = self._request_kwargs(agent_id="agent-1234")
+
+        response = await router.acompletion(
+            model="premium-alias",
+            messages=[{"role": "user", "content": "subagent turn"}],
+            **subagent_kwargs,
+        )
+
+        assert response.choices[0].message.content == "expensive response"
+        assert subagent_kwargs["metadata"]["model_group"] == "premium-alias"
+
+    @pytest.mark.parametrize("value", [True, "true", "TRUE", "1", "yes", "on"])
+    @pytest.mark.asyncio
+    async def test_the_setting_serves_the_requested_model(self, value):
+        router = self._router(honors_requested_model=value)
+        redis_cache = redis_cache_double()
+        redis_cache.async_get_cache = AsyncMock(return_value="smart-router")
+        redis_cache.async_set_cache = AsyncMock()
+        router.update_redis_cache(cache=redis_cache)
+
+        response = await router.async_pre_routing_hook(
+            model="expensive-model",
+            request_kwargs=self._request_kwargs(agent_id="agent-1234"),
+        )
+
+        assert response is None
+        redis_cache.async_get_cache.assert_not_awaited()
+        redis_cache.async_set_cache.assert_not_awaited()
+
+    @pytest.mark.parametrize("value", [False, "false", "0", "no", "off", "garbage", "", "   "])
+    @pytest.mark.asyncio
+    async def test_a_disabled_setting_keeps_the_session_binding(self, value):
+        router = self._router(honors_requested_model=value)
+
+        await router.async_pre_routing_hook(model="smart-router", request_kwargs=self._request_kwargs())
+
+        response = await router.async_pre_routing_hook(
+            model="expensive-model",
+            request_kwargs=self._request_kwargs(agent_id="agent-1234"),
+        )
+
+        assert response is not None
+        assert response.model == "cheap-model"
 
 
 class TestAutoRouterMaxInputCharsWiring:
