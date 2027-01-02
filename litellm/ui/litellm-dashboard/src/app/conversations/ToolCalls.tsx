@@ -10,7 +10,13 @@ import { Tool, ToolCall, ToolContent, ToolHeader } from "@/components/ai-element
 import { resolveLogoSrc } from "@/lib/assetPaths";
 import { toolActivityView, toolServerId } from "./toolActivity";
 
-export type MCPServerChoice = { id: string; name: string; logo_url?: string | null };
+export type MCPServerChoice = {
+  id: string;
+  name: string;
+  logo_url?: string | null;
+  requires_user_oauth?: boolean;
+  oauth_connected?: boolean;
+};
 
 export function MCPServerIcon({ server }: { server?: MCPServerChoice }) {
   const { t } = useTranslation();

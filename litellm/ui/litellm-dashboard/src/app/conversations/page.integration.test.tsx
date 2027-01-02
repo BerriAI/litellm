@@ -5,9 +5,11 @@ import { afterEach, expect, it, vi } from "vitest";
 import { uiHref } from "@/utils/uiHref";
 import ConversationsPage from "./page";
 
-const { settings, replace } = vi.hoisted(() => ({
+const { settings, replace, buildAuthorizeUrl, registerOAuthClient } = vi.hoisted(() => ({
   settings: { enabled: true, newChat: true, loading: false },
   replace: vi.fn(),
+  buildAuthorizeUrl: vi.fn(({ serverId }: { serverId: string }) => `http://gateway.test/oauth/${serverId}/authorize`),
+  registerOAuthClient: vi.fn(async () => ({ client_id: "registered-client" })),
 }));
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ replace }) }));
@@ -26,6 +28,10 @@ vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
 vi.mock("@/components/networking", () => ({
   getGatewayBaseUrl: () => "http://gateway.test",
   getGlobalLitellmHeaderName: () => "Authorization",
+  buildMcpOAuthAuthorizeUrl: buildAuthorizeUrl,
+  registerMcpOAuthClient: registerOAuthClient,
+  exchangeMcpOAuthToken: vi.fn(),
+  storeMCPOAuthUserCredential: vi.fn(),
 }));
 
 afterEach(() => {
@@ -33,6 +39,8 @@ afterEach(() => {
   settings.newChat = true;
   settings.loading = false;
   replace.mockClear();
+  buildAuthorizeUrl.mockClear();
+  registerOAuthClient.mockClear();
   vi.unstubAllGlobals();
 });
 
@@ -332,4 +340,56 @@ it("collapses several finished tool calls into one summary with each server's lo
     "desk__ticketsDone",
   ]);
   expect(screen.getByText("Northwind is most at risk.")).toBeVisible();
+});
+
+it("links to Integrations and supports per-user OAuth connect and disconnect in the tools picker", async () => {
+  const deletedUrls: string[] = [];
+  const fetchGateway = vi.fn(async (input: string | Request | URL, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    const path = new URL(url).pathname;
+    if (path === "/v1/models") return Response.json({ data: [{ id: "claude-sonnet" }] });
+    if (path.endsWith("/a2a-agents")) return Response.json([]);
+    if (path.endsWith("/conversations")) return Response.json({ items: [], next_cursor: null });
+    if (path.endsWith("/mcp-servers")) {
+      return Response.json([
+        { id: "jira", name: "Jira", requires_user_oauth: true, oauth_connected: true },
+        { id: "linear", name: "Linear", requires_user_oauth: true, oauth_connected: false },
+      ]);
+    }
+    if (path === "/v1/mcp/server/jira/oauth-user-credential" && init?.method === "DELETE") {
+      deletedUrls.push(path);
+      return Response.json({ status: "revoked" });
+    }
+    throw new Error(`Unexpected request: ${init?.method ?? "GET"} ${path}`);
+  });
+  vi.stubGlobal("fetch", fetchGateway);
+
+  render(
+    <NuqsTestingAdapter hasMemory>
+      <ConversationsPage />
+    </NuqsTestingAdapter>,
+  );
+
+  expect(screen.getByRole("link", { name: "Integrations" })).toHaveAttribute("href", uiHref("chat/integrations"));
+
+  const toolsTrigger = await screen.findByRole("button", { name: "Tools" });
+  fireEvent.click(toolsTrigger);
+
+  const jiraOption = await screen.findByRole("menuitemcheckbox", { name: "Jira" });
+  expect(screen.queryByRole("menuitemcheckbox", { name: "Linear" })).not.toBeInTheDocument();
+  expect(screen.getByRole("menuitem", { name: "Manage integrations" })).toHaveAttribute(
+    "href",
+    uiHref("chat/integrations"),
+  );
+
+  fireEvent.click(jiraOption);
+  expect(toolsTrigger).toHaveTextContent("Tools (1)");
+
+  fireEvent.click(screen.getByRole("button", { name: "Disconnect Jira" }));
+  await waitFor(() => expect(deletedUrls).toEqual(["/v1/mcp/server/jira/oauth-user-credential"]));
+  expect(await screen.findByRole("button", { name: "Connect Jira" })).toBeVisible();
+  expect(toolsTrigger).not.toHaveTextContent("Tools (1)");
+
+  fireEvent.click(screen.getByRole("button", { name: "Connect Linear" }));
+  await waitFor(() => expect(buildAuthorizeUrl).toHaveBeenCalledWith(expect.objectContaining({ serverId: "linear" })));
 });

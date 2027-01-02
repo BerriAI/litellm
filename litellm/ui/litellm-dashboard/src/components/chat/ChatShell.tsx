@@ -52,6 +52,7 @@ import { useShortcutLabel } from "@/components/CommandPalette/useShortcutLabel";
 import { useHotkeys } from "react-hotkeys-hook";
 import { DashboardHeader } from "@/components/DashboardHeader";
 import { useLogout } from "@/app/(dashboard)/hooks/useLogout";
+import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import { uiHref } from "@/utils/uiHref";
 import { useChatShell } from "@/contexts/ChatShellContext";
 import ViewSwitcher from "@/components/Navbar/ViewSwitcher";
@@ -60,10 +61,11 @@ import ConversationSearchDialog from "./ConversationSearchDialog";
 
 const conversationUrl = (chatsRoute: string, id: string) => `${chatsRoute}?id=${encodeURIComponent(id)}`;
 
-export function getChatRoutes() {
+export function getChatRoutes(useNewChatUi = false) {
   const base = uiHref("chat");
   return {
-    chats: base,
+    chats: useNewChatUi ? uiHref("conversations") : base,
+    legacyChats: base,
     models: `${base}/models`,
     integrations: `${base}/integrations`,
     credentials: `${base}/credentials`,
@@ -131,8 +133,9 @@ function ChatShellLayout({ children }: { children: React.ReactNode }) {
     setSearchOpen(true);
   };
   useHotkeys("mod+k", openSearch, { enableOnFormTags: true, preventDefault: true, useKey: true });
-  const routes = getChatRoutes();
-  const isChatsRoute = pathname === routes.chats;
+  const { data: uiSettings } = useUISettings();
+  const routes = getChatRoutes(Boolean(uiSettings?.values?.enable_new_chat_ui));
+  const isChatsRoute = pathname === routes.chats || pathname === routes.legacyChats;
   const workspaceItems = [
     { label: t("chat.shell.workspaceItems.credentials"), route: routes.credentials, Icon: KeyRound },
     { label: t("chat.shell.workspaceItems.apiKeys"), route: routes.apiKeys, Icon: Lock },
@@ -219,10 +222,10 @@ function ChatShellLayout({ children }: { children: React.ReactNode }) {
         <ConversationList
           conversations={conversations}
           activeConversationId={activeConversationId}
-          onSelect={(id) => navigate(conversationUrl(routes.chats, id))}
+          onSelect={(id) => navigate(conversationUrl(routes.legacyChats, id))}
           onDelete={(id) => {
             deleteConversation(id);
-            if (id === activeConversationId) navigate(routes.chats);
+            if (id === activeConversationId) navigate(routes.legacyChats);
           }}
           onRename={renameConversation}
         />
@@ -262,7 +265,7 @@ function ChatShellLayout({ children }: { children: React.ReactNode }) {
       <ConversationSearchDialog
         open={searchOpen}
         conversations={conversations}
-        onSelect={(id) => navigate(conversationUrl(routes.chats, id))}
+        onSelect={(id) => navigate(conversationUrl(routes.legacyChats, id))}
         onClose={() => setSearchOpen(false)}
       />
       <SidebarInset className="min-w-0 overflow-hidden">

@@ -9,10 +9,11 @@ import ChatShell from "./ChatShell";
 
 const render = (ui: ReactElement) => renderWithProviders(<ThemeProvider>{ui}</ThemeProvider>);
 
-const { mockPush, mockUsePathname, mockUseChatShell, mockLogout } = vi.hoisted(() => ({
+const { mockPush, mockUsePathname, mockUseChatShell, mockLogout, uiSettings } = vi.hoisted(() => ({
   mockPush: vi.fn(),
   mockLogout: vi.fn(),
   mockUsePathname: vi.fn(() => "/ui/chat"),
+  uiSettings: { enable_chat_ui: true, enable_new_chat_ui: false },
   mockUseChatShell: vi.fn(() => ({
     accessToken: "test-token",
     userEmail: "developer@example.com",
@@ -36,12 +37,14 @@ vi.mock("@/utils/uiHref", () => ({
 }));
 vi.mock("@/contexts/ChatShellContext", () => ({ useChatShell: mockUseChatShell }));
 vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
-  useUISettings: () => ({ data: { values: { enable_chat_ui: true } } }),
+  useUISettings: () => ({ data: { values: uiSettings } }),
 }));
 vi.mock("@/app/(dashboard)/hooks/useLogout", () => ({ useLogout: () => mockLogout }));
 
 describe("ChatShell", () => {
   beforeEach(() => {
+    uiSettings.enable_chat_ui = true;
+    uiSettings.enable_new_chat_ui = false;
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => Response.json({ values: {} })),
@@ -278,5 +281,19 @@ describe("ChatShell", () => {
     await user.click(screen.getByRole("button", { name: /Account menu/ }));
     await user.click(await screen.findByRole("menuitem", { name: "Sign out" }));
     expect(mockLogout).toHaveBeenCalledOnce();
+  });
+
+  it("should route New Chat and Chat home to persistent conversations when enable_new_chat_ui is enabled", async () => {
+    uiSettings.enable_new_chat_ui = true;
+    mockUsePathname.mockReturnValue("/ui/chat/integrations");
+    const user = userEvent.setup();
+    render(
+      <ChatShell>
+        <div />
+      </ChatShell>,
+    );
+    expect(screen.getByRole("link", { name: "Chat home" })).toHaveAttribute("href", "/ui/conversations");
+    await user.click(screen.getByRole("button", { name: "New Chat" }));
+    expect(mockPush).toHaveBeenCalledWith("/ui/conversations");
   });
 });

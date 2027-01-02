@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 import json
 from collections.abc import AsyncGenerator
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from typing import Final, Literal
 from unittest.mock import AsyncMock
 
@@ -133,9 +133,242 @@ def test_chat_mcp_lists_only_granted_registered_servers(
         response: Final = client.get(f"{chat_endpoints.CHAT_PREFIX}/mcp-servers")
         assert response.status_code == 200, response.text
         assert response.json() == [
-            {"id": "granted", "name": "Lookup", "logo_url": "https://example.com/lookup.svg"},
-            {"id": "other", "name": "Other", "logo_url": None},
+            {
+                "id": "granted",
+                "name": "Lookup",
+                "logo_url": "https://example.com/lookup.svg",
+                "requires_user_oauth": False,
+                "oauth_connected": False,
+            },
+            {
+                "id": "other",
+                "name": "Other",
+                "logo_url": None,
+                "requires_user_oauth": False,
+                "oauth_connected": False,
+            },
         ]
+
+
+def test_chat_mcp_reports_per_user_oauth_connection_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.mcp_server import db as mcp_db
+    from litellm.proxy.mcp_server import rest_endpoints as mcp
+    from litellm.types.mcp import MCPAuth
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    connected: Final = MCPServer(server_id="oauth-connected", name="Jira", transport="http", auth_type=MCPAuth.oauth2)
+    expired: Final = MCPServer(server_id="oauth-expired", name="Confluence", transport="http", auth_type=MCPAuth.oauth2)
+    disconnected: Final = MCPServer(
+        server_id="oauth-missing", name="Linear", transport="http", auth_type=MCPAuth.oauth2
+    )
+    m2m: Final = MCPServer(
+        server_id="oauth-m2m",
+        name="Internal",
+        transport="http",
+        auth_type=MCPAuth.oauth2,
+        oauth2_flow="client_credentials",
+    )
+    manager: Final = mcp.global_mcp_server_manager
+    servers_by_id: Final = {s.server_id: s for s in (connected, expired, disconnected, m2m)}
+    monkeypatch.setattr(manager, "get_allowed_mcp_servers", AsyncMock(return_value=list(servers_by_id)))
+    monkeypatch.setattr(manager, "get_mcp_server_by_id", servers_by_id.get)
+
+    @asynccontextmanager
+    async def noop_operation() -> AsyncGenerator[None, None]:
+        yield
+
+    monkeypatch.setattr(manager.catalog, "operation", noop_operation)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(
+        mcp_db,
+        "list_user_oauth_credentials",
+        AsyncMock(
+            return_value=[
+                {"server_id": "oauth-connected", "access_token": "stored-value"},
+                {
+                    "server_id": "oauth-expired",
+                    "access_token": "expired-value",
+                    "expires_at": "2000-01-01T00:00:00+00:00",
+                },
+            ]
+        ),
+    )
+    auth: Final = UserAPIKeyAuth(
+        api_key="dashboard", user_id="member", team_id=UI_TEAM_ID, user_role=LitellmUserRoles.PROXY_ADMIN
+    )
+    app: Final = FastAPI()
+    app.dependency_overrides[chat_endpoints.user_api_key_auth] = lambda: auth
+    app.include_router(chat_endpoints.router, prefix=chat_endpoints.CHAT_PREFIX)
+    with TestClient(app) as client:
+        response: Final = client.get(f"{chat_endpoints.CHAT_PREFIX}/mcp-servers")
+    assert response.status_code == 200, response.text
+    assert response.json() == [
+        {
+            "id": "oauth-connected",
+            "name": "Jira",
+            "logo_url": None,
+            "requires_user_oauth": True,
+            "oauth_connected": True,
+        },
+        {
+            "id": "oauth-expired",
+            "name": "Confluence",
+            "logo_url": None,
+            "requires_user_oauth": True,
+            "oauth_connected": False,
+        },
+        {
+            "id": "oauth-missing",
+            "name": "Linear",
+            "logo_url": None,
+            "requires_user_oauth": True,
+            "oauth_connected": False,
+        },
+        {
+            "id": "oauth-m2m",
+            "name": "Internal",
+            "logo_url": None,
+            "requires_user_oauth": False,
+            "oauth_connected": False,
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_chat_mcp_uses_dashboard_session_origin_and_get_list_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import CallToolResult, TextContent, Tool
+
+    from litellm.proxy.mcp_server import rest_endpoints as mcp
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    origin: Final = UserAPIKeyAuth(
+        api_key="dashboard", user_id="member", team_id=UI_TEAM_ID, user_role=LitellmUserRoles.PROXY_ADMIN
+    )
+    billed: Final = origin.model_copy(update={"team_id": "sales"})
+    billed.bind_dashboard_session(origin, model="claude-sonnet")
+
+    server: Final = MCPServer(server_id="jira", name="Jira", transport="http")
+    manager: Final = mcp.global_mcp_server_manager
+    seen_acting: Final[list[UserAPIKeyAuth]] = []
+    seen_list: Final[list[tuple[str, str, UserAPIKeyAuth]]] = []
+    seen_call: Final[list[tuple[str, str, UserAPIKeyAuth]]] = []
+
+    async def acting(candidate: UserAPIKeyAuth) -> UserAPIKeyAuth:
+        seen_acting.append(candidate)
+        return candidate
+
+    async def list_tools(
+        request: Request,
+        *,
+        server_id: str | None = None,
+        mcp_server_name: str | None = None,
+        toolset_name: str | None = None,
+        include_disabled_tools: bool = False,
+        user_api_key_dict: UserAPIKeyAuth,
+    ) -> dict[str, object]:
+        assert server_id == "jira"
+        seen_list.append((request.method, request.url.path, user_api_key_dict))
+        return {
+            "tools": [
+                Tool(name="list_issues", description="List Jira issues", inputSchema={"type": "object"}),
+            ],
+            "error": None,
+        }
+
+    async def call_tool(request: Request, user_api_key_dict: UserAPIKeyAuth) -> CallToolResult:
+        seen_call.append((request.method, request.url.path, user_api_key_dict))
+        return CallToolResult(content=[TextContent(type="text", text="CLOUDOPS-1")], isError=False)
+
+    monkeypatch.setattr(mcp, "acting_user_auth", acting)
+    monkeypatch.setattr(mcp, "permitted_mcp_server_ids", AsyncMock(return_value=(("jira",), 0)))
+    monkeypatch.setattr(manager, "get_mcp_server_by_id", {"jira": server}.get)
+    monkeypatch.setattr(mcp, "list_tool_rest_api", list_tools)
+    monkeypatch.setattr(mcp, "call_tool_rest_api", call_tool)
+    monkeypatch.setattr(chat_endpoints, "is_zero_cost_mcp_tool_call", lambda _route, _payload: True)
+
+    post_request: Final = Request(
+        {"type": "http", "method": "POST", "path": f"{chat_endpoints.CHAT_PREFIX}/vercel-ai/chat", "headers": []}
+    )
+    toolsets: Final = await chat_endpoints._registered_toolsets(post_request, billed, ("jira",))
+    tools: Final = await toolsets[0].tools()
+    assert len(tools) == 1
+    output: Final = await tools[0].execute("{}")
+
+    assert output == "CLOUDOPS-1"
+    assert seen_acting == [origin]
+    assert seen_list == [("GET", "/mcp-rest/tools/list", origin)]
+    assert len(seen_call) == 1
+    assert seen_call[0][:2] == ("POST", "/mcp-rest/tools/call")
+    assert seen_call[0][2].team_id == UI_TEAM_ID
+    assert seen_call[0][2].user_id == "member"
+
+
+@pytest.mark.parametrize("failure_mode", ["http_401", "upstream_auth", "unconnected_error"])
+def test_chat_mcp_surfaces_authorization_required_when_oauth_server_is_unauthorized(
+    monkeypatch: pytest.MonkeyPatch, failure_mode: str
+) -> None:
+    from litellm.proxy.mcp_server import db as mcp_db
+    from litellm.proxy.mcp_server import rest_endpoints as mcp
+    from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
+    from litellm.types.mcp import MCPAuth
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    auth: Final = UserAPIKeyAuth(
+        api_key="dashboard", user_id="member", team_id=UI_TEAM_ID, user_role=LitellmUserRoles.PROXY_ADMIN
+    )
+    store: Final = GatewayTestStore()
+    saved: Final = asyncio.run(
+        Chat(store=store, default_model="claude-sonnet").create_conversation(owner="user:member")
+    )
+    server: Final = MCPServer(server_id="jira", name="Jira", transport="http", auth_type=MCPAuth.oauth2)
+    manager: Final = mcp.global_mcp_server_manager
+
+    async def failing_list(*_args: object, **_kwargs: object) -> dict[str, object]:
+        if failure_mode == "http_401":
+            raise HTTPException(status_code=401, detail="Authorization required")
+        if failure_mode == "upstream_auth":
+            raise MCPUpstreamAuthError(401, None, "Jira")
+        return {"tools": [], "error": "server_error", "message": "Failed to list tools"}
+
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        litellm.Router(model_list=[{"model_name": "claude-sonnet", "litellm_params": {"model": "openai/gpt-4o"}}]),
+    )
+    monkeypatch.setattr(chat_endpoints, "PrismaChatStore", lambda _: store)
+    monkeypatch.setattr(mcp, "permitted_mcp_server_ids", AsyncMock(return_value=(("jira",), 0)))
+    monkeypatch.setattr(manager, "get_mcp_server_by_id", {"jira": server}.get)
+
+    @asynccontextmanager
+    async def noop_operation() -> AsyncGenerator[None, None]:
+        yield
+
+    monkeypatch.setattr(manager.catalog, "operation", noop_operation)
+    monkeypatch.setattr(mcp_db, "list_user_oauth_credentials", AsyncMock(return_value=[]))
+    monkeypatch.setattr(mcp, "list_tool_rest_api", failing_list)
+
+    app: Final = FastAPI()
+    app.dependency_overrides[chat_endpoints.user_api_key_auth] = lambda: auth
+    app.include_router(chat_endpoints.router, prefix=chat_endpoints.CHAT_PREFIX)
+    with TestClient(app) as client:
+        response: Final = client.post(
+            f"{chat_endpoints.CHAT_PREFIX}/vercel-ai/chat",
+            json={
+                "id": saved.id,
+                "model": "claude-sonnet",
+                "mcp_server_ids": ["jira"],
+                "message": {"id": "prompt", "role": "user", "parts": [{"type": "text", "text": "Latest issues?"}]},
+            },
+        )
+        history: Final = client.get(f"{chat_endpoints.CHAT_PREFIX}/conversations/{saved.id}").json()
+
+    assert response.status_code == 200, response.text
+    assert "Connect Jira in Integrations before using its tools." in response.text
+    assert "The chat turn failed." not in response.text
+    assert history["messages"] == []
 
 
 @pytest.mark.asyncio

@@ -14,6 +14,10 @@ if TYPE_CHECKING:
 _ARGUMENTS: Final = TypeAdapter(Mapping[str, JsonValue])
 
 
+class MCPAuthorizationRequired(RuntimeError):
+    pass
+
+
 def _tool_name(server: str, tool: str) -> str:
     raw: Final = f"{server}__{tool}"
     safe: Final = re.sub(r"[^A-Za-z0-9_-]", "_", raw)
