@@ -24,6 +24,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.unit.proxy._prisma import serve_config_transactions
 from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 from .conftest import VOLATILE_KEYS, normalize
 
@@ -53,6 +54,7 @@ def _install_litellm_config(mock_prisma: MagicMock) -> MagicMock:
     table.delete = AsyncMock()
     mock_prisma.db.litellm_config = table
     mock_prisma.writer_db.litellm_config = table
+    serve_config_transactions(mock_prisma.writer_db)
     return table
 
 
@@ -2379,3 +2381,206 @@ def test_config_yaml_invalid_method(client):
     # Method-not-allowed responses still return a JSON-ish body via the
     # FastAPI default handler — assert the body is not the success payload.
     assert response.content != b'{"hello":"world"}'
+
+
+def _stored_config(mock_prisma: MagicMock, rows: dict[str, dict[str, object]]) -> dict[str, dict[str, object]]:
+    """Back the config table with ``rows``, letting other requests run between a read and the write after it."""
+    table: Final = _install_litellm_config(mock_prisma)
+
+    async def find_first(where: dict[str, str]) -> MagicMock | None:
+        value = rows.get(where["param_name"])
+        await asyncio.sleep(0)
+        return None if value is None else MagicMock(param_value=dict(value))
+
+    async def upsert(where: dict[str, str], data: dict[str, dict[str, str]]) -> None:
+        await asyncio.sleep(0)
+        rows[where["param_name"]] = json.loads(data["update"]["param_value"])
+
+    table.find_first = find_first
+    table.upsert = upsert
+    return rows
+
+
+@pytest.fixture
+def config_admin(mock_prisma, monkeypatch):
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    monkeypatch.setattr(ps, "store_model_in_db", True)
+    monkeypatch.setattr(ps, "master_key", "a-local-test-key")
+    monkeypatch.setattr(ps, "proxy_config", ps.ProxyConfig())
+    monkeypatch.setattr(ps.ProxyConfig, "add_deployment", AsyncMock())
+    return UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+
+@pytest.mark.asyncio
+async def test_parallel_config_field_updates_and_deletes_all_land(mock_prisma, config_admin):
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import ConfigFieldDelete, ConfigFieldUpdate
+
+    rows: Final = _stored_config(mock_prisma, {"general_settings": {"max_request_size_mb": 9, "alerting": ["slack"]}})
+    updates: Final = {"max_parallel_requests": 50, "global_max_parallel_requests": 60, "max_response_size_mb": 8}
+
+    await asyncio.gather(
+        *(
+            ps.update_config_general_settings(
+                data=ConfigFieldUpdate(field_name=name, field_value=value, config_type="general_settings"),
+                user_api_key_dict=config_admin,
+            )
+            for name, value in updates.items()
+        ),
+        ps.delete_config_general_settings(
+            data=ConfigFieldDelete(field_name="max_request_size_mb", config_type="general_settings"),
+            user_api_key_dict=config_admin,
+        ),
+    )
+
+    assert rows["general_settings"] == {**updates, "alerting": ["slack"]}
+
+
+@pytest.mark.parametrize(
+    "section, edits",
+    [
+        ("general_settings", {"max_parallel_requests": 50, "max_request_size_mb": 9, "max_response_size_mb": 8}),
+        ("litellm_settings", {"num_retries": 2, "request_timeout": 77, "drop_params": True}),
+        ("router_settings", {"num_retries": 3, "timeout": 44, "allowed_fails": 5}),
+        ("environment_variables", {"FIRST_VAR": "1", "SECOND_VAR": "2", "THIRD_VAR": "3"}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_parallel_config_updates_all_land(mock_prisma, config_admin, section, edits):
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import ConfigYAML
+
+    rows: Final = _stored_config(mock_prisma, {})
+    bodies: Final = [{section: {name: value}} for name, value in edits.items()]
+
+    await asyncio.gather(
+        *(
+            ps.update_config(
+                ConfigYAML(**body),
+                request=MagicMock(json=AsyncMock(return_value=body)),
+                user_api_key_dict=config_admin,
+            )
+            for body in bodies
+        )
+    )
+
+    assert set(rows[section]) == set(edits)
+
+
+@pytest.mark.asyncio
+async def test_parallel_environment_variable_saves_all_land(mock_prisma, config_admin):
+    from litellm.proxy import proxy_server as ps
+
+    rows: Final = _stored_config(mock_prisma, {"environment_variables": {"OLD_LOGO": "ciphertext"}})
+
+    await asyncio.gather(
+        ps.proxy_config.save_environment_variables({"UI_LOGO_PATH": "logo"}),
+        ps.proxy_config.save_environment_variables({"LITELLM_FAVICON_URL": "icon"}),
+        ps.proxy_config.save_environment_variables({"OLD_LOGO": None}),
+    )
+
+    assert set(rows["environment_variables"]) == {"UI_LOGO_PATH", "LITELLM_FAVICON_URL"}
+
+
+def _save_field(config_admin, name: str, value: object):
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import ConfigFieldUpdate
+
+    return ps.update_config_general_settings(
+        data=ConfigFieldUpdate(field_name=name, field_value=value, config_type="general_settings"),
+        user_api_key_dict=config_admin,
+    )
+
+
+@pytest.mark.asyncio
+async def test_parallel_config_saves_open_one_transaction_at_a_time(mock_prisma, config_admin):
+    _stored_config(mock_prisma, {})
+    transaction: Final = mock_prisma.writer_db.tx
+    open_transactions: Final[list[object]] = []
+    most_open: Final[list[int]] = []
+
+    @contextlib.asynccontextmanager
+    async def counted_transaction():
+        open_transactions.append(object())
+        most_open.append(len(open_transactions))
+        try:
+            async with transaction() as tx:
+                yield tx
+        finally:
+            open_transactions.pop()
+
+    mock_prisma.writer_db.tx = counted_transaction
+
+    await asyncio.gather(*(_save_field(config_admin, "max_request_size_mb", size) for size in range(1, 21)))
+
+    assert len(most_open) == 20
+    assert max(most_open) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_config_save_answers_503_when_another_worker_holds_the_section(mock_prisma, config_admin):
+    from fastapi import HTTPException
+    from prisma.errors import RawQueryError
+
+    rows: Final = _stored_config(mock_prisma, {"general_settings": {"alerting": ["slack"]}})
+    lock_timeout: Final = RawQueryError({"user_facing_error": {"meta": {"code": "55P03", "message": "lock timeout"}}})
+
+    @contextlib.asynccontextmanager
+    async def blocked_transaction():
+        yield MagicMock(execute_raw=AsyncMock(return_value=0), query_raw=AsyncMock(side_effect=lock_timeout))
+
+    transaction: Final = mock_prisma.writer_db.tx
+    mock_prisma.writer_db.tx = blocked_transaction
+    with pytest.raises(HTTPException) as refused:
+        await _save_field(config_admin, "max_request_size_mb", 9)
+    mock_prisma.writer_db.tx = transaction
+    await _save_field(config_admin, "max_response_size_mb", 8)
+
+    assert refused.value.status_code == 503
+    assert "general_settings" in refused.value.detail
+    assert rows["general_settings"] == {"alerting": ["slack"], "max_response_size_mb": 8}
+
+
+@pytest.mark.asyncio
+async def test_a_config_update_blocked_by_another_worker_says_to_try_again(mock_prisma, config_admin):
+    from prisma.errors import RawQueryError
+
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import ConfigYAML, ProxyException
+
+    _stored_config(mock_prisma, {})
+    lock_timeout: Final = RawQueryError({"user_facing_error": {"meta": {"code": "55P03", "message": "lock timeout"}}})
+
+    @contextlib.asynccontextmanager
+    async def blocked_transaction():
+        yield MagicMock(execute_raw=AsyncMock(return_value=0), query_raw=AsyncMock(side_effect=lock_timeout))
+
+    mock_prisma.writer_db.tx = blocked_transaction
+    body: Final = {"environment_variables": {"FIRST_VAR": "1"}}
+    with pytest.raises(ProxyException) as refused:
+        await ps.update_config(
+            ConfigYAML(**body),
+            request=MagicMock(json=AsyncMock(return_value=body)),
+            user_api_key_dict=config_admin,
+        )
+
+    assert refused.value.code == "503"
+    assert refused.value.message.startswith("Another change to environment_variables is still being saved")
+
+
+@pytest.mark.asyncio
+async def test_a_config_save_answers_503_when_its_turn_does_not_come(mock_prisma, config_admin, monkeypatch):
+    from fastapi import HTTPException
+
+    from litellm.repositories import config_repository
+
+    _stored_config(mock_prisma, {})
+    monkeypatch.setattr(config_repository, "_EDIT_QUEUE_SECONDS", 0.01)
+    async with config_repository.ConfigRepository(mock_prisma).locked_table("general_settings"):
+        with pytest.raises(HTTPException) as refused:
+            await _save_field(config_admin, "max_request_size_mb", 9)
+
+    assert refused.value.status_code == 503

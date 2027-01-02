@@ -3012,6 +3012,24 @@ def _config_param_table(client: PrismaClient | None, *, use_writer: bool = False
     )
 
 
+@contextlib.asynccontextmanager
+async def _locked_config_param_table(
+    client: PrismaClient | None, param_name: str
+) -> AsyncGenerator[TableActions[_ConfigParamRow]]:
+    try:
+        async with ConfigRepository(client).locked_table(param_name) as table:
+            yield cast("TableActions[_ConfigParamRow]", table)  # cast-ok: same actions object as _config_param_table
+    except ConfigParamBusyError:
+        pass
+    else:
+        return
+    # raised outside the except block, so the lock error in its context is not reported as a database outage
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=f"Another change to {param_name} is still being saved, so this one was not. Try again.",
+    )
+
+
 async def _query_raw_rows(
     prisma_client: PrismaClient, sql_query: str, *args: object
 ) -> Sequence[Mapping[str, object]] | None:
@@ -7032,24 +7050,30 @@ class ProxyConfig:
         if prisma_client is None or not (general_settings.get("store_model_in_db", False) is True or store_model_in_db):
             return
 
-        row: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client, use_writer=True).find_first(
-            where={"param_name": "environment_variables"}
-        )
-        existing: Final[dict] = dict(row.param_value) if row is not None and row.param_value is not None else {}
-
         to_set: Final = {k: v for k, v in updates.items() if v is not None}
         encrypted: Final = self.encrypt_env_variables_for_db(environment_variables=to_set) if to_set else {}
         deleted_keys: Final = {k for k, v in updates.items() if v is None}
-        merged: Final = {**{k: v for k, v in existing.items() if k not in deleted_keys}, **encrypted}
 
-        serialized: Final = json.dumps(merged)
-        await ConfigRepository(prisma_client).table.upsert(
-            where={"param_name": "environment_variables"},
-            data={
-                "create": {"param_name": "environment_variables", "param_value": serialized},
-                "update": {"param_value": serialized},
-            },
-        )
+        async with _locked_config_param_table(prisma_client, "environment_variables") as config_table:
+            row: Final[_ConfigParamRow | None] = await config_table.find_first(
+                where={"param_name": "environment_variables"}
+            )
+            existing: Final[Mapping[str, JsonValue]] = (
+                dict(row.param_value) if row is not None and row.param_value is not None else {}
+            )
+            merged: Final = {
+                **{k: v for k, v in existing.items() if k not in deleted_keys},
+                **encrypted,
+            }
+
+            serialized: Final = json.dumps(merged)
+            await config_table.upsert(
+                where={"param_name": "environment_variables"},
+                data={
+                    "create": {"param_name": "environment_variables", "param_value": serialized},
+                    "update": {"param_value": serialized},
+                },
+            )
         await invalidate_config_param("environment_variables")
 
     def _check_for_os_environ_vars(
@@ -16573,7 +16597,7 @@ from litellm.llms.openai.responses.count_tokens.token_counter import OpenAIToken
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.chunked_in import find_many_in
-from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL, ConfigRepository
+from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL, ConfigParamBusyError, ConfigRepository
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.table_repositories import (
     ConfigOverridesRepository,
@@ -23470,43 +23494,54 @@ async def update_config(
         proxy_config.reject_config_owned_writes(section_name="litellm_settings", changed_keys=raw_litellm_settings)
         proxy_config.reject_config_owned_writes(section_name="router_settings", changed_keys=router_settings_updates)
 
-        async def _read_section(param_name: str) -> dict:
-            row: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client, use_writer=True).find_first(
-                where={"param_name": param_name}
-            )
-            if row is None or row.param_value is None:
-                return {}
-            return dict(row.param_value)
-
-        async def _upsert_section(param_name: str, value: dict) -> None:
-            serialized: Final = json.dumps(value)
-            await ConfigRepository(prisma_client).table.upsert(
-                where={"param_name": param_name},
-                data={
-                    "create": {"param_name": param_name, "param_value": serialized},
-                    "update": {"param_value": serialized},
-                },
-            )
+        async def _edit_section(
+            param_name: str, edit: Callable[[Mapping[str, JsonValue]], Mapping[str, JsonValue]]
+        ) -> tuple[Mapping[str, JsonValue], Mapping[str, JsonValue]]:
+            async with _locked_config_param_table(prisma_client, param_name) as config_table:
+                row: Final[_ConfigParamRow | None] = await config_table.find_first(where={"param_name": param_name})
+                before: Final[Mapping[str, JsonValue]] = (
+                    {} if row is None or row.param_value is None else dict(row.param_value)
+                )
+                after: Final = edit(before)
+                serialized: Final = json.dumps(dict(after))
+                await config_table.upsert(
+                    where={"param_name": param_name},
+                    data={
+                        "create": {"param_name": param_name, "param_value": serialized},
+                        "update": {"param_value": serialized},
+                    },
+                )
             # invalidate the DualCache entry so the next reader (this process
             # or any other proxy in the cluster) goes to DB.
             await invalidate_config_param(param_name)
+            return before, after
 
         # general_settings: merge per-key, with the alert_to_webhook_url side
         # effect of auto-enabling slack alerting.
         if config_info.general_settings is not None:
-            existing = await _read_section("general_settings")
-            before_general_settings: Final = copy.deepcopy(existing)
-            for k, v in requested_general_settings.items():
-                if k == "alert_to_webhook_url":
-                    if "alerting" not in existing:
-                        existing["alerting"] = ["slack"]
-                    elif isinstance(existing["alerting"], list) and "slack" not in existing["alerting"]:
-                        existing["alerting"].append("slack")
-                existing[k] = v
-            await _upsert_section("general_settings", existing)
+
+            def _merge_general_settings(existing: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+                merged: Final = dict(existing)
+                for k, v in requested_general_settings.items():
+                    if k == "alert_to_webhook_url":
+                        alerting = merged.get("alerting")
+                        if "alerting" not in merged:
+                            merged["alerting"] = ["slack"]
+                        elif isinstance(alerting, list) and "slack" not in alerting:
+                            merged["alerting"] = [*alerting, "slack"]
+                    merged[k] = v
+                return merged
+
+            before_general_settings, after_general_settings = await _edit_section(
+                "general_settings", _merge_general_settings
+            )
             asyncio.create_task(
                 create_config_audit_log(
-                    "general_settings", "updated", before_general_settings, existing, user_api_key_dict
+                    "general_settings",
+                    "updated",
+                    dict(before_general_settings),
+                    dict(after_general_settings),
+                    user_api_key_dict,
                 )
             )
 
@@ -23516,15 +23551,19 @@ async def update_config(
         # existing. Only the sent keys are re-written; untouched keys keep
         # their stored ciphertext byte-for-byte.
         if config_info.environment_variables is not None:
-            existing = await _read_section("environment_variables")
-            before_environment_variables: Final = copy.deepcopy(existing)
-            existing.update(
+            encrypted_environment_variables: Final = _CONFIG_SECTION_VALUES.validate_python(
                 proxy_config.encrypt_env_variables_for_db(environment_variables=config_info.environment_variables)
             )
-            await _upsert_section("environment_variables", existing)
+            before_environment_variables, after_environment_variables = await _edit_section(
+                "environment_variables", lambda existing: {**existing, **encrypted_environment_variables}
+            )
             asyncio.create_task(
                 create_config_audit_log(
-                    "environment_variables", "updated", before_environment_variables, existing, user_api_key_dict
+                    "environment_variables",
+                    "updated",
+                    dict(before_environment_variables),
+                    dict(after_environment_variables),
+                    user_api_key_dict,
                 )
             )
 
@@ -23537,38 +23576,46 @@ async def update_config(
         # existing entry is present — keeps the DB free of mixed-case
         # entries that delete_callback (lowercase lookup) cannot find.
         if config_info.litellm_settings is not None:
-            existing = await _read_section("litellm_settings")
-            before_litellm_settings: Final = copy.deepcopy(existing)
-            merged: Final = {**existing, **updated_litellm_settings}
 
-            incoming_cb: Final = updated_litellm_settings.get("success_callback")
-            existing_cb: Final = existing.get("success_callback")
-            if isinstance(incoming_cb, list):
-                if isinstance(existing_cb, list):
-                    # Normalize the existing list too — a row written by a
-                    # different code path may still hold mixed-case names,
-                    # which would otherwise dedup-miss against the lowercase
-                    # incoming entries.
-                    merged["success_callback"] = list(set(normalize_callback_names(existing_cb) + incoming_cb))
-                else:
-                    merged["success_callback"] = list(set(incoming_cb))
+            def _merge_litellm_settings(existing: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+                incoming_cb: Final = updated_litellm_settings.get("success_callback")
+                existing_cb: Final = existing.get("success_callback")
+                if not isinstance(incoming_cb, list):
+                    return {**existing, **updated_litellm_settings}
+                # Normalize the existing list too — a row written by a
+                # different code path may still hold mixed-case names,
+                # which would otherwise dedup-miss against the lowercase
+                # incoming entries.
+                stored_cb: Final = normalize_callback_names(existing_cb) if isinstance(existing_cb, list) else []
+                return _CONFIG_SECTION_VALUES.validate_python(
+                    {**existing, **updated_litellm_settings, "success_callback": list(set(stored_cb + incoming_cb))}
+                )
 
-            await _upsert_section("litellm_settings", merged)
+            before_litellm_settings, after_litellm_settings = await _edit_section(
+                "litellm_settings", _merge_litellm_settings
+            )
             asyncio.create_task(
                 create_config_audit_log(
-                    "litellm_settings", "updated", before_litellm_settings, merged, user_api_key_dict
+                    "litellm_settings",
+                    "updated",
+                    dict(before_litellm_settings),
+                    dict(after_litellm_settings),
+                    user_api_key_dict,
                 )
             )
 
         # router_settings: merge existing + request, request wins.
         if isinstance(raw_router_settings, dict):
-            existing = await _read_section("router_settings")
-            before_router_settings: Final = copy.deepcopy(existing)
-            new_router_settings: Final = {**existing, **router_settings_updates}
-            await _upsert_section("router_settings", new_router_settings)
+            before_router_settings, new_router_settings = await _edit_section(
+                "router_settings", lambda existing: {**existing, **router_settings_updates}
+            )
             asyncio.create_task(
                 create_config_audit_log(
-                    "router_settings", "updated", before_router_settings, new_router_settings, user_api_key_dict
+                    "router_settings",
+                    "updated",
+                    dict(before_router_settings),
+                    dict(new_router_settings),
+                    user_api_key_dict,
                 )
             )
 
@@ -23760,42 +23807,41 @@ async def update_config_general_settings(
                 detail={"error": f"Invalid alerting_args: {errors}"},
             )
 
-    ## get general settings from db
-    db_general_settings: Final = await _config_param_table(prisma_client).find_first(
-        where={"param_name": "general_settings"}
-    )
-    ### update value
-
-    if db_general_settings is None or db_general_settings.param_value is None:
-        general_settings = {}
-    else:
-        general_settings = dict(db_general_settings.param_value)
-
-    before_general_settings: Final = copy.deepcopy(general_settings)
-
-    ## update db
-
     proxy_config.reject_config_owned_writes(
         section_name="general_settings",
         changed_keys={data.field_name: cast(JsonValue, stored_value)},  # cast-ok: validated above
     )
 
-    field_value = stored_value
-    if data.field_name == "plugins":
-        field_value = _preserve_redacted_plugin_keys(field_value, general_settings.get("plugins"))
+    async with _locked_config_param_table(prisma_client, "general_settings") as config_table:
+        ## get general settings from db
+        db_general_settings: Final = await config_table.find_first(where={"param_name": "general_settings"})
+        ### update value
 
-    general_settings[data.field_name] = cast(JsonValue, field_value)  # cast-ok: ConfigGeneralSettings validated it
+        if db_general_settings is None or db_general_settings.param_value is None:
+            general_settings = {}
+        else:
+            general_settings = dict(db_general_settings.param_value)
 
-    response: Final = await ConfigRepository(prisma_client).table.upsert(
-        where={"param_name": "general_settings"},
-        data={
-            "create": {
-                "param_name": "general_settings",
-                "param_value": json.dumps(general_settings),
+        before_general_settings: Final = copy.deepcopy(general_settings)
+
+        ## update db
+
+        field_value = stored_value
+        if data.field_name == "plugins":
+            field_value = _preserve_redacted_plugin_keys(field_value, general_settings.get("plugins"))
+
+        general_settings[data.field_name] = cast(JsonValue, field_value)  # cast-ok: ConfigGeneralSettings validated it
+
+        response: Final = await config_table.upsert(
+            where={"param_name": "general_settings"},
+            data={
+                "create": {
+                    "param_name": "general_settings",
+                    "param_value": json.dumps(general_settings),
+                },
+                "update": {"param_value": json.dumps(general_settings)},
             },
-            "update": {"param_value": json.dumps(general_settings)},
-        },
-    )
+        )
     await invalidate_config_param("general_settings")
     proxy_config.settings.apply_db_row("general_settings", general_settings)
     _bind_general_settings_store(proxy_config.settings)
@@ -24419,49 +24465,51 @@ async def delete_config_general_settings(
     if data.field_name in _GENERAL_SETTINGS_UI_LITELLM_FIELDS:
         return await _reset_general_settings_ui_litellm_field(data.field_name, user_api_key_dict)
 
-    config_table: Final[TableActions[_ConfigParamValueRow]] = _config_param_table(prisma_client)
-    stored_row: Final = await config_table.find_first(where={"param_name": "general_settings"})
-    stored: Final = (
-        _SETTINGS_MAPPING.validate_python(stored_row.param_value)
-        if stored_row is not None and isinstance(stored_row.param_value, Mapping)
-        else None
-    )
+    async with _locked_config_param_table(prisma_client, "general_settings") as config_table:
+        stored_row: Final = await config_table.find_first(where={"param_name": "general_settings"})
+        stored: Final = (
+            _SETTINGS_MAPPING.validate_python(stored_row.param_value)
+            if stored_row is not None and isinstance(stored_row.param_value, Mapping)
+            else None
+        )
 
-    if not _general_settings_row_is_readable(stored_row):
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": "general_settings is stored in the database as something other than a JSON object, so no "
-                "field can be removed from it"
+        if not _general_settings_row_is_readable(stored_row):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "general_settings is stored in the database as something other than a JSON object, so no "
+                    "field can be removed from it"
+                },
+            )
+
+        if data.field_name not in ConfigGeneralSettings.model_fields and (
+            stored is None or data.field_name not in stored
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail={"error": f"Invalid field={data.field_name} passed in."},
+            )
+
+        if data.field_name in _db_managed_general_settings_keys():
+            proxy_config.reject_config_owned_deletes(section_name="general_settings", keys=(data.field_name,))
+
+        if stored is None:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": f"Field name={data.field_name} not in config"},
+            )
+
+        remaining: Final = {key: value for key, value in stored.items() if key != data.field_name}
+        response: Final = await config_table.upsert(
+            where={"param_name": "general_settings"},
+            data={
+                "create": {
+                    "param_name": "general_settings",
+                    "param_value": json.dumps(remaining),
+                },
+                "update": {"param_value": json.dumps(remaining)},
             },
         )
-
-    if data.field_name not in ConfigGeneralSettings.model_fields and (stored is None or data.field_name not in stored):
-        raise HTTPException(
-            status_code=400,
-            detail={"error": f"Invalid field={data.field_name} passed in."},
-        )
-
-    if data.field_name in _db_managed_general_settings_keys():
-        proxy_config.reject_config_owned_deletes(section_name="general_settings", keys=(data.field_name,))
-
-    if stored is None:
-        raise HTTPException(
-            status_code=400,
-            detail={"error": f"Field name={data.field_name} not in config"},
-        )
-
-    remaining: Final = {key: value for key, value in stored.items() if key != data.field_name}
-    response: Final = await ConfigRepository(prisma_client).table.upsert(
-        where={"param_name": "general_settings"},
-        data={
-            "create": {
-                "param_name": "general_settings",
-                "param_value": json.dumps(remaining),
-            },
-            "update": {"param_value": json.dumps(remaining)},
-        },
-    )
     await invalidate_config_param("general_settings")
     proxy_config.settings.apply_db_row("general_settings", remaining)
     _bind_general_settings_store(proxy_config.settings)

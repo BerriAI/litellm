@@ -10,7 +10,7 @@ from unittest import mock
 from dotenv import load_dotenv
 
 from tests._master_key import MASTER_KEY
-from tests.unit.proxy._prisma import prisma_with_empty_config
+from tests.unit.proxy._prisma import prisma_with_empty_config, serve_config_transactions
 
 import litellm.proxy
 import litellm.proxy.proxy_server
@@ -3478,6 +3478,7 @@ async def test_update_config_success_callback_normalization(monkeypatch):
             self.db.litellm_config.find_first = AsyncMock(side_effect=fake_find_first)
             self.db.litellm_config.upsert = AsyncMock(side_effect=fake_upsert)
             self.writer_db = self.db
+            serve_config_transactions(self.writer_db)
 
     monkeypatch.setattr(proxy_server, "prisma_client", MockPrisma())
 
