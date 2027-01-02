@@ -2,10 +2,13 @@
 Unit tests for litellm/llms/oci/chat/generic.py — error paths and stream handling.
 """
 
-import pytest
+import copy
+from collections.abc import Sequence
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
+import pytest
 
 from litellm import ModelResponse
 from litellm.llms.oci.chat.generic import (
@@ -22,6 +25,7 @@ from litellm.llms.oci.chat.transformation import (
     _model_uses_max_completion_tokens,
 )
 from litellm.llms.oci.common_utils import OCIError
+from litellm.types.llms.oci import OCIMessage, OCITextContentPart
 
 # ---------------------------------------------------------------------------
 # adapt_messages_to_generic_oci_standard_content_message — error paths
@@ -157,6 +161,36 @@ class TestGenericToolCallErrors:
 # ---------------------------------------------------------------------------
 
 
+def _assistant_tool_calls_message(*call_ids: str) -> dict[str, object]:
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": f"fn_{call_id}", "arguments": "{}"},
+            }
+            for call_id in call_ids
+        ],
+    }
+
+
+def _tool_result_message(call_id: str, content: str) -> dict[str, object]:
+    return {"role": "tool", "tool_call_id": call_id, "content": content}
+
+
+def _message_summaries(messages: Sequence[OCIMessage]) -> list[tuple[str, str | None, str | None]]:
+    return [
+        (
+            msg.role,
+            msg.toolCallId,
+            msg.content[0].text if msg.content and isinstance(msg.content[0], OCITextContentPart) else None,
+        )
+        for msg in messages
+    ]
+
+
 class TestGenericMessageAdaptation:
     def test_tool_calls_not_list_raises(self):
         messages = [
@@ -185,6 +219,213 @@ class TestGenericMessageAdaptation:
         messages = [{"role": "user", "content": 42}]
         with pytest.raises(OCIError, match="`content` must be a string or list"):
             adapt_messages_to_generic_oci_standard(messages)
+
+    @pytest.mark.parametrize(
+        ("call_ids", "arrival_results", "expected_results"),
+        [
+            (
+                ("call_a", "call_b"),
+                [("call_b", "result_b"), ("call_a", "result_a")],
+                [("call_a", "result_a"), ("call_b", "result_b")],
+            ),
+            (
+                ("call_1", "call_2", "call_3"),
+                [("call_3", "result_3"), ("call_1", "result_1"), ("call_2", "result_2")],
+                [("call_1", "result_1"), ("call_2", "result_2"), ("call_3", "result_3")],
+            ),
+            (
+                ("call_1", "call_2", "call_3"),
+                [("call_3", "result_3"), ("call_2", "result_2"), ("call_1", "result_1")],
+                [("call_1", "result_1"), ("call_2", "result_2"), ("call_3", "result_3")],
+            ),
+        ],
+    )
+    def test_out_of_order_parallel_tool_results_reordered_to_match_tool_calls(
+        self, call_ids, arrival_results, expected_results
+    ):
+        messages: Final = [
+            {"role": "user", "content": "run tools"},
+            _assistant_tool_calls_message(*call_ids),
+            *[_tool_result_message(call_id, content) for call_id, content in arrival_results],
+        ]
+
+        adapted: Final = adapt_messages_to_generic_oci_standard(messages)
+
+        assert [tc.id for tc in adapted[1].toolCalls] == list(call_ids)
+        assert _message_summaries(adapted) == [
+            ("USER", None, "run tools"),
+            ("ASSISTANT", None, None),
+            *[("TOOL", call_id, content) for call_id, content in expected_results],
+        ]
+
+    def test_already_ordered_parallel_tool_results_remain_unchanged(self):
+        messages: Final = [
+            {"role": "user", "content": "run tools"},
+            _assistant_tool_calls_message("call_1", "call_2", "call_3"),
+            _tool_result_message("call_1", "result_1"),
+            _tool_result_message("call_2", "result_2"),
+            _tool_result_message("call_3", "result_3"),
+        ]
+
+        adapted: Final = adapt_messages_to_generic_oci_standard(messages)
+
+        assert _message_summaries(adapted) == [
+            ("USER", None, "run tools"),
+            ("ASSISTANT", None, None),
+            ("TOOL", "call_1", "result_1"),
+            ("TOOL", "call_2", "result_2"),
+            ("TOOL", "call_3", "result_3"),
+        ]
+
+    def test_single_tool_result_remains_unchanged(self):
+        messages: Final = [
+            {"role": "user", "content": "run one"},
+            _assistant_tool_calls_message("call_1"),
+            _tool_result_message("call_1", "result_1"),
+        ]
+
+        adapted: Final = adapt_messages_to_generic_oci_standard(messages)
+
+        assert _message_summaries(adapted) == [
+            ("USER", None, "run one"),
+            ("ASSISTANT", None, None),
+            ("TOOL", "call_1", "result_1"),
+        ]
+
+    def test_unknown_tool_call_ids_follow_matched_results_in_arrival_order(self):
+        messages: Final = [
+            {"role": "user", "content": "run tools"},
+            _assistant_tool_calls_message("call_1", "call_2"),
+            _tool_result_message("unknown_first", "u1"),
+            _tool_result_message("call_2", "result_2"),
+            _tool_result_message("unknown_second", "u2"),
+            _tool_result_message("call_1", "result_1"),
+        ]
+
+        adapted: Final = adapt_messages_to_generic_oci_standard(messages)
+
+        assert _message_summaries(adapted) == [
+            ("USER", None, "run tools"),
+            ("ASSISTANT", None, None),
+            ("TOOL", "call_1", "result_1"),
+            ("TOOL", "call_2", "result_2"),
+            ("TOOL", "unknown_first", "u1"),
+            ("TOOL", "unknown_second", "u2"),
+        ]
+
+    def test_duplicate_tool_call_ids_preserve_relative_arrival_order(self):
+        messages: Final = [
+            {"role": "user", "content": "run tools"},
+            _assistant_tool_calls_message("call_1", "call_2"),
+            _tool_result_message("call_2", "result_2_first"),
+            _tool_result_message("call_1", "result_1"),
+            _tool_result_message("call_2", "result_2_second"),
+        ]
+
+        adapted: Final = adapt_messages_to_generic_oci_standard(messages)
+
+        assert _message_summaries(adapted) == [
+            ("USER", None, "run tools"),
+            ("ASSISTANT", None, None),
+            ("TOOL", "call_1", "result_1"),
+            ("TOOL", "call_2", "result_2_first"),
+            ("TOOL", "call_2", "result_2_second"),
+        ]
+
+    def test_duplicate_assistant_tool_call_ids_use_first_position(self):
+        messages: Final = [
+            {"role": "user", "content": "run tools"},
+            _assistant_tool_calls_message("dup", "other", "dup"),
+            _tool_result_message("other", "result_other"),
+            _tool_result_message("dup", "result_dup_first"),
+            _tool_result_message("dup", "result_dup_second"),
+        ]
+
+        adapted: Final = adapt_messages_to_generic_oci_standard(messages)
+
+        assert _message_summaries(adapted) == [
+            ("USER", None, "run tools"),
+            ("ASSISTANT", None, None),
+            ("TOOL", "dup", "result_dup_first"),
+            ("TOOL", "dup", "result_dup_second"),
+            ("TOOL", "other", "result_other"),
+        ]
+
+    def test_multi_turn_parallel_tool_rounds_reordered_independently(self):
+        messages: Final = [
+            {"role": "user", "content": "first question"},
+            _assistant_tool_calls_message("a1", "a2"),
+            _tool_result_message("a2", "res_a2"),
+            _tool_result_message("a1", "res_a1"),
+            {"role": "assistant", "content": "first answer"},
+            {"role": "user", "content": "second question"},
+            _assistant_tool_calls_message("b1", "b2", "b3"),
+            _tool_result_message("b3", "res_b3"),
+            _tool_result_message("b1", "res_b1"),
+            _tool_result_message("b2", "res_b2"),
+            {"role": "assistant", "content": "second answer"},
+        ]
+
+        adapted: Final = adapt_messages_to_generic_oci_standard(messages)
+
+        assert _message_summaries(adapted) == [
+            ("USER", None, "first question"),
+            ("ASSISTANT", None, None),
+            ("TOOL", "a1", "res_a1"),
+            ("TOOL", "a2", "res_a2"),
+            ("ASSISTANT", None, "first answer"),
+            ("USER", None, "second question"),
+            ("ASSISTANT", None, None),
+            ("TOOL", "b1", "res_b1"),
+            ("TOOL", "b2", "res_b2"),
+            ("TOOL", "b3", "res_b3"),
+            ("ASSISTANT", None, "second answer"),
+        ]
+
+    def test_orphan_tool_results_without_preceding_assistant_tool_calls_stay_in_place(self):
+        leading_orphans: Final = [
+            _tool_result_message("call_2", "result_2"),
+            _tool_result_message("call_1", "result_1"),
+            _assistant_tool_calls_message("call_1", "call_2"),
+        ]
+        interrupted_orphans: Final = [
+            _assistant_tool_calls_message("call_1", "call_2"),
+            {"role": "user", "content": "interjection"},
+            _tool_result_message("call_2", "result_2"),
+            _tool_result_message("call_1", "result_1"),
+        ]
+
+        adapted_leading: Final = adapt_messages_to_generic_oci_standard(leading_orphans)
+        adapted_interrupted: Final = adapt_messages_to_generic_oci_standard(interrupted_orphans)
+
+        assert _message_summaries(adapted_leading) == [
+            ("TOOL", "call_2", "result_2"),
+            ("TOOL", "call_1", "result_1"),
+            ("ASSISTANT", None, None),
+        ]
+        assert _message_summaries(adapted_interrupted) == [
+            ("ASSISTANT", None, None),
+            ("USER", None, "interjection"),
+            ("TOOL", "call_2", "result_2"),
+            ("TOOL", "call_1", "result_1"),
+        ]
+
+    def test_reordering_tool_results_does_not_mutate_input_messages(self):
+        messages: Final = [
+            {"role": "user", "content": "run tools"},
+            _assistant_tool_calls_message("call_1", "call_2"),
+            _tool_result_message("call_2", "result_2"),
+            _tool_result_message("call_1", "result_1"),
+        ]
+        original_snapshot: Final = copy.deepcopy(messages)
+
+        adapted: Final = adapt_messages_to_generic_oci_standard(messages)
+
+        assert messages == original_snapshot
+        assert _message_summaries(adapted[2:]) == [
+            ("TOOL", "call_1", "result_1"),
+            ("TOOL", "call_2", "result_2"),
+        ]
 
 
 # ---------------------------------------------------------------------------
