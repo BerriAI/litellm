@@ -9,8 +9,7 @@ from __future__ import annotations
 from typing import Final
 
 import pytest
-from e2e_config import unique_marker
-from e2e_metadata import Capability, Domain, Mode, Route, Subject, meta
+from e2e_metadata import Mode, Route
 from lifecycle import ResourceManager
 from llm_translation.sdk_clients import SdkClients
 from model_launch.conversations import (
@@ -19,92 +18,58 @@ from model_launch.conversations import (
     hold_messages_conversation,
     hold_responses_conversation,
 )
-from model_launch.launch_models import LAUNCH_MODELS, LaunchRoute, deployment_params, provider_for
+from model_launch.launch_models import STORES_RESPONSES, LaunchRoute
+from model_launch.launch_params import launches, register
 from proxy_client import ProxyClient
 
 pytestmark = pytest.mark.e2e
 
-# On every other route LiteLLM rebuilds the turns behind previous_response_id from spend logs, which cut each string to
-# MAX_STRING_LENGTH_PROMPT_IN_DB (2048 by default) and so break a long thinking signature on any model, new or old
-STORES_RESPONSES: Final = frozenset[LaunchRoute]({"openai"})
-
-
-def _launches(route: Route, mode: Mode, only: frozenset[LaunchRoute] | None = None) -> pytest.MarkDecorator:
-    return pytest.mark.parametrize(
-        ("model", "provider_route"),
-        [
-            pytest.param(
-                model,
-                provider_route,
-                id=f"{model}-{provider_route}",
-                marks=meta(
-                    Subject(
-                        domain=Domain.LLM_TRANSLATION,
-                        route=route,
-                        providers=(provider_for(provider_route),),
-                        models=(model,),
-                        capabilities=(Capability.FUNCTION_CALLING, Capability.REASONING),
-                        mode=mode,
-                    )
-                ),
-            )
-            for model, provider_route in LAUNCH_MODELS.launches(only)
-        ],
-    )
-
-
-def _register(proxy: ProxyClient, resources: ResourceManager, model: str, provider_route: LaunchRoute) -> str:
-    name: Final = f"e2e-model-launch-{unique_marker()}"
-    model_id: Final = proxy.create_model(name, deployment_params(model, provider_route))
-    resources.defer(lambda: proxy.delete_model(model_id))
-    return name
-
 
 class TestModelLaunch:
-    @_launches(Route.RESPONSES, Mode.STREAM)
+    @launches(Route.RESPONSES, Mode.STREAM)
     def test_streamed_responses_conversation_that_resends_its_history(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
-        name: Final = _register(proxy, resources, model, provider_route)
+        name: Final = register(proxy, resources, model, provider_route)
         assert_agent_finishes(
             lambda: hold_responses_conversation(sdk.openai(resources.key()), name, stream=True, resend_history=True)
         )
 
-    @_launches(Route.RESPONSES, Mode.NONSTREAM)
+    @launches(Route.RESPONSES, Mode.NONSTREAM)
     def test_responses_conversation_that_resends_its_history(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
-        name: Final = _register(proxy, resources, model, provider_route)
+        name: Final = register(proxy, resources, model, provider_route)
         assert_agent_finishes(
             lambda: hold_responses_conversation(sdk.openai(resources.key()), name, stream=False, resend_history=True)
         )
 
-    @_launches(Route.RESPONSES, Mode.STREAM, only=STORES_RESPONSES)
+    @launches(Route.RESPONSES, Mode.STREAM, only=STORES_RESPONSES)
     def test_streamed_responses_conversation_on_previous_response_id(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
-        name: Final = _register(proxy, resources, model, provider_route)
+        name: Final = register(proxy, resources, model, provider_route)
         assert_agent_finishes(
             lambda: hold_responses_conversation(sdk.openai(resources.key()), name, stream=True, resend_history=False)
         )
 
-    @_launches(Route.CHAT_COMPLETIONS, Mode.STREAM)
+    @launches(Route.CHAT_COMPLETIONS, Mode.STREAM)
     def test_streamed_chat_conversation(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
-        name: Final = _register(proxy, resources, model, provider_route)
+        name: Final = register(proxy, resources, model, provider_route)
         assert_agent_finishes(lambda: hold_chat_conversation(sdk.openai(resources.key()), name, stream=True))
 
-    @_launches(Route.CHAT_COMPLETIONS, Mode.NONSTREAM)
+    @launches(Route.CHAT_COMPLETIONS, Mode.NONSTREAM)
     def test_chat_conversation(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
-        name: Final = _register(proxy, resources, model, provider_route)
+        name: Final = register(proxy, resources, model, provider_route)
         assert_agent_finishes(lambda: hold_chat_conversation(sdk.openai(resources.key()), name, stream=False))
 
-    @_launches(Route.MESSAGES, Mode.STREAM)
+    @launches(Route.MESSAGES, Mode.STREAM)
     def test_streamed_messages_conversation(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
-        name: Final = _register(proxy, resources, model, provider_route)
+        name: Final = register(proxy, resources, model, provider_route)
         assert_agent_finishes(lambda: hold_messages_conversation(sdk.anthropic(resources.key()), name))
