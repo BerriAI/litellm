@@ -272,7 +272,7 @@ def test_latest_router_alias_places_developer_items_like_the_model_it_points_to(
 
 
 @respx.mock
-def test_responses_call_folds_developer_items_when_the_loaded_cost_map_turns_the_flag_off(
+def test_responses_call_moves_a_later_developer_item_into_a_leading_system_item_when_the_loaded_cost_map_turns_the_flag_off(
     declare_mid_conversation_system: Callable[[str, bool], None],
 ) -> None:
     declare_mid_conversation_system("fireworks_ai/accounts/fireworks/models/kimi-k3", False)
@@ -289,23 +289,22 @@ def test_responses_call_folds_developer_items_when_the_loaded_cost_map_turns_the
         api_key="fw-test-key",
     )
     body: Final = _routed_body(route)
-    assert body["instructions"] == "Answer with exactly one word."
-    assert tuple(body["input"]) == (
-        {"role": "user", "content": "Hi there"},
-        {"role": "user", "content": "What is the capital of France?"},
-        {"type": "message", "role": "assistant", "content": "Paris"},
-        {"role": "user", "content": "Reply with PONG.", "type": "message"},
+    assert ("instructions" in body, tuple(body["input"])) == (
+        False,
+        (
+            {"type": "message", "role": "system", "content": "Answer with exactly one word."},
+            {"role": "user", "content": "Hi there"},
+            {"role": "user", "content": "What is the capital of France?"},
+            {"type": "message", "role": "assistant", "content": "Paris"},
+            {"role": "user", "content": "Reply with PONG.", "type": "message"},
+        ),
     )
 
 
 @respx.mock
-@pytest.mark.parametrize(
-    ("model_info", "closing_role"),
-    [(None, "system"), ({"id": "deployment-1", "supports_mid_conversation_system": False}, "user")],
-)
-def test_responses_call_sends_the_closing_developer_item_as_a_user_turn_only_for_a_declared_system_first_deployment(
-    model_info: Mapping[str, object] | None, closing_role: str
-) -> None:
+def test_responses_call_folds_developer_items_and_keeps_the_closing_one_as_a_system_item_for_an_undeclared_model() -> (
+    None
+):
     route: Final = _fireworks_responses_route("accounts/fireworks/models/qwen3p8-2p4t-a95b")
     litellm.responses(
         model="fireworks_ai/accounts/fireworks/models/qwen3p8-2p4t-a95b",
@@ -316,7 +315,6 @@ def test_responses_call_sends_the_closing_developer_item_as_a_user_turn_only_for
             {"type": "message", "role": "assistant", "content": "Paris"},
             {"role": "developer", "content": "Reply with PONG."},
         ],
-        model_info=model_info,
         api_key="fw-test-key",
     )
     body: Final = _routed_body(route)
@@ -325,7 +323,35 @@ def test_responses_call_sends_the_closing_developer_item_as_a_user_turn_only_for
         {"role": "user", "content": "Hi there"},
         {"role": "user", "content": "What is the capital of France?"},
         {"type": "message", "role": "assistant", "content": "Paris"},
-        {"role": closing_role, "content": "Reply with PONG.", "type": "message"},
+        {"role": "system", "content": "Reply with PONG.", "type": "message"},
+    )
+
+
+@respx.mock
+def test_responses_call_stores_a_folded_developer_item_and_sends_the_closing_one_as_a_user_turn_on_a_system_first_deployment() -> (
+    None
+):
+    route: Final = _fireworks_responses_route("accounts/fireworks/models/qwen3p8-2p4t-a95b")
+    litellm.responses(
+        model="fireworks_ai/accounts/fireworks/models/qwen3p8-2p4t-a95b",
+        input=[
+            {"role": "user", "content": "Hi there"},
+            {"role": "developer", "content": "Answer with exactly one word."},
+            {"role": "user", "content": "What is the capital of France?"},
+            {"type": "message", "role": "assistant", "content": "Paris"},
+            {"role": "developer", "content": "Reply with PONG."},
+        ],
+        model_info={"id": "deployment-1", "supports_mid_conversation_system": False},
+        api_key="fw-test-key",
+    )
+    body: Final = _routed_body(route)
+    assert body.get("instructions") is None
+    assert tuple(body["input"]) == (
+        {"type": "message", "role": "system", "content": "Answer with exactly one word."},
+        {"role": "user", "content": "Hi there"},
+        {"role": "user", "content": "What is the capital of France?"},
+        {"type": "message", "role": "assistant", "content": "Paris"},
+        {"role": "user", "content": "Reply with PONG.", "type": "message"},
     )
 
 
@@ -494,6 +520,124 @@ def test_responses_call_sends_later_system_items_as_user_turns_only_for_a_declar
     body: Final = _routed_body(route)
     assert body["instructions"] == "You are terse."
     assert tuple(body["input"]) == expected_input
+
+
+_FIREWORKS_SYSTEM_FIRST_DEPLOYMENT: Final = {"id": "deployment-1", "supports_mid_conversation_system": False}
+_GEOGRAPHY_TUTOR_ITEM: Final = {"role": "system", "content": "You are a geography tutor."}
+_KEEP_SHORT_ITEM: Final = {"role": "developer", "content": "Keep answers short."}
+_HI_ITEM: Final = {"role": "user", "content": "Hi there"}
+_CAPITAL_ITEM: Final = {"role": "user", "content": "What is the capital of France?"}
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("instructions", "previous_response_id", "input_items", "expected_instructions", "expected_input"),
+    [
+        pytest.param(
+            None,
+            None,
+            (_GEOGRAPHY_TUTOR_ITEM, _HI_ITEM),
+            None,
+            (_GEOGRAPHY_TUTOR_ITEM, _HI_ITEM),
+            id="first-turn-lone-system-item-stays-in-input",
+        ),
+        pytest.param(
+            None,
+            "",
+            (_GEOGRAPHY_TUTOR_ITEM, _KEEP_SHORT_ITEM, _HI_ITEM),
+            None,
+            (
+                {"type": "message", "role": "system", "content": "You are a geography tutor.\n\nKeep answers short."},
+                _HI_ITEM,
+            ),
+            id="first-turn-with-an-empty-previous-response-id-keeps-the-system-item",
+        ),
+        pytest.param(
+            None,
+            None,
+            (_GEOGRAPHY_TUTOR_ITEM, _KEEP_SHORT_ITEM, _HI_ITEM),
+            None,
+            (
+                {"type": "message", "role": "system", "content": "You are a geography tutor.\n\nKeep answers short."},
+                _HI_ITEM,
+            ),
+            id="first-turn-leading-block-becomes-one-system-item",
+        ),
+        pytest.param(
+            None,
+            None,
+            (_KEEP_SHORT_ITEM, _HI_ITEM),
+            None,
+            ({"type": "message", "role": "system", "content": "Keep answers short."}, _HI_ITEM),
+            id="first-turn-lone-developer-item-becomes-a-system-item",
+        ),
+        pytest.param(
+            "Answer in one word.",
+            None,
+            (_GEOGRAPHY_TUTOR_ITEM, _KEEP_SHORT_ITEM, _HI_ITEM),
+            "Answer in one word.\n\nYou are a geography tutor.\n\nKeep answers short.",
+            (_HI_ITEM,),
+            id="first-turn-leading-block-folds-into-caller-instructions",
+        ),
+        pytest.param(
+            None,
+            "resp_turn_1",
+            ({"role": "system", "content": "Reply in French."}, _CAPITAL_ITEM),
+            None,
+            (_fireworks_reminder_as_user_item("Reply in French."), _CAPITAL_ITEM),
+            id="continued-turn-system-item-becomes-a-user-turn",
+        ),
+        pytest.param(
+            "Answer in one word.",
+            "resp_turn_1",
+            ({"role": "developer", "content": "Reply in French."}, _CAPITAL_ITEM),
+            "Answer in one word.",
+            (_fireworks_reminder_as_user_item("Reply in French."), _CAPITAL_ITEM),
+            id="continued-turn-developer-item-becomes-a-user-turn-beside-caller-instructions",
+        ),
+        pytest.param(
+            None,
+            "resp_turn_1",
+            (_CAPITAL_ITEM,),
+            None,
+            (_CAPITAL_ITEM,),
+            id="continued-turn-without-instruction-items-is-unchanged",
+        ),
+    ],
+)
+def test_responses_call_keeps_system_items_where_a_system_first_deployment_stores_them(
+    instructions: str | None,
+    previous_response_id: str | None,
+    input_items: tuple[Mapping[str, object], ...],
+    expected_instructions: str | None,
+    expected_input: tuple[Mapping[str, object], ...],
+) -> None:
+    route: Final = _fireworks_responses_route("accounts/fireworks/models/qwen3p8-2p4t-a95b")
+    litellm.responses(
+        model="fireworks_ai/accounts/fireworks/models/qwen3p8-2p4t-a95b",
+        instructions=instructions,
+        previous_response_id=previous_response_id,
+        input=list(input_items),
+        model_info=_FIREWORKS_SYSTEM_FIRST_DEPLOYMENT,
+        api_key="fw-test-key",
+    )
+    body: Final = _routed_body(route)
+    assert (body.get("instructions"), tuple(body["input"])) == (expected_instructions, expected_input)
+
+
+@respx.mock
+def test_responses_call_keeps_a_first_turns_system_item_in_input_when_the_cost_map_declares_system_first(
+    declare_mid_conversation_system: Callable[[str, bool], None],
+) -> None:
+    declare_mid_conversation_system("fireworks_ai/accounts/fireworks/models/qwen4-max", False)
+    route: Final = _fireworks_responses_route("accounts/fireworks/models/qwen4-max")
+    litellm.responses(
+        model="fireworks_ai/accounts/fireworks/models/qwen4-max",
+        input=[dict(_GEOGRAPHY_TUTOR_ITEM), dict(_HI_ITEM)],
+        api_key="fw-test-key",
+    )
+    body: Final = _routed_body(route)
+    assert ("instructions" in body, tuple(body["input"])) == (False, (_GEOGRAPHY_TUTOR_ITEM, _HI_ITEM))
 
 
 def test_responses_call_keeps_a_developer_item_with_non_text_parts_in_place_as_a_system_item() -> None:

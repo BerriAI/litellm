@@ -17,6 +17,7 @@ from litellm.types.llms.openai import ResponseInputParam
 UnfoldedDeveloperRole: TypeAlias = Literal["system", "user"]
 SystemItemPlacement: TypeAlias = Literal[
     "instruction_items_into_instructions",
+    "instruction_items_into_system_item",
     "leading_block_into_instructions",
     "leading_block_into_system_item",
     "every_item_in_place",
@@ -157,6 +158,32 @@ def _conversation_with_system_items_as_user(
     return chain.from_iterable(map(emit, range(len(runs))))
 
 
+def _folds_only_the_first_item(items: tuple[ResponseInputItemParam, ...]) -> bool:
+    foldable: Final = tuple(
+        index
+        for index in hoisted_instruction_indices(tuple(map(_role, items)))
+        if _text_only_content(items[index]) is not None
+    )
+    return foldable == (0,)
+
+
+def _instruction_items_into_system_item(input: str | ResponseInputParam) -> str | ResponseInputParam:
+    if isinstance(input, str):
+        return input
+    match instruction_items_folded(input, MappingProxyType({}), "user"):
+        case None:
+            return input
+        case unfolded, {"instructions": str(text)}:
+            leading: Final = (
+                _developer_item_as(input[0], "system")
+                if _folds_only_the_first_item(tuple(input))
+                else EasyInputMessageParam(role="system", content=text, type="message")
+            )
+            return later_system_items_as_user([leading, *unfolded])
+        case unfolded, _:
+            return later_system_items_as_user(unfolded)
+
+
 def later_system_items_as_user(input: str | ResponseInputParam) -> str | ResponseInputParam:
     """
     For a model whose chat template takes a single leading system message, every `system` item after the
@@ -176,6 +203,31 @@ def later_system_items_as_user(input: str | ResponseInputParam) -> str | Respons
 
 def has_instruction_items(input: str | ResponseInputParam, from_index: int) -> bool:
     return isinstance(input, list) and any(_role(item) in _INSTRUCTION_ROLES for item in input[from_index:])
+
+
+def _leads_with_developer_item(input: str | ResponseInputParam) -> bool:
+    match input:
+        case [{"role": "developer"}, *_]:
+            return True
+        case _:
+            return False
+
+
+def system_first_placement(input: str | ResponseInputParam, params: Mapping[str, object]) -> SystemItemPlacement | None:
+    """
+    For a native system-first route, which folds instruction items into top-level `instructions`. A
+    `previous_response_id` turn's stored history already opens with the one system message the template takes,
+    so that turn's system and developer items become user turns in place. Without caller `instructions`, a first
+    turn sends the text it would fold as one leading system item instead, which the provider stores for later
+    turns while it drops `instructions`, and a lone leading system item stays as sent.
+    """
+    if params.get("previous_response_id"):
+        return "every_item_in_place" if has_instruction_items(input, 0) else None
+    if params.get("instructions"):
+        return "instruction_items_into_instructions" if has_instruction_items(input, 0) else None
+    if has_instruction_items(input, 1) or _leads_with_developer_item(input):
+        return "instruction_items_into_system_item"
+    return None
 
 
 def _items_as_user_turns(items: Sequence[ResponseInputItemParam]) -> ResponseInputParam:
@@ -220,3 +272,5 @@ def system_first_input_and_params(
         case "instruction_items_into_instructions":
             folded_input, folded_params = instruction_items_folded(input, params, "user") or (input, params)
             return later_system_items_as_user(folded_input), folded_params
+        case "instruction_items_into_system_item":
+            return _instruction_items_into_system_item(input), params
