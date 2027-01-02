@@ -3,7 +3,7 @@ Helper util for handling anthropic-specific cost calculation
 - e.g.: prompt caching
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Optional
 
 from pydantic import TypeAdapter, ValidationError
@@ -51,6 +51,9 @@ def is_unbilled_refusal(message: Mapping[str, object], output_tokens: int) -> bo
 
 
 _USAGE_ITERATIONS: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
+_USAGE_ATTEMPTS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_REFUSAL_CATEGORIES: Final = TypeAdapter(tuple[str | None, ...])
+_PRICING_FIELDS: Final = ("inference_geo", "speed")
 
 
 def advisor_iterations(usage: "Usage | None") -> tuple[tuple[str, "Usage"], ...]:
@@ -119,6 +122,95 @@ def cost_per_token(
     ``model_info`` the deployment's effective prices when they override the public rates and
     ``custom_llm_provider`` the first-party Claude API provider whose cost map rows price the call.
     """
+    iterations: Final = _usage_attempts(usage)
+    served_by: Final = _fallback_messages(iterations)
+    if not served_by:
+        return _single_model_cost_per_token(model, usage, service_tier, model_info)
+    # Pricing by any model other than the one that answered means the deployment set its own prices or base_model
+    prices_each_attempt_at_its_model: Final = _attempt_model(served_by[-1], model) == model
+    costs: Final = tuple(
+        _attempt_cost(
+            attempt=attempt,
+            attempt_model=_attempt_model(attempt, model) if prices_each_attempt_at_its_model else model,
+            model=model,
+            usage=usage,
+            service_tier=service_tier,
+            model_info=model_info,
+        )
+        for attempt in _billed_fallback_attempts(iterations, usage)
+    )
+    return sum(prompt_cost for prompt_cost, _ in costs), sum(completion_cost for _, completion_cost in costs)
+
+
+def has_server_side_fallback(usage: "Usage") -> bool:
+    """``usage`` reports a server-side fallback chain, which ``cost_per_token`` prices one attempt at a time."""
+    return bool(_fallback_messages(_usage_attempts(usage)))
+
+
+def _usage_attempts(usage: "Usage") -> Sequence[Mapping[str, object]]:
+    return _USAGE_ATTEMPTS.validate_python(getattr(usage, "iterations", None) or ())
+
+
+def _fallback_messages(iterations: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
+    return tuple(attempt for attempt in iterations if attempt.get("type") == "fallback_message")
+
+
+def _billed_fallback_attempts(
+    iterations: Sequence[Mapping[str, object]], usage: "Usage"
+) -> Sequence[Mapping[str, object]]:
+    """The billed entries of a server-side fallback chain's ``usage.iterations``. The first
+    ``fallback_refusal_categories`` entries declined, and one that declined before any output is billed only in a
+    billed category."""
+    categories: Final = _REFUSAL_CATEGORIES.validate_python(getattr(usage, "fallback_refusal_categories", None) or ())
+    return tuple(
+        attempt
+        for index, attempt in enumerate(iterations)
+        if index >= len(categories)
+        or _produced_output(attempt)
+        or categories[index] in _REFUSAL_CATEGORIES_BILLED_BEFORE_OUTPUT
+    )
+
+
+def _produced_output(attempt: Mapping[str, object]) -> bool:
+    match attempt:
+        case {"output_tokens": int() as output_tokens}:
+            return output_tokens > 0
+        case _:
+            return False
+
+
+def _attempt_model(attempt: Mapping[str, object], default: str) -> str:
+    match attempt:
+        case {"model": str() as attempt_model}:
+            return attempt_model
+        case _:
+            return default
+
+
+def _attempt_cost(
+    attempt: Mapping[str, object],
+    attempt_model: str,
+    model: str,
+    usage: "Usage",
+    service_tier: str | None,
+    model_info: "ModelInfo | None",
+) -> tuple[float, float]:
+    return _single_model_cost_per_token(
+        model=attempt_model,
+        usage=_attempt_usage(attempt, usage),
+        service_tier=service_tier,
+        model_info=model_info if attempt_model == model else None,
+    )
+
+
+def _attempt_usage(attempt: Mapping[str, object], usage: "Usage") -> "Usage":
+    pricing_fields: Final = {field: getattr(usage, field) for field in _PRICING_FIELDS if hasattr(usage, field)}
+    return litellm.AnthropicConfig().calculate_usage(usage_object={**attempt, **pricing_fields}, reasoning_content=None)
+
+
+def _single_model_cost_per_token(
+    model: str, usage: "Usage", service_tier: str | None, model_info: "ModelInfo | None"
+) -> tuple[float, float]:
     priced: Final = price_model(
         model=model, provider=custom_llm_provider, usage=usage, service_tier=service_tier, row=model_info
     )
