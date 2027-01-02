@@ -19,7 +19,8 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
     model_budget_start_time_cache_key,
     resolve_model_budget,
 )
-from litellm.router_strategy.budget_limiter import budget_window_seconds
+from litellm.router_strategy.budget_limiter import BudgetWindow, budget_window_seconds
+from tests.unit.router_strategy.fake_budget_windows import window_script
 
 
 async def _reset_at_of_open_window(
@@ -160,7 +161,14 @@ def test_budget_model_candidates_never_split_a_non_bedrock_dotted_name(model):
 
 @pytest.mark.parametrize(
     "model",
-    ["in", "us", "global", "bedrock/in", "bedrock/converse/ca", "arn:aws:bedrock:ap-south-1:1:inference-profile/in[1m]"],
+    [
+        "in",
+        "us",
+        "global",
+        "bedrock/in",
+        "bedrock/converse/ca",
+        "arn:aws:bedrock:ap-south-1:1:inference-profile/in[1m]",
+    ],
 )
 def test_a_bare_cross_region_prefix_is_matched_only_as_itself(model: str) -> None:
     for candidate in _budget_model_candidates(model):
@@ -582,7 +590,10 @@ async def test_model_budget_limiter_without_redis_tracks_spend_locally_and_queue
     limiter = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=dual_cache)
     spend_key = "virtual_key_spend:test-key:gpt-4:1d"
 
-    await limiter._increment_spend_in_current_window(spend_key=spend_key, response_cost=0.01, ttl=86400)
+    now: Final = time.time()
+    await limiter._increment_spend_in_window(
+        spend_key=spend_key, response_cost=0.01, window=BudgetWindow.starting(now, "1d")
+    )
 
     assert await dual_cache.async_get_cache(spend_key) == 0.01
     assert limiter.redis_increment_operation_queue == []
@@ -1662,6 +1673,13 @@ class _SharedFakeRedis(RedisCache):
 
     async def async_get_cache(self, key, **kwargs):
         return self._store.get(key)
+
+    def async_register_script(self, script):
+        return window_script(
+            script,
+            read=self.async_get_cache,
+            write=lambda key, value, ttl_ms: self.async_set_cache(key, float(value)),
+        )
 
     async def async_batch_get_cache(self, key_list, **kwargs):
         return {key: self._store.get(key) for key in key_list}

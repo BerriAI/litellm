@@ -12,7 +12,7 @@ import pytest
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.caching.redis_cache import RedisCache, RedisCircuitBreakerOpenError
-from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
+from litellm.router_strategy.budget_limiter import BudgetWindow, QueuedIncrement, RouterBudgetLimiting
 from litellm.types.caching import RedisPipelineIncrementOperation
 from litellm.types.router import LiteLLM_Params
 from litellm.types.utils import BudgetConfig
@@ -327,15 +327,16 @@ def _non_asyncio_log_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
 async def test_sync_refused_by_the_open_circuit_breaker_is_quiet_and_leaks_no_task(disable_budget_sync, caplog):
     """The budget sync runs every second, so an open breaker must not add an error line or an unretrieved task exception per cycle."""
     refused = RedisCircuitBreakerOpenError("Redis circuit breaker is open - skipping async_increment_pipeline")
-    redis_cache = MagicMock(spec=RedisCache)
+    redis_cache = _redis_double()
     redis_cache.async_increment_pipeline = AsyncMock(side_effect=refused)
     redis_cache.async_batch_get_cache = AsyncMock(side_effect=refused)
     limiter = RouterBudgetLimiting(
         dual_cache=DualCache(redis_cache=redis_cache),
         provider_budget_config={"openai": BudgetConfig(max_budget=1.0, budget_duration="1d")},
+        clock=lambda: _WINDOW.opened_at,
     )
     await asyncio.gather(*(task for task in asyncio.all_tasks() if task is not asyncio.current_task()))
-    limiter.redis_increment_operation_queue = [{"key": "provider_spend:openai:1d", "increment_value": 0.5, "ttl": 60}]
+    limiter.redis_increment_operation_queue = [_increment(0.5)]
     loop = asyncio.get_running_loop()
     unretrieved = MagicMock()
     loop.set_exception_handler(unretrieved)
@@ -351,9 +352,7 @@ async def test_sync_refused_by_the_open_circuit_breaker_is_quiet_and_leaks_no_ta
 
     assert _non_asyncio_log_lines(caplog) == []
     unretrieved.assert_not_called()
-    assert limiter.redis_increment_operation_queue == [
-        {"key": "provider_spend:openai:1d", "increment_value": 0.5, "ttl": 60}
-    ]
+    assert limiter.redis_increment_operation_queue == [_increment(0.5)]
     assert redis_cache.async_increment_pipeline.await_count == 1
 
 
@@ -361,9 +360,10 @@ async def _limiter_with_redis(redis_cache: MagicMock) -> RouterBudgetLimiting:
     limiter = RouterBudgetLimiting(
         dual_cache=DualCache(redis_cache=redis_cache),
         provider_budget_config={"openai": BudgetConfig(max_budget=1.0, budget_duration="1d")},
+        clock=lambda: _WINDOW.opened_at,
     )
     await asyncio.gather(*(task for task in asyncio.all_tasks() if task is not asyncio.current_task()))
-    limiter.redis_increment_operation_queue = [{"key": "provider_spend:openai:1d", "increment_value": 0.5, "ttl": 60}]
+    limiter.redis_increment_operation_queue = [_increment(0.5)]
     return limiter
 
 
@@ -376,7 +376,7 @@ async def test_push_waits_for_redis_before_completing(disable_budget_sync):
         redis_started.set()
         await redis_answered.wait()
 
-    redis_cache = MagicMock(spec=RedisCache)
+    redis_cache = _redis_double()
     redis_cache.async_increment_pipeline = AsyncMock(side_effect=wait_for_redis)
     limiter = await _limiter_with_redis(redis_cache)
 
@@ -392,7 +392,7 @@ async def test_push_waits_for_redis_before_completing(disable_budget_sync):
 @pytest.mark.asyncio
 async def test_push_task_failure_is_logged_once_and_not_leaked(disable_budget_sync, caplog):
     """A real Redis failure on the background push must surface as one error line, never as an unretrieved task exception."""
-    redis_cache = MagicMock(spec=RedisCache)
+    redis_cache = _redis_double()
     redis_cache.async_increment_pipeline = AsyncMock(
         side_effect=ConnectionError("Error 61 connecting to 127.0.0.1:6379")
     )
@@ -419,8 +419,17 @@ async def test_push_task_failure_is_logged_once_and_not_leaked(disable_budget_sy
 _SPEND_KEY = "provider_spend:openai:1d"
 
 
-def _increment(increment_value: float) -> RedisPipelineIncrementOperation:
-    return RedisPipelineIncrementOperation(key=_SPEND_KEY, increment_value=increment_value, ttl=86400)
+_WINDOW: Final = BudgetWindow(opened_at=1000.0, closes_at=87400.0)
+
+
+def _increment(increment_value: float) -> QueuedIncrement:
+    return QueuedIncrement(key=_SPEND_KEY, increment_value=increment_value, window=_WINDOW)
+
+
+def _redis_double() -> MagicMock:
+    redis_cache = MagicMock(spec=RedisCache)
+    redis_cache.async_register_script.return_value = AsyncMock(return_value=str(_WINDOW.opened_at))
+    return redis_cache
 
 
 class _ObservedLock(asyncio.Lock):
@@ -500,7 +509,7 @@ def _new_router_budget_limiter(
     redis_cache: object,
     queue_lock: asyncio.Lock | None = None,
     in_memory_cache: object | None = None,
-    redis_increment_operation_queue: list[RedisPipelineIncrementOperation] | None = None,
+    redis_increment_operation_queue: list[QueuedIncrement] | None = None,
     provider_budget_config: dict[str, BudgetConfig] | None = None,
 ) -> RouterBudgetLimiting:
     budget_limiter = RouterBudgetLimiting.__new__(RouterBudgetLimiting)
@@ -508,6 +517,7 @@ def _new_router_budget_limiter(
         redis_cache=redis_cache,
         in_memory_cache=in_memory_cache if in_memory_cache is not None else SimpleNamespace(),
     )
+    budget_limiter._clock = lambda: _WINDOW.opened_at
     budget_limiter.provider_budget_config = provider_budget_config
     budget_limiter.deployment_budget_config = None
     budget_limiter.tag_budget_config = None
@@ -588,7 +598,7 @@ async def test_should_keep_new_increments_when_pipeline_flush_fails() -> None:
 
     push_task = asyncio.create_task(budget_limiter._push_in_memory_increments_to_redis())
     await asyncio.wait_for(pipeline_started.wait(), timeout=1)
-    await budget_limiter._increment_spend_in_current_window(spend_key=_SPEND_KEY, response_cost=20.0, ttl=86400)
+    await budget_limiter._increment_spend_in_window(spend_key=_SPEND_KEY, response_cost=20.0, window=_WINDOW)
     allow_pipeline_to_complete.set()
     await push_task
 
@@ -604,19 +614,19 @@ async def test_failed_redis_flushes_coalesce_spend_by_key() -> None:
     in_memory_cache: Final = _MockInMemoryCache(initial_values={_SPEND_KEY: 0.0, other_spend_key: 0.0})
     budget_limiter: Final = _new_router_budget_limiter(redis_cache=redis_cache, in_memory_cache=in_memory_cache)
 
-    for spend_key, response_cost, ttl in (
-        (_SPEND_KEY, 10.0, 90),
-        (other_spend_key, 4.0, 50),
-        (_SPEND_KEY, 20.0, 80),
-        (_SPEND_KEY, 30.0, 70),
+    for spend_key, response_cost in (
+        (_SPEND_KEY, 10.0),
+        (other_spend_key, 4.0),
+        (_SPEND_KEY, 20.0),
+        (_SPEND_KEY, 30.0),
     ):
-        await budget_limiter._increment_spend_in_current_window(spend_key, response_cost, ttl)
+        await budget_limiter._increment_spend_in_window(spend_key, response_cost, _WINDOW)
         assert await budget_limiter._push_in_memory_increments_to_redis() is False
 
     queued: Final = {operation["key"]: operation for operation in budget_limiter.redis_increment_operation_queue}
     assert len(budget_limiter.redis_increment_operation_queue) == 2
-    assert queued[_SPEND_KEY] == RedisPipelineIncrementOperation(key=_SPEND_KEY, increment_value=60.0, ttl=70)
-    assert queued[other_spend_key] == RedisPipelineIncrementOperation(key=other_spend_key, increment_value=4.0, ttl=50)
+    assert queued[_SPEND_KEY] == _increment(60.0)
+    assert queued[other_spend_key] == QueuedIncrement(key=other_spend_key, increment_value=4.0, window=_WINDOW)
 
     redis_cache.should_fail_pipeline = False
     assert await budget_limiter._push_in_memory_increments_to_redis() is True
@@ -703,7 +713,7 @@ async def test_empty_flush_does_not_block_later_increment_sync() -> None:
     )
 
     empty_flush_succeeded = await budget_limiter._push_in_memory_increments_to_redis()
-    await budget_limiter._increment_spend_in_current_window(spend_key=_SPEND_KEY, response_cost=20.0, ttl=86400)
+    await budget_limiter._increment_spend_in_window(spend_key=_SPEND_KEY, response_cost=20.0, window=_WINDOW)
     await budget_limiter._sync_in_memory_spend_with_redis()
 
     assert empty_flush_succeeded is True
@@ -765,7 +775,7 @@ async def test_sync_preserves_spend_recorded_during_redis_io(pause_during: str) 
 
     sync_task = asyncio.create_task(budget_limiter._sync_in_memory_spend_with_redis())
     await asyncio.wait_for(io_started.wait(), timeout=1)
-    await budget_limiter._increment_spend_in_current_window(_SPEND_KEY, 20.0, 86400)
+    await budget_limiter._increment_spend_in_window(_SPEND_KEY, 20.0, _WINDOW)
     allow_io_to_complete.set()
     await sync_task
 
