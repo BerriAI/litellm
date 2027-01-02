@@ -501,6 +501,7 @@ async def test_an_infinite_budget_reservation_reaches_the_rust_as_a_python_float
             "entity_id": None,
             "reserved_cost": float("-inf"),
             "applied_adjustment": None,
+            "hold_id": None,
         },
         None,
     )

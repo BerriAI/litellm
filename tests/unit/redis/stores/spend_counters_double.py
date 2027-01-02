@@ -88,6 +88,7 @@ class FakeSpendCounters:
     deletes: list[tuple[str, ...]] = field(default_factory=list)
     post_call: list[tuple[object, tuple[SpendIncrement, ...]]] = field(default_factory=list)
     declared: list[DeclaredRead] = field(default_factory=list)
+    renewed: list[tuple[str, str | None]] = field(default_factory=list)
 
     def store(self) -> SpendCounterStore:
         return SpendCounterStore(self)
@@ -234,13 +235,14 @@ class FakeSpendCounters:
             self.redis.pop(counter, None)
         return _done(None)
 
-    def refresh_ttl(self, counter: str) -> asyncio.Future[bool]:
+    def refresh_ttl(self, counter: str, hold_id: str | None = None) -> asyncio.Future[bool]:
         _check(counter)
         if self.redis is None:
             return _done(False)
         if self.fail:
             return _failed(unavailable(self.failure))
         self.commands.append(f"EXPIRE {counter}")
+        self.renewed.append((counter, hold_id))
         return _done(counter in self.redis)
 
     def get_local(self, counter: str) -> float | None:

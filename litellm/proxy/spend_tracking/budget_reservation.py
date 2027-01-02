@@ -229,10 +229,12 @@ def start_reservation_lease_renewal(
     budget_reservation: Mapping[str, object],
     counter_keys: frozenset[str],
     request_task: asyncio.Task[object] | None = None,
+    hold_id: str | None = None,
 ) -> None:
-    """A reservation lives inside spend counter keys that expire on their Redis TTL. Renew the TTL
-    while the request is in flight so a request longer than the TTL does not drop its
-    reservation and admit concurrent requests against the DB floor on any worker."""
+    """A reservation lives inside spend counter keys that expire on their Redis TTL, and its own hold
+    expires after the same time. Renew both while the request is in flight so a request longer than
+    the TTL does not drop its reservation and admit concurrent requests against the DB floor on any
+    worker. The holds of a process that died are renewed by nobody, so they leave the counter."""
     from litellm.proxy.proxy_server import spend_counter_store
 
     redis_ttl: Final = spend_counter_store.redis_ttl
@@ -244,6 +246,7 @@ def start_reservation_lease_renewal(
             counter_keys=counter_keys,
             interval=redis_ttl / 2,
             request_task=request_task or asyncio.current_task(),
+            hold_id=hold_id,
         )
     )
     _lease_renewals.add(task)
@@ -255,6 +258,7 @@ async def _renew_reservation_lease(
     counter_keys: frozenset[str],
     interval: float,
     request_task: asyncio.Task[object] | None,
+    hold_id: str | None,
 ) -> None:
     """Stops on finalization or once the request task that took the reservation is gone, so a
     disconnect path that skipped reconciliation falls back to the plain counter TTL."""
@@ -266,7 +270,7 @@ async def _renew_reservation_lease(
         if budget_reservation.get("finalized") is True or (request_task is not None and request_task.done()):
             return
         for counter_key in counter_keys:
-            await refresh_spend_counter_ttl(counter_key=counter_key)
+            await refresh_spend_counter_ttl(counter_key=counter_key, hold_id=hold_id)
 
 
 async def reserve_budget_for_request(

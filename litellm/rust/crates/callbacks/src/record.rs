@@ -173,6 +173,7 @@ pub struct ReservationEntry {
     pub reserved_cost: Option<f64>,
     #[serde(with = "crate::scalar::float")]
     pub applied_adjustment: Option<f64>,
+    pub hold_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

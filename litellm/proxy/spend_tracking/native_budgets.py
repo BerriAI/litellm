@@ -212,6 +212,7 @@ async def reserve_native(
             key for key in map(_held_counter_key, _held_entries(reservation.get("entries") or ())) if key is not None
         ),
         request_task=asyncio.current_task(),
+        hold_id=record.reservation_id,
     )
     return reservation
 

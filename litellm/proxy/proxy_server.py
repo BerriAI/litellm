@@ -4160,11 +4160,11 @@ async def increment_spend_counter(counter_key: str, increment: float):
 
 
 @with_service_target(SPEND_COUNTERS_TARGET)
-async def refresh_spend_counter_ttl(counter_key: str) -> bool:
+async def refresh_spend_counter_ttl(counter_key: str, hold_id: str | None = None) -> bool:
     if not spend_counter_store.has_redis:
         return False
     try:
-        return await spend_counter_store.refresh_ttl(counter_key)
+        return await spend_counter_store.refresh_ttl(counter_key, hold_id)
     except Exception as e:
         verbose_proxy_logger.debug("spend counter TTL refresh skipped for %s: %s", counter_key, e)
         return False

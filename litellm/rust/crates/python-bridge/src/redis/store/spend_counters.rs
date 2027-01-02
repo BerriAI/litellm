@@ -209,14 +209,19 @@ impl PySpendCounters {
         })
     }
 
+    #[pyo3(signature = (counter, hold_id = None))]
     fn refresh_ttl<'py>(
         &self,
         py: Python<'py>,
         counter: PyData<SpendCounter>,
+        hold_id: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let store = self.0.clone();
         redis_async(py, "async_refresh_ttl", kind_error, async move {
-            store.refresh_ttl(&counter.0).await
+            match hold_id {
+                Some(id) => store.renew_hold(&id, &counter.0).await,
+                None => store.refresh_ttl(&counter.0).await,
+            }
         })
     }
 

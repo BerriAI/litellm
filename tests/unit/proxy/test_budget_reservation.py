@@ -3,6 +3,8 @@ from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, patch
 
+import asyncio
+
 import pytest
 from starlette.requests import Request
 
@@ -529,3 +531,27 @@ async def test_model_access_group_counter_accumulates_across_calls_without_a_res
     )
     assert counter_cache.get_local(counter_key) == pytest.approx(2.0)
     assert counter_cache.get_local(model_access_group_counter("")) is None
+
+
+@pytest.mark.asyncio
+async def test_a_request_in_flight_renews_its_own_hold_until_it_settles(spend_counter_state):
+    from litellm.proxy.spend_tracking.budget_reservation import start_reservation_lease_renewal
+
+    counters, _ = spend_counter_state
+    counters.redis = {"spend:key:k": 1.0}
+    counters.redis_ttl = 0.02
+    reservation: dict[str, object] = {"finalized": False}
+
+    async def renewed(times: int) -> None:
+        while len(counters.renewed) < times:
+            await asyncio.sleep(0.005)
+
+    start_reservation_lease_renewal(reservation, frozenset({"spend:key:k"}), hold_id="reservation-1")
+    await asyncio.wait_for(renewed(2), timeout=5)
+    reservation["finalized"] = True
+    await asyncio.sleep(0.05)
+    settled: int = len(counters.renewed)
+    await asyncio.sleep(0.05)
+
+    assert set(counters.renewed) == {("spend:key:k", "reservation-1")}
+    assert len(counters.renewed) == settled

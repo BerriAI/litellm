@@ -290,7 +290,8 @@
         "entity_type": "text",
         "entity_id": "text",
         "reserved_cost": 1.5,
-        "applied_adjustment": 1.5
+        "applied_adjustment": 1.5,
+        "hold_id": "text"
       }
     ],
     "entries_is_list": true,
