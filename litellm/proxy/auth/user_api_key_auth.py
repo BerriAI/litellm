@@ -163,7 +163,11 @@ from litellm.proxy.auth.customer_hierarchy_auth import (
     customer_identity_from_request,
     resolve_customer_hierarchy,
 )
-from litellm.proxy.auth.customer_provisioning import registration_refusal, resolve_registered_customer
+from litellm.proxy.auth.customer_provisioning import (
+    registration_refusal,
+    rejects_over_free_tier,
+    resolve_registered_customer,
+)
 from litellm.proxy.auth.dpop import DPOP_JKT_METADATA_KEY
 from litellm.proxy.auth.host import identity as auth_identity
 from litellm.proxy.auth.impersonation import (
@@ -3983,9 +3987,8 @@ async def _authorize_authenticated_request_checks(
         )
 
         request_headers: Final = _REQUEST_HEADERS_ADAPTER.validate_python(safe_get_request_headers(request))
-        customer_header_names: Final = CustomerIdentityHeaderNames.from_settings(
-            cast("Mapping[str, object]", general_settings),  # cast-ok: proxy settings are a string-keyed dict
-        )
+        customer_settings: Final = cast("Mapping[str, object]", general_settings)  # cast-ok: string-keyed dict
+        customer_header_names: Final = CustomerIdentityHeaderNames.from_settings(customer_settings)
         customer_identity: Final = customer_identity_from_request(
             request_headers,
             user_api_key_auth_obj.jwt_claims,
@@ -4033,6 +4036,7 @@ async def _authorize_authenticated_request_checks(
                                 teamless_caller=teamless_caller_auth(user_api_key_auth_obj),
                             ),
                             header_names=customer_header_names,
+                            reject_over_free_tier=rejects_over_free_tier(customer_settings),
                         )
                     user_api_key_auth_obj.customer_hierarchy = hierarchy  # rebind-ok: request state
                 if user_api_key_auth_obj.customer_hierarchy is not None or RouteChecks.runs_inference_checks(route):
