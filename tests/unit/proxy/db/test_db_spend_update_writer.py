@@ -24,7 +24,7 @@ from redis.exceptions import DataError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._service_logger import ServiceTypes
-from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
+from litellm.constants import REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY, SPEND_ROLLUP_LOCK_TIMEOUT_MS
 from litellm.integrations.customer_budget_webhook import CustomerBudgetWebhook
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
@@ -65,6 +65,7 @@ from litellm.proxy.utils import ProxyLogging
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.caching import RedisPipelineLpopOperation, RedisPipelineRpushOperation
 from litellm.types.utils import ModelResponse
+from tests.unit.proxy.db.db_transaction_queue.claim_redis_double import ClaimRedis
 from tests.unit.proxy.db.fake_prisma_engine import engine_call
 
 
@@ -3379,75 +3380,23 @@ async def test_commit_with_redis_no_requeue_on_success():
 
 
 @pytest.mark.asyncio
-async def test_commit_daily_tag_spend_requeues_on_db_failure():
-    """A failed daily tag commit must re-queue the popped tag transactions and release the lock."""
+@pytest.mark.parametrize("failing_table", [None, "LiteLLM_DailyTagSpend"])
+async def test_commit_daily_tag_spend_releases_the_leader_lock_and_keeps_only_failed_spend_in_redis(
+    failing_table: str | None,
+):
     db_writer = DBSpendUpdateWriter()
+    redis = _redis_holding_tag_spend(db_writer, {"tag_key1": _daily_entity_txn("tag")})
+    db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
+    db_writer.pod_lock_manager.release_lock = AsyncMock()
 
-    daily_tag = {"tag_key1": {"spend": 1.5, "api_requests": 1}}
-
-    mock_redis_update_buffer = AsyncMock()
-    mock_redis_update_buffer.store_in_memory_daily_tag_spend_updates_in_redis = AsyncMock()
-    mock_redis_update_buffer.get_all_daily_tag_spend_update_transactions_from_redis_buffer = AsyncMock(
-        return_value=daily_tag
+    await db_writer._commit_daily_tag_spend_to_db_with_redis(
+        prisma_client=_WindowSpendFakePrisma(_DailySpendFakeDB(failing_table=failing_table)),
+        n_retry_times=0,
+        proxy_logging_obj=MagicMock(failure_handler=AsyncMock()),
     )
-    mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
-    db_writer.redis_update_buffer = mock_redis_update_buffer
 
-    mock_pod_lock_manager = AsyncMock()
-    mock_pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
-    mock_pod_lock_manager.release_lock = AsyncMock()
-    db_writer.pod_lock_manager = mock_pod_lock_manager
-
-    with patch.object(
-        DBSpendUpdateWriter,
-        "update_daily_tag_spend",
-        new=AsyncMock(side_effect=Exception("db down")),
-    ):
-        await db_writer._commit_daily_tag_spend_to_db_with_redis(
-            prisma_client=MagicMock(),
-            n_retry_times=0,
-            proxy_logging_obj=MagicMock(),
-        )
-
-    mock_redis_update_buffer.restore_transactions_to_redis.assert_awaited_once_with(
-        daily_tag_spend_update_transactions=daily_tag,
-    )
-    mock_pod_lock_manager.release_lock.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_commit_daily_tag_spend_no_requeue_on_success():
-    """A successful daily tag commit must not re-queue anything."""
-    db_writer = DBSpendUpdateWriter()
-
-    daily_tag = {"tag_key1": {"spend": 1.5, "api_requests": 1}}
-
-    mock_redis_update_buffer = AsyncMock()
-    mock_redis_update_buffer.store_in_memory_daily_tag_spend_updates_in_redis = AsyncMock()
-    mock_redis_update_buffer.get_all_daily_tag_spend_update_transactions_from_redis_buffer = AsyncMock(
-        return_value=daily_tag
-    )
-    mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
-    db_writer.redis_update_buffer = mock_redis_update_buffer
-
-    mock_pod_lock_manager = AsyncMock()
-    mock_pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
-    mock_pod_lock_manager.release_lock = AsyncMock()
-    db_writer.pod_lock_manager = mock_pod_lock_manager
-
-    with patch.object(
-        DBSpendUpdateWriter,
-        "update_daily_tag_spend",
-        new=AsyncMock(),
-    ):
-        await db_writer._commit_daily_tag_spend_to_db_with_redis(
-            prisma_client=MagicMock(),
-            n_retry_times=0,
-            proxy_logging_obj=MagicMock(),
-        )
-
-    mock_redis_update_buffer.restore_transactions_to_redis.assert_not_awaited()
-    mock_pod_lock_manager.release_lock.assert_awaited_once()
+    assert bool(redis.hashes) is (failing_table is not None)
+    db_writer.pod_lock_manager.release_lock.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -4088,13 +4037,19 @@ async def test_failed_window_spend_commit_requeues_the_increments_and_continues_
 
 
 class _DailySpendFakeDB(_WindowSpendFakeDB):
-    """Records the daily rollup upserts it is handed and fails the ones aimed at one table."""
+    """Records the daily rollup upserts it is handed and fails the ones aimed at one table. A transaction whose
+    worker never saw it commit counts as rolled back."""
 
     def __init__(self, failing_table: str | None, failure: Exception | None = None) -> None:
         super().__init__()
         self.failing_table = failing_table
         self.failure = failure
         self.execute_raw_calls: list[Statement] = []
+
+    async def query_raw(self, query: str, *args: object):
+        if "txid" in query:
+            return [{"value": "aborted" if args else "1"}]
+        return await super().query_raw(query, *args)
 
     async def execute_raw(self, query: str, *args: object) -> int:
         if self.failing_table is not None and self.failing_table in query:
@@ -6140,32 +6095,19 @@ async def test_cancel_that_lands_after_the_daily_batch_committed_does_not_requeu
     assert queue.update_queue.empty(), "a batch that already committed must not be requeued"
 
 
-class _DrainedTagRedisBuffer:
-    """Hands out one drained tag batch and records whatever is restored."""
-
-    def __init__(self, drained: dict[str, DailyTagSpendTransaction]) -> None:
-        self.drained = drained
-        self.restored: list[dict[str, DailyTagSpendTransaction]] = []
-
-    async def get_all_daily_tag_spend_update_transactions_from_redis_buffer(
-        self,
-    ) -> dict[str, DailyTagSpendTransaction]:
-        return self.drained
-
-    async def restore_transactions_to_redis(
-        self, daily_tag_spend_update_transactions: dict[str, DailyTagSpendTransaction]
-    ) -> None:
-        self.restored.append(daily_tag_spend_update_transactions)
+def _redis_holding_tag_spend(db_writer: DBSpendUpdateWriter, transactions: dict[str, dict]) -> ClaimRedis:
+    redis = ClaimRedis()
+    redis.lists[REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY] = [json.dumps(transactions)]
+    db_writer.pod_lock_manager.redis_cache = redis
+    return redis
 
 
 @pytest.mark.asyncio
-async def test_tag_batch_drained_from_redis_and_cancelled_mid_flight_is_restored_before_its_rollback_returns():
-    """The Redis tag drain is destructive. A shutdown cancel used to leave the batch nowhere:
-    Redis no longer had it and the interactive transaction rolled the statement back."""
+async def test_tag_batch_cancelled_mid_flight_is_in_redis_before_its_rollback_returns():
+    """A shutdown cancel used to leave the batch nowhere: Redis no longer had it and the
+    interactive transaction rolled the statement back."""
     db_writer = DBSpendUpdateWriter()
-    drained = {"key-a": cast(DailyTagSpendTransaction, _daily_entity_txn("tag"))}
-    redis_buffer = _DrainedTagRedisBuffer(drained)
-    db_writer.redis_update_buffer = cast(RedisUpdateBuffer, redis_buffer)
+    redis = _redis_holding_tag_spend(db_writer, {"key-a": _daily_entity_txn("tag")})
     db = _StallingDailySpendFakeDB(stalled_table="LiteLLM_DailyTagSpend")
 
     tick = asyncio.ensure_future(
@@ -6182,12 +6124,19 @@ async def test_tag_batch_drained_from_redis_and_cancelled_mid_flight_is_restored
     with pytest.raises(asyncio.CancelledError):
         tick.result()
 
-    assert redis_buffer.restored == [drained], "the drained tag batch must be back in Redis before the rollback lands"
+    assert len(redis.hashes) == 1, "the tag batch must be in Redis before the rollback lands"
     assert db.transaction_outcomes == []
     db.rollback_release.set()
     await asyncio.wait_for(db.rolled_back.wait(), timeout=5)
     assert db.transaction_outcomes == ["rollback"]
     assert _daily_upserts(db, "LiteLLM_DailyTagSpend") == []
+
+    next_db = _DailySpendFakeDB(failing_table=None)
+    await db_writer._drain_and_commit_daily_tag_spend_from_redis(
+        prisma_client=_WindowSpendFakePrisma(next_db), n_retry_times=0, proxy_logging_obj=MagicMock()
+    )
+    (upsert,) = _daily_upserts(next_db, "LiteLLM_DailyTagSpend")
+    assert _row_values(upsert, "api_requests") == [1]
 
 
 class _CommittingDailySpendFakeDB(_DailySpendFakeDB):
@@ -6263,13 +6212,11 @@ async def test_cancel_that_lands_while_the_daily_batch_is_committing_waits_for_t
 
 
 @pytest.mark.asyncio
-async def test_tag_batch_drained_from_redis_and_cancelled_while_committing_is_not_restored():
-    """Same in-flight COMMIT as the in-memory path, but the drained rows live in Redis. Restoring
-    them after the server committed writes the tag spend twice on the next tick."""
+async def test_tag_batch_cancelled_while_committing_leaves_redis_once_it_commits():
+    """Same in-flight COMMIT as the in-memory path, but the rows live in Redis. Keeping them
+    after the server committed would only leave the next tick work to skip."""
     db_writer = DBSpendUpdateWriter()
-    drained = {"key-a": cast(DailyTagSpendTransaction, _daily_entity_txn("tag"))}
-    redis_buffer = _DrainedTagRedisBuffer(drained)
-    db_writer.redis_update_buffer = cast(RedisUpdateBuffer, redis_buffer)
+    redis = _redis_holding_tag_spend(db_writer, {"key-a": _daily_entity_txn("tag")})
     db = _CommittingDailySpendFakeDB()
 
     tick = asyncio.ensure_future(
@@ -6292,9 +6239,7 @@ async def test_tag_batch_drained_from_redis_and_cancelled_while_committing_is_no
     await settle
 
     assert db.transaction_outcomes == ["commit"]
-    assert redis_buffer.restored == [], (
-        "a tag batch whose COMMIT already left for the server must not be restored to Redis"
-    )
+    assert redis.hashes == {}, "a tag batch whose COMMIT landed must leave Redis"
 
 
 class _CommitFailingDailySpendFakeDB(_CommittingDailySpendFakeDB):
@@ -6393,14 +6338,12 @@ async def test_shutdown_flush_that_lands_before_the_interrupted_commit_resolves_
 
 
 @pytest.mark.asyncio
-async def test_shutdown_drain_that_lands_before_the_interrupted_tag_commit_resolves_restores_a_failed_batch():
+async def test_shutdown_drain_that_lands_before_the_interrupted_tag_commit_resolves_still_writes_a_failed_batch():
     """Same ordering for the Redis tag path: the shutdown drain must settle the interrupted
-    commit before the destructive drain, or a commit that fails late is never restored.
+    commit before it takes the batch over, or a commit that fails late waits for another worker.
     """
     db_writer = DBSpendUpdateWriter()
-    drained = {"key-a": cast(DailyTagSpendTransaction, _daily_entity_txn("tag"))}
-    redis_buffer = _DrainedTagRedisBuffer(drained)
-    db_writer.redis_update_buffer = cast(RedisUpdateBuffer, redis_buffer)
+    redis = _redis_holding_tag_spend(db_writer, {"key-a": _daily_entity_txn("tag")})
     db = _CommitFailingDailySpendFakeDB()
 
     def drain(prisma_db: _DailySpendFakeDB):
@@ -6426,7 +6369,6 @@ async def test_shutdown_drain_that_lands_before_the_interrupted_tag_commit_resol
     db.commit_release.set()
     await asyncio.wait_for(shutdown_drain, timeout=5)
 
-    assert redis_buffer.restored == [drained], "a tag batch whose COMMIT came back failed must be restored to Redis"
     (upsert,) = _daily_upserts(final_db, "LiteLLM_DailyTagSpend")
     assert _row_values(upsert, "api_requests") == [1]
 

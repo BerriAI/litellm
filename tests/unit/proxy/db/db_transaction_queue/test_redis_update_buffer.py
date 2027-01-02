@@ -28,6 +28,7 @@ from litellm.proxy.proxy_server import ProxyStartupEvent
 from litellm.redis.stores.transaction_buffer import TransactionBufferStore
 from litellm.rust_bridge._rust import RedisStoreError
 from litellm.types.services import ServiceTypes
+from tests.unit.proxy.db.db_transaction_queue.claim_redis_double import ClaimRedis
 from tests.unit.redis.stores.transaction_buffer_double import MemoryTransactionBuffer
 
 
@@ -577,14 +578,19 @@ async def test_a_nan_spend_parked_by_an_older_version_drains_from_the_pipeline_a
 
 @pytest.mark.asyncio
 async def test_a_nan_spend_parked_by_an_older_version_drains_from_a_daily_key_as_zero(
-    redis_update_buffer: RedisUpdateBuffer, mock_buffer: AsyncMock, caplog: pytest.LogCaptureFixture
+    redis_update_buffer: RedisUpdateBuffer, caplog: pytest.LogCaptureFixture
 ):
-    mock_buffer.pop = AsyncMock(return_value=[_parked_daily_batch(float("inf")), _parked_daily_batch(0.0042)])
+    redis: Final = ClaimRedis()
+    redis.lists[REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY] = [
+        _parked_daily_batch(float("inf")),
+        _parked_daily_batch(0.0042),
+    ]
 
     with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
-        daily_tag: Final = await redis_update_buffer.get_all_daily_tag_spend_update_transactions_from_redis_buffer()
+        claim: Final = await redis_update_buffer.claim_daily_tag_spend(redis)
+        assert claim is not None
+        daily_tag: Final = redis_update_buffer.claimed_daily_tag_spend(claim)
 
-    assert daily_tag is not None
     assert daily_tag[PARKED_DAILY_KEY]["spend"] == 0.0042
     assert [record.getMessage() for record in caplog.records if "Infinity" in record.getMessage()] != []
 
@@ -946,15 +952,19 @@ async def test_store_spend_logs_in_redis_drops_oldest_rows_past_the_cap():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("spend", [float("nan"), float("inf")])
 async def test_a_non_finite_daily_spend_buffered_in_redis_drains_as_zero(spend: float):
-    buffer: Final = RedisUpdateBuffer(buffer=TransactionBufferStore(MemoryTransactionBuffer()))
+    parked: Final = MemoryTransactionBuffer()
+    buffer: Final = RedisUpdateBuffer(buffer=TransactionBufferStore(parked))
+    redis: Final = ClaimRedis()
+    redis.lists = parked.lists
     queue: Final = DailySpendUpdateQueue()
     await queue.add_update(json.loads(_parked_daily_batch(spend)))
     await queue.add_update(json.loads(_parked_daily_batch(0.0042)))
 
     await buffer.store_in_memory_daily_tag_spend_updates_in_redis(queue)
-    drained: Final = await buffer.get_all_daily_tag_spend_update_transactions_from_redis_buffer()
+    claim: Final = await buffer.claim_daily_tag_spend(redis)
+    assert claim is not None
+    drained: Final = buffer.claimed_daily_tag_spend(claim)
 
-    assert drained is not None
     assert drained[PARKED_DAILY_KEY]["spend"] == 0.0
     assert drained[PARKED_DAILY_KEY]["api_requests"] == 2
 
@@ -1030,12 +1040,14 @@ async def test_daily_tag_spend_drain_clears_queue_size_gauge(monkeypatch):
 
     monkeypatch.setattr(rub.service_logger_obj, "async_service_success_hook", fake_hook)
 
-    redis_cache = MagicMock()
-    redis_cache.pop = AsyncMock(side_effect=[[_parked_daily_batch(0.0042)], []])
-    buffer = RedisUpdateBuffer(buffer=redis_cache)
+    redis = ClaimRedis()
+    redis.lists[REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY] = [_parked_daily_batch(0.0042)]
+    buffer = RedisUpdateBuffer(buffer=None)
 
-    drained = await buffer.get_all_daily_tag_spend_update_transactions_from_redis_buffer()
-    empty = await buffer.get_all_daily_tag_spend_update_transactions_from_redis_buffer()
+    drained = await buffer.claim_daily_tag_spend(redis)
+    assert drained is not None
+    await drained.release()
+    empty = await buffer.claim_daily_tag_spend(redis)
     await asyncio.sleep(0)
 
     assert drained is not None
@@ -1221,4 +1233,3 @@ async def test_store_held_tag_spend_warns_about_dropped_entries_and_bounds_the_g
     assert any(
         REDIS_UPDATE_BUFFER_KEY in record.message and "dropped 2 oldest" in record.message for record in caplog.records
     )
-
