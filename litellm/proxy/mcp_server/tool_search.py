@@ -465,6 +465,35 @@ def _missing_router_result(setting: str) -> CallToolResult:
     )
 
 
+def _embedder_for(
+    embedding_model: str,
+    llm_router: Router,
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_logging_obj: ProxyLogging,
+    request_headers: Mapping[str, str] | None,
+) -> Embedder:
+    # A nested server path such as /mcp/group/server is not a budget-checked route, but /mcp is.
+    budget_caller: Final = user_api_key_dict.model_copy(update={"request_route": "/mcp"})
+
+    async def check_budget(model: str) -> None:
+        from litellm.llms.anthropic.messages.caller_model_checks import caller_within_budget
+
+        verdict: Final = await caller_within_budget(budget_caller, model, llm_router)
+        if verdict == "denied":
+            raise ValueError(f"{model} is over budget for this caller")
+        if verdict == "denied_for_now":
+            raise ValueError(f"the budget for {model} could not be checked, try again later")
+
+    return router_embedder(
+        llm_router,
+        embedding_model,
+        user_api_key_dict,
+        proxy_logging_obj,
+        check_model=check_budget,
+        request_headers=request_headers,
+    )
+
+
 def _reranker_for(
     settings: MCPToolSearchSettings,
     llm_router: Router | None,
@@ -727,7 +756,9 @@ async def handle_mcp_tool_search(
         return _missing_router_result(missing_router)
     ranker: Final = (
         SemanticToolRanker(
-            embed=router_embedder(llm_router, settings.embedding_model, user_api_key_dict, proxy_logging_obj),
+            embed=_embedder_for(
+                settings.embedding_model, llm_router, user_api_key_dict, proxy_logging_obj, raw_headers
+            ),
             embedding_model=settings.embedding_model,
             index=global_mcp_tool_search_index,
         )
@@ -805,7 +836,9 @@ async def handle_mcp_proxy_tool(
             return _missing_router_result(missing_router)
         ranker: Final = (
             SemanticToolRanker(
-                embed=router_embedder(llm_router, settings.embedding_model, user_api_key_dict, proxy_logging_obj),
+                embed=_embedder_for(
+                    settings.embedding_model, llm_router, user_api_key_dict, proxy_logging_obj, raw_headers
+                ),
                 embedding_model=settings.embedding_model,
                 index=global_mcp_tool_search_index,
             )

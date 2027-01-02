@@ -17,6 +17,7 @@ from pydantic import ConfigDict, TypeAdapter
 from litellm.constants import ROUTING_REQUEST_TAGS_METADATA_KEY
 from litellm.exceptions import BudgetExceededError, ContextWindowExceededError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -81,6 +82,27 @@ def cosine_similarity(left: Vector, right: Vector) -> float:
     return dot / norms if norms else 0.0
 
 
+class _ModelBudgets(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore", from_attributes=True)
+
+    model_max_budget: Mapping[str, object] | None = None
+    team_model_max_budget: Mapping[str, object] | None = None
+    user_model_max_budget: Mapping[str, object] | None = None
+    team_member_model_max_budget: Mapping[str, object] | None = None
+    end_user_model_max_budget: Mapping[str, object] | None = None
+
+
+def _model_budget_metadata(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
+    budgets: Final = _ModelBudgets.model_validate(user_api_key_dict)
+    return {
+        "user_api_key_model_max_budget": budgets.model_max_budget,
+        "user_api_key_team_model_max_budget": budgets.team_model_max_budget,
+        "user_api_key_user_model_max_budget": budgets.user_model_max_budget,
+        "user_api_key_team_member_model_max_budget": budgets.team_member_model_max_budget,
+        "user_api_key_end_user_model_max_budget": budgets.end_user_model_max_budget,
+    }
+
+
 def embedding_spend_metadata(user_api_key_dict: UserAPIKeyAuth) -> dict[str, object]:  # mutable-ok: router mutates it
     from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 
@@ -89,8 +111,19 @@ def embedding_spend_metadata(user_api_key_dict: UserAPIKeyAuth) -> dict[str, obj
         **({"tags": list(tags)} if tags else {}),
         **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict),
         **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict),
+        **_model_budget_metadata(user_api_key_dict),
         "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
     }
+
+
+def redaction_opt_in_metadata(request_headers: Mapping[str, str]) -> Mapping[str, object]:
+    """Only the enable headers pass, as on every MCP path, so a client cannot turn off redaction an admin configured."""
+    headers: Final = {
+        name.lower(): value
+        for name, value in request_headers.items()
+        if name.lower() in MESSAGE_REDACTION_ENABLE_HEADERS
+    }
+    return {"headers": headers} if headers else {}
 
 
 _TAGS: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
@@ -208,6 +241,7 @@ def router_embedder(
     proxy_logging_obj: ProxyLogging,
     *,
     check_model: Callable[[str], Awaitable[None]] | None = None,
+    request_headers: Mapping[str, str] | None = None,
 ) -> Embedder:
     """Run embedding pre-call hooks and route within the caller's allowed region."""
 
@@ -220,7 +254,11 @@ def router_embedder(
         request: Final = {
             "model": embedding_model,
             "input": list(texts),
-            "metadata": {**spend_metadata, **({} if key_tags is None else {"tags": list(key_tags)})},
+            "metadata": {
+                **spend_metadata,
+                **redaction_opt_in_metadata(request_headers or {}),
+                **({} if key_tags is None else {"tags": list(key_tags)}),
+            },
         }
         processed: Final = _EmbeddingRequest.model_validate(
             await proxy_logging_obj.pre_call_hook(

@@ -11,9 +11,8 @@ from typing import TYPE_CHECKING, Final, Protocol, TypeVar
 from pydantic import ConfigDict
 
 from litellm.constants import LITELLM_CLIENT_DISCONNECT_DETAIL
-from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS
 from litellm.litellm_core_utils.total_deadline import within_deadline
-from litellm.proxy.common_utils.semantic_text_index import embedding_spend_metadata
+from litellm.proxy.common_utils.semantic_text_index import embedding_spend_metadata, redaction_opt_in_metadata
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import CallTypes
 
@@ -157,45 +156,17 @@ def caller_model_gate(router: Router, user_api_key_dict: UserAPIKeyAuth) -> Call
     return gate
 
 
-class _ModelBudgets(LiteLLMBaseModel):
-    model_config = ConfigDict(frozen=True, extra="ignore", from_attributes=True)
-
-    model_max_budget: Mapping[str, object] | None = None
-    team_model_max_budget: Mapping[str, object] | None = None
-    user_model_max_budget: Mapping[str, object] | None = None
-    team_member_model_max_budget: Mapping[str, object] | None = None
-    end_user_model_max_budget: Mapping[str, object] | None = None
-
-
-def _model_budget_metadata(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
-    budgets: Final = _ModelBudgets.model_validate(user_api_key_dict)
-    return {
-        "user_api_key_model_max_budget": budgets.model_max_budget,
-        "user_api_key_team_model_max_budget": budgets.team_model_max_budget,
-        "user_api_key_user_model_max_budget": budgets.user_model_max_budget,
-        "user_api_key_team_member_model_max_budget": budgets.team_member_model_max_budget,
-        "user_api_key_end_user_model_max_budget": budgets.end_user_model_max_budget,
-    }
-
-
 def _caller_request_metadata(
     user_api_key_dict: UserAPIKeyAuth, request_headers: Mapping[str, str]
 ) -> Mapping[str, object]:
-    """The key, team and project tags and the redaction opt-in a direct /rerank call routes and logs with.
-
-    Only the enable headers pass, as on every MCP path, so a client cannot turn off redaction an admin configured."""
+    """The key, team and project tags and the redaction opt-in a direct /rerank call routes and logs with."""
     from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 
     tags: Final = LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict)
-    redaction_headers: Final = {
-        name.lower(): value
-        for name, value in request_headers.items()
-        if name.lower() in MESSAGE_REDACTION_ENABLE_HEADERS
-    }
     return {
         **({"tags": list(tags)} if tags else {}),
         "inherited_tags": list(tags),
-        **({"headers": redaction_headers} if redaction_headers else {}),
+        **redaction_opt_in_metadata(request_headers),
     }
 
 
@@ -260,7 +231,6 @@ def router_reranker(
             "documents": list(documents),
             "metadata": {
                 **embedding_spend_metadata(user_api_key_dict),
-                **_model_budget_metadata(user_api_key_dict),
                 **_caller_request_metadata(user_api_key_dict, request_headers),
             },
         }

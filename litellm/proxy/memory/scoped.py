@@ -261,6 +261,7 @@ async def store_for(auth: UserAPIKeyAuth, headers: Mapping[str, str] | None = No
             caller,
             proxy_server.proxy_logging_obj,
             check_model=_embedding_check(caller, router, model, headers or {}),
+            request_headers=headers,
         )
         if model and router
         else None,
