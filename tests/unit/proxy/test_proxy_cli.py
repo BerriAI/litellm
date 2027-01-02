@@ -1366,7 +1366,7 @@ class TestProxyInitializationHelpers:
 
             result = runner.invoke(
                 run_server,
-                ["--host", "127.0.0.1", "--port", "4000", "--prometheus_metrics_port", "4001"],
+                ["--host", "127.0.0.1", "--port", "4010", "--prometheus_metrics_port", "4001"],
             )
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
             mock_popen.assert_called_once()
@@ -1382,7 +1382,7 @@ class TestProxyInitializationHelpers:
             mock_popen.return_value = MagicMock(pid=4243, **{"poll.return_value": 1})
             result = runner.invoke(
                 run_server,
-                ["--port", "4000", "--prometheus_metrics_port", "4001"],
+                ["--port", "4010", "--prometheus_metrics_port", "4001"],
             )
             assert result.exit_code == 1, f"exit_code={result.exit_code}, output={result.output}"
             assert "Prometheus metrics server exited with code 1 before serving 0.0.0.0:4001" in result.output
@@ -1398,7 +1398,7 @@ class TestProxyInitializationHelpers:
             mock_uvicorn_run.reset_mock()
             result = runner.invoke(
                 run_server,
-                ["--port", "4000", "--prometheus_metrics_port", "4000"],
+                ["--port", "4010", "--prometheus_metrics_port", "4010"],
             )
             assert result.exit_code == 2
             assert "--prometheus_metrics_port must differ from --port" in result.output
