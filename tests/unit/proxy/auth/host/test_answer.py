@@ -13,6 +13,8 @@ _FIELD_VALUES: Final = {
     "upsert": True,
     "explicit_team": True,
     "ttl_seconds": 1.0,
+    "replace_ttl": True,
+    "shared": True,
     "add": ["a"],
     "remove": ["r"],
     "allowed_team_ids": ["t"],

@@ -21,6 +21,7 @@ mod store;
 use std::{collections::HashSet, convert::Infallible, sync::Arc, time::Duration};
 
 use litellm_auth_store::AliasMatch;
+use litellm_call_scope::spawn_in_call_on;
 use litellm_config::{AgentIdentityProvider, Config, LitellmRole};
 use litellm_env::Lookup;
 use litellm_gateway_auth::{Auth, BearerOrXApiKey, CoreAuthenticator, SystemClock};
@@ -47,6 +48,7 @@ use litellm_redis_store::auth_cache::KeyEntry;
 use litellm_repositories::SignIn;
 use litellm_router_core::{Router, resolve};
 use serde_json::Value;
+use tokio::runtime::Handle;
 
 pub(crate) use affiliation::{
     unserved_membership, unserved_org, unserved_project, unserved_team, unserved_user,
@@ -420,6 +422,29 @@ impl AuthHost for RustAuthHost {
             .cache_document(key, value, ttl)
             .await;
         Ok(())
+    }
+
+    async fn replace_document(&self, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
+        self.jwt_io("replace_document")?
+            .cache_document(key, value, ttl)
+            .await;
+        Ok(())
+    }
+
+    /// The gateway keeps its documents in this process only.
+    async fn shared_document(&self, key: &str) -> Result<Option<Value>, Error> {
+        self.cached_document(key).await
+    }
+
+    /// A request is dropped when its client hangs up, so the write runs on its own task.
+    fn cache_document_detached(&self, key: &str, value: &Value, ttl: Duration) {
+        let (Some(jwt_io), Ok(runtime)) = (self.jwt_io.clone(), Handle::try_current()) else {
+            return;
+        };
+        let (key, value) = (key.to_owned(), value.clone());
+        spawn_in_call_on(&runtime, async move {
+            jwt_io.cache_document(&key, &value, ttl).await;
+        });
     }
 
     async fn cached_key_mapping(&self, claim: MappedClaim<'_>) -> Result<Option<Value>, Error> {

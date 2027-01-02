@@ -279,6 +279,7 @@ async def test_a_host_failure_marks_failed_authentication_only_before_the_key_au
         prisma_client=base.prisma_client,
         user_api_key_cache=base.user_api_key_cache,
         jwks_cache=base.jwks_cache,
+        jwks_refresh_cache=base.jwks_refresh_cache,
         proxy_logging_obj=base.proxy_logging_obj,
         llm_router=base.llm_router,
         llm_model_list=base.llm_model_list,

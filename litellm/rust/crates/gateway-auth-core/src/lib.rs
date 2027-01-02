@@ -37,7 +37,8 @@ pub use error::{
 };
 pub use host::{
     AffiliationRead, AgentRow, AuthHost, EndUserRow, JsonFetch, KeyRow, MembershipRow,
-    ObjectPermissionRow, OperatorHooks, OrgRow, ProjectRow, Refreshed, Row, Rows, TeamRow, UserRow,
+    ObjectPermissionRow, OperatorHooks, OrgRow, ProjectRow, Refreshed, Row, Rows, TeamRow,
+    USERINFO_DOCUMENT_PREFIX, UserRow,
 };
 pub use outcome::{Identity, KeyOutcome, Outcome, Refused};
 pub use public::{ErrorType, PublicDenial};

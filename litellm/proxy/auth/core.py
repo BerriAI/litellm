@@ -35,6 +35,7 @@ PRE_AUTHENTICATION_STEPS: Final = (
     RustAuthStep.FetchJson,
     RustAuthStep.FetchUserinfo,
     RustAuthStep.CachedDocument,
+    RustAuthStep.CachedCopy,
     RustAuthStep.CacheDocument,
     RustAuthStep.CustomValidate,
     RustAuthStep.KeyMappingHash,
