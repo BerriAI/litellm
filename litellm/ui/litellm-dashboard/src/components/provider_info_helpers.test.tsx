@@ -70,6 +70,14 @@ describe("provider_info_helpers", () => {
     expect(getProviderModels("WANDB", BUNDLED_MODEL_MAP)).not.toContain(placeholder);
   });
 
+  it("shows Scrokroad by name and suggests one of its bundled models", () => {
+    const metadata = PROVIDER_CREATE_FIELDS.find((provider) => provider.provider === "SCROKROAD");
+    expect(provider_map.SCROKROAD).toBe(metadata?.litellm_provider);
+    expect(getProviderLogoAndName("scrokroad").displayName).toBe(metadata?.provider_display_name);
+    expect(getPlaceholder("SCROKROAD")).toBe(metadata?.default_model_placeholder);
+    expect(getProviderModels("SCROKROAD", BUNDLED_MODEL_MAP)).toContain(getPlaceholder("SCROKROAD"));
+  });
+
   it("resolves BigModel metadata, name, logo and model placeholder", () => {
     const metadata = PROVIDER_CREATE_FIELDS.find((provider) => provider.provider === "BIGMODEL");
     expect(provider_map.BIGMODEL).toBe(metadata?.litellm_provider);
@@ -323,6 +331,7 @@ describe("provider_info_helpers", () => {
         Providers.PG_VECTOR,
         Providers.PREDIBASE,
         Providers.Sail,
+        Providers.SCROKROAD,
         Providers.StreamLake,
         Providers.WANDB,
         Providers.ZAI,
