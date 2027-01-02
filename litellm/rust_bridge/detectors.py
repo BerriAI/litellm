@@ -77,12 +77,13 @@ def proxy_mcp_tools(request: NativeCall) -> bool:
 
 
 def prompt_management(request: NativeCall) -> bool:
-    """Python resolves prompt-manager inputs or strips the litellm_agent prefix."""
+    """Python resolves prompt-manager inputs, litellm_system_prompt, or strips the litellm_agent prefix."""
     from litellm.integrations.litellm_agent.litellm_agent_model_resolver import LITELLM_AGENT_PREFIX
     from litellm.types.utils import DynamicPromptManagementParamLiteral
 
     return (
         present(request, "prompt_id")
+        or present(request, "litellm_system_prompt")
         or str(request.resolved["model"]).startswith(LITELLM_AGENT_PREFIX)
         or any(request.resolved.get(param) for param in DynamicPromptManagementParamLiteral.list_all_params())
     )
