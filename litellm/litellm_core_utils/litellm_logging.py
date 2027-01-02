@@ -581,13 +581,21 @@ def _callback_definition(owner: object) -> object:
     return owner if isinstance(owner, FunctionType | type) else type(owner)
 
 
-def _callback_may_read_original_response(callback: object) -> bool:
-    if isinstance(callback, str):
-        return callback in _ORIGINAL_RESPONSE_READER_CALLBACK_NAMES
-    owner: Final = callback.__self__ if isinstance(callback, MethodType) else callback
-    if type(owner) is CustomLogger or not _is_defined_by_litellm(_callback_definition(owner)):
-        return True
-    return getattr(owner, "reads_original_response", False) is True
+def _has_original_response_reader(callbacks: Iterable[object]) -> bool:
+    verified: Final[dict[int, object]] = {}  # mutable-ok: retain each owner for this scan so its id cannot be reused
+    for callback in callbacks:
+        if isinstance(callback, str):
+            if callback in _ORIGINAL_RESPONSE_READER_CALLBACK_NAMES:
+                return True
+            continue
+        owner = callback.__self__ if isinstance(callback, MethodType) else callback
+        if id(owner) not in verified:
+            if type(owner) is CustomLogger or not _is_defined_by_litellm(_callback_definition(owner)):
+                return True
+            verified[id(owner)] = owner
+        if getattr(owner, "reads_original_response", False) is True:
+            return True
+    return False
 
 
 # Cached lazy import for PrometheusLogger
@@ -3073,9 +3081,8 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def _callbacks_may_read_original_response(self) -> bool:
         try:
-            return any(
-                _callback_may_read_original_response(callback)
-                for callback in itertools.chain(
+            return _has_original_response_reader(
+                itertools.chain(
                     litellm.logging_callback_manager.get_all_callbacks(),
                     litellm.input_callback,
                     litellm._async_input_callback,  # pyright: ignore[reportPrivateUsage]  # no public accessor

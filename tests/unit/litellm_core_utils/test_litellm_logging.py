@@ -1314,6 +1314,30 @@ def test_post_call_keeps_the_json_for_a_class_its_module_does_not_define(
     assert _retained_response(_request_logging()) == json.dumps(_SMALL_RESPONSE)
 
 
+@pytest.mark.usefixtures("no_response_readers")
+def test_post_call_checks_a_repeated_callback_owner_once_per_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.litellm_core_utils import litellm_logging as logging_module
+
+    logger: Final = _without_init(CustomBatchLogger)
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    monkeypatch.setattr(litellm, "success_callback", [logger.async_log_success_event])
+    with patch.object(logging_module, "_is_defined_by_litellm", wraps=logging_module._is_defined_by_litellm) as lookup:
+        _assert_not_retained(_retained_response(_request_logging()))
+        lookup.assert_called_once_with(CustomBatchLogger)
+        monkeypatch.setattr(logger, "reads_original_response", True)
+        assert _retained_response(_request_logging()) == json.dumps(_SMALL_RESPONSE)
+        assert lookup.call_count == 2
+
+
+@pytest.mark.usefixtures("no_response_readers")
+def test_post_call_checks_each_instance_of_the_same_logger(monkeypatch: pytest.MonkeyPatch) -> None:
+    reader: Final = _without_init(CustomBatchLogger)
+    monkeypatch.setattr(reader, "reads_original_response", True)
+    monkeypatch.setattr(litellm, "callbacks", [_without_init(CustomBatchLogger), reader])
+
+    assert _retained_response(_request_logging()) == json.dumps(_SMALL_RESPONSE)
+
+
 def _raise_lookup_failure(name: str) -> object:
     raise RuntimeError(name)
 
