@@ -3275,7 +3275,10 @@ _GENERAL_SETTINGS_VIEW: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(M
 
 
 def general_settings_view() -> Mapping[str, object]:
-    return _GENERAL_SETTINGS_VIEW.validate_python(general_settings)
+    settings: Final = current_general_settings()
+    return _GENERAL_SETTINGS_VIEW.validate_python(
+        settings.resolved() if isinstance(settings, SettingsStore) else settings
+    )
 
 
 def user_model_view() -> str | None:
