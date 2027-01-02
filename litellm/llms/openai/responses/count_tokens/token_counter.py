@@ -56,7 +56,11 @@ from litellm.llms.openai.workload_identity import (
     openai_static_api_key,
     resolve_openai_workload_identity_config,
 )
-from litellm.responses.instructions_length import with_long_instructions_in_input
+from litellm.responses.instructions_length import (
+    SystemInputRole,
+    system_input_role_for,
+    with_long_instructions_in_input,
+)
 from litellm.responses.utils import bridged_effort_after_drops
 from litellm.rust_bridge.catalog import Target
 from litellm.types.llms.openai import AllMessageValues
@@ -202,9 +206,19 @@ def _with_sent_persistent_reasoning(
     )
 
 
-def _sent_request_parts(parts: ResponsesCountRequestParts, keeps_instructions: bool) -> ResponsesCountRequestParts:
+def _system_input_role(request_params: Mapping[str, object]) -> SystemInputRole:
+    return system_input_role_for(
+        LlmProviders.OPENAI.value, request_params.get("api_base") or request_params.get("base_url")
+    )
+
+
+def _sent_request_parts(
+    parts: ResponsesCountRequestParts, keeps_instructions: bool, request_params: Mapping[str, object]
+) -> ResponsesCountRequestParts:
     input_items, instructions, tools, text = parts
-    sent: Final = with_long_instructions_in_input({"input": list(input_items), "instructions": instructions})
+    sent: Final = with_long_instructions_in_input(
+        {"input": list(input_items), "instructions": instructions}, _system_input_role(request_params)
+    )
     return OpenAICountTokensConfig.count_request_parts(
         sent.get("input"), sent.get("instructions") if keeps_instructions else None, tools, text
     )
@@ -270,7 +284,7 @@ def _chat_bridge_request_parts(
         )
     system_item: Final = {
         "type": "message",
-        "role": "system",
+        "role": _system_input_role(request_params),
         "content": [{"type": "input_text", "text": system_instructions}],
     }
     return OpenAICountTokensConfig.count_request_parts([system_item, *input_items], caller, tools, text)
@@ -338,6 +352,7 @@ def _bridged_chat_request_parts(
                 drop_params=True,
                 target_trims_breakpoints=drops_unsupported_params(request_params.get("drop_params")),
                 preserve_system_instructions=_chat_bridge_keeps_system_in_instructions(request_params),
+                system_input_role=_system_input_role(request_params),
                 include_namespace=True,
                 replay_openai_history=replays_responses_history(LlmProviders.OPENAI.value),
             )
@@ -405,6 +420,7 @@ class OpenAITokenCounter(BaseTokenCounter):
                         ends_in_responses,
                     ),
                     keeps_instructions=True,
+                    request_params=request_params,
                 )
             case "anthropic":
                 sent_input, system_instructions, sent_tools, text = (
@@ -420,6 +436,7 @@ class OpenAITokenCounter(BaseTokenCounter):
                 return _sent_request_parts(
                     (sent_input, joined_instructions(system_instructions, request_params), sent_tools, text),
                     keeps_instructions=instructions_survive_drop(request_params),
+                    request_params=request_params,
                 )
             case "openai" if (
                 chat_messages := structured_messages_from_response(list(messages))
@@ -433,6 +450,7 @@ class OpenAITokenCounter(BaseTokenCounter):
                         True,
                     ),
                     keeps_instructions=True,
+                    request_params=request_params,
                 )
             case "openai":
                 input_items, instructions = OpenAICountTokensConfig.messages_to_responses_input(
@@ -444,6 +462,7 @@ class OpenAITokenCounter(BaseTokenCounter):
                         input_items, instructions if instructions is not None else fallback_instructions, tools
                     ),
                     keeps_instructions=True,
+                    request_params=request_params,
                 )
             case _:
                 assert_never(messages_format)

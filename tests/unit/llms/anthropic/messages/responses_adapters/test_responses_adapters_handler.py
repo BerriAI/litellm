@@ -180,7 +180,7 @@ async def test_dropping_instructions_removes_only_the_joined_text_the_length_cap
     sent: Final = json.loads(upstream.calls.last.request.content)
     joined: Final = {
         "type": "message",
-        "role": "system",
+        "role": "developer",
         "content": [{"type": "input_text", "text": f"Reply exactly OK.\n{caller}"}],
     }
     user_turn: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}

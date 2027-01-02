@@ -1240,7 +1240,7 @@ def test_default_store_preserves_legacy_system_input_exceptions(request_shape: s
     system_input: Final = (
         {
             "type": "message",
-            "role": "system",
+            "role": "developer",
             "content": [
                 {"type": "input_text", "text": "Reply with json", "prompt_cache_breakpoint": {"mode": "explicit"}}
             ],
@@ -2900,7 +2900,11 @@ _COLORS_SCHEMA: Final = {
         (
             {"type": "json_object"},
             [
-                {"type": "message", "role": "system", "content": [{"type": "input_text", "text": _JSON_SYSTEM_PROMPT}]},
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": _JSON_SYSTEM_PROMPT}],
+                },
                 _PLAIN_USER_ITEM,
             ],
             None,
@@ -2908,7 +2912,11 @@ _COLORS_SCHEMA: Final = {
         (
             _COLORS_SCHEMA,
             [
-                {"type": "message", "role": "system", "content": [{"type": "input_text", "text": _JSON_SYSTEM_PROMPT}]},
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": _JSON_SYSTEM_PROMPT}],
+                },
                 _PLAIN_USER_ITEM,
             ],
             None,
@@ -7692,8 +7700,8 @@ def test_streaming_final_chunk_keeps_provider_metadata_and_hides_responses_field
     assert not set(_HIDDEN_RESPONSES_FIELDS) & set(provider_fields)
 
 
-def _system_input_item(text: str) -> dict[str, object]:
-    return {"type": "message", "role": "system", "content": [{"type": "input_text", "text": text}]}
+def _system_input_item(text: str, role: str = "developer") -> dict[str, object]:
+    return {"type": "message", "role": role, "content": [{"type": "input_text", "text": text}]}
 
 
 def _chat_history(history: tuple[tuple[str, str], ...]) -> tuple[dict[str, str], ...]:
@@ -8238,6 +8246,13 @@ _THIRD_PARTY_API_BASE: Final = "https://gateway.example.com/v1"
 _FOUNDRY_GPT_ROW: Final = {"litellm_provider": "azure_ai", "mode": "chat", "supports_prompt_cache_breakpoint": True}
 
 
+def _system_input_role(litellm_params: Mapping[str, object]) -> str:
+    openai_hosted: Final = litellm_params.get("custom_llm_provider") == "openai" and str(
+        litellm_params.get("api_base", "https://api.openai.com/v1")
+    ).startswith("https://api.openai.com")
+    return "developer" if openai_hosted else "system"
+
+
 def _bridged_transform_request(
     model: str,
     messages: list[dict[str, object]],
@@ -8290,7 +8305,7 @@ def test_transform_request_turns_cache_control_into_a_breakpoint_where_the_deplo
     assert request["input"] == [
         {
             "type": "message",
-            "role": "system",
+            "role": _system_input_role(litellm_params),
             "content": [
                 {"type": "input_text", "text": "Stable prefix", "prompt_cache_breakpoint": _EXPLICIT_BREAKPOINT}
             ],
@@ -8323,7 +8338,7 @@ def test_transform_request_drops_cache_control_where_the_deployment_does_not_rea
     request: Final = _bridged_transform_request(model, messages, litellm_params)
 
     assert request["input"] == [
-        {"type": "message", "role": "system", "content": [{"type": "input_text", "text": "Stable prefix"}]},
+        _system_input_item("Stable prefix", _system_input_role(litellm_params)),
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "and again"}]},
     ]
@@ -8357,7 +8372,7 @@ def test_transform_request_moves_a_message_level_cache_control_onto_the_last_par
     assert request["input"] == [
         {
             "type": "message",
-            "role": "system",
+            "role": "developer",
             "content": [
                 {"type": "input_text", "text": "Stable prefix", "prompt_cache_breakpoint": _EXPLICIT_BREAKPOINT}
             ],
@@ -8391,7 +8406,7 @@ def test_transform_request_keeps_leading_system_messages_in_client_order_once_a_
     assert request["input"] == [
         {
             "type": "message",
-            "role": "system",
+            "role": "developer",
             "content": [
                 {"type": "input_text", "text": "Reply ALPHA.", "prompt_cache_breakpoint": _EXPLICIT_BREAKPOINT}
             ],
@@ -8453,7 +8468,7 @@ def test_transform_request_leaves_cache_control_off_the_wire_for_bedrock_mantle(
 
     assert "instructions" not in request
     assert request["input"] == [
-        _system_input_item("Stable prefix"),
+        _system_input_item("Stable prefix", "system"),
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
     ]
 
@@ -8512,9 +8527,9 @@ def test_mid_conversation_system_string_stays_in_input_after_a_user_turn():
 
     assert instructions is None
     assert input_items == [
-        _system_input_item("You are a helpful assistant."),
+        _system_input_item("You are a helpful assistant.", "system"),
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Read the file."}]},
-        _system_input_item("<total_tokens>14982391 tokens left</total_tokens>"),
+        _system_input_item("<total_tokens>14982391 tokens left</total_tokens>", "system"),
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Now summarize it."}]},
     ]
 
@@ -8531,7 +8546,7 @@ def test_leading_system_strings_remain_separate_input_items_without_a_following_
     )
 
     assert instructions is None
-    assert input_items == [_system_input_item("Be brief."), _system_input_item("Answer in French.")]
+    assert input_items == [_system_input_item("Be brief.", "system"), _system_input_item("Answer in French.", "system")]
 
 
 def test_message_conversion_keeps_instructions_by_default() -> None:
@@ -8567,9 +8582,45 @@ def test_system_input_is_limited_to_openai_family_bridges(provider: str | None, 
     )
     assert request.get("instructions") == (None if system_in_input else "Be brief.")
     assert request["input"] == [
-        *([_system_input_item("Be brief.")] if system_in_input else []),
+        *(
+            [_system_input_item("Be brief.", "developer" if provider == "openai" else "system")]
+            if system_in_input
+            else []
+        ),
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
     ]
+
+
+@pytest.mark.parametrize("instruction_role", ["system", "developer"])
+@pytest.mark.parametrize("content", ["Be brief.", [{"type": "text", "text": "Be brief."}]])
+def test_openai_bridge_never_sends_a_system_role_input_item(
+    instruction_role: str, content: str | list[dict[str, str]]
+) -> None:
+    request: Final = _bridged_transform_request(
+        "gpt-6.2-sol",
+        [
+            {"role": instruction_role, "content": content},
+            {"role": "user", "content": "hi"},
+            {"role": instruction_role, "content": "Now answer in French."},
+        ],
+        {"custom_llm_provider": "openai"},
+    )
+    assert request.get("instructions") is None
+    assert request["input"] == [
+        _system_input_item("Be brief.", "developer"),
+        _USER_HI,
+        _system_input_item("Now answer in French.", "developer"),
+    ]
+
+
+@pytest.mark.parametrize("base_key", ["api_base", "base_url"])
+def test_openai_compatible_host_keeps_the_system_role_input_item(base_key: str) -> None:
+    request: Final = _bridged_transform_request(
+        "gpt-6.2-sol",
+        [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}],
+        {"custom_llm_provider": "openai", base_key: "https://llm.example.com/v1"},
+    )
+    assert request["input"] == [_system_input_item("Be brief.", "system"), _USER_HI]
 
 
 @pytest.mark.parametrize(
@@ -8592,7 +8643,7 @@ def test_bedrock_system_prompt_follows_native_responses_capability(
         {"custom_llm_provider": "bedrock", "base_model": base_model},
     )
     assert request.get("instructions") == (None if native else "Be brief.")
-    assert request["input"] == [*([_system_input_item("Be brief.")] if native else []), _USER_HI]
+    assert request["input"] == [*([_system_input_item("Be brief.", "system")] if native else []), _USER_HI]
 
 
 def _bedrock_turn(system: str | list[dict[str, object]], turns: int, first_question: str) -> dict[str, object]:
@@ -8817,7 +8868,7 @@ def test_mid_conversation_system_reminder_as_string_and_as_text_block_produce_id
     assert string_instructions is None
     assert block_instructions is None
     assert json.dumps(as_string) == json.dumps(as_block)
-    assert as_string[1] == _system_input_item(reminder)
+    assert as_string[1] == _system_input_item(reminder, "system")
 
 
 def _without_prompt_cache_breakpoint(item: dict[str, object]) -> dict[str, object]:
@@ -8887,12 +8938,12 @@ def test_claude_code_shaped_history_keeps_a_stable_input_prefix_across_requests(
     second_input: Final = [_without_prompt_cache_breakpoint(item) for item in second_request["input"]]
     assert "instructions" not in first_request
     assert "instructions" not in second_request
-    assert first_input[0] == _system_input_item("You are Claude Code.")
+    assert first_input[0] == _system_input_item("You are Claude Code.", "system")
     assert json.dumps(second_input[: len(first_input)]) == json.dumps(first_input)
     assert second_input[len(first_input) :] == [
         {"type": "function_call", "call_id": "call_1", "name": "Read", "arguments": '{"file_path": "inventory.py"}'},
         {"type": "function_call_output", "call_id": "call_1", "output": "ITEMS = []"},
-        _system_input_item(second_reminder),
+        _system_input_item(second_reminder, "system"),
     ]
 
 
@@ -8909,7 +8960,7 @@ def test_system_string_after_a_developer_message_stays_in_input_in_client_order(
 
     assert instructions is None
     assert [item["role"] for item in input_items] == ["developer", "system", "user"]
-    assert input_items[1] == _system_input_item("Be brief.")
+    assert input_items[1] == _system_input_item("Be brief.", "system")
 
 
 def test_map_optional_params_verbosity_merges_into_text():

@@ -744,7 +744,7 @@ async def test_openai_format_moves_a_system_prompt_over_the_length_cap_into_inpu
     assert sent == {
         "model": "gpt-4o",
         "input": [
-            {"type": "message", "role": "system", "content": [{"type": "input_text", "text": OVER_CAP_RULES}]},
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": OVER_CAP_RULES}]},
             {"role": "user", "content": "hi"},
         ],
     }
@@ -786,7 +786,7 @@ async def _openai_format_count_body(
 def _system_turns(body: Mapping[str, JsonValue]) -> list[JsonValue]:
     sent_input: Final = body["input"]
     assert isinstance(sent_input, list)
-    return [item for item in sent_input if isinstance(item, dict) and item.get("role") == "system"]
+    return [item for item in sent_input if isinstance(item, dict) and item.get("role") in ("system", "developer")]
 
 
 @pytest.mark.asyncio

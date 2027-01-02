@@ -44,7 +44,7 @@ from litellm.litellm_core_utils.tool_fields import drop_policy, tools_without_mc
 from litellm.llms.anthropic.chat.transformation import openai_service_tier
 from litellm.llms.base_llm.base_utils import optional_str
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
-from litellm.responses.instructions_length import with_long_instructions_in_input
+from litellm.responses.instructions_length import system_input_role_for, with_long_instructions_in_input
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.responses.utils import auto_reasoning_summary, ignores_persistent_reasoning
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS
@@ -947,7 +947,8 @@ def _build_responses_kwargs(
         with_long_instructions_in_input(
             without_persistent_reasoning_items(responses_kwargs)
             if ignores_persistent
-            else with_persistent_reasoning_requirements(responses_kwargs)
+            else with_persistent_reasoning_requirements(responses_kwargs),
+            system_input_role_for(provider, forwarded_kwargs.get("api_base") or forwarded_kwargs.get("base_url")),
         )
     )
 
