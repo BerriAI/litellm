@@ -1,6 +1,8 @@
 import hashlib
 import os
 import struct
+import sys
+import types
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -328,19 +330,74 @@ async def test_async_set_and_get_roundtrip():
     assert metadata["semantic-similarity"] == pytest.approx(0.95)
 
 
+def test_set_cache_passes_only_metadata_to_get_embedding(monkeypatch):
+    sync_client = MagicMock()
+    cache = _make_cache(sync_client=sync_client)
+    router = MagicMock()
+    router.registry.return_value.group.return_value = (None, None)
+    router.embedding = MagicMock(return_value={"data": [{"embedding": [0.1, 0.2, 0.3]}]})
+    fake_proxy = types.ModuleType("litellm.proxy.proxy_server")
+    fake_proxy.llm_router = router
+    fake_proxy.llm_model_list = [{"model_name": cache.embedding_model}]
+    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", fake_proxy)
+
+    cache.set_cache(
+        key="cache-key",
+        value={"content": "Paris"},
+        messages=[{"role": "user", "content": "What is the capital of France?"}],
+        metadata={"user_api_key": "sk-test"},
+        cache_key="abc123",
+        custom_llm_provider="openai",
+    )
+
+    router.embedding.assert_called_once()
+    assert router.embedding.call_args.kwargs["metadata"] == {
+        "user_api_key": "sk-test",
+        "semantic-cache-embedding": True,
+    }
+    sync_client.hset.assert_called_once()
+
+
+def test_get_cache_passes_only_metadata_to_get_embedding(monkeypatch):
+    sync_client = MagicMock()
+    sync_client.ft.return_value.search.return_value = _search_result(0.1)
+    cache = _make_cache(sync_client=sync_client)
+    router = MagicMock()
+    router.registry.return_value.group.return_value = (None, None)
+    router.embedding = MagicMock(return_value={"data": [{"embedding": [0.1, 0.2, 0.3]}]})
+    fake_proxy = types.ModuleType("litellm.proxy.proxy_server")
+    fake_proxy.llm_router = router
+    fake_proxy.llm_model_list = [{"model_name": cache.embedding_model}]
+    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", fake_proxy)
+
+    result = cache.get_cache(
+        key="cache-key",
+        messages=[{"role": "user", "content": "What is the capital of France?"}],
+        metadata={"user_api_key": "sk-test"},
+        cache_key="abc123",
+        custom_llm_provider="openai",
+    )
+
+    assert result == {"content": "Paris"}
+    router.embedding.assert_called_once()
+    assert router.embedding.call_args.kwargs["metadata"] == {
+        "user_api_key": "sk-test",
+        "semantic-cache-embedding": True,
+    }
+
+
 @pytest.mark.asyncio
-async def test_async_set_cache_passes_only_metadata_to_get_async_embedding():
+async def test_async_set_cache_passes_only_metadata_to_get_async_embedding(monkeypatch):
     async_client = AsyncMock()
     async_client.ft = _async_ft(0.05)
     cache = _make_cache(async_client=async_client)
-    captured: dict[str, object] = {}
-
-    async def spy_embedding(prompt: str, metadata: dict | None = None) -> list[float]:
-        captured["prompt"] = prompt
-        captured["metadata"] = metadata
-        return [0.1, 0.2, 0.3]
-
-    cache._get_async_embedding = spy_embedding
+    router = MagicMock()
+    router.registry.return_value.group.return_value = (None, None)
+    router.aembedding = AsyncMock(return_value={"data": [{"embedding": [0.1, 0.2, 0.3]}]})
+    fake_proxy = types.ModuleType("litellm.proxy.proxy_server")
+    fake_proxy.llm_router = router
+    fake_proxy.llm_model_list = [{"model_name": cache.embedding_model}]
+    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", fake_proxy)
 
     await cache.async_set_cache(
         key="cache-key",
@@ -351,23 +408,26 @@ async def test_async_set_cache_passes_only_metadata_to_get_async_embedding():
         custom_llm_provider="openai",
     )
 
-    assert captured["metadata"] == {"user_api_key": "sk-test"}
+    router.aembedding.assert_awaited_once()
+    assert router.aembedding.call_args.kwargs["metadata"] == {
+        "user_api_key": "sk-test",
+        "semantic-cache-embedding": True,
+    }
     async_client.hset.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_async_get_cache_passes_only_metadata_to_get_async_embedding():
+async def test_async_get_cache_passes_only_metadata_to_get_async_embedding(monkeypatch):
     async_client = AsyncMock()
     async_client.ft = _async_ft(0.05)
     cache = _make_cache(async_client=async_client)
-    captured: dict[str, object] = {}
-
-    async def spy_embedding(prompt: str, metadata: dict | None = None) -> list[float]:
-        captured["prompt"] = prompt
-        captured["metadata"] = dict(metadata) if metadata is not None else None
-        return [0.1, 0.2, 0.3]
-
-    cache._get_async_embedding = spy_embedding
+    router = MagicMock()
+    router.registry.return_value.group.return_value = (None, None)
+    router.aembedding = AsyncMock(return_value={"data": [{"embedding": [0.1, 0.2, 0.3]}]})
+    fake_proxy = types.ModuleType("litellm.proxy.proxy_server")
+    fake_proxy.llm_router = router
+    fake_proxy.llm_model_list = [{"model_name": cache.embedding_model}]
+    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", fake_proxy)
 
     result = await cache.async_get_cache(
         key="cache-key",
@@ -378,7 +438,11 @@ async def test_async_get_cache_passes_only_metadata_to_get_async_embedding():
     )
 
     assert result == {"content": "Paris"}
-    assert captured["metadata"] == {"user_api_key": "sk-test"}
+    router.aembedding.assert_awaited_once()
+    assert router.aembedding.call_args.kwargs["metadata"] == {
+        "user_api_key": "sk-test",
+        "semantic-cache-embedding": True,
+    }
 
 
 @pytest.mark.asyncio
