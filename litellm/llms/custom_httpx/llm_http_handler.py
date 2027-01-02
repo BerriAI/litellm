@@ -122,7 +122,7 @@ from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_
 from litellm.litellm_core_utils.get_llm_provider_logic import get_provider_affinity_header
 from litellm.litellm_core_utils.internal_call_metadata import without_logging_record_ids_in_call_kwargs
 from litellm.litellm_core_utils.llm_request_utils import serialize_multipart_form_fields
-from litellm.litellm_core_utils.logging_utils import count_follow_up_provider_time
+from litellm.litellm_core_utils.logging_utils import track_follow_up_provider_time
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     rejects_encrypted_reasoning,
     warn_resending_without_rejected_reasoning,
@@ -7101,17 +7101,17 @@ class BaseLLMHTTPHandler:
         kwargs_for_followup["max_agentic_loops"] = max_loops
         kwargs_for_followup["_agentic_loop_fingerprints"] = [*fingerprints, fingerprint]
 
-        response: Final[AnthropicMessagesResponse | AsyncIterator[object]] = await anthropic_messages.acreate(
-            **{
-                "max_tokens": max_tokens,
-                "messages": patch.messages,
-                "model": patch.model or full_model_name,
-                "stream": stream,
-                **optional_params,
-                **kwargs_for_followup,
-            }
-        )
-        count_follow_up_provider_time(logging_obj, kwargs_for_followup)
+        with track_follow_up_provider_time(logging_obj, kwargs_for_followup):
+            response: Final[AnthropicMessagesResponse | AsyncIterator[object]] = await anthropic_messages.acreate(
+                **{
+                    "max_tokens": max_tokens,
+                    "messages": patch.messages,
+                    "model": patch.model or full_model_name,
+                    "stream": stream,
+                    **optional_params,
+                    **kwargs_for_followup,
+                }
+            )
         logging_obj.record_served_agentic_follow_up()
 
         if callback is not None:
@@ -7177,14 +7177,16 @@ class BaseLLMHTTPHandler:
         )
 
         try:
-            with internal_sub_call(logging_obj.litellm_call_id):
+            with (
+                track_follow_up_provider_time(logging_obj, kwargs_for_followup),
+                internal_sub_call(logging_obj.litellm_call_id),
+            ):
                 response: Final[ResponsesAPIResponse | BaseResponsesAPIStreamingIterator] = await litellm.aresponses(
                     model=patch.model or model,
                     input=patch.messages,
                     **optional_params,
                     **kwargs_for_followup,
                 )
-            count_follow_up_provider_time(logging_obj, kwargs_for_followup)
 
             if callback is not None:
                 try:

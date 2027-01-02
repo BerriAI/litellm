@@ -25,7 +25,7 @@ import datetime
 import json
 import math
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import Any, ClassVar, Dict, Final, List, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1642,8 +1642,10 @@ async def test_a_malformed_choice_dropped_by_drop_params_never_holds_back_the_ch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True], ids=["success", "failure"])
 async def test_chat_completion_agentic_followup_model_time_is_not_reported_as_request_overhead(
     monkeypatch: pytest.MonkeyPatch,
+    fails: bool,
 ):
     from unittest.mock import Mock
 
@@ -1675,29 +1677,30 @@ async def test_chat_completion_agentic_followup_model_time_is_not_reported_as_re
             model_call_details={"litellm_params": {"litellm_metadata": kwargs["litellm_metadata"]}}
         )
         _set_duration_in_model_call_details(follow_up_logging, after(1.2), after(3.2))
-        return ModelResponse(
-            choices=[Choices(finish_reason="stop", message=Message(role="assistant", content="done"))]
-        )
+        if fails:
+            raise RuntimeError("follow-up failed")
+        return ModelResponse(choices=[Choices(finish_reason="stop", message=Message(role="assistant", content="done"))])
 
     monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
 
-    await _execute_chat_completion_agentic_plan(
-        response=_tool_call_model_response(),
-        plan=AgenticLoopPlan(
-            run_agentic_loop=True,
-            request_patch=AgenticLoopRequestPatch(model="gpt-4o-mini", messages=[{"role": "user", "content": "x"}]),
-        ),
-        callback=CustomLogger(),
-        model="gpt-4o-mini",
-        optional_params={},
-        kwargs={"litellm_metadata": request_metadata},
-        logging_obj=request_logging,
-        custom_llm_provider="openai",
-        depth=0,
-        max_loops=3,
-        fingerprints=[],
-        fingerprint="fp",
-    )
+    with pytest.raises(RuntimeError, match="follow-up failed") if fails else nullcontext():
+        await _execute_chat_completion_agentic_plan(
+            response=_tool_call_model_response(),
+            plan=AgenticLoopPlan(
+                run_agentic_loop=True,
+                request_patch=AgenticLoopRequestPatch(model="gpt-4o-mini", messages=[{"role": "user", "content": "x"}]),
+            ),
+            callback=CustomLogger(),
+            model="gpt-4o-mini",
+            optional_params={},
+            kwargs={"litellm_metadata": request_metadata},
+            logging_obj=request_logging,
+            custom_llm_provider="openai",
+            depth=0,
+            max_loops=3,
+            fingerprints=[],
+            fingerprint="fp",
+        )
 
     timing: Final = response_timing_metrics(after(0.1), after(3.3), request_logging)
     assert timing["_response_ms"] == pytest.approx(3300.0)

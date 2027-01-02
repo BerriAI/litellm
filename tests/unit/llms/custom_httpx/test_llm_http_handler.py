@@ -7,7 +7,7 @@ import logging
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
@@ -6350,7 +6350,11 @@ async def test_responses_agentic_followup_does_not_repeat_request_params_from_pl
 
 
 @pytest.mark.asyncio
-async def test_responses_agentic_followup_model_time_is_not_reported_as_request_overhead(monkeypatch):
+@pytest.mark.parametrize("fails", [False, True], ids=["success", "failure"])
+async def test_responses_agentic_followup_model_time_is_not_reported_as_request_overhead(
+    monkeypatch: pytest.MonkeyPatch,
+    fails: bool,
+):
     """The request waits for its follow-up's model call, so that time is provider time in the request's overhead"""
     import datetime
 
@@ -6376,24 +6380,27 @@ async def test_responses_agentic_followup_model_time_is_not_reported_as_request_
             model_call_details={"litellm_params": {"litellm_metadata": kwargs["litellm_metadata"]}}
         )
         _set_duration_in_model_call_details(follow_up_logging, after(1.2), after(3.2))
+        if fails:
+            raise RuntimeError("follow-up failed")
         return "followup-response"
 
     monkeypatch.setattr(litellm, "aresponses", fake_aresponses)
 
-    await BaseLLMHTTPHandler()._execute_responses_agentic_plan(
-        plan=AgenticLoopPlan(
-            run_agentic_loop=True,
-            request_patch=AgenticLoopRequestPatch(model="gpt-5", messages=[{"role": "user", "content": "x"}]),
-        ),
-        model="gpt-5",
-        response_api_optional_request_params={},
-        logging_obj=request_logging,
-        kwargs={"litellm_metadata": request_metadata},
-        depth=0,
-        max_loops=3,
-        fingerprints=[],
-        fingerprint="fp",
-    )
+    with pytest.raises(RuntimeError, match="follow-up failed") if fails else nullcontext():
+        await BaseLLMHTTPHandler()._execute_responses_agentic_plan(
+            plan=AgenticLoopPlan(
+                run_agentic_loop=True,
+                request_patch=AgenticLoopRequestPatch(model="gpt-5", messages=[{"role": "user", "content": "x"}]),
+            ),
+            model="gpt-5",
+            response_api_optional_request_params={},
+            logging_obj=request_logging,
+            kwargs={"litellm_metadata": request_metadata},
+            depth=0,
+            max_loops=3,
+            fingerprints=[],
+            fingerprint="fp",
+        )
 
     timing: Final = response_timing_metrics(after(0.1), after(3.3), request_logging)
     assert timing["_response_ms"] == pytest.approx(3300.0)
@@ -6404,7 +6411,11 @@ async def test_responses_agentic_followup_model_time_is_not_reported_as_request_
 
 
 @pytest.mark.asyncio
-async def test_anthropic_messages_agentic_followup_model_time_is_not_reported_as_request_overhead(monkeypatch):
+@pytest.mark.parametrize("fails", [False, True], ids=["success", "failure"])
+async def test_anthropic_messages_agentic_followup_model_time_is_not_reported_as_request_overhead(
+    monkeypatch: pytest.MonkeyPatch,
+    fails: bool,
+):
     """The request waits for its follow-up's model call, so that time is provider time in the request's overhead"""
     import datetime
 
@@ -6433,27 +6444,30 @@ async def test_anthropic_messages_agentic_followup_model_time_is_not_reported_as
             model_call_details={"litellm_params": {"litellm_metadata": kwargs["litellm_metadata"]}}
         )
         _set_duration_in_model_call_details(follow_up_logging, after(1.2), after(3.2))
+        if fails:
+            raise RuntimeError("follow-up failed")
         return "followup-response"
 
     monkeypatch.setattr(anthropic_messages, "acreate", fake_acreate)
 
-    await BaseLLMHTTPHandler()._execute_anthropic_agentic_plan(
-        plan=AgenticLoopPlan(
-            run_agentic_loop=True,
-            request_patch=AgenticLoopRequestPatch(
-                model="claude-sonnet-4-5", messages=[{"role": "user", "content": "x"}]
+    with pytest.raises(RuntimeError, match="follow-up failed") if fails else nullcontext():
+        await BaseLLMHTTPHandler()._execute_anthropic_agentic_plan(
+            plan=AgenticLoopPlan(
+                run_agentic_loop=True,
+                request_patch=AgenticLoopRequestPatch(
+                    model="claude-sonnet-4-5", messages=[{"role": "user", "content": "x"}]
+                ),
             ),
-        ),
-        model="claude-sonnet-4-5",
-        messages=[{"role": "user", "content": "x"}],
-        anthropic_messages_optional_request_params={"max_tokens": 128},
-        logging_obj=request_logging,
-        kwargs={"litellm_metadata": request_metadata},
-        depth=0,
-        max_loops=3,
-        fingerprints=[],
-        fingerprint="fp",
-    )
+            model="claude-sonnet-4-5",
+            messages=[{"role": "user", "content": "x"}],
+            anthropic_messages_optional_request_params={"max_tokens": 128},
+            logging_obj=request_logging,
+            kwargs={"litellm_metadata": request_metadata},
+            depth=0,
+            max_loops=3,
+            fingerprints=[],
+            fingerprint="fp",
+        )
 
     timing: Final = response_timing_metrics(after(0.1), after(3.3), request_logging)
     assert timing["_response_ms"] == pytest.approx(3300.0)
