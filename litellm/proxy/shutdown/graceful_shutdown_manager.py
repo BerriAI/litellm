@@ -2,9 +2,11 @@
 Application-level graceful shutdown coordination for the LiteLLM proxy.
 
 Kubernetes terminates a pod by sending ``SIGTERM`` and, after
-``terminationGracePeriodSeconds``, ``SIGKILL``. By default LiteLLM delegates
-the signal to uvicorn and tears down immediately, dropping any in-flight
-requests (streaming, batch inference, long-lived calls).
+``terminationGracePeriodSeconds``, ``SIGKILL``. On ``SIGTERM`` uvicorn stops
+accepting connections and waits up to ``GRACEFUL_SHUTDOWN_TIMEOUT`` for open
+ones, cancelling whatever is still running, before the lifespan teardown that
+runs this drain. The lifespan registers a SIGTERM wrapper before serving
+requests so callback draining can subtract the preceding connection drain.
 
 A fixed ``preStop`` sleep can not solve this: it has to be sized for the
 *worst-case* request, so it either wastes time on every routine shutdown or is
@@ -19,8 +21,13 @@ granularity of ``InFlightRequestsMiddleware``.
 
 import asyncio
 import os
+import signal
+import threading
 import time
-from typing import Callable, Optional
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
+from types import FrameType, MappingProxyType
+from typing import Final
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.middleware.in_flight_requests_middleware import (
@@ -28,9 +35,10 @@ from litellm.proxy.middleware.in_flight_requests_middleware import (
 )
 
 # Keep below terminationGracePeriodSeconds so the process exits before SIGKILL.
-DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT = 30.0
-_DRAIN_POLL_INTERVAL = 0.1
-_DRAIN_LOG_INTERVAL = 5.0
+DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT: Final = 30.0
+_DRAIN_POLL_INTERVAL: Final = 0.1
+_DRAIN_LOG_INTERVAL: Final = 5.0
+_EXIT_SIGNAL_POLL_INTERVAL: Final = 0.5
 
 
 class GracefulShutdownManager:
@@ -40,8 +48,10 @@ class GracefulShutdownManager:
     """
 
     _is_shutting_down: bool = False
-    _shutdown_started_at: Optional[float] = None
+    _shutdown_started_at: float | None = None
     _drain_performed: bool = False
+    _exit_signal_received: bool = False
+    _exit_signal_handlers: Mapping[signal.Signals, Callable[[int, FrameType | None], None]] = MappingProxyType({})
 
     @classmethod
     def is_shutting_down(cls) -> bool:
@@ -55,7 +65,7 @@ class GracefulShutdownManager:
         call so deployments can tune it without code changes. Falls back to the
         default on an unset or malformed value.
         """
-        raw = os.getenv("GRACEFUL_SHUTDOWN_TIMEOUT")
+        raw: Final = os.getenv("GRACEFUL_SHUTDOWN_TIMEOUT")
         if raw is None:
             return DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT
         try:
@@ -69,7 +79,7 @@ class GracefulShutdownManager:
             return DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT
 
     @classmethod
-    def start_shutdown(cls) -> None:
+    def start_shutdown(cls, clock: Callable[[], float] = time.monotonic) -> None:
         """
         Mark the worker as draining. Idempotent — repeated calls (e.g. SIGTERM
         followed by a preStop hit on /health/drain) do not reset the clock.
@@ -77,27 +87,100 @@ class GracefulShutdownManager:
         if cls._is_shutting_down:
             return
         cls._is_shutting_down = True
-        cls._shutdown_started_at = time.monotonic()
+        cls._shutdown_started_at = clock()
         verbose_proxy_logger.info(
             "graceful_shutdown_started in_flight_requests=%s",
             get_in_flight_requests(),
         )
 
     @classmethod
+    async def wait_for_exit_signal(cls, poll_interval: float = _EXIT_SIGNAL_POLL_INTERVAL) -> None:
+        while not cls._exit_signal_received:
+            await asyncio.sleep(poll_interval)
+
+    @classmethod
+    @contextmanager
+    def drain_sse_responses_on_exit_signal(cls) -> Generator[None, None, None]:
+        """
+        sse-starlette ends every response it serves as soon as uvicorn gets an exit signal, which
+        cuts an in-flight MCP ``tools/call`` off before its result. While both exit signals are
+        captured, that is turned off so those requests drain like any other, and the MCP routes
+        end their own long-lived streams through ``wait_for_exit_signal``.
+        """
+        with cls.capture_sigterm(), cls.capture_exit_signal(signal.SIGINT):
+            try:
+                from sse_starlette.sse import AppStatus
+            except ImportError:
+                yield
+                return
+
+            previous: Final = getattr(AppStatus, "enable_automatic_graceful_drain", None)
+            if previous is None or not {signal.SIGTERM, signal.SIGINT} <= cls._exit_signal_handlers.keys():
+                yield
+                return
+            AppStatus.enable_automatic_graceful_drain = False
+            try:
+                yield
+            finally:
+                AppStatus.enable_automatic_graceful_drain = previous
+
+    @classmethod
+    def remaining(cls, cap: float | None = None, *, clock: Callable[[], float] = time.monotonic) -> float:
+        elapsed: Final = 0.0 if cls._shutdown_started_at is None else clock() - cls._shutdown_started_at
+        remaining: Final = max(0.0, cls.get_timeout() - elapsed)
+        return remaining if cap is None else min(max(0.0, cap), remaining)
+
+    @classmethod
+    @contextmanager
+    def capture_exit_signal(
+        cls, signum: signal.Signals, clock: Callable[[], float] = time.monotonic
+    ) -> Generator[None, None, None]:
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+        previous: Final = signal.getsignal(signum)
+        if not callable(previous) or previous is cls._exit_signal_handlers.get(signum):
+            yield
+            return
+
+        def handle_exit_signal(received: int, frame: FrameType | None) -> None:
+            cls._exit_signal_received = True
+            cls.start_shutdown(clock)
+            previous(received, frame)
+
+        cls._exit_signal_handlers = {**cls._exit_signal_handlers, signum: handle_exit_signal}
+        signal.signal(signum, handle_exit_signal)
+        try:
+            yield
+        finally:
+            if signal.getsignal(signum) is handle_exit_signal:
+                signal.signal(signum, previous)
+            cls._exit_signal_handlers = {
+                captured: handler for captured, handler in cls._exit_signal_handlers.items() if captured is not signum
+            }
+
+    @classmethod
+    @contextmanager
+    def capture_sigterm(cls, clock: Callable[[], float] = time.monotonic) -> Generator[None, None, None]:
+        with cls.capture_exit_signal(signal.SIGTERM, clock):
+            yield
+
+    @classmethod
     async def wait_for_drain(
         cls,
-        timeout: Optional[float] = None,
+        timeout: float | None = None,
         exclude_self: bool = False,
-        count_fn: Optional[Callable[[], int]] = None,
+        count_fn: Callable[[], int] | None = None,
         poll_interval: float = _DRAIN_POLL_INTERVAL,
         log_interval: float = _DRAIN_LOG_INTERVAL,
+        clock: Callable[[], float] = time.monotonic,
     ) -> int:
         """
         Poll the in-flight request counter until it reaches the drain target or
         ``timeout`` seconds elapse.
 
         Args:
-            timeout: Max seconds to wait. Defaults to ``get_timeout()``.
+            timeout: Max seconds to wait. Defaults to the remaining shutdown budget.
             exclude_self: When the caller is itself an in-flight HTTP request
                 (the /health/drain endpoint), set this so the caller's own
                 request is not counted as outstanding work.
@@ -105,6 +188,7 @@ class GracefulShutdownManager:
                 live ``InFlightRequestsMiddleware`` counter; injectable for tests.
             poll_interval: Seconds between counter polls.
             log_interval: Minimum seconds between ``drain_waiting`` log lines.
+            clock: Monotonic clock shared with the shutdown timestamp.
 
         Returns:
             Number of requests that drained while waiting (>= 0).
@@ -118,16 +202,16 @@ class GracefulShutdownManager:
         cls._drain_performed = True
 
         if timeout is None:
-            timeout = cls.get_timeout()
+            timeout = cls.remaining(clock=clock)
         if count_fn is None:
             count_fn = get_in_flight_requests
 
         # The /health/drain HTTP request flows through InFlightRequestsMiddleware
         # and so counts itself; treat <=1 as "drained" in that case.
-        target = 1 if exclude_self else 0
+        target: Final = 1 if exclude_self else 0
 
-        start = time.monotonic()
-        initial = count_fn()
+        start: Final = clock()
+        initial: Final = count_fn()
         last_log = start
 
         if timeout <= 0:
@@ -140,11 +224,11 @@ class GracefulShutdownManager:
                 verbose_proxy_logger.info(
                     "graceful_shutdown_complete drained_requests=%s elapsed_s=%.2f",
                     drained,
-                    time.monotonic() - start,
+                    clock() - start,
                 )
                 return drained
 
-            elapsed = time.monotonic() - start
+            elapsed = clock() - start
             if elapsed >= timeout:
                 verbose_proxy_logger.warning(
                     "graceful_shutdown_timeout in_flight_requests=%s elapsed_s=%.2f "
@@ -155,7 +239,7 @@ class GracefulShutdownManager:
                 )
                 return max(0, initial - current)
 
-            now = time.monotonic()
+            now = clock()
             if now - last_log >= log_interval:
                 verbose_proxy_logger.info(
                     "drain_waiting in_flight_requests=%s elapsed_s=%.2f",
@@ -172,3 +256,4 @@ class GracefulShutdownManager:
         cls._is_shutting_down = False
         cls._shutdown_started_at = None
         cls._drain_performed = False
+        cls._exit_signal_received = False

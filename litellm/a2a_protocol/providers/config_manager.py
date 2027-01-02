@@ -4,9 +4,12 @@ A2A Provider Config Manager.
 Manages provider-specific configurations for A2A protocol.
 """
 
-from typing import Optional
-
 from litellm.a2a_protocol.providers.base import BaseA2AProviderConfig
+from litellm.litellm_core_utils.core_helpers import json_contains
+
+
+def is_bedrock_agentcore(custom_llm_provider: object, model: object) -> bool:
+    return custom_llm_provider == "bedrock" and bool(model) and json_contains(model, "agentcore")
 
 
 class A2AProviderConfigManager:
@@ -18,9 +21,9 @@ class A2AProviderConfigManager:
 
     @staticmethod
     def get_provider_config(
-        custom_llm_provider: Optional[str],
-        model: Optional[str] = None,
-    ) -> Optional[BaseA2AProviderConfig]:
+        custom_llm_provider: object,
+        model: object = None,
+    ) -> BaseA2AProviderConfig | None:
         """
         Get the provider configuration for a given custom_llm_provider.
 
@@ -41,7 +44,7 @@ class A2AProviderConfigManager:
 
             return PydanticAIProviderConfig()
 
-        if custom_llm_provider == "bedrock" and model and "agentcore" in model:
+        if is_bedrock_agentcore(custom_llm_provider, model):
             from litellm.a2a_protocol.providers.bedrock_agentcore.config import (
                 BedrockAgentCoreA2AConfig,
             )

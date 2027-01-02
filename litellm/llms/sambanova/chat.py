@@ -4,13 +4,31 @@ Sambanova Chat Completions API
 this is OpenAI compatible - no translation needed / occurs
 """
 
-from typing import Any, Coroutine, List, Literal, Optional, Union, overload
+import re
+from collections.abc import Coroutine, Mapping, Sequence
+from typing import Final, Literal, overload
 
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     handle_messages_with_content_list_to_str_conversion,
 )
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.openai import AllMessageValues
+from litellm.utils import supports_vision
+
+_ACCEPTED_IMAGE_URL: Final = re.compile(r"data:image/(jpeg|jpg|png|webp);base64,")
+
+
+def _is_text_or_accepted_image(part: object) -> bool:
+    match part:
+        case {"type": "text", "text": str()}:
+            return True
+        case {"type": "image_url", "image_url": str() as url} | {
+            "type": "image_url",
+            "image_url": {"url": str() as url},
+        }:
+            return _ACCEPTED_IMAGE_URL.match(url) is not None
+        case _:
+            return False
 
 
 class SambanovaConfig(OpenAIGPTConfig):
@@ -20,31 +38,34 @@ class SambanovaConfig(OpenAIGPTConfig):
     Below are the parameters:
     """
 
-    max_tokens: Optional[int] = None
-    temperature: Optional[int] = None
-    top_p: Optional[int] = None
-    top_k: Optional[int] = None
-    stop: Optional[Union[str, list]] = None
-    stream: Optional[bool] = None
-    stream_options: Optional[dict] = None
-    tool_choice: Optional[str] = None
-    response_format: Optional[dict] = None
-    tools: Optional[list] = None
+    max_tokens: int | None = None
+    temperature: int | None = None
+    top_p: int | None = None
+    top_k: int | None = None
+    stop: str | list | None = None
+    stream: bool | None = None
+    stream_options: dict | None = None
+    tool_choice: str | None = None
+    response_format: dict | None = None
+    tools: list | None = None
+
+    def _flattens_content_lists(self) -> bool:
+        return True
 
     def __init__(
         self,
-        max_tokens: Optional[int] = None,
-        response_format: Optional[dict] = None,
-        stop: Optional[str] = None,
-        stream: Optional[bool] = None,
-        stream_options: Optional[dict] = None,
-        temperature: Optional[float] = None,
-        top_p: Optional[float] = None,
-        top_k: Optional[int] = None,
-        tool_choice: Optional[str] = None,
-        tools: Optional[list] = None,
+        max_tokens: int | None = None,
+        response_format: Mapping[str, object] | None = None,
+        stop: str | None = None,
+        stream: bool | None = None,
+        stream_options: Mapping[str, object] | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        tool_choice: str | None = None,
+        tools: Sequence[object] | None = None,
     ) -> None:
-        locals_ = locals().copy()
+        locals_: Final[Mapping[str, object]] = dict(locals())
         for key, value in locals_.items():
             if key != "self" and value is not None:
                 setattr(self.__class__, key, value)
@@ -53,14 +74,14 @@ class SambanovaConfig(OpenAIGPTConfig):
     def get_config(cls):
         return super().get_config()
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Get the supported OpenAI params for the given model
 
         """
         from litellm.utils import supports_function_calling
 
-        params = [
+        params: Final = [
             "max_completion_tokens",
             "max_tokens",
             "response_format",
@@ -81,15 +102,15 @@ class SambanovaConfig(OpenAIGPTConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: Mapping[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         map max_completion_tokens param to max_tokens
         """
-        supported_openai_params = self.get_supported_openai_params(model=model)
+        supported_openai_params: Final = self.get_supported_openai_params(model=model)
         for param, value in non_default_params.items():
             if param == "max_completion_tokens":
                 optional_params["max_tokens"] = value
@@ -99,31 +120,40 @@ class SambanovaConfig(OpenAIGPTConfig):
 
     @overload
     def _transform_messages(
-        self, messages: List[AllMessageValues], model: str, is_async: Literal[True]
-    ) -> Coroutine[Any, Any, List[AllMessageValues]]: ...
+        self, messages: list[AllMessageValues], model: str, is_async: Literal[True]
+    ) -> Coroutine[object, object, list[AllMessageValues]]: ...
 
     @overload
     def _transform_messages(
         self,
-        messages: List[AllMessageValues],
+        messages: list[AllMessageValues],
         model: str,
         is_async: Literal[False] = False,
-    ) -> List[AllMessageValues]: ...
+    ) -> list[AllMessageValues]: ...
 
     def _transform_messages(
-        self, messages: List[AllMessageValues], model: str, is_async: bool = False
-    ) -> Union[List[AllMessageValues], Coroutine[Any, Any, List[AllMessageValues]]]:
-        """
-        Transform messages to handle content list conversion.
-
-        SambaNova API doesn't support content as a list - only string content.
-        This converts content lists like [{"type": "text", "text": "..."}] to strings.
-        """
+        self, messages: list[AllMessageValues], model: str, is_async: bool = False
+    ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:
+        flattened_messages: Final = handle_messages_with_content_list_to_str_conversion(messages)
+        text_and_image_messages: Final = (
+            [
+                self._with_image_parts_kept(message, flattened)
+                for message, flattened in zip(messages, flattened_messages, strict=True)
+            ]
+            if supports_vision(model=model, custom_llm_provider="sambanova")
+            else flattened_messages
+        )
 
         async def _async_transform():
-            return handle_messages_with_content_list_to_str_conversion(messages)
+            return text_and_image_messages
 
         if is_async:
             return _async_transform()
-        messages = handle_messages_with_content_list_to_str_conversion(messages)
-        return messages
+        return text_and_image_messages
+
+    def _with_image_parts_kept(self, message: AllMessageValues, flattened: AllMessageValues) -> AllMessageValues:
+        parts: Final = self._user_content_parts(message) or ()
+        has_image: Final = any(part.get("type") == "image_url" for part in parts)
+        if not has_image or not all(_is_text_or_accepted_image(part) for part in parts):
+            return flattened
+        return self._user_message_for_openai(message)

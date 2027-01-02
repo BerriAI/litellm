@@ -1,11 +1,54 @@
-from typing import Any, Dict, List, Optional
+from collections.abc import AsyncIterator, Iterator, Mapping
+from typing import TYPE_CHECKING, Final
 
 import litellm
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.llms.anthropic.chat.transformation import (
+    AnthropicConfig,
+    JsonModeRequest,
+    admitted_extra_body,
+    request_extra_body,
+)
+from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
+from litellm.types.utils import ModelResponse
 
-from .common_utils import BedrockClaudePlatformMixin
+from .common_utils import (
+    CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY,
+    BedrockClaudePlatformMixin,
+    filter_claude_platform_request_body,
+    ignored_extra_body_settings,
+    resolve_unsupported_override,
+)
+
+if TYPE_CHECKING:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+
+
+def _nested_override_would_change_body(
+    extra_body: Mapping[str, object], optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
+) -> bool:
+    if extra_body.get(CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY) is None:
+        return False
+    applied: Final = resolve_unsupported_override(litellm_params, optional_params=optional_params, log_invalid=False)
+    nested: Final = resolve_unsupported_override(extra_body)
+    if nested == applied:
+        return False
+    nested_fields: Final = filter_claude_platform_request_body(extra_body, unsupported_override=frozenset())
+
+    def body(override: frozenset[str] | None) -> Mapping[str, object] | AnthropicError:
+        request: Final = filter_claude_platform_request_body(
+            optional_params, unsupported_override=override, log_dropped=False
+        )
+        admitted: Final = admitted_extra_body(
+            nested_fields, request, drops_unsupported_params(litellm_params.get("drop_params"))
+        )
+        return admitted if isinstance(admitted, AnthropicError) else {**request, **admitted}
+
+    applied_body: Final = body(applied)
+    return not isinstance(applied_body, AnthropicError) and body(nested) != applied_body
 
 
 class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
@@ -14,23 +57,23 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
     """
 
     @property
-    def custom_llm_provider(self) -> Optional[str]:
+    def custom_llm_provider(self) -> str | None:
         return "bedrock"
 
-    def should_strip_billing_metadata(self) -> bool:
+    def runs_hosted_mcp(self) -> bool:
         return True
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: Mapping[str, str],
         model: str,
-        messages: List[AllMessageValues],
+        messages: list[AllMessageValues],
         optional_params: dict,
-        litellm_params: dict,
-        api_key: Optional[str] = None,
-        api_base: Optional[str] = None,
-    ) -> Dict:
-        workspace_id = self._get_workspace_id(optional_params, litellm_params)
+        litellm_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+    ) -> dict[str, str]:
+        workspace_id: Final = self._get_workspace_id(optional_params, litellm_params)
         if workspace_id is None:
             raise litellm.AuthenticationError(
                 message=(
@@ -42,7 +85,7 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
             )
 
         api_key = api_key or get_secret_str("ANTHROPIC_AWS_API_KEY")
-        anthropic_headers = self.get_anthropic_headers(
+        anthropic_headers: Final = self.get_anthropic_headers(
             api_key=api_key,
             auth_token=None,
             computer_tool_used=self.is_computer_tool_used(tools=optional_params.get("tools")),
@@ -62,20 +105,105 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
             ),
             code_execution_tool_used=self.is_code_execution_tool_used(tools=optional_params.get("tools")),
             container_with_skills_used=self.is_container_with_skills_used(optional_params=optional_params),
+            thinking=optional_params.get("thinking"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # optional_params is the base config's bare dict
         )
         anthropic_headers["anthropic-workspace-id"] = workspace_id
         return {**headers, **anthropic_headers}
 
+    def transform_request(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        headers: dict[str, str],
+    ) -> dict[str, object]:
+        return super().transform_request(
+            model=model,
+            messages=messages,
+            optional_params=filter_claude_platform_request_body(
+                optional_params,
+                unsupported_override=resolve_unsupported_override(litellm_params, optional_params=optional_params),
+            ),
+            litellm_params=litellm_params,
+            headers=headers,
+        )
+
+    def validate_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        headers: Mapping[str, object],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+    ) -> None:
+        fields: Final = request_extra_body(extra_body)
+        if isinstance(fields, AnthropicError):
+            raise fields
+        ignored_override: Final = (
+            (CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY,)
+            if _nested_override_would_change_body(fields, optional_params, litellm_params)
+            else ()
+        )
+        conflicting: Final = (
+            *ignored_extra_body_settings(
+                fields,
+                workspace_id=headers.get("anthropic-workspace-id"),
+                aws_params=self.aws_authentication_params,
+                optional_params=optional_params,
+                litellm_params=litellm_params,
+            ),
+            *ignored_override,
+        )
+        if conflicting:
+            raise AnthropicError(
+                status_code=400,
+                message=(
+                    f"{', '.join(conflicting)} inside 'extra_body' would be ignored and does not match the settings "
+                    "this request runs with. Pass it as a top-level parameter instead."
+                ),
+            )
+
+    def transform_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        request: Mapping[str, object],
+        model: str,
+        litellm_params: Mapping[str, object],
+    ) -> Mapping[str, object]:
+        fields: Final = request_extra_body(extra_body)
+        if isinstance(fields, AnthropicError):
+            raise fields
+        return super().transform_extra_body(
+            extra_body=filter_claude_platform_request_body(fields, unsupported_override=frozenset()),
+            request=request,
+            model=model,
+            litellm_params=litellm_params,
+        )
+
     def get_model_response_iterator(
         self,
-        streaming_response: Any,
+        streaming_response: Iterator[str] | AsyncIterator[str] | ModelResponse,
         sync_stream: bool,
-        json_mode: Optional[bool] = False,
-    ) -> Any:
+        json_mode: bool | None = False,
+    ) -> "ModelResponseIterator":
+        return self.get_model_response_iterator_for_request(
+            streaming_response=streaming_response, sync_stream=sync_stream, json_mode=json_mode, optional_params={}
+        )
+
+    def get_model_response_iterator_for_request(
+        self,
+        streaming_response: Iterator[str] | AsyncIterator[str] | ModelResponse,
+        sync_stream: bool,
+        json_mode: bool | None,
+        optional_params: Mapping[str, object],
+        logging_obj: "Logging | None" = None,
+        litellm_params: Mapping[str, object] | None = None,
+    ) -> "ModelResponseIterator":
         from litellm.llms.anthropic.chat.handler import ModelResponseIterator
 
         return ModelResponseIterator(
             streaming_response=streaming_response,
             sync_stream=sync_stream,
             json_mode=bool(json_mode),
+            response_format_schema=JsonModeRequest.model_validate(optional_params).tool_schema() if json_mode else None,
         )

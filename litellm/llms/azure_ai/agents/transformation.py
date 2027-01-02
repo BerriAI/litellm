@@ -21,7 +21,8 @@ The API uses these endpoints:
 See: https://learn.microsoft.com/en-us/azure/ai-foundry/agents/quickstart
 """
 
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from collections.abc import AsyncIterator, Coroutine, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Final
 
 import httpx
 
@@ -31,10 +32,11 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 )
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.utils import ModelResponse
+from litellm.types.utils import ModelResponse, ModelResponseStream
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
+    from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 
     LiteLLMLoggingObj = _LiteLLMLoggingObj
@@ -46,8 +48,6 @@ else:
 
 class AzureAIAgentsError(BaseLLMException):
     """Exception class for Azure AI Agent Service API errors."""
-
-    pass
 
 
 class AzureAIAgentsConfig(BaseConfig):
@@ -75,17 +75,8 @@ class AzureAIAgentsConfig(BaseConfig):
     MAX_POLL_ATTEMPTS = 60
     POLL_INTERVAL_SECONDS = 1.0
 
-    def __init__(self, **kwargs):
+    def __init__(self, **kwargs: object):
         super().__init__(**kwargs)
-
-    @staticmethod
-    def is_azure_ai_agents_route(model: str) -> bool:
-        """
-        Check if the model is an Azure AI Agents route.
-
-        Model format: azure_ai/agents/<agent_id>
-        """
-        return "agents/" in model
 
     @staticmethod
     def get_agent_id_from_model(model: str) -> str:
@@ -97,16 +88,16 @@ class AzureAIAgentsConfig(BaseConfig):
         """
         if "agents/" in model:
             # Split on "agents/" and take the part after it
-            parts = model.split("agents/", 1)
+            parts: Final = model.split("agents/", 1)
             if len(parts) == 2:
                 return parts[1]
         return model
 
     def _get_openai_compatible_provider_info(
         self,
-        api_base: Optional[str],
-        api_key: Optional[str],
-    ) -> Tuple[Optional[str], Optional[str]]:
+        api_base: str | None,
+        api_key: str | None,
+    ) -> tuple[str | None, str | None]:
         """
         Get Azure AI Agent Service API base and key from params or environment.
 
@@ -120,7 +111,7 @@ class AzureAIAgentsConfig(BaseConfig):
 
         return api_base, api_key
 
-    def get_supported_openai_params(self, model: str) -> List[str]:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Azure Agents supports minimal OpenAI params since it's an agent runtime.
         """
@@ -128,11 +119,11 @@ class AzureAIAgentsConfig(BaseConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: Mapping[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Map OpenAI params to Azure Agents params.
         """
@@ -144,12 +135,12 @@ class AzureAIAgentsConfig(BaseConfig):
 
     def get_complete_url(
         self,
-        api_base: Optional[str],
-        api_key: Optional[str],
+        api_base: str | None,
+        api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
-        stream: Optional[bool] = None,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        stream: bool | None = None,
     ) -> str:
         """
         Get the base URL for Azure AI Agent Service.
@@ -178,31 +169,38 @@ class AzureAIAgentsConfig(BaseConfig):
 
         model format: "azure_ai/agents/<agent_id>" or "agents/<agent_id>" or just "<agent_id>"
         """
-        agent_id = optional_params.get("agent_id") or optional_params.get("assistant_id")
+        agent_id: Final = optional_params.get("agent_id") or optional_params.get("assistant_id")
         if agent_id:
             return agent_id
 
         # Extract from model name using the static method
         return self.get_agent_id_from_model(model)
 
+    def get_agent_id(
+        self,
+        model: str,
+        optional_params: dict[str, object],  # mutable-ok: mirrors override contract
+    ) -> str:
+        return self._get_agent_id(model, optional_params)
+
     def transform_request(
         self,
         model: str,
-        messages: List[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
-    ) -> dict:
+        messages: list[AllMessageValues],
+        optional_params: dict[str, object],
+        litellm_params: Mapping[str, object],
+        headers: Mapping[str, object],
+    ) -> dict[str, object]:
         """
         Transform the request for Azure Agents.
 
         This stores the necessary data for the multi-step agent flow.
         The actual API calls happen in the custom handler.
         """
-        agent_id = self._get_agent_id(model, optional_params)
+        agent_id: Final = self._get_agent_id(model, optional_params)
 
         # Convert messages to a format we can use
-        converted_messages = []
+        converted_messages: Final[list[dict[str, object]]] = []
         for msg in messages:
             role = msg.get("role", "user")
             content = msg.get("content", "")
@@ -217,7 +215,7 @@ class AzureAIAgentsConfig(BaseConfig):
 
             converted_messages.append({"role": role, "content": content})
 
-        payload: Dict[str, Any] = {
+        payload: Final[dict[str, object]] = {
             "agent_id": agent_id,
             "messages": converted_messages,
             "api_version": self._get_api_version(optional_params),
@@ -231,19 +229,19 @@ class AzureAIAgentsConfig(BaseConfig):
         if "instructions" in optional_params:
             payload["instructions"] = optional_params["instructions"]
 
-        verbose_logger.debug(f"Azure AI Agents request payload: {payload}")
+        verbose_logger.debug("Azure AI Agents request payload: %s", payload)
         return payload
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
-        messages: List[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        api_key: Optional[str] = None,
-        api_base: Optional[str] = None,
-    ) -> dict:
+        messages: list[AllMessageValues],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+    ) -> dict[str, object]:
         """
         Validate and set up environment for Azure Foundry Agents requests.
 
@@ -262,15 +260,15 @@ class AzureAIAgentsConfig(BaseConfig):
         return headers
 
     def get_error_class(
-        self, error_message: str, status_code: int, headers: Union[dict, httpx.Headers]
+        self, error_message: str, status_code: int, headers: Mapping[str, object] | httpx.Headers
     ) -> BaseLLMException:
         return AzureAIAgentsError(status_code=status_code, message=error_message)
 
     def should_fake_stream(
         self,
-        model: Optional[str],
-        stream: Optional[bool],
-        custom_llm_provider: Optional[str] = None,
+        model: str | None,
+        stream: bool | None,
+        custom_llm_provider: str | None = None,
     ) -> bool:
         """
         Azure Agents uses polling, so we fake stream by returning the final response.
@@ -295,13 +293,13 @@ class AzureAIAgentsConfig(BaseConfig):
         raw_response: httpx.Response,
         model_response: ModelResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
-        messages: List[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        encoding: Any,
-        api_key: Optional[str] = None,
-        json_mode: Optional[bool] = None,
+        request_data: Mapping[str, object],
+        messages: list[AllMessageValues],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        encoding: "Tokenizer | None",
+        api_key: str | None = None,
+        json_mode: bool | None = None,
     ) -> ModelResponse:
         """
         Transform the Azure Agents response to LiteLLM ModelResponse format.
@@ -312,18 +310,18 @@ class AzureAIAgentsConfig(BaseConfig):
     @staticmethod
     def completion(
         model: str,
-        messages: List,
+        messages: Sequence[Mapping[str, object]],
         api_base: str,
-        api_key: Optional[str],
+        api_key: str | None,
         model_response: ModelResponse,
         logging_obj: LiteLLMLoggingObj,
-        optional_params: dict,
-        litellm_params: dict,
-        timeout: Union[float, int, Any],
+        optional_params: dict[str, object],
+        litellm_params: Mapping[str, object],
+        timeout: float | str | httpx.Timeout | None,
         acompletion: bool,
-        stream: Optional[bool] = False,
-        headers: Optional[dict] = None,
-    ) -> Any:
+        stream: bool | None = False,
+        headers: dict[str, object] | None = None,  # mutable-ok: dict-typed callees take it
+    ) -> ModelResponse | Coroutine[object, object, ModelResponse] | AsyncIterator[ModelResponseStream]:
         """
         Dispatch method for Azure Foundry Agents completion.
 
@@ -339,18 +337,16 @@ class AzureAIAgentsConfig(BaseConfig):
         """
         from litellm.llms.azure.common_utils import get_azure_ad_token
         from litellm.llms.azure_ai.agents.handler import azure_ai_agents_handler
+        from litellm.llms.azure_ai.common_utils import agent_own_azure_ad_token
         from litellm.types.router import GenericLiteLLMParams
 
-        # If no api_key is provided, try to get Azure AD token
-        if api_key is None:
-            # Try to get Azure AD token using the existing Azure auth mechanisms
-            # This uses the scope for Azure AI (ai.azure.com) instead of cognitive services
-            # Create a GenericLiteLLMParams with the scope override for Azure Foundry Agents
-            azure_auth_params = dict(litellm_params) if litellm_params else {}
-            azure_auth_params["azure_scope"] = "https://ai.azure.com/.default"
-            api_key = get_azure_ad_token(GenericLiteLLMParams(**azure_auth_params))
+        def entra_token() -> str | None:
+            # The Foundry Agents scope (ai.azure.com), not the cognitive services one
+            params: Final = {**(litellm_params or {}), "azure_scope": "https://ai.azure.com/.default"}
+            return agent_own_azure_ad_token(params) or get_azure_ad_token(GenericLiteLLMParams(**params))
 
-        if api_key is None:
+        bearer: Final = api_key or entra_token()
+        if bearer is None:
             raise ValueError(
                 "api_key (Azure AD token) is required for Azure Foundry Agents. "
                 "Either pass api_key directly, or set AZURE_TENANT_ID, AZURE_CLIENT_ID, "
@@ -364,7 +360,7 @@ class AzureAIAgentsConfig(BaseConfig):
                     model=model,
                     messages=messages,
                     api_base=api_base,
-                    api_key=api_key,
+                    api_key=bearer,
                     logging_obj=logging_obj,
                     optional_params=optional_params,
                     litellm_params=litellm_params,
@@ -376,7 +372,7 @@ class AzureAIAgentsConfig(BaseConfig):
                     model=model,
                     messages=messages,
                     api_base=api_base,
-                    api_key=api_key,
+                    api_key=bearer,
                     model_response=model_response,
                     logging_obj=logging_obj,
                     optional_params=optional_params,
@@ -390,7 +386,7 @@ class AzureAIAgentsConfig(BaseConfig):
                 model=model,
                 messages=messages,
                 api_base=api_base,
-                api_key=api_key,
+                api_key=bearer,
                 model_response=model_response,
                 logging_obj=logging_obj,
                 optional_params=optional_params,

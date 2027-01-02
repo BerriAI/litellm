@@ -6,8 +6,9 @@
 # +-------------------------------------------------------------+
 
 import os
+from collections.abc import AsyncGenerator, AsyncIterable, Mapping
 from datetime import datetime
-from typing import Any, AsyncGenerator, Dict, List, Optional, Type, Union
+from typing import TYPE_CHECKING, Final
 
 import httpx
 
@@ -21,15 +22,17 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
 from litellm.types.proxy.guardrails.guardrail_hooks.dynamoai import (
     DynamoAIProcessedResult,
     DynamoAIRequest,
     DynamoAIResponse,
 )
-from litellm.types.utils import CallTypesLiteral, GuardrailStatus, ModelResponseStream
+from litellm.types.utils import CallTypesLiteral, GuardrailStatus, LLMResponseTypes, ModelResponseStream
 
-GUARDRAIL_NAME = "dynamoai"
+if TYPE_CHECKING:
+    from litellm.types.proxy.guardrails.guardrail_hooks.dynamoai import DynamoAIGuardrailConfigModel
+
+GUARDRAIL_NAME: Final = "dynamoai"
 
 
 class DynamoAIGuardrails(CustomGuardrail):
@@ -42,10 +45,10 @@ class DynamoAIGuardrails(CustomGuardrail):
     def __init__(
         self,
         guardrail_name: str = "litellm_test",
-        api_key: Optional[str] = None,
-        api_base: Optional[str] = None,
+        api_key: str | None = None,
+        api_base: str | None = None,
         model_id: str = "",
-        policy_ids: List[str] = [],
+        policy_ids: list[str] = [],
         **kwargs,
     ):
         self.async_handler = get_async_httpx_client(llm_provider=httpxSpecialProvider.GuardrailCallback)
@@ -64,7 +67,7 @@ class DynamoAIGuardrails(CustomGuardrail):
         self.model_id = model_id or os.getenv("DYNAMOAI_MODEL_ID", "")
 
         # Policy IDs - get from parameter, env var, or use empty list
-        env_policy_ids = os.getenv("DYNAMOAI_POLICY_IDS", "")
+        env_policy_ids: Final = os.getenv("DYNAMOAI_POLICY_IDS", "")
         self.policy_ids = policy_ids or (env_policy_ids.split(",") if env_policy_ids else [])
         self.guardrail_name = guardrail_name
         self.guardrail_provider = "dynamoai"
@@ -85,10 +88,10 @@ class DynamoAIGuardrails(CustomGuardrail):
 
     async def _call_dynamoai_guardrails(
         self,
-        messages: List[Dict[str, Any]],
+        messages: list[dict[str, object]],
         event_type: GuardrailEventHooks,
         text_type: str = "input",
-        request_data: Optional[dict] = None,
+        request_data: dict[str, object] | None = None,
     ) -> DynamoAIResponse:
         """
         Call DynamoAI Guardrails API to analyze messages for policy violations.
@@ -101,9 +104,9 @@ class DynamoAIGuardrails(CustomGuardrail):
         Returns:
             DynamoAIResponse: Response from the DynamoAI Guardrails API
         """
-        start_time = datetime.now()
+        start_time: Final = datetime.now()
 
-        payload: DynamoAIRequest = {
+        payload: Final[DynamoAIRequest] = {
             "messages": messages,
         }
 
@@ -113,7 +116,7 @@ class DynamoAIGuardrails(CustomGuardrail):
         if self.model_id:
             payload["modelId"] = self.model_id
 
-        headers = {
+        headers: Final = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.api_key}",
         }
@@ -125,20 +128,21 @@ class DynamoAIGuardrails(CustomGuardrail):
         )
 
         try:
-            response = await self.async_handler.post(
+            response: Final = await self.async_handler.post(
                 url=self.api_url,
                 json=dict(payload),
                 headers=headers,
+                timeout=self.timeout,
             )
             response.raise_for_status()
-            response_json = response.json()
+            response_json: Final[DynamoAIResponse] = response.json()
 
             end_time = datetime.now()
             duration = (end_time - start_time).total_seconds()
 
             # Add guardrail information to request trace
             if request_data:
-                guardrail_status = self._determine_guardrail_status(response_json)
+                guardrail_status: Final = self._determine_guardrail_status(response_json)
                 self.add_standard_logging_guardrail_information_to_request_data(
                     guardrail_provider=self.guardrail_provider,
                     guardrail_json_response=response_json,
@@ -183,11 +187,11 @@ class DynamoAIGuardrails(CustomGuardrail):
         Returns:
             DynamoAIProcessedResult: Processed response with detected violations
         """
-        final_action = response.get("finalAction", "NONE")
-        applied_policies = response.get("appliedPolicies", [])
+        final_action: Final = response.get("finalAction", "NONE")
+        applied_policies: Final = response.get("appliedPolicies", [])
 
-        violations_detected: List[str] = []
-        violation_details: Dict[str, Any] = {}
+        violations_detected: Final[list[str]] = []
+        violation_details: Final[dict[str, Mapping[str, object]]] = {}
 
         # For now, only handle BLOCK action
         if final_action == "BLOCK":
@@ -236,7 +240,7 @@ class DynamoAIGuardrails(CustomGuardrail):
             if response_json.get("error"):
                 return "guardrail_failed_to_respond"
 
-            final_action = response_json.get("finalAction", "NONE")
+            final_action: Final = response_json.get("finalAction", "NONE")
 
             if final_action == "NONE":
                 return "success"
@@ -260,8 +264,8 @@ class DynamoAIGuardrails(CustomGuardrail):
         Returns:
             Formatted error message string
         """
-        violations_detected = processed_result["violations_detected"]
-        violation_details = processed_result["violation_details"]
+        violations_detected: Final = processed_result["violations_detected"]
+        violation_details: Final = processed_result["violation_details"]
 
         error_message = f"Guardrail failed: {len(violations_detected)} violation(s) detected\n\n"
 
@@ -290,7 +294,7 @@ class DynamoAIGuardrails(CustomGuardrail):
         cache: DualCache,
         data: dict,
         call_type: CallTypesLiteral,
-    ) -> Union[Exception, str, dict, None]:
+    ) -> Exception | str | dict | None:
         """
         Runs before the LLM API call
         Runs on only Input
@@ -302,13 +306,13 @@ class DynamoAIGuardrails(CustomGuardrail):
             add_guardrail_to_applied_guardrails_header,
         )
 
-        event_type: GuardrailEventHooks = GuardrailEventHooks.pre_call
+        event_type: Final[GuardrailEventHooks] = GuardrailEventHooks.pre_call
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return data
 
-        _messages = data.get("messages")
+        _messages: Final = data.get("messages")
         if _messages:
-            result = await self._call_dynamoai_guardrails(
+            result: Final = await self._call_dynamoai_guardrails(
                 messages=_messages,
                 text_type="input",
                 request_data=data,
@@ -318,12 +322,12 @@ class DynamoAIGuardrails(CustomGuardrail):
             verbose_proxy_logger.debug("Guardrails async_pre_call_hook result=%s", result)
 
             # Process the guardrails response
-            processed_result = self._process_dynamoai_guardrails_response(result)
-            violations_detected = processed_result["violations_detected"]
+            processed_result: Final = self._process_dynamoai_guardrails_response(result)
+            violations_detected: Final = processed_result["violations_detected"]
 
             # If any violations are detected, raise an error
             if violations_detected:
-                error_message = self._create_error_message(processed_result)
+                error_message: Final = self._create_error_message(processed_result)
                 raise ValueError(error_message)
 
         # Add guardrail to applied guardrails header
@@ -347,13 +351,13 @@ class DynamoAIGuardrails(CustomGuardrail):
             add_guardrail_to_applied_guardrails_header,
         )
 
-        event_type: GuardrailEventHooks = GuardrailEventHooks.during_call
+        event_type: Final[GuardrailEventHooks] = GuardrailEventHooks.during_call
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return
 
-        _messages = data.get("messages")
+        _messages: Final = data.get("messages")
         if _messages:
-            result = await self._call_dynamoai_guardrails(
+            result: Final = await self._call_dynamoai_guardrails(
                 messages=_messages,
                 text_type="input",
                 request_data=data,
@@ -363,12 +367,12 @@ class DynamoAIGuardrails(CustomGuardrail):
             verbose_proxy_logger.debug("Guardrails async_moderation_hook result=%s", result)
 
             # Process the guardrails response
-            processed_result = self._process_dynamoai_guardrails_response(result)
-            violations_detected = processed_result["violations_detected"]
+            processed_result: Final = self._process_dynamoai_guardrails_response(result)
+            violations_detected: Final = processed_result["violations_detected"]
 
             # If any violations are detected, raise an error
             if violations_detected:
-                error_message = self._create_error_message(processed_result)
+                error_message: Final = self._create_error_message(processed_result)
                 raise ValueError(error_message)
 
         # Add guardrail to applied guardrails header
@@ -378,9 +382,9 @@ class DynamoAIGuardrails(CustomGuardrail):
 
     async def async_post_call_success_hook(
         self,
-        data: dict,
+        data: dict[str, object],
         user_api_key_dict: UserAPIKeyAuth,
-        response,
+        response: LLMResponseTypes,
     ):
         """
         Runs on response from LLM API call
@@ -403,7 +407,7 @@ class DynamoAIGuardrails(CustomGuardrail):
         # to avoid sending empty content to DynamoAI (e.g., during tool calls)
         if isinstance(response, litellm.ModelResponse):
             has_text_content = False
-            dynamoai_messages: List[Dict[str, Any]] = []
+            dynamoai_messages: Final[list[dict[str, object]]] = []
 
             for choice in response.choices:
                 if isinstance(choice, litellm.Choices):
@@ -421,7 +425,7 @@ class DynamoAIGuardrails(CustomGuardrail):
                 return
 
             if dynamoai_messages:
-                result = await self._call_dynamoai_guardrails(
+                result: Final = await self._call_dynamoai_guardrails(
                     messages=dynamoai_messages,
                     text_type="output",
                     request_data=data,
@@ -431,12 +435,12 @@ class DynamoAIGuardrails(CustomGuardrail):
                 verbose_proxy_logger.debug("Guardrails async_post_call_success_hook result=%s", result)
 
                 # Process the guardrails response
-                processed_result = self._process_dynamoai_guardrails_response(result)
-                violations_detected = processed_result["violations_detected"]
+                processed_result: Final = self._process_dynamoai_guardrails_response(result)
+                violations_detected: Final = processed_result["violations_detected"]
 
                 # If any violations are detected, raise an error
                 if violations_detected:
-                    error_message = self._create_error_message(processed_result)
+                    error_message: Final = self._create_error_message(processed_result)
                     raise ValueError(error_message)
 
         # Add guardrail to applied guardrails header
@@ -445,8 +449,8 @@ class DynamoAIGuardrails(CustomGuardrail):
     async def async_post_call_streaming_iterator_hook(
         self,
         user_api_key_dict: UserAPIKeyAuth,
-        response: Any,
-        request_data: dict,
+        response: AsyncIterable[ModelResponseStream],
+        request_data: dict[str, object],
     ) -> AsyncGenerator[ModelResponseStream, None]:
         """
         Passes the entire stream to the guardrail
@@ -459,7 +463,7 @@ class DynamoAIGuardrails(CustomGuardrail):
             yield item
 
     @staticmethod
-    def get_config_model() -> Optional[Type[GuardrailConfigModel]]:
+    def get_config_model() -> "type[DynamoAIGuardrailConfigModel]":
         from litellm.types.proxy.guardrails.guardrail_hooks.dynamoai import (
             DynamoAIGuardrailConfigModel,
         )
@@ -467,7 +471,7 @@ class DynamoAIGuardrails(CustomGuardrail):
         return DynamoAIGuardrailConfigModel
 
     @classmethod
-    def get_supported_event_hooks(cls) -> List[GuardrailEventHooks]:
+    def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:
         return [
             GuardrailEventHooks.pre_call,
             GuardrailEventHooks.post_call,

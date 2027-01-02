@@ -1,19 +1,46 @@
-from typing import List, Optional
+import re
+from collections.abc import Iterable, Mapping
+from typing import Final
 
 import httpx
+from pydantic import ConfigDict, TypeAdapter
 
 import litellm
-from litellm.llms.base_llm.base_utils import BaseLLMModelInfo
+from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
+from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ProviderSpecificModelInfo
+
+USD_TICKS_PER_DOLLAR: Final = 10_000_000_000
+_JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+_JSON_VALUES: Final = TypeAdapter(Iterable[object], config=ConfigDict(hide_input_in_errors=True))
+_MODEL_ID: Final = TypeAdapter(str, config=ConfigDict(strict=True, hide_input_in_errors=True))
+
+
+def xai_reported_cost_in_usd(cost_in_usd_ticks: object) -> float | None:
+    """xAI bills in ticks of a dollar: https://docs.x.ai/developers/cost-tracking"""
+    if not isinstance(cost_in_usd_ticks, int) or isinstance(cost_in_usd_ticks, bool):
+        return None
+    if cost_in_usd_ticks < 0:
+        return None
+    return cost_in_usd_ticks / USD_TICKS_PER_DOLLAR
+
+
+_SERVED_AS_GROK_4_3: Final = re.compile(r"grok-[34](?![.\d])")
+
+
+def xai_served_model(model: str) -> str:
+    """The model xAI answers a request for `model` with, grok-4.3 for every grok-3 and grok-4 name it retired:
+    https://docs.x.ai/developers/migration/may-15-retirement"""
+    return "grok-4.3" if _SERVED_AS_GROK_4_3.match(model) else model
 
 
 class XAIModelInfo(BaseLLMModelInfo):
     def get_provider_info(
         self,
         model: str,
-    ) -> Optional[ProviderSpecificModelInfo]:
+    ) -> ProviderSpecificModelInfo | None:
         """
         Default values all models of this provider support.
         """
@@ -23,14 +50,14 @@ class XAIModelInfo(BaseLLMModelInfo):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
-        messages: List[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        api_key: Optional[str] = None,
-        api_base: Optional[str] = None,
-    ) -> dict:
+        messages: list[AllMessageValues],
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+    ) -> dict[str, object]:
         if api_key is not None:
             headers["Authorization"] = f"Bearer {api_key}"
 
@@ -41,14 +68,14 @@ class XAIModelInfo(BaseLLMModelInfo):
         return headers
 
     @staticmethod
-    def get_api_base(api_base: Optional[str] = None) -> Optional[str]:
+    def get_api_base(api_base: str | None = None) -> str | None:
         return api_base or get_secret_str("XAI_API_BASE") or "https://api.x.ai"
 
     @staticmethod
     def get_api_key(
-        api_key: Optional[str] = None,
+        api_key: str | None = None,
         legacy_generic_before_env: bool = False,
-    ) -> Optional[str]:
+    ) -> str | None:
         """
         Resolve xAI API keys while preserving endpoint-specific legacy order.
 
@@ -64,18 +91,23 @@ class XAIModelInfo(BaseLLMModelInfo):
         return api_key or litellm.xai_key or get_secret_str("XAI_API_KEY")
 
     @staticmethod
-    def get_base_model(model: str) -> Optional[str]:
+    def get_base_model(model: str) -> str | None:
         return model.replace("xai/", "")
 
-    def get_models(self, api_key: Optional[str] = None, api_base: Optional[str] = None) -> List[str]:
+    def get_token_counter(self) -> BaseTokenCounter | None:
+        from litellm.llms.xai.count_tokens.token_counter import XAITokenCounter
+
+        return XAITokenCounter()
+
+    def get_models(self, api_key: str | None = None, api_base: str | None = None) -> list[str]:
         api_base = self.get_api_base(api_base)
         api_key = self.get_api_key(api_key)
         if api_base is None or api_key is None:
             raise ValueError(
                 "XAI API base or key is not set. Set XAI_API_BASE and provide an xAI API key via api_key, litellm.xai_key, or XAI_API_KEY."
             )
-        response = litellm.module_level_client.get(
-            url=f"{api_base}/v1/models",
+        response: Final = litellm.module_level_client.get(
+            url=join_api_base(ensure_api_route(api_base, "v1"), "models"),
             headers={"Authorization": f"Bearer {api_key}"},
         )
 
@@ -86,11 +118,11 @@ class XAIModelInfo(BaseLLMModelInfo):
                 f"Failed to fetch models from XAI. Status code: {response.status_code}, Response: {response.text}"
             )
 
-        models = response.json()["data"]
+        models: Final = _JSON_VALUES.validate_python(_JSON_OBJECT.validate_python(response.json())["data"])
 
-        litellm_model_names = []
+        litellm_model_names: Final[list[str]] = []
         for model in models:
-            stripped_model_name = model["id"]
+            stripped_model_name = _MODEL_ID.validate_python(_JSON_OBJECT.validate_python(model)["id"])
             litellm_model_name = "xai/" + stripped_model_name
             litellm_model_names.append(litellm_model_name)
         return litellm_model_names

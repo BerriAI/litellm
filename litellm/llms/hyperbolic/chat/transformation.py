@@ -2,7 +2,7 @@
 Translate from OpenAI's `/v1/chat/completions` to Hyperbolic's `/v1/chat/completions`
 """
 
-from typing import Optional, Tuple
+from typing import Final
 
 from litellm.secret_managers.main import get_secret_str
 
@@ -15,33 +15,40 @@ class HyperbolicChatConfig(OpenAILikeChatConfig):
     """
 
     @property
-    def custom_llm_provider(self) -> Optional[str]:
+    def custom_llm_provider(self) -> str | None:
         return "hyperbolic"
 
     def _get_openai_compatible_provider_info(
-        self, api_base: Optional[str], api_key: Optional[str]
-    ) -> Tuple[Optional[str], Optional[str]]:
+        self, api_base: str | None, api_key: str | None
+    ) -> tuple[str | None, str | None]:
         # Hyperbolic is openai compatible, we just need to set the api_base
-        api_base = (
-            api_base
-            or get_secret_str("HYPERBOLIC_API_BASE")
-            or "https://api.hyperbolic.xyz/v1"  # Default Hyperbolic API base URL
-        )  # type: ignore
-        dynamic_api_key = api_key or get_secret_str("HYPERBOLIC_API_KEY")
-        return api_base, dynamic_api_key
+        resolved_api_base: Final = (
+            api_base or get_secret_str("HYPERBOLIC_API_BASE") or "https://api.hyperbolic.ai/inference/v1"
+        )
+        dynamic_api_key: Final = api_key or get_secret_str("HYPERBOLIC_API_KEY")
+        return resolved_api_base, dynamic_api_key
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_openai_compatible_provider_info(
+        self,
+        api_base: str | None,
+        api_key: str | None,
+    ) -> tuple[str | None, str | None]:
+        return self._get_openai_compatible_provider_info(api_base, api_key)
+
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Hyperbolic supports standard OpenAI parameters
-        Reference: https://docs.hyperbolic.xyz/docs/rest-api
+        Reference: https://hyperbolic.ai/docs/inference/text-apis.md
         """
         return [
             "messages",  # Required
             "model",  # Required
             "stream",  # Optional
+            "stream_options",
             "temperature",  # Optional
             "top_p",  # Optional
             "max_tokens",  # Optional
+            "max_completion_tokens",
             "frequency_penalty",  # Optional
             "presence_penalty",  # Optional
             "stop",  # Optional

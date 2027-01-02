@@ -1,15 +1,4 @@
-from typing import Dict, List, Optional, TypedDict
-
-
-from litellm.types.integrations.custom_logger import StandardCustomLoggerInitParams
-
-
-class DatadogCostManagementInitParams(StandardCustomLoggerInitParams):
-    """
-    Init params for Datadog Cost Management
-    """
-
-    cost_tag_keys: Optional[List[str]] = None
+from typing import TypedDict
 
 
 class DatadogFOCUSCostEntry(TypedDict):
@@ -24,4 +13,4 @@ class DatadogFOCUSCostEntry(TypedDict):
     ChargePeriodEnd: str
     BilledCost: float
     BillingCurrency: str
-    Tags: Optional[Dict[str, str]]
+    Tags: dict[str, str] | None

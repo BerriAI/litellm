@@ -2,7 +2,8 @@
 Base Search transformation configuration.
 """
 
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
+import builtins
+from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -18,6 +19,16 @@ else:
     LiteLLMLoggingObj = Any
 
 
+_PERPLEXITY_UNIFIED_PARAMS: Final[frozenset[str]] = frozenset(
+    (
+        "max_results",
+        "search_domain_filter",
+        "country",
+        "max_tokens_per_page",
+    )
+)
+
+
 def _search_host(url: str) -> str:
     return urlsplit(url).netloc.lower()
 
@@ -27,10 +38,10 @@ def _is_trusted_search_api_base(
     default_api_base: str | None,
     base_env_var: str | None,
 ) -> bool:
-    candidate = _search_host(caller_api_base)
+    candidate: Final = _search_host(caller_api_base)
     if not candidate:
         return False
-    trusted = {
+    trusted: Final = {
         _search_host(base)
         for base in (
             default_api_base,
@@ -47,8 +58,8 @@ class SearchResult(LiteLLMPydanticObjectBase):
     title: str
     url: str
     snippet: str
-    date: Optional[str] = None
-    last_updated: Optional[str] = None
+    date: str | None = None
+    last_updated: str | None = None
 
     model_config = {"extra": "allow"}
 
@@ -59,13 +70,21 @@ class SearchResponse(LiteLLMPydanticObjectBase):
     Standardized to Perplexity Search format - other providers should transform to this format.
     """
 
-    results: List[SearchResult]
+    results: list[SearchResult]
     object: str = "search"
 
     model_config = {"extra": "allow"}
 
     # Define private attributes using PrivateAttr
-    _hidden_params: dict = PrivateAttr(default_factory=dict)
+    _hidden_params: dict[str, builtins.object] = PrivateAttr(default_factory=dict)
+
+    @property
+    def hidden_params(self) -> dict[str, builtins.object]:  # mutable-ok: API requires mutation
+        return self._hidden_params
+
+    @hidden_params.setter
+    def hidden_params(self, hidden_params: dict[str, builtins.object]) -> None:  # mutable-ok: API requires mutation
+        self._hidden_params = hidden_params
 
 
 class BaseSearchConfig:
@@ -85,6 +104,46 @@ class BaseSearchConfig:
         """
         return "Unknown Search Provider"
 
+    def supports_rich_search_input(self) -> bool:
+        """
+        Whether this provider's search API accepts a natural-language
+        objective plus multiple keyword queries in one request.
+
+        Integrations that collect the richer shape (e.g. websearch
+        interception) forward ``query`` as a list plus an ``objective``
+        optional param to providers that return True; every other provider
+        keeps receiving the single query string.
+        """
+        return False
+
+    def forwarded_litellm_params(self) -> frozenset[str]:
+        return frozenset()
+
+    def dashboard_configurable(self) -> bool:
+        return True
+
+    def domain_filter_params(self) -> frozenset[str]:
+        """
+        Request params through which this provider restricts results by domain:
+        the unified ``search_domain_filter`` plus any provider-native keys
+        (e.g. ``include_domains``) that reach the request through pass-through.
+
+        Integrations that add their own domain filter (e.g. websearch
+        interception) leave a request alone when any of these is already set,
+        so a filter configured on the search tool is never replaced.
+        """
+        return frozenset(("search_domain_filter",))
+
+    def max_search_domain_filter_entries(self) -> int | None:
+        """
+        How many ``search_domain_filter`` entries this provider's request
+        applies, or None when it takes the whole list.
+
+        Providers whose API takes a single domain return 1, so callers with
+        more domains than that know a forwarded filter would drop the rest.
+        """
+        return None
+
     def get_http_method(self) -> Literal["GET", "POST"]:
         """
         Get HTTP method for search requests.
@@ -96,7 +155,7 @@ class BaseSearchConfig:
         return "POST"
 
     @staticmethod
-    def get_supported_perplexity_optional_params() -> set:
+    def get_supported_perplexity_optional_params() -> frozenset[str]:
         """
         Get the set of Perplexity unified search parameters.
         These are the standard parameters that providers should transform from.
@@ -104,12 +163,7 @@ class BaseSearchConfig:
         Returns:
             Set of parameter names that are part of the unified spec
         """
-        return {
-            "max_results",
-            "search_domain_filter",
-            "country",
-            "max_tokens_per_page",
-        }
+        return _PERPLEXITY_UNIFIED_PARAMS
 
     def _assert_trusted_api_base_for_server_credential(
         self,
@@ -131,7 +185,7 @@ class BaseSearchConfig:
         if _is_trusted_search_api_base(caller_api_base, default_api_base, base_env_var):
             return
         raise ValueError(
-            f"Refusing to send the server-configured {credential_name} to the "
+            f"Refusing to send {credential_name} from the environment to the "
             f"caller-supplied api_base '{caller_api_base}'. Pass an explicit api_key "
             f"when overriding api_base for this search provider."
         )
@@ -154,7 +208,7 @@ class BaseSearchConfig:
         """
         if caller_api_key:
             return caller_api_key
-        server_key = next(
+        server_key: Final = next(
             (key for key in (get_secret_str(var) for var in key_env_vars) if key),
             None,
         )
@@ -167,23 +221,46 @@ class BaseSearchConfig:
 
     def validate_environment(
         self,
-        headers: Dict,
-        api_key: Optional[str] = None,
-        api_base: Optional[str] = None,
-        **kwargs,
-    ) -> Dict:
+        headers: dict[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+        **kwargs: object,
+    ) -> dict[str, object]:
         """
         Validate environment and return headers.
         Override in provider-specific implementations.
         """
         return headers
 
+    def sign_request(
+        self,
+        headers: dict[str, str],  # mutable-ok: matches the request header dict every other hook on this base takes
+        optional_params: dict[str, object],  # mutable-ok: matches every other hook on this base
+        request_data: dict[str, object] | list[dict[str, object]],  # mutable-ok: transform_search_request's body
+        api_base: str,
+        api_key: str | None = None,
+    ) -> tuple[dict[str, str], bytes | None]:  # mutable-ok: the handler passes these headers straight to httpx
+        """
+        OPTIONAL
+
+        Sign the request. Providers like Bedrock AgentCore need to SigV4-sign
+        the request before sending it to the API.
+
+        For all other providers, this is a no-op and we just return the headers.
+
+        Returns:
+            Tuple of (headers, signed_json_body). When signed_json_body is not
+            None, the handler MUST send it verbatim as the request body —
+            re-serializing the payload would invalidate the signature.
+        """
+        return headers, None
+
     def get_complete_url(
         self,
-        api_base: Optional[str],
-        optional_params: dict,
-        data: Optional[Union[Dict, List[Dict]]] = None,
-        **kwargs,
+        api_base: str | None,
+        optional_params: dict[str, object],
+        data: dict[str, object] | list[dict] | None = None,
+        **kwargs: object,
     ) -> str:
         """
         Get complete URL for Search endpoint.
@@ -207,10 +284,10 @@ class BaseSearchConfig:
 
     def transform_search_request(
         self,
-        query: Union[str, List[str]],
-        optional_params: dict,
-        **kwargs,
-    ) -> Union[Dict, List[Dict]]:
+        query: str | list[str],
+        optional_params: dict[str, object],
+        **kwargs: object,
+    ) -> dict | list[dict]:
         """
         Transform Search request to provider-specific format.
         Override in provider-specific implementations.
@@ -228,13 +305,20 @@ class BaseSearchConfig:
         self,
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
-        **kwargs,
+        **kwargs: object,
     ) -> SearchResponse:
         """
         Transform provider-specific Search response to standard format.
         Override in provider-specific implementations.
         """
         raise NotImplementedError("transform_search_response must be implemented by provider")
+
+    def get_http_error_class(self, error: httpx.HTTPStatusError) -> Exception:
+        return self.get_error_class(
+            error_message=error.response.text,
+            status_code=error.response.status_code,
+            headers=dict(error.response.headers),
+        )
 
     def get_error_class(
         self,

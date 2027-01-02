@@ -1,9 +1,13 @@
-from typing import List, Optional, Union
+from collections.abc import Mapping
+from dataclasses import replace
+from typing import Final
 
 import httpx
 
+import litellm
 from litellm._logging import verbose_logger
-from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.secret_managers.main import (
     get_secret_str,
@@ -13,7 +17,7 @@ from litellm.types.llms.openai import AllMessageValues
 
 
 class CloudflareError(BaseLLMException):
-    def __init__(self, status_code, message):
+    def __init__(self, status_code: int, message: str) -> None:
         self.status_code = status_code
         self.message = message
         self.request = httpx.Request(method="POST", url="https://api.cloudflare.com")
@@ -29,12 +33,12 @@ class CloudflareError(BaseLLMException):
 class CloudflareChatConfig(OpenAIGPTConfig):
     def get_complete_url(
         self,
-        api_base: Optional[str],
-        api_key: Optional[str],
+        api_base: str | None,
+        api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
-        stream: Optional[bool] = None,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        stream: bool | None = None,
     ) -> str:
         return super().get_complete_url(
             api_base=self._resolve_api_base(api_base),
@@ -46,31 +50,31 @@ class CloudflareChatConfig(OpenAIGPTConfig):
         )
 
     @staticmethod
-    def _resolve_api_base(api_base: Optional[str]) -> str:
+    def _resolve_api_base(api_base: str | None) -> str:
         if not api_base:
-            account_id = normalize_nonempty_secret_str(get_secret_str("CLOUDFLARE_ACCOUNT_ID"))
+            account_id: Final = normalize_nonempty_secret_str(get_secret_str("CLOUDFLARE_ACCOUNT_ID"))
             if account_id is None:
                 raise ValueError(
                     "Missing CLOUDFLARE_ACCOUNT_ID - set CLOUDFLARE_ACCOUNT_ID in the environment or pass api_base explicitly"
                 )
             return f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
-        trimmed = api_base.rstrip("/")
+        trimmed: Final = api_base.rstrip("/")
         if trimmed.endswith("/ai/run"):
             verbose_logger.warning(
-                "Cloudflare api_base ending in '/ai/run' is the legacy Workers AI path and no longer serves OpenAI-compatible requests; rewriting to the '/ai/v1' endpoint"
+                "Cloudflare chat completions require the OpenAI-compatible '/ai/v1' endpoint; rewriting api_base ending in '/ai/run' to '/ai/v1'. Decision models continue to use the native Workers AI '/ai/run/{model}' endpoint."
             )
-            return f"{trimmed[: -len('/ai/run')]}/ai/v1"
+            return join_api_base(trimmed[: -len("/ai/run")], "ai/v1")
         return api_base
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
-        messages: List[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        api_key: Optional[str] = None,
-        api_base: Optional[str] = None,
+        messages: list[AllMessageValues],
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
     ) -> dict:
         if api_key is None:
             raise ValueError(
@@ -87,9 +91,19 @@ class CloudflareChatConfig(OpenAIGPTConfig):
         )
 
     def get_error_class(
-        self, error_message: str, status_code: int, headers: Union[dict, httpx.Headers]
+        self, error_message: str, status_code: int, headers: Mapping[str, object] | httpx.Headers
     ) -> BaseLLMException:
         return CloudflareError(
             status_code=status_code,
             message=error_message,
+        )
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_key=target.api_key
+            or litellm.cloudflare_api_key
+            or litellm.api_key
+            or get_secret_str("CLOUDFLARE_API_KEY"),
+            api_base=target.api_base or litellm.api_base or get_secret_str("CLOUDFLARE_API_BASE"),
         )

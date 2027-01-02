@@ -1,0 +1,221 @@
+{
+  "name": "litellm-vscode",
+  "displayName": "LiteLLM",
+  "description": "Use GitHub Copilot Chat through your company's LiteLLM AI Gateway. Sign in with SSO, pick from the models your team is allowed to use, and see what each request cost.",
+  "version": "2.0.0",
+  "publisher": "litellm",
+  "icon": "media/icon.png",
+  "galleryBanner": {
+    "color": "#0B1220",
+    "theme": "dark"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BerriAI/litellm.git",
+    "directory": "litellm/vscode-extension"
+  },
+  "homepage": "https://docs.litellm.ai",
+  "bugs": {
+    "url": "https://github.com/BerriAI/litellm/issues"
+  },
+  "engines": {
+    "vscode": "^1.115.0"
+  },
+  "categories": [
+    "AI",
+    "Chat"
+  ],
+  "keywords": [
+    "litellm",
+    "ai gateway",
+    "llm",
+    "chat",
+    "copilot"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "languageModelChatProviders": [
+      {
+        "vendor": "litellm",
+        "displayName": "LiteLLM",
+        "configuration": {
+          "type": "object",
+          "properties": {
+            "baseUrl": {
+              "type": "string",
+              "title": "Gateway URL",
+              "description": "Base URL of your LiteLLM AI Gateway, for example https://litellm.example.com",
+              "default": "http://localhost:4000"
+            },
+            "apiKey": {
+              "type": "string",
+              "title": "API key",
+              "description": "A LiteLLM virtual key. The models offered are the ones this key can access",
+              "secret": true
+            }
+          },
+          "required": [
+            "baseUrl",
+            "apiKey"
+          ]
+        }
+      }
+    ],
+    "commands": [
+      {
+        "command": "litellm.signIn",
+        "title": "Sign In",
+        "category": "LiteLLM"
+      },
+      {
+        "command": "litellm.signOut",
+        "title": "Sign Out",
+        "category": "LiteLLM"
+      },
+      {
+        "command": "litellm.connectCopilotSeat",
+        "title": "Connect GitHub Copilot Seat",
+        "category": "LiteLLM"
+      },
+      {
+        "command": "litellm.refreshModels",
+        "title": "Refresh Models",
+        "category": "LiteLLM"
+      },
+      {
+        "command": "litellm.showBudget",
+        "title": "View Budget Details",
+        "category": "LiteLLM"
+      },
+      {
+        "command": "litellm.getStarted",
+        "title": "Get Started",
+        "category": "LiteLLM"
+      },
+      {
+        "command": "litellm.showLog",
+        "title": "Show Log",
+        "category": "LiteLLM"
+      },
+      {
+        "command": "litellm.showMenu",
+        "title": "Show Status Menu",
+        "category": "LiteLLM"
+      }
+    ],
+    "configuration": {
+      "title": "LiteLLM",
+      "properties": {
+        "litellm.gatewayUrl": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "markdownDescription": "Address of your company's LiteLLM AI Gateway, for example `https://litellm.example.com`. `LiteLLM: Sign In` asks for it when it is empty. A managed policy file from your admin overrides it"
+        },
+        "litellm.signIn": {
+          "type": "string",
+          "enum": [
+            "sso",
+            "key"
+          ],
+          "enumDescriptions": [
+            "Sign in through your company's SSO in the browser. The extension renews the sign-in in the background",
+            "Paste a LiteLLM virtual key, for gateways without SSO"
+          ],
+          "default": "sso",
+          "scope": "application",
+          "description": "How LiteLLM: Sign In signs you in to the gateway. A managed policy file from your admin overrides it"
+        },
+        "litellm.connectCopilotSeat": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "After you sign in, offer to connect your GitHub Copilot seat when the gateway has models that run on one. A managed policy file from your admin overrides it"
+        }
+      }
+    },
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "litellm.signOut",
+          "when": "litellm.signedIn"
+        },
+        {
+          "command": "litellm.showBudget",
+          "when": "litellm.signedIn"
+        },
+        {
+          "command": "litellm.showMenu",
+          "when": "false"
+        }
+      ]
+    },
+    "walkthroughs": [
+      {
+        "id": "getStarted",
+        "title": "Get started with LiteLLM",
+        "description": "Use GitHub Copilot Chat through your company's LiteLLM AI Gateway",
+        "steps": [
+          {
+            "id": "signIn",
+            "title": "Sign in to your gateway",
+            "description": "Sign in with your company's SSO, or with a virtual key if your gateway does not use SSO. The extension keeps the sign-in fresh, so you never paste a token again\n[Sign in](command:litellm.signIn)",
+            "media": {
+              "markdown": "media/walkthrough/sign-in.md"
+            },
+            "completionEvents": [
+              "onContext:litellm.signedIn"
+            ]
+          },
+          {
+            "id": "connectCopilotSeat",
+            "title": "Connect your GitHub Copilot seat",
+            "description": "Some gateway models run on your own GitHub Copilot seat. Connect it once with a code from GitHub. This step is done already when your gateway has no such models\n[Connect Copilot seat](command:litellm.connectCopilotSeat)",
+            "media": {
+              "markdown": "media/walkthrough/copilot-seat.md"
+            },
+            "completionEvents": [
+              "onContext:litellm.copilotSeatReady"
+            ]
+          },
+          {
+            "id": "openChat",
+            "title": "Open Copilot Chat",
+            "description": "Pick one of your gateway's models in the chat model picker. Its price per 1M tokens is in the Pricing column of the Language Models editor and in the model's hover\n[Open Copilot Chat](command:workbench.action.chat.open)",
+            "media": {
+              "markdown": "media/walkthrough/open-chat.md"
+            },
+            "completionEvents": [
+              "onCommand:workbench.action.chat.open"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "scripts": {
+    "build": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --target=node22",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "vscode:prepublish": "npm run typecheck && npm run build",
+    "package": "vsce package --no-dependencies"
+  },
+  "dependencies": {
+    "openai": "^7.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.3",
+    "@types/vscode": "1.115.0",
+    "@vscode/vsce": "^4.0.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  },
+  "overrides": {
+    "minimatch": "11.0.25"
+  }
+}

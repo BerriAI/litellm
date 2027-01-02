@@ -4,6 +4,8 @@ Support for GPT-4o audio Family
 OpenAI Doc: https://platform.openai.com/docs/guides/audio/quickstart?audio-generation-quickstart-example=audio-in&lang=python
 """
 
+from typing import Final
+
 import litellm
 
 from .gpt_transformation import OpenAIGPTConfig
@@ -18,14 +20,14 @@ class OpenAIGPTAudioConfig(OpenAIGPTConfig):
     def get_config(cls):
         return super().get_config()
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Get the supported OpenAI params for the `gpt-audio` models
 
         """
 
-        all_openai_params = super().get_supported_openai_params(model=model)
-        audio_specific_params = ["audio"]
+        all_openai_params: Final = super().get_supported_openai_params(model=model)
+        audio_specific_params: Final = ["audio"]
         return all_openai_params + audio_specific_params
 
     def is_model_gpt_audio_model(self, model: str) -> bool:
@@ -35,11 +37,11 @@ class OpenAIGPTAudioConfig(OpenAIGPTConfig):
 
     def _map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: dict[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         return super()._map_openai_params(
             non_default_params=non_default_params,
             optional_params=optional_params,

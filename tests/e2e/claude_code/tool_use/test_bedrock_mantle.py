@@ -1,8 +1,8 @@
-"""tool_use x AWS Bedrock Mantle (GPT-5.6).
+"""tool_use x AWS Bedrock Mantle (GPT-6).
 
 Drive the real `claude` CLI against a running LiteLLM proxy that
-routes Anthropic Messages requests to OpenAI's GPT-5.6 family (Sol,
-Terra, Luna) on AWS Bedrock's Mantle endpoint, ask the model to invoke
+routes Anthropic Messages requests to OpenAI's GPT-6 family (Sol,
+Terra, Luna, Astra) on AWS Bedrock's Mantle endpoint, ask the model to invoke
 a built-in tool (`Bash`), and assert that a `tool_use` content block
 came back over the wire.
 
@@ -33,8 +33,9 @@ from typing import Any, Mapping, Sequence
 
 import pytest
 
+from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, meta
 from claude_code._env import require_proxy
-from claude_code._gpt_cells import skip_unless_mantle_cells_enabled
+from claude_code._gpt_cells import mantle_models_with_access, skip_unless_mantle_cells_enabled
 from claude_code.cli_driver import (
     ClaudeCLIError,
     failure_diagnostic,
@@ -42,9 +43,10 @@ from claude_code.cli_driver import (
 )
 
 BEDROCK_MANTLE_MODELS = [
-    "gpt-5-6-sol-bedrock-mantle",
-    "gpt-5-6-terra-bedrock-mantle",
-    "gpt-5-6-luna-bedrock-mantle",
+    "gpt-6-2-sol-bedrock-mantle",
+    "gpt-6-1-terra-bedrock-mantle",
+    "gpt-6-luna-bedrock-mantle",
+    "gpt-6-3-astra-bedrock-mantle",
 ]
 
 TOOL_USE_PROMPT = (
@@ -72,14 +74,25 @@ def _has_tool_use_event(events: Sequence[Mapping[str, Any]]) -> bool:
     return False
 
 
+@meta(
+    Subject(
+        domain=Domain.LLM_TRANSLATION,
+        route=Route.MESSAGES,
+        providers=(Provider.BEDROCK_MANTLE,),
+        models=tuple(BEDROCK_MANTLE_MODELS),
+        capabilities=(Capability.FUNCTION_CALLING,),
+        mode=Mode.NONSTREAM,
+    )
+)
 def test_tool_use_bedrock_mantle(compat_result):
     """Drive the `claude` CLI against the LiteLLM proxy and assert a
-    tool call was emitted on the wire by each GPT-5.6 tier."""
+    tool call was emitted on the wire by each GPT-6 model."""
     skip_unless_mantle_cells_enabled()
     proxy = require_proxy(compat_result)
+    models = mantle_models_with_access(compat_result, BEDROCK_MANTLE_MODELS)
 
     outcomes = run_claude_models_parallel(
-        models=BEDROCK_MANTLE_MODELS,
+        models=models,
         prompt=TOOL_USE_PROMPT,
         base_url=proxy.base_url,
         api_key=proxy.api_key,
@@ -87,7 +100,7 @@ def test_tool_use_bedrock_mantle(compat_result):
     )
 
     failures = []
-    for model in BEDROCK_MANTLE_MODELS:
+    for model in models:
         outcome = outcomes[model]
         if isinstance(outcome, ClaudeCLIError):
             error = f"[{model}] {outcome}"

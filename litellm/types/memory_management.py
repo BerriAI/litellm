@@ -3,56 +3,72 @@ Pydantic models for Memory management endpoints.
 """
 
 from datetime import datetime
-from typing import Any, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import ConfigDict, Field, model_validator
+
+from litellm.types.llms.base import LiteLLMBaseModel
 
 
-class LiteLLM_MemoryRow(BaseModel):
+class LiteLLM_MemoryRow(LiteLLMBaseModel):
     memory_id: str
     key: str
     value: str
-    metadata: Optional[Any] = None
-    user_id: Optional[str] = None
-    team_id: Optional[str] = None
-    created_at: Optional[datetime] = None
-    created_by: Optional[str] = None
-    updated_at: Optional[datetime] = None
-    updated_by: Optional[str] = None
+    metadata: object | None = None
+    user_id: str | None = None
+    team_id: str | None = None
+    created_at: datetime | None = None
+    created_by: str | None = None
+    updated_at: datetime | None = None
+    updated_by: str | None = None
 
 
-class MemoryCreateRequest(BaseModel):
+def _has_scoped_fields(data: object) -> bool:
+    return isinstance(data, dict) and any(field in data for field in ("content", "scope", "scope_id"))
+
+
+class _KeyValueRequest(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_memory_shape(cls, data: object) -> object:
+        if _has_scoped_fields(data):
+            raise ValueError("Send content or a key/value pair, not both.")
+        return data
+
+
+class MemoryCreateRequest(_KeyValueRequest):
     key: str = Field(..., description="Memory key (acts as the namespace in the URL).")
     value: str = Field(..., description="Memory content. Typically markdown/text for LLM context.")
-    metadata: Optional[Any] = Field(
+    metadata: object | None = Field(
         default=None,
         description="Optional JSON metadata (tags, structured fields).",
     )
-    user_id: Optional[str] = Field(
+    user_id: str | None = Field(
         default=None,
         description="Scope to this user. Defaults to the caller's user_id.",
     )
-    team_id: Optional[str] = Field(
+    team_id: str | None = Field(
         default=None,
         description="Scope to this team. Defaults to the caller's team_id.",
     )
 
 
-class MemoryUpdateRequest(BaseModel):
-    value: Optional[str] = None
-    metadata: Optional[Any] = None
+class MemoryUpdateRequest(_KeyValueRequest):
+    value: str | None = None
+    metadata: object | None = None
     # Only honored on create (when the row doesn't yet exist) and only for
     # PROXY_ADMIN callers — mirrors MemoryCreateRequest so admins can bootstrap
     # rows scoped to another user/team via PUT, not just POST.
-    user_id: Optional[str] = None
-    team_id: Optional[str] = None
+    user_id: str | None = None
+    team_id: str | None = None
 
 
-class MemoryListResponse(BaseModel):
-    memories: List[LiteLLM_MemoryRow]
+class MemoryListResponse(LiteLLMBaseModel):
+    memories: list[LiteLLM_MemoryRow]
     total: int
 
 
-class MemoryDeleteResponse(BaseModel):
+class MemoryDeleteResponse(LiteLLMBaseModel):
     key: str
     deleted: bool
