@@ -343,3 +343,13 @@ def test_chat_completion_pipeline_error(client, auth_as, patched_chat_error, pat
         response = client.post(path, json=payload)
     assert response.status_code == 400
     assert "error" in response.json() or response.text != ""
+
+
+def test_the_queue_gives_a_mistral_sdk_client_usage_on_the_finish_chunk_as_chat_does(
+    client: TestClient, auth_as: AuthAs, mistral_and_azure_streams: list[dict[str, object]]
+) -> None:
+    chunks = _streamed_chunks(
+        client, auth_as, "mistral-large-4-0", "mistral-client-python/3.5.0", path="/queue/chat/completions", priority=0
+    )
+
+    assert _usage_by_finish_reason(chunks) == [("stop", MISTRAL_STREAM_USAGE)]

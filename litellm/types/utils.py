@@ -926,6 +926,7 @@ API_ROUTE_TO_CALL_TYPES: Final[Mapping[str, Sequence[CallTypes]]] = {
     # Chat Completions
     "/chat/completions": [CallTypes.acompletion, CallTypes.completion],
     "/v1/chat/completions": [CallTypes.acompletion, CallTypes.completion],
+    "/queue/chat/completions": [CallTypes.acompletion, CallTypes.completion],
     "/engines/{model}/chat/completions": [CallTypes.acompletion, CallTypes.completion],
     "/openai/deployments/{model}/chat/completions": [
         CallTypes.acompletion,

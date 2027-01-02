@@ -11602,6 +11602,28 @@ async def test_claude_view_never_reinterprets_explicit_names(monkeypatch, layer)
     assert data["model"] == ("foo" if layer == "unclaimed" else encoded)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/queue/chat/completions"])
+async def test_a_claude_view_name_maps_to_its_model_group_on_the_queue_as_on_chat(monkeypatch, route):
+    from starlette.requests import Request
+    from litellm.proxy.auth.user_api_key_auth import _normalize_claude_model
+
+    router = litellm.Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-fake"}}
+            for name in ("foo", "other")
+        ],
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm, "model_alias_map", {})
+    data = {"model": "claude-router-666f6f"}
+    request = Request({"type": "http", "method": "POST", "path": route, "headers": [], "query_string": b""})
+
+    await _normalize_claude_model(data, UserAPIKeyAuth(), request, route)
+
+    assert data["model"] == "foo"
+
+
 def _alias_router() -> litellm.Router:
     return litellm.Router(
         model_list=[

@@ -119,7 +119,7 @@ async def test_real_proxy_child_auth_privacy_and_body_policy(
 
     async def route(
         data: Mapping[str, object], llm_router: Router | None, user_model: str | None,
-        route_type: str, user_api_key_dict: UserAPIKeyAuth | None,
+        route_type: str, user_api_key_dict: UserAPIKeyAuth | None, queued: bool = False,
     ) -> Awaitable[ModelResponse]:
         dispatched.set()
         assert allowed
@@ -190,7 +190,7 @@ async def test_real_proxy_child_counts_the_parents_session_as_the_callers_only_w
 
     async def route(
         data: Mapping[str, object], llm_router: Router | None, user_model: str | None,
-        route_type: str, user_api_key_dict: UserAPIKeyAuth | None,
+        route_type: str, user_api_key_dict: UserAPIKeyAuth | None, queued: bool = False,
     ) -> Awaitable[ModelResponse]:
         routed.append(data)
         return asyncio.sleep(0, result=ModelResponse(id="summary", model="compactor"))

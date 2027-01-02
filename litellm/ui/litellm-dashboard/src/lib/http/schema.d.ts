@@ -12261,7 +12261,6 @@ export interface paths {
          *     - /model_group/info?team_id=team-1 returns the model groups that team can call, under the names the team calls them, including the team's own (BYOK) models. The caller must be a member of the team or a proxy admin
          *
          *
-         *
          *     Example Request (All Models):
          *     ```shell
          *     curl -X 'GET'     'http://localhost:4000/model_group/info'     -H 'accept: application/json'     -H "x-api-key: $LITELLM_MASTER_KEY"
@@ -15929,7 +15928,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Async Queue Request */
+        /**
+         * Async Queue Request
+         * @description /chat/completions, except every request waits its turn in the scheduler's priority queue.
+         */
         post: operations["async_queue_request_queue_chat_completions_post"];
         delete?: never;
         options?: never;

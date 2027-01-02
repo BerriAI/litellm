@@ -211,7 +211,8 @@ class TestCheckToolsAllowlist:
         )
 
     @pytest.mark.asyncio
-    async def test_disallowed_tool_raises(self):
+    @pytest.mark.parametrize("route", ["/v1/chat/completions", "/queue/chat/completions"])
+    async def test_disallowed_tool_raises(self, route: str):
         token = _token(metadata={"allowed_tools": ["other_tool"]})
         body = {"tools": [{"type": "function", "function": {"name": "get_weather"}}]}
         with pytest.raises(ProxyException) as exc_info:
@@ -219,7 +220,7 @@ class TestCheckToolsAllowlist:
                 request_body=body,
                 valid_token=token,
                 team_object=None,
-                route="/v1/chat/completions",
+                route=route,
             )
         assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
         assert "get_weather" in str(exc_info.value.message)

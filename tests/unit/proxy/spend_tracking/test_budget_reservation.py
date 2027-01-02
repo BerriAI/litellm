@@ -77,7 +77,9 @@ def _budgeted_token() -> UserAPIKeyAuth:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["/v1/messages", "/v1/chat/completions", "/anthropic/v1/messages"])
+@pytest.mark.parametrize(
+    "route", ["/v1/messages", "/v1/chat/completions", "/queue/chat/completions", "/anthropic/v1/messages"]
+)
 @pytest.mark.parametrize("oauth,operator,skip", [(True, False, True), (False, False, False), (True, True, False)])
 @pytest.mark.parametrize("api_rates", [False, True])
 @pytest.mark.parametrize(
@@ -788,6 +790,18 @@ async def _reserved_input_tokens(router: Router, model: str, route: str, message
         request_body={"model": model, "messages": messages}, route=route, llm_router=router, team_id=None
     )
     return counts[model]
+
+
+@pytest.mark.asyncio
+async def test_a_queued_chat_request_reserves_the_pdf_pages_the_same_chat_request_reserves() -> None:
+    from tests.unit.proxy.spend_tracking.test_input_tokens import _one_page_pdf_message
+
+    router: Final = _router_with_groups(("on-openai", "openai/gpt-5.6-sol"))
+    two_pdfs: Final = [*_one_page_pdf_message(), *_one_page_pdf_message()]
+
+    assert await _reserved_input_tokens(router, "on-openai", "/queue/chat/completions", two_pdfs) == (
+        await _reserved_input_tokens(router, "on-openai", "/v1/chat/completions", two_pdfs)
+    )
 
 
 @pytest.mark.asyncio

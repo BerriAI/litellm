@@ -272,6 +272,7 @@ class LiteLLMRoutes(enum.Enum):
         "/openai/deployments/{model}/chat/completions",
         "/chat/completions",
         "/v1/chat/completions",
+        "/queue/chat/completions",
         "/v1/litellm-chat/conversations",
         "/v1/litellm-chat/conversations/{chat_id}",
         "/v1/litellm-chat/vercel-ai/chat",

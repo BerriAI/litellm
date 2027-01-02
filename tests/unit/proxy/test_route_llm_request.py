@@ -1453,6 +1453,34 @@ async def test_route_request_keeps_router_only_override_settings_out_of_pass_thr
 
 
 @pytest.mark.asyncio
+async def test_a_queued_request_for_a_model_the_router_does_not_list_is_refused_instead_of_skipping_the_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-pass-through")
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-4",
+                "litellm_params": {"model": "openai/gpt-4", "api_key": "sk-proxy", "api_base": _PROXY_DEPLOYMENT_BASE},
+            }
+        ],
+        router_general_settings=RouterGeneralSettings(pass_through_all_models=True),
+    )
+    data: Final = {"model": "openai/gpt-pass-through", "messages": list(_HELLO_MESSAGES), "priority": 3}
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+            return_value=_chat_completion_response("gpt-pass-through")
+        )
+        with pytest.raises(ProxyModelNotFoundError):
+            await (await route_request(dict(data), router, None, "acompletion", queued=True))
+        await (await route_request(dict(data), router, None, "acompletion"))
+
+    assert upstream.call_count == 1
+
+
+@pytest.mark.asyncio
 async def test_route_request_keeps_key_fallbacks_out_of_pass_through_provider_body(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

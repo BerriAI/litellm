@@ -338,7 +338,7 @@ def get_model_from_request_context(
 
 _CLAUDE_MODEL_ROUTES: Final = frozenset(
     f"/{prefix}{endpoint}" for prefix in ("", "v1/") for endpoint in ("messages", "chat/completions", "responses")
-)
+) | {"/queue/chat/completions"}
 _FetchedT = TypeVar("_FetchedT")
 _CLAUDE_MODEL_NORMALIZED: Final = "litellm.claude_model_normalized"
 _GENERAL_SETTINGS_ADAPTER: Final = TypeAdapter(dict[str, object])
@@ -397,6 +397,7 @@ _SERVED_MODEL_BUDGET_WAIVER_ROUTES: Final = frozenset(
     {
         "/chat/completions",
         "/v1/chat/completions",
+        "/queue/chat/completions",
         "/completions",
         "/v1/completions",
         "/responses",

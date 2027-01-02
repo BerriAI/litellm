@@ -618,6 +618,26 @@ def raise_if_body_param_mistyped(route_type: str, data: Mapping[str, object]) ->
     )
 
 
+class ProxyUnqueueableRequestError(ProxyException):
+    def __init__(self, param: str, what: str) -> None:
+        super().__init__(
+            message=(
+                f"{what} cannot wait in the proxy's priority queue, so /queue/chat/completions refuses it. "
+                "Send it to /v1/chat/completions instead."
+            ),
+            type="invalid_request_error",
+            param=param,
+            code=status.HTTP_400_BAD_REQUEST,
+        )
+
+
+def _raise_if_the_proxy_router_cannot_queue(request_fields: Mapping[str, object]) -> None:
+    if "user_config" in request_fields:
+        raise ProxyUnqueueableRequestError("user_config", "A request with its own user_config")
+    if _is_a2a_agent_model(request_fields.get("model")):
+        raise ProxyUnqueueableRequestError("model", "An agent model")
+
+
 class ProxyCommaSeparatedModelsStreamError(ProxyException):
     def __init__(self) -> None:
         super().__init__(
@@ -1234,6 +1254,7 @@ async def route_request(
     user_model: str | None,
     route_type: RouteType,
     user_api_key_dict: UserAPIKeyAuth | None = None,
+    queued: bool = False,
 ) -> Awaitable[object]:
     """
     Common helper to route the request
@@ -1248,6 +1269,7 @@ async def route_request(
             route_type=route_type,
             router_only_settings_from_override=router_only_settings_from_override,
             user_api_key_dict=user_api_key_dict,
+            queued=queued,
         )
     except (ProxyModelNotFoundError, ProxyMissingParamWithoutLoadedModelError) as e:
         requested_model: Final = data.get("model", "")
@@ -1271,6 +1293,7 @@ async def route_request(
             route_type=route_type,
             router_only_settings_from_override=router_only_settings_from_override,
             user_api_key_dict=user_api_key_dict,
+            queued=queued,
         )
 
 
@@ -1281,6 +1304,7 @@ async def _route_request_single_attempt(
     route_type: RouteType,
     router_only_settings_from_override: frozenset[str],
     user_api_key_dict: UserAPIKeyAuth | None = None,
+    queued: bool = False,
 ) -> Awaitable[object]:
     raise_if_a_model_name_holds_a_newline(route_type=route_type, data=data)  # pyright: ignore[reportUnknownArgumentType]  # route_request takes an untyped dict body
     raise_if_required_body_param_missing(route_type=route_type, data=data, llm_router=llm_router)
@@ -1318,6 +1342,8 @@ async def _route_request_single_attempt(
         if "generationConfig" in data and "config" not in data:
             data["config"] = data.pop("generationConfig")
     request_fields: Final = _REQUEST_FIELDS.validate_python(data)
+    if queued:
+        _raise_if_the_proxy_router_cannot_queue(request_fields)
     if not is_blank_credential(request_fields.get("api_key")) or not is_blank_credential(
         request_fields.get("api_base")
     ):
@@ -1328,6 +1354,7 @@ async def _route_request_single_attempt(
 
     elif (
         route_type == "acompletion"
+        and not queued
         and isinstance(comma_separated_models := data.get("model"), str)
         and "," in comma_separated_models
         and llm_router is not None
@@ -1500,7 +1527,7 @@ async def _route_request_single_attempt(
         elif data["model"] not in router_model_names:
             # Check wildcards before checking deployment_names
             # Priority: 1. Exact model_name match, 2. Wildcard match, 3. deployment_names match
-            if llm_router.settings().router_general_settings.pass_through_all_models:
+            if llm_router.settings().router_general_settings.pass_through_all_models and not queued:
                 return direct_litellm_endpoint()(**direct_litellm_kwargs())
             elif (
                 llm_router.settings().default_deployment is not None

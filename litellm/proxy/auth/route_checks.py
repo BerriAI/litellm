@@ -129,8 +129,6 @@ _SELF_SCOPED_CREDENTIAL_ROUTES: Final = (
 )
 
 
-_QUEUED_INFERENCE_ROUTES: Final = frozenset({"/queue/chat/completions"})
-
 _UNBILLED_ROUTES: Final[frozenset[str]] = frozenset(
     {
         *MODEL_LIST_ROUTES,
@@ -581,7 +579,7 @@ class RouteChecks:
 
     @staticmethod
     def runs_inference_checks(route: str) -> bool:
-        return route in _QUEUED_INFERENCE_ROUTES or RouteChecks.is_llm_api_route(route=route)
+        return RouteChecks.is_llm_api_route(route=route)
 
     @staticmethod
     def is_llm_api_route(route: str) -> bool:
