@@ -167,14 +167,14 @@ describe("Artifacts page", () => {
     );
   });
 
-  it("keeps a saved artifact limit when the list refreshes during a domain edit", async () => {
+  it.each(["capacity", "links"] as const)("keeps saved %s during a refresh", async (first) => {
     const user = userEvent.setup();
     useAuthorizedMock.mockReturnValue({ userId: "admin", userRole: "Admin", accessToken: "test" });
     const listing = {
       artifacts: [],
       has_more: false,
       managed_viewer_fields: [],
-      viewer_policy: { allowed_link_domains: [], allowed_image_domains: [], allowed_data_origins: [] },
+      viewer_policy: { allowed_link_domains: ["*"], allowed_image_domains: [], allowed_data_origins: [] },
       artifact_capacity: { max_artifacts_per_user: 200, managed_by_config: false },
     };
     const refresh = Promise.withResolvers<void>();
@@ -184,39 +184,46 @@ describe("Artifacts page", () => {
         if (request.method !== "GET") return respond(request);
         if (!requests("PATCH").length) return json(listing);
         await refresh.promise;
-        return json({
+        const refreshed = {
           ...listing,
           managed_viewer_fields: ["allowed_image_domains"],
-          artifact_capacity: { max_artifacts_per_user: 500, managed_by_config: false },
-        });
+          viewer_policy: { ...listing.viewer_policy, allowed_link_domains: first === "links" ? [] : ["*"] },
+          artifact_capacity: { ...listing.artifact_capacity, max_artifacts_per_user: first === "capacity" ? 500 : 200 },
+        };
+        return json(refreshed);
       }),
     );
+    const edit = async (field: "capacity" | "links") => {
+      await user.click(await screen.findByRole("button", { name: "Artifact settings" }));
+      const dialog = within(await screen.findByRole("dialog"));
+      const save = dialog.getByRole("button", { name: "Save changes" });
+      if (field === "capacity") {
+        const capacity = dialog.getByRole("spinbutton", { name: "Maximum artifacts per user" });
+        expect(capacity).toHaveValue(200);
+        fireEvent.change(capacity, { target: { value: "0" } });
+        expect(save).toBeDisabled();
+        fireEvent.change(capacity, { target: { value: "500" } });
+      } else {
+        await user.click(dialog.getByRole("combobox", { name: "External links" }));
+        await user.click(await screen.findByRole("option", { name: "Off" }));
+      }
+      return save;
+    };
     renderPage();
-    await user.click(await screen.findByRole("button", { name: "Artifact settings" }));
-    const dialog = within(await screen.findByRole("dialog"));
-    const capacity = dialog.getByRole("spinbutton", { name: "Maximum artifacts per user" });
-    const save = dialog.getByRole("button", { name: "Save changes" });
-    expect(capacity).toHaveValue(200);
-    fireEvent.change(capacity, { target: { value: "0" } });
-    expect(save).toBeDisabled();
-    fireEvent.change(capacity, { target: { value: "500" } });
+    await user.click(await edit(first));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    const second = first === "capacity" ? "links" : "capacity";
+    const save = await edit(second);
+    refresh.resolve();
+    await screen.findByText("Managed by config");
     await user.click(save);
+    const updates = { capacity: { artifact_max_per_user: 500 }, links: { artifact_allowed_link_domains: [] } };
     await waitFor(() =>
       expect(requests("PATCH")).toEqual([
-        { method: "PATCH", path: "/update/ui_settings", body: { artifact_max_per_user: 500 } },
+        { method: "PATCH", path: "/update/ui_settings", body: updates[first] },
+        { method: "PATCH", path: "/update/ui_settings", body: updates[second] },
       ]),
     );
-
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-    await user.click(screen.getByRole("button", { name: "Artifact settings" }));
-    const reopened = within(await screen.findByRole("dialog"));
-    await user.click(reopened.getByRole("combobox", { name: "External links" }));
-    await user.click(await screen.findByRole("option", { name: "Any HTTPS destination" }));
-    refresh.resolve();
-    await reopened.findByText("Managed by config");
-    await user.click(reopened.getByRole("button", { name: "Save changes" }));
-    await waitFor(() => expect(requests("PATCH")).toHaveLength(2));
-    expect(requests("PATCH")[1].body).toEqual({ artifact_allowed_link_domains: ["*"] });
   });
 
   it.each([

@@ -113,7 +113,10 @@ interface Props {
 
 function SettingsDialog({ policy, managed, capacity, onSaved, close }: Props & { close: () => void }) {
   const { t } = useTranslation();
-  const form = useZodForm(artifactSettingsSchema, { defaultValues: toArtifactSettingsForm(policy) });
+  const form = useZodForm(artifactSettingsSchema, {
+    values: toArtifactSettingsForm(policy),
+    resetOptions: { keepDirtyValues: true },
+  });
   const [links, images, data] = useWatch({ control: form.control, name: ["links", "images", "data"] });
   const [editedCapacity, setEditedCapacity] = useState<string>();
   const capacityDraft = editedCapacity ?? capacity?.max_artifacts_per_user ?? "";
