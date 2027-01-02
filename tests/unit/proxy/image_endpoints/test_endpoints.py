@@ -1131,6 +1131,215 @@ def test_image_edit_json_body_with_image_references_reaches_openai_as_json(monke
     assert [image["b64_json"] for image in response.json()["data"]] == ["ZWRpdGVk"]
 
 
+class _MessagesWritingHook(CustomLogger):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict[str, object],
+        call_type: object,
+    ) -> dict[str, object]:
+        return {**data, "messages": [{"role": "user", "content": data.get("prompt")}]}
+
+
+def _edit_through_openai(
+    monkeypatch: pytest.MonkeyPatch,
+    deployments: tuple[Mapping[str, object], ...] = ({},),
+    callbacks: tuple[CustomLogger, ...] = (),
+    **request: object,
+) -> tuple[httpx.Response, respx.Route]:
+    from litellm.proxy import proxy_server
+
+    cache: Final = UserApiKeyCache()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-image-1",
+                "litellm_params": {
+                    "model": "openai/gpt-image-1",
+                    "api_key": "upstream-key",
+                    "api_base": "https://edit.example/v1",
+                    **params,
+                },
+            }
+            for params in deployments
+        ],
+        num_retries=0,
+    )
+    monkeypatch.setattr(litellm, "callbacks", list(callbacks))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "model_alias_map", {})
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "proxy_config", ProxyConfig())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=cache))
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "version", "test-version")
+    app: Final = FastAPI()
+    app.include_router(endpoints.router)
+    app.add_exception_handler(ProxyException, proxy_server.openai_exception_handler)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth()
+
+    try:
+        with respx.mock(assert_all_called=False) as respx_mock:
+            upstream: Final = respx_mock.post("https://edit.example/v1/images/edits").mock(
+                return_value=httpx.Response(200, json={"created": 1712697600, "data": [{"b64_json": "ZWRpdGVk"}]})
+            )
+            with TestClient(app, raise_server_exceptions=False) as client:
+                response: Final = client.post("/v1/images/edits", **request)  # pyright: ignore[reportArgumentType]  # each case passes the TestClient keyword it needs
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+    return response, upstream
+
+
+_EDIT_IMAGE_UPLOAD: Final = {"image": ("tree.png", b"\x89PNG\r\n\x1a\ntree", "image/png")}
+_EDIT_IMAGE_REFERENCE: Final = [{"image_url": "https://images.example/tree.png"}]
+_EMAIL_REQUEST: Final = "add a name tag for jane@example.com"
+
+
+def _form_edit(**fields: str) -> Mapping[str, object]:
+    return {"files": _EDIT_IMAGE_UPLOAD, "data": {"model": "gpt-image-1", **fields}}
+
+
+def _json_edit(**fields: object) -> Mapping[str, object]:
+    return {"json": {"model": "gpt-image-1", "images": _EDIT_IMAGE_REFERENCE, "prompt": "add a hat", **fields}}
+
+
+_MISPLACED_PROMPT_EDITS: Final = [
+    pytest.param(_form_edit(**{"prompt[]": _EMAIL_REQUEST}), "prompt[]", id="form_prompt_array"),
+    pytest.param(_form_edit(**{"prompt": "add a hat", "prompt[]": _EMAIL_REQUEST}), "prompt[]", id="form_prompt_and_array"),
+    pytest.param(_form_edit(prompt="add a hat", messages=_EMAIL_REQUEST), "messages", id="form_messages"),
+    pytest.param(
+        _form_edit(**{"prompt": "add a hat", "messages[][content]": _EMAIL_REQUEST}),
+        "messages[][content]",
+        id="form_messages_array",
+    ),
+    pytest.param(_json_edit(messages=_EMAIL_REQUEST), "messages", id="json_messages"),
+    pytest.param(_json_edit(extra_body={"messages": _EMAIL_REQUEST}), "extra_body.messages", id="json_extra_body_messages"),
+    pytest.param(_json_edit(extra_body={"prompt[]": _EMAIL_REQUEST}), "extra_body.prompt[]", id="json_extra_body_prompt_array"),
+    pytest.param(_json_edit(extra_body={"prompt": _EMAIL_REQUEST}), "extra_body.prompt", id="json_extra_body_prompt"),
+]
+
+
+@pytest.mark.parametrize(("request_fields", "misplaced"), _MISPLACED_PROMPT_EDITS)
+def test_image_edit_prompt_text_outside_prompt_never_reaches_the_provider(
+    monkeypatch: pytest.MonkeyPatch, request_fields: Mapping[str, object], misplaced: str
+) -> None:
+    """regression: input guardrails read only `prompt`, so prompt text sent under another field reached OpenAI unguarded."""
+    response, upstream = _edit_through_openai(monkeypatch, **request_fields)
+
+    assert response.status_code == 400, response.text
+    error: Final = response.json()["error"]
+    assert (error["type"], error["param"]) == ("invalid_request_error", misplaced)
+    assert upstream.calls.call_count == 0
+
+
+_DROPPABLE_PROMPT_EDITS: Final = [case for case in _MISPLACED_PROMPT_EDITS if case.id != "form_prompt_array"]
+
+
+@pytest.mark.parametrize(("request_fields", "misplaced"), _DROPPABLE_PROMPT_EDITS)
+def test_image_edit_drop_params_drops_prompt_text_outside_prompt_and_serves_the_edit(
+    monkeypatch: pytest.MonkeyPatch, request_fields: Mapping[str, object], misplaced: str
+) -> None:
+    response, upstream = _edit_through_openai(monkeypatch, deployments=({"drop_params": True},), **request_fields)
+
+    assert response.status_code == 200, (misplaced, response.text)
+    assert upstream.calls.call_count == 1
+    assert b"jane@example.com" not in upstream.calls.last.request.content
+
+
+class _EditFailureRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: list[Exception] = []  # mutable-ok: the double records each failure the proxy reports
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.failures.append(original_exception)
+
+
+def test_a_refused_image_edit_is_reported_as_a_failed_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorder: Final = _EditFailureRecorder()
+
+    response, _ = _edit_through_openai(monkeypatch, callbacks=(recorder,), **_form_edit(**{"prompt[]": _EMAIL_REQUEST}))
+
+    assert response.status_code == 400, response.text
+    assert "x-litellm-call-id" in response.headers
+    assert [getattr(failure, "param", None) for failure in recorder.failures] == ["prompt[]"]
+
+
+def test_image_edit_with_only_a_bracketed_prompt_answers_400_even_with_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, upstream = _edit_through_openai(
+        monkeypatch, deployments=({"drop_params": True},), **_form_edit(**{"prompt[]": _EMAIL_REQUEST})
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "prompt[]"
+    assert upstream.calls.call_count == 0
+
+
+def test_image_edit_additional_drop_params_naming_messages_drops_its_bracketed_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, upstream = _edit_through_openai(
+        monkeypatch,
+        deployments=({"additional_drop_params": ["messages"]},),
+        **_form_edit(**{"prompt": "add a hat", "messages[][role]": "user", "messages[][content]": _EMAIL_REQUEST}),
+    )
+
+    assert response.status_code == 200, response.text
+    assert b"jane@example.com" not in upstream.calls.last.request.content
+
+
+def test_image_edit_extra_body_nested_in_extra_body_never_reaches_the_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    response, upstream = _edit_through_openai(
+        monkeypatch, **_json_edit(extra_body={"extra_body": {"messages": _EMAIL_REQUEST}})
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "extra_body.extra_body"
+    assert upstream.calls.call_count == 0
+
+
+def test_image_edit_answers_400_when_any_deployment_of_the_model_keeps_the_field(monkeypatch: pytest.MonkeyPatch) -> None:
+    response, upstream = _edit_through_openai(
+        monkeypatch, deployments=({"drop_params": True}, {}), **_json_edit(messages=_EMAIL_REQUEST)
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "messages"
+    assert upstream.calls.call_count == 0
+
+
+def test_image_edit_serves_messages_a_pre_call_hook_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    response, upstream = _edit_through_openai(
+        monkeypatch, callbacks=(_MessagesWritingHook(),), **_form_edit(prompt="add a hat")
+    )
+
+    assert response.status_code == 200, response.text
+    assert upstream.calls.call_count == 1
+
+
+def test_image_edit_fields_named_like_prompt_but_outside_it_still_reach_the_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    response, upstream = _edit_through_openai(
+        monkeypatch, **_form_edit(prompt="add a hat", prompt_strength="0.4", negative_prompt="blurry")
+    )
+
+    assert response.status_code == 200, response.text
+    sent: Final = upstream.calls.last.request.content
+    assert b'name="prompt"\r\n\r\nadd a hat' in sent
+    assert b'name="prompt_strength"\r\n\r\n0.4' in sent
+    assert b'name="negative_prompt"\r\n\r\nblurry' in sent
+
+
 _STREAMED_IMAGE: Final = "RklOQUw="
 _STREAMED_USAGE: Final = {
     "total_tokens": 220,

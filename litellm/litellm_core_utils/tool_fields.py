@@ -1,7 +1,7 @@
 import hashlib
 from collections.abc import Callable, Container, Mapping, Sequence
 from dataclasses import dataclass
-from functools import lru_cache, reduce
+from functools import lru_cache, partial, reduce
 from itertools import chain
 from types import MappingProxyType
 from typing import Annotated, Final, Protocol, TypeAlias, TypeVar
@@ -395,6 +395,113 @@ def resolve_tool_fields(
     data: Mapping[str, object], candidates: Callable[[], tuple[DropPolicy, ...]]
 ) -> Mapping[str, object] | MalformedField:
     return _resolve_malformed_fields(data, _malformed_tool_fields(data), candidates)
+
+
+_PROMPT_FIELD_ROOTS: Final = frozenset({"prompt", "messages"})
+_EXTRA_BODY_PREFIX: Final = "extra_body."
+
+
+def _field_root(name: str) -> str:
+    return name.split("[", 1)[0]
+
+
+def _is_prompt_field(name: str) -> bool:
+    return _field_root(name) in _PROMPT_FIELD_ROOTS
+
+
+def _without_top_level_field(name: str, data: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in data.items() if key != name}
+
+
+def _without_extra_body_field(name: str, data: Mapping[str, object]) -> Mapping[str, object]:
+    extra_body: Final = as_str_mapping(data.get("extra_body")) or {}
+    return {**data, "extra_body": {key: value for key, value in extra_body.items() if key != name}}
+
+
+def _prompt_outside_prompt(
+    field: str, dropped: Callable[[Mapping[str, object]], Mapping[str, object]], droppable: bool = True
+) -> tuple[MalformedField, bool]:
+    drop_hint: Final = (
+        f", or set `drop_params: true` on the request, on the deployment, or in `litellm_settings` to drop "
+        f"'{field}' instead"
+        if droppable
+        else ""
+    )
+    return (
+        MalformedField(
+            field, f"Unsupported parameter: '{field}'. Send the prompt as one string in 'prompt'{drop_hint}.", dropped
+        ),
+        droppable,
+    )
+
+
+def _extra_body_of_the_wrong_type(extra_body: object) -> tuple[MalformedField, bool]:
+    return (
+        MalformedField(
+            "extra_body",
+            f"Invalid type for 'extra_body': expected an object, but got {type(extra_body).__name__} instead. Set "
+            "`drop_params: true` on the request, on the deployment, or in `litellm_settings` to drop it instead.",
+            partial(_without_top_level_field, "extra_body"),
+        ),
+        True,
+    )
+
+
+def _prompt_fields_outside_prompt(data: Mapping[str, object]) -> tuple[tuple[MalformedField, bool], ...]:
+    raw_extra_body: Final = data.get("extra_body")
+    extra_body: Final = as_str_mapping(raw_extra_body)
+    mistyped: Final = (
+        (_extra_body_of_the_wrong_type(raw_extra_body),) if raw_extra_body is not None and extra_body is None else ()
+    )
+    has_prompt: Final = isinstance(data.get("prompt"), str)
+    top_level: Final = (
+        _prompt_outside_prompt(
+            name, partial(_without_top_level_field, name), has_prompt or _field_root(name) != "prompt"
+        )
+        for name in data
+        if name != "prompt" and _is_prompt_field(name)
+    )
+    nested: Final = (
+        _prompt_outside_prompt(f"{_EXTRA_BODY_PREFIX}{name}", partial(_without_extra_body_field, name))
+        for name in extra_body or {}
+        if _is_prompt_field(name) or name == "extra_body"
+    )
+    return (*mistyped, *top_level, *nested)
+
+
+def _drop_names(field: str) -> frozenset[str]:
+    return frozenset({field, _field_root(field.removeprefix(_EXTRA_BODY_PREFIX))})
+
+
+def _drops(policy: DropPolicy, field: str) -> bool:
+    return any(policy.drops(name) for name in _drop_names(field))
+
+
+def resolve_prompt_fields(
+    data: Mapping[str, object], candidates: Callable[[], tuple[DropPolicy, ...]]
+) -> Mapping[str, object] | MalformedField:
+    """
+    Input guardrails on image edits and videos read only ``prompt``, while the provider gets every other field the
+    caller sent, ``extra_body`` included, and form parsers read ``prompt[]`` as ``prompt``. So prompt text under
+    another ``prompt`` or ``messages`` field is dropped only when every deployment the request can reach drops it,
+    and answers 400 otherwise, before a guardrail or a deployment sees the request. A bracketed prompt with no plain
+    prompt beside it always answers 400, since dropping it would send the request with no prompt.
+    """
+    misplaced: Final = _prompt_fields_outside_prompt(data)
+    if not misplaced:
+        return data
+    policies: Final = candidates()
+    rejected: Final = next(
+        (
+            field
+            for field, droppable in misplaced
+            if not droppable or not all(_drops(policy, field.field) for policy in policies)
+        ),
+        None,
+    )
+    if rejected is not None:
+        return rejected
+    return reduce(lambda resolved, field: field.dropped(resolved), (field for field, _ in misplaced), data)
 
 
 def _the_call_holds_the_client_drop_list(kwargs: Mapping[str, object]) -> bool:

@@ -551,12 +551,18 @@ _ARRAY: Final = BodyParamShape(accepted=(list,), description="an array")
 _REQUIRED_ARRAY: Final = BodyParamShape(accepted=(list,), description="an array", null_allowed=False)
 # A single input item object is still accepted because the bridged providers wrap it into a one-item list.
 _RESPONSES_INPUT: Final = BodyParamShape(accepted=(str, list, Mapping), description="a string or an array")
+_STRING: Final = BodyParamShape(accepted=(str,), description="a string")
+_VIDEO_PROMPT_FIELDS: Final = MappingProxyType({"prompt": _STRING})
 
 BODY_PARAM_SHAPES_BY_ROUTE: Final[Mapping[str, Mapping[str, BodyParamShape]]] = MappingProxyType(
     {
         "acompletion": MappingProxyType({"messages": _ARRAY}),
         "anthropic_messages": MappingProxyType({"messages": _REQUIRED_ARRAY}),
         "aresponses": MappingProxyType({"input": _RESPONSES_INPUT}),
+        "avideo_generation": _VIDEO_PROMPT_FIELDS,
+        "avideo_edit": _VIDEO_PROMPT_FIELDS,
+        "avideo_extension": _VIDEO_PROMPT_FIELDS,
+        "avideo_remix": _VIDEO_PROMPT_FIELDS,
     }
 )
 
