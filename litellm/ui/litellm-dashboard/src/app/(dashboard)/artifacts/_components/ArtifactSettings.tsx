@@ -67,7 +67,9 @@ function DomainField({
         disabled={managed}
         value={value.mode}
         onValueChange={(mode) => {
-          if (mode === "off" || mode === "specific" || mode === "any") onChange({ ...value, mode });
+          if (mode === "off" || mode === "specific" || mode === "any") {
+            onChange({ mode, text: mode === "specific" ? value.text : "" });
+          }
         }}
       >
         <SelectTrigger id={id} className="w-full">

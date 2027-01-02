@@ -221,6 +221,13 @@ describe("Artifacts page", () => {
       expect(save).toBeDisabled();
       fireEvent.change(capacity, { target: { value: "201" } });
       fireEvent.change(capacity, { target: { value: "200" } });
+    } else {
+      const links = screen.getByRole("combobox", { name: "External links" });
+      await user.click(links);
+      await user.click(await screen.findByRole("option", { name: "Specific domains" }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Link domains" }), { target: { value: "example.org" } });
+      await user.click(links);
+      await user.click(await screen.findByRole("option", { name: "Any HTTPS destination" }));
     }
     refresh.resolve();
     await screen.findByText("Managed by config");
