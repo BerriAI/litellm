@@ -897,6 +897,7 @@ class TestProxyInitializationHelpers:
         if hasattr(StatReload, "_litellm_patched_config_paths"):
             StatReload._litellm_patched_config_paths.clear()
         monkeypatch.delenv("LITELLM_DEV_ENV_HOT_RELOAD", raising=False)
+        monkeypatch.delenv("LITELLM_DEV_ENV_EXPORTED_NAMES", raising=False)
 
         config_file = tmp_path / "config.yaml"
         config_file.write_text("model_list: []\n")
@@ -906,7 +907,7 @@ class TestProxyInitializationHelpers:
 
         uvicorn_args: dict = {}
         with patch("litellm._logging.verbose_proxy_logger.warning") as mock_warning:
-            ProxyInitializationHelpers._configure_dev_reload(uvicorn_args, str(config_file))
+            ProxyInitializationHelpers._configure_dev_reload(uvicorn_args, str(config_file), ("DATABASE_URL",))
 
         assert os.environ["LITELLM_DEV_ENV_HOT_RELOAD"] == "True"
         assert uvicorn_args["reload"] is True
@@ -916,6 +917,7 @@ class TestProxyInitializationHelpers:
         warning_text = mock_warning.call_args.args[0].lower()
         assert "override" in warning_text
         assert ".env" in warning_text
+        assert "DATABASE_URL" in mock_warning.call_args.args[1]
 
         fake_self: Final = types.SimpleNamespace(config=types.SimpleNamespace(reload_dirs=[tmp_path]))
         yielded_paths = {Path(p).resolve() for p in StatReload.iter_py_files(fake_self)}
