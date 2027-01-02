@@ -26,6 +26,8 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
     get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
 )
@@ -33,6 +35,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
     get_last_user_message,
 )
+from litellm.llms.anthropic.messages.native.utils import filtered_safeguard_results, redacted_stop_details
 from litellm.llms.base_llm.guardrail_translation.utils import (
     choice_refusal,
     effective_scan_only_tool_results_for_guardrail,
@@ -97,19 +100,107 @@ def _changed_line_indexes(original: Sequence[str], redacted: Sequence[str]) -> r
     return range(prefix, len(original) - suffix)
 
 
-def _redaction_by_text(texts: Sequence[str], redaction: str) -> Mapping[str, str] | None:
+def _redaction_by_position(texts: Sequence[str], redaction: str) -> tuple[str, ...] | None:
     lines: Final = redaction.split("\n")
     counts: Final = tuple(text.count("\n") + 1 for text in texts)
     if len(lines) != sum(counts):
         return None
     starts: Final = accumulate(counts, initial=0)
-    return {text: "\n".join(lines[start : start + count]) for text, start, count in zip(texts, starts, counts)}
+    return tuple("\n".join(lines[start : start + count]) for start, count in zip(starts, counts))
+
+
+def _redaction_by_text(texts: Sequence[str], redaction: str) -> Mapping[str, str] | None:
+    by_position: Final = _redaction_by_position(texts, redaction)
+    return None if by_position is None else dict(zip(texts, by_position))
 
 
 def _texts_changed_by(texts: Sequence[str], redacted: str) -> frozenset[str]:
     owners: Final = tuple(chain.from_iterable(repeat(text, text.count("\n") + 1) for text in texts))
     changed: Final = _changed_line_indexes(tuple("\n".join(texts).split("\n")), tuple(redacted.split("\n")))
     return frozenset(owners[index] for index in changed)
+
+
+_ANTHROPIC_TOOL_CALL_BLOCK_TYPES: Final = frozenset({"tool_use", "server_tool_use", "mcp_tool_use"})
+
+
+def _anthropic_message_blocks(response: object) -> Sequence[object] | None:
+    """Content blocks of a non-streaming ``/v1/messages`` reply, which reaches this hook as the Messages body."""
+    message: Final = as_str_mapping(response)
+    if message is None or message.get("type") != "message":
+        return None
+    return as_object_list(message.get("content"))
+
+
+def _anthropic_text_blocks(blocks: Sequence[object]) -> tuple[tuple[int, Mapping[str, object], str], ...]:
+    fields_by_index: Final = ((index, as_str_mapping(block)) for index, block in enumerate(blocks))
+    return tuple(
+        (index, fields, text)
+        for index, fields in fields_by_index
+        if fields is not None and fields.get("type") == "text" and isinstance(text := fields.get("text"), str)
+    )
+
+
+def _anthropic_message_text(blocks: Sequence[object]) -> str:
+    return "\n".join(text for _, _, text in _anthropic_text_blocks(blocks))
+
+
+def _rewritten_text_block(fields: Mapping[str, object], text: str, rewrite: str) -> Mapping[str, object] | None:
+    if rewrite == text:
+        return fields
+    if not rewrite.strip():
+        return None
+    return {key: value for key, value in fields.items() if key != "citations"} | {"text": rewrite}
+
+
+def _anthropic_masked_blocks(blocks: Sequence[object], redaction: str) -> list[object]:  # mutable-ok: a JSON array
+    """``blocks`` with each text block rewritten to its own lines of ``redaction``, which covers them all joined.
+
+    A rewritten block loses its citations, as a masked stream does, since each quotes source text the redaction
+    may have just replaced, and one rewritten to only whitespace is dropped, since Anthropic rejects such a text
+    block on the next turn. A redaction that no longer lines up with the blocks goes whole on the first one instead.
+    """
+    text_blocks: Final = _anthropic_text_blocks(blocks)
+    texts: Final = tuple(text for _, _, text in text_blocks)
+    rewrites: Final = _redaction_by_position(texts, redaction) or (redaction, *repeat("", len(texts) - 1))
+    rewritten: Final = {
+        index: _rewritten_text_block(fields, text, rewrite)
+        for (index, fields, text), rewrite in zip(text_blocks, rewrites)
+    }
+    delivered: Final = (rewritten.get(index, block) for index, block in enumerate(blocks))
+    return [block for block in delivered if block is not None]
+
+
+def _anthropic_tool_use_ids(blocks: Sequence[object]) -> frozenset[str]:
+    tool_calls: Final = (fields for block in blocks if (fields := as_str_mapping(block)) is not None)
+    return frozenset(
+        tool_use_id
+        for fields in tool_calls
+        if fields.get("type") in _ANTHROPIC_TOOL_CALL_BLOCK_TYPES and isinstance(tool_use_id := fields.get("id"), str)
+    )
+
+
+def _anthropic_tool_call_text(block: object) -> str | None:
+    fields: Final = as_str_mapping(block)
+    if fields is None or fields.get("type") not in _ANTHROPIC_TOOL_CALL_BLOCK_TYPES:
+        return None
+    return json.dumps(dict(fields), default=str)
+
+
+def _anthropic_reply_text(blocks: Sequence[object]) -> str:
+    """Text to scan in a Messages reply: what chat scans for the same turn, its text then its tool calls."""
+    tool_calls: Final = map(_anthropic_tool_call_text, blocks)
+    return "\n".join(filter(None, (_anthropic_message_text(blocks), *tool_calls)))
+
+
+_THINKING_BLOCK_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
+
+
+def _delivers_content(blocks: Sequence[object]) -> bool:
+    """Whether a reply holds anything but thinking, which a client cannot use as an answer on its own."""
+    return any(
+        (fields := as_str_mapping(block)) is not None and fields.get("type") not in _THINKING_BLOCK_TYPES
+        for block in blocks
+    )
 
 
 @runtime_checkable
@@ -159,6 +250,18 @@ class _ModelArmorResponse(TypedDict):
     sanitizationResult: NotRequired[ReadOnly[_SanitizationResult]]
     sanitizedText: NotRequired[ReadOnly[str | None]]
     text: NotRequired[ReadOnly[str | None]]
+
+
+def _removed_every_finding(filt: _Filter) -> bool:
+    sdp: Final = filt.get("sdpFilterResult")
+    deidentify: Final = sdp.get("deidentifyResult") if sdp else None
+    data: Final = deidentify.get("data") if deidentify else None
+    return (
+        deidentify is not None
+        and deidentify.get("matchState") == "MATCH_FOUND"
+        and data is not None
+        and data.get("text") == ""
+    )
 
 
 class _ModelArmorResponseRoot(RootModel[_ModelArmorResponse]):
@@ -997,10 +1100,13 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 request_data=request_data,
             )
 
+            anthropic_blocks: Final = _anthropic_message_blocks(response)
             blocked: Final = (
                 self._blocks_unmaskable_response(armor_response)
                 if isinstance(response, ResponsesAPIResponse)
                 else self._should_block_content(armor_response, allow_sanitization=self.mask_response_content)
+                if anthropic_blocks is None
+                else self._blocks_messages_reply(armor_response, anthropic_blocks, content)
             )
             self._log_post_call_armor_response(data, armor_response, blocked=blocked)
 
@@ -1016,7 +1122,11 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 )
 
             # If mask_response_content is enabled, update response with sanitized content
-            if self.mask_response_content:
+            if self.mask_response_content and anthropic_blocks is not None:
+                messages_rewrite: Final = self._messages_rewrite(armor_response)
+                if messages_rewrite is not None and messages_rewrite != content:
+                    await self._mask_anthropic_message_text(response, content, messages_rewrite, request_data)
+            elif self.mask_response_content:
                 sanitized_content: Final = self._get_sanitized_content(armor_response)
                 if sanitized_content and sanitized_content != content:
                     if isinstance(response, ResponsesAPIResponse):
@@ -1099,6 +1209,31 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if message_sanitized and message_sanitized != message_text:
             await self._responses_handler().spread_text_rewrite(response, message_sanitized)
 
+    async def _mask_anthropic_message_text(
+        self, response: object, scanned: str, sanitized: str, request_data: Mapping[str, object]
+    ) -> None:
+        message: Final = as_str_mapping(response)
+        blocks: Final = _anthropic_message_blocks(response)
+        if message is None or blocks is None or not isinstance(response, dict):
+            return
+        message_text: Final = _anthropic_message_text(blocks)
+        if not message_text:
+            return
+        message_sanitized: Final = (
+            sanitized if message_text == scanned else await self._rescanned_messages_text(message_text, request_data)
+        )
+        if message_sanitized is None or message_sanitized == message_text:
+            return
+        response["content"] = _anthropic_masked_blocks(blocks, message_sanitized)  # rebind-ok: the masked reply
+        if "stop_details" in message:
+            response["stop_details"] = redacted_stop_details(  # rebind-ok: its explanation can quote the masked text
+                message["stop_details"], keep_explanations=False
+            )
+        if message.get("safeguard_results") is not None:
+            response["safeguard_results"] = filtered_safeguard_results(  # rebind-ok: same as stop_details
+                message["safeguard_results"], _anthropic_tool_use_ids(blocks), keep_explanations=False
+            )
+
     def _log_post_call_armor_response(
         self, data: Mapping[str, object], armor_response: _ModelArmorResponse, *, blocked: bool
     ) -> None:
@@ -1140,6 +1275,43 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             not self._get_sanitized_content(armor_response) and self._has_deidentify_match(armor_response)
         )
 
+    def _messages_rewrite(self, armor_response: _ModelArmorResponse) -> str | None:
+        """Model Armor's rewrite of a Messages reply, an empty string when it removed every finding, else None."""
+        sanitized: Final = self._get_sanitized_content(armor_response)
+        if sanitized:
+            return sanitized
+        return "" if any(map(_removed_every_finding, self._filter_result_items(armor_response))) else None
+
+    def _blocks_unmaskable_messages_scan(self, armor_response: _ModelArmorResponse) -> bool:
+        return self._should_block_content(armor_response, allow_sanitization=self.mask_response_content) or (
+            self._has_deidentify_match(armor_response) and self._messages_rewrite(armor_response) is None
+        )
+
+    def _blocks_messages_reply(
+        self, armor_response: _ModelArmorResponse, blocks: Sequence[object], scanned: str
+    ) -> bool:
+        """Whether a Messages reply is refused: a finding masking cannot rewrite, or a rewrite that leaves the client
+        nothing but thinking. A reply whose scan took in a tool call always keeps that call, so it is never empty."""
+        if self._blocks_unmaskable_messages_scan(armor_response):
+            return True
+        rewrite: Final = self._messages_rewrite(armor_response) if self.mask_response_content else None
+        if rewrite is None or _anthropic_message_text(blocks) != scanned:
+            return False
+        return not _delivers_content(_anthropic_masked_blocks(blocks, rewrite))
+
+    async def _rescanned_messages_text(self, message_text: str, request_data: Mapping[str, object]) -> str | None:
+        armor_response: Final = await self.make_model_armor_request(
+            content=message_text, source="model_response", request_data=request_data
+        )
+        blocked: Final = self._blocks_unmaskable_messages_scan(armor_response)
+        self._log_post_call_armor_response(request_data, armor_response, blocked=blocked)
+        if blocked:
+            raise HTTPException(
+                status_code=400,
+                detail=self._build_block_error_detail("Response blocked by Model Armor", armor_response),
+            )
+        return self._messages_rewrite(armor_response)
+
     @staticmethod
     def _responses_message_text(response: ResponsesAPIResponse) -> str:
         """Message text of a Responses API response, every part joined as Model Armor scans it."""
@@ -1167,11 +1339,12 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         return "".join((*texts, *(json.dumps(tool_call) for tool_call in tool_calls)))
 
     def _response_content(self, response: object) -> str:
-        return (
-            self._responses_api_response_text(response)
-            if isinstance(response, ResponsesAPIResponse)
-            else self._extract_content_from_response(response)
-        )
+        if isinstance(response, ResponsesAPIResponse):
+            return self._responses_api_response_text(response)
+        anthropic_blocks: Final = _anthropic_message_blocks(response)
+        if anthropic_blocks is not None:
+            return _anthropic_reply_text(anthropic_blocks)
+        return self._extract_content_from_response(response)
 
     @staticmethod
     def _latest_turn_text(messages: Sequence[AllMessageValues]) -> str:
