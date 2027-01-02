@@ -1,4 +1,5 @@
 import logging
+import random
 from typing import Final
 
 import pytest
@@ -189,6 +190,60 @@ def test_native_client_redaction_matches_python() -> None:
     text: Final = "error at /etc/secrets/config on db.internal\nTraceback (most recent call last):\nsecret"
     processor: Final = DiagnosticProcessor(MINIMUM_CUSTOM_KEY_LENGTH)
     assert processor.redact_client_message(text) == _python_redact_internal_details(text)
+
+
+_CLIENT_TEXT_PIECES: Final = (
+    "a",
+    "Z",
+    "9",
+    "-",
+    ".",
+    "..",
+    "_",
+    " ",
+    "é",
+    "/",
+    ":",
+    "\\",
+    "'",
+    "internal",
+    "local",
+    "corp",
+    "lan",
+    "10",
+    "192.168",
+    "0.0.1",
+    "/etc/x",
+    "C:\\x",
+    "localhost",
+    "lanx",
+)
+
+
+def _random_client_text(rng: random.Random) -> str:
+    return "".join(rng.choice(_CLIENT_TEXT_PIECES) for _ in range(rng.randint(1, 12)))
+
+
+def test_native_client_redaction_matches_python_on_hostname_runs() -> None:
+    from litellm.rust_bridge._rust import DiagnosticProcessor
+
+    rng: Final = random.Random(0)
+    processor: Final = DiagnosticProcessor(MINIMUM_CUSTOM_KEY_LENGTH)
+    texts: Final = tuple(_random_client_text(rng) for _ in range(5000))
+    mismatches: Final = tuple(
+        text for text in texts if processor.redact_client_message(text) != _python_redact_internal_details(text)
+    )
+
+    assert mismatches == ()
+
+
+@pytest.mark.parametrize("piece", ("a.", "a-"), ids=("dotted", "hyphenated"))
+def test_native_client_redaction_finishes_a_long_run_of_hostname_pieces(piece: str) -> None:
+    from litellm.rust_bridge._rust import DiagnosticProcessor
+
+    text: Final = piece * 8192
+
+    assert DiagnosticProcessor(MINIMUM_CUSTOM_KEY_LENGTH).redact_client_message(text) == text
 
 
 def test_native_diagnostic_batch_matches_python() -> None:

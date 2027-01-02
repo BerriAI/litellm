@@ -1,7 +1,7 @@
 use std::{borrow::Cow, fmt, ops::Range};
 
 use aho_corasick::AhoCorasick;
-use fancy_regex::{NoExpand, Regex};
+use fancy_regex::Regex;
 
 pub const REDACTED: &str = "REDACTED";
 
@@ -503,18 +503,22 @@ impl fmt::Display for Redacted<'_> {
 #[derive(Clone, Debug)]
 pub struct SecretRedactor {
     patterns: Patterns,
-    internal_pattern: Regex,
+    internal_pattern: regex::Regex,
 }
 
 impl SecretRedactor {
     pub fn new(minimum_custom_key_length: usize) -> Self {
         let patterns = Patterns::new(secret_patterns(minimum_custom_key_length));
-        let internal_pattern = Regex::new(concat!(
+        // A hostname is matched only from the start of its run of letters, digits, hyphens and dots, as the Python
+        // pattern's lookbehind does, with what comes before the run matched as `before` and written back, since the
+        // regex crate has no lookbehind. Its automata keep a long run linear, where fancy-regex backtracks on `\b`.
+        let internal_pattern = regex::Regex::new(concat!(
             r#"(?i)/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'"\)\]}>,]+|"#,
             r#"[A-Za-z]:\\[^\s'"\)\]}>,]+|"#,
+            r"(?P<before>^|[^A-Za-z0-9.-]|(?:^|[^A-Za-z0-9-])\.)",
+            r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:internal|local|corp|lan|intra|private)\b|",
             r"\b(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|",
-            r"192\.168(?:\.\d{1,3}){2}|127(?:\.\d{1,3}){3})\b|",
-            r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:internal|local|corp|lan|intra|private)\b",
+            r"192\.168(?:\.\d{1,3}){2}|127(?:\.\d{1,3}){3})\b",
         ))
         .expect("internal detail patterns compile");
         Self {
@@ -571,14 +575,23 @@ impl SecretRedactor {
         let without_traceback = value
             .split_once("Traceback (most recent call last):")
             .map_or(value, |(prefix, _)| prefix.trim_end());
-        self.internal_pattern
-            .try_replacen(&self.try_redact(without_traceback)?, 0, NoExpand(REDACTED))
-            .map(|value| value.into_owned())
+        Ok(self
+            .internal_pattern
+            .replace_all(
+                &self.try_redact(without_traceback)?,
+                |found: &regex::Captures<'_>| {
+                    let before = found.name("before").map_or("", |before| before.as_str());
+                    format!("{before}{REDACTED}")
+                },
+            )
+            .into_owned())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use fancy_regex::NoExpand;
+
     use super::*;
 
     #[rstest::rstest]
@@ -843,6 +856,43 @@ mod tests {
             redactor.find("plain text").unwrap().into_cow(),
             Cow::Borrowed("plain text")
         ));
+    }
+
+    #[rstest::rstest]
+    #[case::hostname("connecting to db-primary.internal", "connecting to REDACTED")]
+    #[case::hostname_after_an_ellipsis(
+        "Retrying...redis.internal:6379",
+        "Retrying...REDACTED:6379"
+    )]
+    #[case::hostname_after_an_underscore("svc_db.internal", "svc_REDACTED")]
+    #[case::hostname_opened_by_an_ip("10.0.0.1.db.internal", "REDACTED")]
+    #[case::hostnames_side_by_side("a.local,b.corp c.lan", "REDACTED,REDACTED REDACTED")]
+    #[case::ip_inside_a_run("v2.10.0.0.1-x", "v2.REDACTED-x")]
+    #[case::public_hostname_is_kept(
+        "call https://api.openai.com/v1",
+        "call https://api.openai.com/v1"
+    )]
+    fn redacts_internal_details_from_the_start_of_their_run(
+        #[case] input: &str,
+        #[case] expected: &str,
+    ) {
+        let redactor = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH);
+
+        assert_eq!(redactor.try_redact_internal(input).unwrap(), expected);
+    }
+
+    #[rstest::rstest]
+    #[case::dotted("a.", "a.")]
+    #[case::hyphenated("a-", "a-")]
+    #[case::almost_an_internal_suffix("a.lanx.", "a.lanx.")]
+    #[case::ip_addresses("10.0.0.1.", "REDACTED.")]
+    fn a_long_run_is_redacted_without_failing(#[case] piece: &str, #[case] redacted_piece: &str) {
+        let redactor = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH);
+
+        assert_eq!(
+            redactor.try_redact_internal(&piece.repeat(20_000)).unwrap(),
+            redacted_piece.repeat(20_000)
+        );
     }
 
     /// The patterns as every caller got them before the split: one alternation on the backtracking matcher.

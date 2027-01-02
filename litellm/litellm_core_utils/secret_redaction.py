@@ -238,9 +238,15 @@ _WINDOWS_DRIVE_PATH: Final = r"[A-Za-z]:\\[^\s'\"\)\]}>,]+"
 _PRIVATE_OR_LOOPBACK_IPV4: Final = (
     r"\b(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2}|127(?:\.\d{1,3}){3})\b"
 )
-_INTERNAL_SUFFIX_HOSTNAME: Final = r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:internal|local|corp|lan|intra|private)\b"
+# A hostname is matched only from the start of its run of letters, digits, hyphens and dots, since any match starting
+# later in the run also matches from there, and before the IP pattern, so an IP opening the run cannot cut it short.
+# Retrying at every word boundary inside a long run is quadratic.
+_INTERNAL_SUFFIX_HOSTNAME: Final = (
+    r"(?<![A-Za-z0-9-])(?<![A-Za-z0-9-]\.)"
+    r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:internal|local|corp|lan|intra|private)\b"
+)
 _INTERNAL_DETAIL_RE: Final = re.compile(
-    "|".join((_UNIX_SYSTEM_PATH, _WINDOWS_DRIVE_PATH, _PRIVATE_OR_LOOPBACK_IPV4, _INTERNAL_SUFFIX_HOSTNAME)),
+    "|".join((_UNIX_SYSTEM_PATH, _WINDOWS_DRIVE_PATH, _INTERNAL_SUFFIX_HOSTNAME, _PRIVATE_OR_LOOPBACK_IPV4)),
     re.IGNORECASE,
 )
 _TRACEBACK_MARKER: Final = "Traceback (most recent call last):"
