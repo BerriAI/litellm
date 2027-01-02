@@ -1689,6 +1689,61 @@ def test_delete_credential_leaves_a_credential_that_only_exists_in_memory_in_pla
     assert [credential.credential_name for credential in litellm.credential_list] == ["from-config-yaml"]
 
 
+def test_delete_credential_gives_back_the_config_credential_the_deleted_one_shadowed(
+    credential_store, tmp_path, monkeypatch
+):
+    """A stored credential that shares its name with one in the config file shadows it. Deleting the
+    stored copy dropped the name from this worker's memory, so calls that named it ran on the pod's own
+    provider key until restart. The delete gives back the entry a restart serves, the first of that
+    name, from the config the worker last read, so neither an invalid entry for another name nor a
+    config file removed from disk since then fails it."""
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    monkeypatch.setenv("SHADOWED_FILE_KEY", "file-key")
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        json.dumps(
+            {
+                "credential_list": [
+                    {"credential_name": "unloadable", "credential_values": {"api_key": "no-info-key"}},
+                    {
+                        "credential_name": "shadowed",
+                        "credential_values": {"api_key": "os.environ/SHADOWED_FILE_KEY"},
+                        "credential_info": {},
+                    },
+                    {
+                        "credential_name": "shadowed",
+                        "credential_values": {"api_key": "second-entry-key"},
+                        "credential_info": {},
+                    },
+                ]
+            }
+        )
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_config_file_path", str(config_file))
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    worker_config = ProxyConfig()
+    asyncio.run(worker_config.get_config(config_file_path=str(config_file)))
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", worker_config)
+    config_file.unlink()
+    stored_copy = CredentialItem(
+        credential_name="shadowed",
+        credential_values={"api_key": "db-key"},
+        credential_info={},
+        source="db",
+    )
+    credential_store(in_memory=(stored_copy,), delete_by_name=AsyncMock(return_value=MagicMock()))
+
+    response = _delete_credential("shadowed")
+
+    assert response.status_code == 200, response.text
+    served = CredentialAccessor.find_credential("shadowed")
+    assert served is not None
+    assert (served.source, served.credential_values) == ("config", {"api_key": "file-key"})
+
+
 def test_delete_credential_answers_500_when_the_database_is_not_connected(credential_store):
     """The handler used to ``return handle_exception_on_proxy(e)``, which makes the exception the
     response body and lets FastAPI answer 200. A DB-less proxy answered its own 500 as a success."""

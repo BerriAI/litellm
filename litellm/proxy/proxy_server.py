@@ -5795,6 +5795,17 @@ _INVALID_BUCKET_SETTINGS: Final = (
 _CONFIG_ENTRIES: Final = TypeAdapter(tuple[object, ...])
 _ENVIRONMENT_SECTION: Final = TypeAdapter(Mapping[object, object])
 _RESOLVED_CONFIG: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_CONFIG_SECTIONS: Final = TypeAdapter(Mapping[object, object])
+_CONFIG_CREDENTIAL_ENTRIES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+
+
+def _config_credentials_in(credential_list: object) -> tuple[CredentialItem, ...]:
+    return tuple(
+        CredentialItem.model_validate({**entry, "display_name": None, "source": "config"})
+        for entry in _CONFIG_CREDENTIAL_ENTRIES.validate_python(credential_list or ())
+    )
+
+
 _GENERAL_SETTINGS_ALSO_READ_AS_ONE_MAPPING: Final[Mapping[str, TypeAdapter[BaseModel]]] = MappingProxyType(
     {
         "user_header_mappings": TypeAdapter(UserHeaderMapping),
@@ -7442,17 +7453,7 @@ class ProxyConfig:
             return MappingProxyType({})
 
     def load_credential_list(self, config: dict) -> list[CredentialItem]:
-        """
-        Load the credential list from the database
-        """
-        credential_list_dict: Final = config.get("credential_list")
-        credential_list = []
-        if credential_list_dict:
-            credential_list = [
-                CredentialItem.model_validate({**cred, "display_name": None, "source": "config"})
-                for cred in credential_list_dict
-            ]
-        return credential_list
+        return list(_config_credentials_in(_CONFIG_SECTIONS.validate_python(config).get("credential_list")))
 
     def parse_search_tools(self, config: dict) -> list[SearchToolTypedDict] | None:
         """
@@ -11437,29 +11438,37 @@ class ProxyConfig:
         credential_object.credential_values = decrypted_credential_values
         return credential_object
 
+    async def config_credentials(self) -> Mapping[str, CredentialItem]:
+        credentials: Final = (
+            self._bucket_credentials_accepted
+            if ProxyStartupEvent.bucket_config_reload_enabled()
+            else _config_credentials_in(
+                _CONFIG_SECTIONS.validate_python(await self.get_config(config_file_path=user_config_file_path)).get(
+                    "credential_list"
+                )
+            )
+        )
+        return MappingProxyType({cred.credential_name: cred for cred in reversed(credentials)})
+
+    def loaded_config_credential(self, credential_name: str) -> CredentialItem | None:
+        if ProxyStartupEvent.bucket_config_reload_enabled():
+            return next(
+                (cred for cred in self._bucket_credentials_accepted if cred.credential_name == credential_name), None
+            )
+        entries: Final = _CONFIG_CREDENTIAL_ENTRIES.validate_python(
+            self.get_config_state().get("credential_list") or ()
+        )
+        entry: Final = next((entry for entry in entries if entry.get("credential_name") == credential_name), None)
+        return None if entry is None else _config_credentials_in((entry,))[0]
+
     async def delete_credentials(self, db_credentials: list[CredentialItem]):
         """
-        Create all-up list of db credentials + local credentials
-        Compare to the litellm.credential_list
-        Delete any from litellm.credential_list that are not in the all-up list
+        Keep the in-memory credentials the DB or the config still defines, and put a config credential
+        back once the DB no longer stores a credential of the same name
         """
-        ## CONFIG credentials ##
-        reloads_from_bucket: Final = ProxyStartupEvent.bucket_config_reload_enabled()
-        config: Final = (
-            dict(self._bucket_config_accepted)
-            if reloads_from_bucket
-            else await self.get_config(config_file_path=user_config_file_path)
-        )
-        credential_list: Final = self.load_credential_list(config=config)
-
-        names_to_keep: Final = (
-            frozenset(cred.credential_name for cred in db_credentials + credential_list)
-            | self._bucket_credentials_kept_in_use
-        )
+        from_config: Final = await self.config_credentials()
         stored_names: Final = frozenset(cred.credential_name for cred in db_credentials)
-        from_config: Final = (
-            {cred.credential_name: cred for cred in self._bucket_credentials_accepted} if reloads_from_bucket else {}
-        )
+        names_to_keep: Final = stored_names | frozenset(from_config) | self._bucket_credentials_kept_in_use
         litellm.credential_list[:] = tuple(
             from_config.get(cred.credential_name, cred)
             if cred.source == "db" and cred.credential_name not in stored_names

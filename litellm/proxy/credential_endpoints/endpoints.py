@@ -1091,7 +1091,7 @@ async def delete_credential(
     """
     [BETA] endpoint. This might change unexpectedly.
     """
-    from litellm.proxy.proxy_server import DB_RECONCILE_LOCK, prisma_client
+    from litellm.proxy.proxy_server import DB_RECONCILE_LOCK, prisma_client, proxy_config
 
     try:
         if prisma_client is None:
@@ -1103,6 +1103,7 @@ async def delete_credential(
             await named_credential_wif_fields(credential_name, prisma_client), user_api_key_dict
         )
         async with DB_RECONCILE_LOCK:
+            config_credential: Final = proxy_config.loaded_config_credential(credential_name)
             deleted: Final = await CredentialsRepository(prisma_client).delete_by_name(credential_name)
             if deleted is None:
                 raise _not_found_unless_config_defined(
@@ -1111,7 +1112,8 @@ async def delete_credential(
 
             ## DELETE FROM LITELLM ##
             litellm.credential_list = [
-                cred for cred in litellm.credential_list if cred.credential_name != credential_name
+                *(cred for cred in litellm.credential_list if cred.credential_name != credential_name),
+                *(() if config_credential is None else (config_credential,)),
             ]
         await _purge_user_connections_for_credential(credential_name)
         return {"success": True, "message": "Credential deleted successfully"}
