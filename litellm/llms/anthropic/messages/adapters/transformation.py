@@ -866,6 +866,14 @@ class LiteLLMAnthropicMessagesAdapter:
                             if doc_obj is not None:
                                 self._add_cache_control_if_applicable(content, doc_obj, model)
                                 new_user_content_list.append(doc_obj)
+                        elif content.get("type") == "search_result":
+                            search_text: Final = self._search_result_text(content)
+                            if search_text:
+                                text_obj = ChatCompletionTextObject(type="text", text=search_text)
+                                self._add_cache_control_if_applicable(content, text_obj, model)
+                                new_user_content_list.append(
+                                    self._add_prompt_cache_breakpoint_if_present(content, text_obj)
+                                )
                         elif content.get("type") == "tool_result":
                             tool_result = self._tool_message(content)
                             self._add_cache_control_if_applicable(content, tool_result, model)
@@ -1937,6 +1945,29 @@ class LiteLLMAnthropicMessagesAdapter:
         if not isinstance(image_source, dict):
             return None
         return anthropic_image_source_to_openai_url(image_source)
+
+    @staticmethod
+    def _search_result_text(block: Mapping[str, object]) -> str:
+        raw_content: Final = block.get("content")
+        text_blocks: Final = (
+            tuple(
+                text
+                for item in raw_content
+                if isinstance(item, Mapping)
+                and item.get("type") == "text"
+                and isinstance(text := item.get("text"), str)
+            )
+            if isinstance(raw_content, list)
+            else ()
+        )
+        title: Final = block.get("title")
+        source: Final = block.get("source")
+        lines: Final = (
+            *((f"Title: {title}",) if isinstance(title, str) and title else ()),
+            *((f"Source: {source}",) if isinstance(source, str) and source else ()),
+            *text_blocks,
+        )
+        return "\n".join(lines)
 
     def _tool_message(self, block: object) -> ChatCompletionToolMessage:
         fields: Final = as_str_mapping(block) or {}

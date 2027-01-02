@@ -5650,6 +5650,37 @@ def test_tool_result_tool_reference_is_carried_through_untouched():
     assert result[1]["content"] == [{"type": "tool_reference", "tool_name": "WebFetch"}]
 
 
+def test_user_search_result_block_is_kept_as_text_in_order():
+    adapter = LiteLLMAnthropicMessagesAdapter()
+
+    result = adapter.translate_anthropic_messages_to_openai(
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "use this"},
+                    {
+                        "type": "search_result",
+                        "source": "https://example.com/guide",
+                        "title": "Guide",
+                        "content": [{"type": "text", "text": "the timeout is 30 seconds"}],
+                    },
+                ],
+            }
+        ]
+    )
+
+    assert result == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "use this"},
+                {"type": "text", "text": "Title: Guide\nSource: https://example.com/guide\nthe timeout is 30 seconds"},
+            ],
+        }
+    ]
+
+
 def test_tool_result_text_beside_tool_reference_keeps_both_parts_in_order():
     adapter = LiteLLMAnthropicMessagesAdapter()
 
@@ -6641,7 +6672,7 @@ async def test_an_adapter_completion_request_ending_in_an_empty_user_message_rea
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_chat_bridge_httpx")
-async def test_a_trailing_user_message_with_content_the_adapter_drops_gets_no_blank_user_turn_for_gemini(
+async def test_a_trailing_user_search_result_reaches_gemini_as_text(
     respx_mock: respx.MockRouter,
 ) -> None:
     route: Final = respx_mock.post(url__regex=_GEMINI_URL).mock(return_value=httpx.Response(200, json=_GEMINI_REPLY))
@@ -6666,6 +6697,10 @@ async def test_a_trailing_user_message_with_content_the_adapter_drops_gets_no_bl
     assert json.loads(route.calls.last.request.read())["contents"] == [
         {"role": "user", "parts": [{"text": "Hi"}]},
         {"role": "model", "parts": [{"text": "Hello!"}]},
+        {
+            "role": "user",
+            "parts": [{"text": "Title: France\nSource: https://example.com/france\nThe capital of France is Paris."}],
+        },
     ]
 
 
