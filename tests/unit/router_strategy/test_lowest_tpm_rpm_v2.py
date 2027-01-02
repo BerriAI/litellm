@@ -1727,3 +1727,66 @@ async def test_v2_counts_a_provider_response_whose_request_claims_a_cache_hit(mo
             await router.acompletion(model="cached", messages=_asking("over tpm 50"))
 
     assert provider.call_count == 0, "the provider response's 60 tokens count toward tpm 50"
+
+
+@pytest.mark.parametrize(
+    ("rpm_limit", "recorded_rpm", "expected_count"),
+    [
+        (1, 0, 1),
+        (2, 1, 1),
+        (2, 2, 0),
+    ],
+)
+def test_return_potential_deployments_allows_requests_up_to_rpm_limit(
+    rpm_limit: int,
+    recorded_rpm: int,
+    expected_count: int,
+) -> None:
+    deployment_id: Final = "rpm-boundary-deployment"
+    lowest_tpm_logger: Final = LowestTPMLoggingHandler(usage=_memory_usage())
+    healthy_deployments: Final = [
+        {
+            "model_name": "model-test",
+            "litellm_params": {"rpm": rpm_limit, "model": "openai/gpt-4o-mini", "mock_response": "ok"},
+            "model_info": {"id": deployment_id, "db_model": False},
+        }
+    ]
+
+    potential_deployments: Final = lowest_tpm_logger._return_potential_deployments(
+        healthy_deployments=healthy_deployments,
+        all_deployments={f"{deployment_id}:tpm:02-17": 0},
+        input_tokens=lambda _deployment: 10,
+        rpm_dict={deployment_id: recorded_rpm},
+    )
+
+    assert len(potential_deployments) == expected_count
+
+
+@pytest.mark.asyncio
+async def test_v2_router_serves_exact_rpm_limit_before_rate_limiting() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "rpm-two-group",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "rpm": 2,
+                    "mock_response": "ok",
+                },
+                "model_info": {"id": "rpm-two-dep"},
+            }
+        ],
+        routing_strategy="usage-based-routing-v2",
+        num_retries=0,
+    )
+
+    with patch("litellm.router_strategy.lowest_tpm_rpm_v2.get_utc_datetime", return_value=_FIXED_MINUTE):
+        first: Final = await router.acompletion(model="rpm-two-group", messages=_asking("first"))
+        await _logged()
+        second: Final = await router.acompletion(model="rpm-two-group", messages=_asking("second"))
+        await _logged()
+        with pytest.raises(litellm.RateLimitError):
+            await router.acompletion(model="rpm-two-group", messages=_asking("third"))
+
+    assert first.choices[0].message.content == "ok"
+    assert second.choices[0].message.content == "ok"
