@@ -42139,6 +42139,8 @@ export interface components {
             keepalive_timeout?: number | null;
             /** Litellm Credential Name */
             litellm_credential_name?: string | null;
+            /** Litellm Request Chose Api Base */
+            litellm_request_chose_api_base?: boolean | null;
             /** Litellm Trace Id */
             litellm_trace_id?: string | null;
             /** Max Budget */
@@ -60834,6 +60836,8 @@ export interface components {
             keepalive_timeout?: number | null;
             /** Litellm Credential Name */
             litellm_credential_name?: string | null;
+            /** Litellm Request Chose Api Base */
+            litellm_request_chose_api_base?: boolean | null;
             /** Litellm Trace Id */
             litellm_trace_id?: string | null;
             /** Max Budget */

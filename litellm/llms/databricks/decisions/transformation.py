@@ -6,9 +6,11 @@ from typing import Final
 
 from pydantic import TypeAdapter, ValidationError
 
+import litellm
+from litellm.litellm_core_utils.clientside_credential_handler import client_chose_api_base
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
-from litellm.llms.databricks.common_utils import DatabricksBase
+from litellm.llms.databricks.common_utils import CLIENT_API_BASE_MESSAGE, DatabricksBase, refuses_env_credentials
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.decisions import DecisionsIRRequest, UnsupportedDecisionsRequest
 
@@ -79,6 +81,8 @@ class DatabricksDecisionsConfig(BaseDecisionsConfig):
     def resolve_credential(
         self, api_key: str | None, api_base: str, litellm_params: Mapping[str, object]
     ) -> str | None:
+        if refuses_env_credentials(client_chose_api_base(litellm_params), api_base):
+            return self._caller_key(api_key)
         if api_key:
             return api_key
         client_id: Final = get_secret_str("DATABRICKS_CLIENT_ID")
@@ -86,6 +90,11 @@ class DatabricksDecisionsConfig(BaseDecisionsConfig):
         if not client_id or not client_secret:
             return None
         return DatabricksBase().get_cached_oauth_m2m_token(api_base, client_id, client_secret)
+
+    def _caller_key(self, api_key: str | None) -> str:
+        if not api_key or api_key in frozenset(get_secret_str(name) for name in self.api_key_env):
+            raise litellm.BadRequestError(message=CLIENT_API_BASE_MESSAGE, model="", llm_provider="databricks")
+        return api_key
 
     def missing_api_base_message(self, custom_llm_provider: str) -> str:
         return (

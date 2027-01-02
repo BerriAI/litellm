@@ -5,6 +5,7 @@ from typing import Final
 import httpx
 
 import litellm
+from litellm.litellm_core_utils.clientside_credential_handler import client_chose_api_base
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items, loads_json_object
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.common_utils import (
@@ -19,6 +20,7 @@ from litellm.llms.databricks.common_utils import (
     DATABRICKS_ANTHROPIC_MESSAGES_PATH,
     DATABRICKS_SERVING_ENDPOINTS_MESSAGES_PATH,
     DatabricksBase,
+    refuses_env_credentials,
 )
 from litellm.types.llms.anthropic import (
     ANTHROPIC_API_HEADERS,
@@ -158,16 +160,20 @@ class DatabricksAnthropicMessagesConfig(DatabricksBase, AnthropicMessagesConfig)
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> tuple[dict[str, str], str | None]:  # mutable-ok: mirrors the base signature
+        workspace: Final = self.resolve_api_base(api_base)
         client_anthropic_headers: Final = {
             key: value for key, value in headers.items() if key.lower() in ANTHROPIC_API_HEADERS
         }
         messages_api_base, auth_headers = self.databricks_validate_environment(  # pyright: ignore[reportUnknownMemberType]  # the shared helper takes a bare dict
-            api_key=self.resolve_api_key(api_key),
-            api_base=self.resolve_api_base(api_base),
+            api_key=self.resolve_api_key(
+                api_key, refuses_env_credentials(client_chose_api_base(litellm_params), workspace)
+            ),
+            api_base=workspace,
             endpoint_type="anthropic_messages",
             custom_endpoint=False,
             headers={key: value for key, value in headers.items() if key not in client_anthropic_headers},
             custom_user_agent=self.configured_user_agent(litellm_params),
+            client_chose_api_base=refuses_env_credentials(client_chose_api_base(litellm_params), workspace),
         )
         workspace_api_base: Final = messages_api_base.removesuffix(DATABRICKS_ANTHROPIC_MESSAGES_PATH)
         normalized_headers: Final = {

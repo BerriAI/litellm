@@ -391,6 +391,7 @@ WALK_SEEDS: Final[Mapping[str, object]] = MappingProxyType(
         "litellm_trace_id": "wire-trace",
         "litellm_session_id": "wire-session",
         "litellm_request_debug": False,
+        "litellm_request_chose_api_base": False,
         "logger_fn": _ignore_log_details,
         "verbose": False,
         "no-log": False,

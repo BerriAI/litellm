@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict
 
 import litellm
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.litellm_core_utils.clientside_credential_handler import same_endpoint
 from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -42,6 +43,43 @@ _OAUTH_TOKENS: Final[_TokenCache] = InMemoryCache(max_size_in_memory=64)
 
 class DatabricksException(BaseLLMException):
     pass
+
+
+CLIENT_API_BASE_MESSAGE: Final = (
+    "This request chose its own api_base, so LiteLLM won't send the proxy's Databricks OAuth M2M or SDK "
+    "credentials there. Send your own Databricks token as api_key."
+)
+
+
+def client_api_base_needs_own_key() -> DatabricksException:
+    return DatabricksException(status_code=400, message=CLIENT_API_BASE_MESSAGE)
+
+
+def refuses_env_credentials(chose_api_base: bool, api_base: str | None) -> bool:
+    return chose_api_base and not _is_admin_workspace(api_base)
+
+
+def _is_admin_workspace(api_base: str | None) -> bool:
+    return (
+        api_base is None
+        or any(
+            same_endpoint(api_base, admin_base) for admin_base in (litellm.api_base, os.getenv("DATABRICKS_API_BASE"))
+        )
+        or _same_host(api_base, os.getenv("DATABRICKS_HOST"))
+    )
+
+
+def _host(url: str) -> str | None:
+    try:
+        parts: Final = urlsplit(url.strip() if "://" in url else f"https://{url.strip()}")
+    except ValueError:
+        return None
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}" if parts.netloc else None
+
+
+def _same_host(api_base: str, sdk_host: str | None) -> bool:
+    host: Final = _host(api_base)
+    return sdk_host is not None and host is not None and host == _host(sdk_host)
 
 
 DATABRICKS_ANTHROPIC_MESSAGES_PATH: Final = "/anthropic/v1/messages"
@@ -187,8 +225,10 @@ class DatabricksBase:
         return redacted
 
     @staticmethod
-    def resolve_api_key(api_key: str | None) -> str | None:
-        return api_key or litellm.api_key or litellm.databricks_key or get_secret_str("DATABRICKS_API_KEY")
+    def resolve_api_key(api_key: str | None, client_chose_api_base: bool = False) -> str | None:
+        if api_key or client_chose_api_base:
+            return api_key or None
+        return litellm.api_key or litellm.databricks_key or get_secret_str("DATABRICKS_API_KEY")
 
     @staticmethod
     def resolve_api_base(api_base: str | None) -> str | None:
@@ -434,6 +474,7 @@ class DatabricksBase:
         custom_endpoint: bool | None,
         headers: dict[str, str] | None,
         custom_user_agent: str | None = None,
+        client_chose_api_base: bool = False,
     ) -> tuple[str, dict[str, str]]:  # mutable-ok: becomes the outbound headers
         """
         Validate and configure the Databricks environment.
@@ -450,15 +491,20 @@ class DatabricksBase:
             custom_endpoint: Whether using a custom endpoint URL
             headers: Existing headers dict
             custom_user_agent: Optional custom user agent to prefix
+            client_chose_api_base: Whether the request, not the deployment, set api_base
 
         Returns:
             Tuple of (api_base, headers) with authentication configured
         """
         from litellm._logging import verbose_logger
 
+        if api_key is None and client_chose_api_base:
+            raise client_api_base_needs_own_key()
+
         # Check for OAuth M2M credentials (recommended for production)
-        client_id: Final = os.getenv("DATABRICKS_CLIENT_ID")
-        client_secret: Final = os.getenv("DATABRICKS_CLIENT_SECRET")
+        mints_env_oauth_token: Final = api_key is None and not client_chose_api_base
+        client_id: Final = os.getenv("DATABRICKS_CLIENT_ID") if mints_env_oauth_token else None
+        client_secret: Final = os.getenv("DATABRICKS_CLIENT_SECRET") if mints_env_oauth_token else None
 
         # Determine api_base first
         if api_base is None:

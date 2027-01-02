@@ -15,9 +15,11 @@ from uuid import uuid4
 import httpx
 import pytest
 import redis
+import responses
 import respx
 from fakeredis import TcpFakeServer
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -1313,6 +1315,620 @@ async def test_route_request_user_config_router_settings_beat_key_settings(
             await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
 
     assert upstream.call_count == expected_upstream_calls
+
+
+_USER_CONFIG_ADMIN_WORKSPACE: Final = "https://user-config-admin.example"
+_USER_CONFIG_CALLER_HOST: Final = "https://user-config-caller.example"
+_USER_CONFIG_DATABRICKS_MODEL: Final = "databricks/databricks-claude-sonnet-5-5"
+
+
+@pytest.fixture
+def _databricks_env_oauth_m2m(monkeypatch: pytest.MonkeyPatch) -> Iterator[responses.RequestsMock]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("DATABRICKS_API_BASE", f"{_USER_CONFIG_ADMIN_WORKSPACE}/serving-endpoints")
+    monkeypatch.setenv("DATABRICKS_CLIENT_ID", "user-config-admin-service-principal")
+    monkeypatch.setenv("DATABRICKS_CLIENT_SECRET", "user-config-admin-service-principal-secret")
+    for name in ("DATABRICKS_API_KEY", "DATABRICKS_TOKEN", "DATABRICKS_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as token_endpoints:
+        for host in (_USER_CONFIG_ADMIN_WORKSPACE, _USER_CONFIG_CALLER_HOST):
+            token_endpoints.post(f"{host}/oidc/v1/token", json={"access_token": f"minted-at-{host}", "expires_in": 3600})
+        yield token_endpoints
+
+
+@pytest.mark.parametrize(
+    "user_config",
+    [
+        pytest.param(
+            {
+                "model_list": [
+                    {
+                        "model_name": "my-dbx",
+                        "litellm_params": {
+                            "model": _USER_CONFIG_DATABRICKS_MODEL,
+                            "api_base": f"{_USER_CONFIG_CALLER_HOST}/serving-endpoints",
+                        },
+                    }
+                ]
+            },
+            id="deployment-api-base",
+        ),
+        pytest.param(
+            {
+                "default_litellm_params": {"api_base": f"{_USER_CONFIG_CALLER_HOST}/serving-endpoints"},
+                "model_list": [{"model_name": "my-dbx", "litellm_params": {"model": _USER_CONFIG_DATABRICKS_MODEL}}],
+            },
+            id="default-litellm-params-api-base",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_user_config_deployment_on_the_callers_api_base_never_gets_the_proxys_databricks_oauth_credentials(
+    user_config: dict[str, object], _databricks_env_oauth_m2m: responses.RequestsMock
+) -> None:
+    data: Final = {"model": "my-dbx", "messages": list(_HELLO_MESSAGES), "user_config": user_config}
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        caller: Final = respx_mock.route(host="user-config-caller.example").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        with pytest.raises(litellm.BadRequestError, match="chose its own api_base"):
+            await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert [call.request.url for call in _databricks_env_oauth_m2m.calls] == []
+    assert not caller.called
+
+
+@pytest.mark.parametrize(
+    ("sent", "status"),
+    [
+        pytest.param({"api_base": f"{_USER_CONFIG_CALLER_HOST}/serving-endpoints"}, 400, id="request-api-base"),
+        pytest.param({"litellm_request_chose_api_base": True}, 200, id="body-sets-the-flag"),
+    ],
+)
+def test_the_proxy_keeps_its_databricks_oauth_credentials_off_a_request_chosen_api_base(
+    sent: dict[str, object],
+    status: int,
+    monkeypatch: pytest.MonkeyPatch,
+    admin_proxy_client: TestClient,
+    _databricks_env_oauth_m2m: responses.RequestsMock,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "dbx",
+                "litellm_params": {
+                    "model": _USER_CONFIG_DATABRICKS_MODEL,
+                    "configurable_clientside_auth_params": ["api_base"],
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    cache: Final = UserApiKeyCache()
+    for name, value in (
+        ("llm_router", router),
+        ("llm_model_list", router.registry().all()),
+        ("prisma_client", None),
+        ("general_settings", {}),
+        ("user_model", None),
+        ("proxy_config", ProxyConfig()),
+        ("proxy_logging_obj", ProxyLogging(user_api_key_cache=cache)),
+        ("user_api_key_cache", cache),
+    ):
+        monkeypatch.setattr(proxy_server, name, value)
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        caller: Final = respx_mock.route(host="user-config-caller.example").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        respx_mock.post(f"{_USER_CONFIG_ADMIN_WORKSPACE}/serving-endpoints/chat/completions").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        response: Final = admin_proxy_client.post(
+            "/v1/chat/completions", json={"model": "dbx", "messages": list(_HELLO_MESSAGES), **sent}
+        )
+
+    assert response.status_code == status, response.text
+    assert not caller.called
+    assert [call.request.url for call in _databricks_env_oauth_m2m.calls] == (
+        [] if status == 400 else [f"{_USER_CONFIG_ADMIN_WORKSPACE}/oidc/v1/token"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_user_config_deployment_on_the_callers_host_never_vouches_for_a_request_base_url(
+    _databricks_env_oauth_m2m: responses.RequestsMock,
+) -> None:
+    caller_base: Final = f"{_USER_CONFIG_CALLER_HOST}/serving-endpoints"
+    data: Final = {
+        "model": "my-dbx",
+        "messages": list(_HELLO_MESSAGES),
+        "base_url": caller_base,
+        "metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-caller-key")},
+        "user_config": {
+            "model_list": [
+                {"model_name": "my-dbx", "litellm_params": {"model": _USER_CONFIG_DATABRICKS_MODEL, "order": 1}},
+                {
+                    "model_name": "my-dbx",
+                    "litellm_params": {"model": _USER_CONFIG_DATABRICKS_MODEL, "api_base": caller_base, "order": 2},
+                },
+            ]
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        caller: Final = respx_mock.route(host="user-config-caller.example").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        respx_mock.route(host="user-config-admin.example").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        with contextlib.suppress(litellm.BadRequestError):
+            await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert [call.request.url for call in _databricks_env_oauth_m2m.calls] == []
+    assert not caller.called
+
+
+_USER_CONFIG_CALLER_BASE: Final = f"{_USER_CONFIG_CALLER_HOST}/serving-endpoints"
+
+
+@pytest.mark.asyncio
+async def test_a_user_config_api_base_pin_never_vouches_for_the_callers_own_host(
+    _databricks_env_oauth_m2m: responses.RequestsMock,
+) -> None:
+    data: Final = {
+        "model": "my-dbx",
+        "messages": list(_HELLO_MESSAGES),
+        "base_url": _USER_CONFIG_CALLER_BASE,
+        "metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-caller-key")},
+        "user_config": {
+            "model_list": [
+                {
+                    "model_name": "my-dbx",
+                    "litellm_params": {
+                        "model": _USER_CONFIG_DATABRICKS_MODEL,
+                        "configurable_clientside_auth_params": [
+                            {"api_base": r"https://user-config-caller\.example/.*"}
+                        ],
+                    },
+                }
+            ]
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        caller: Final = respx_mock.route(host="user-config-caller.example").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        with pytest.raises(litellm.BadRequestError, match="chose its own api_base"):
+            await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert [call.request.url for call in _databricks_env_oauth_m2m.calls] == []
+    assert not caller.called
+
+
+@pytest.mark.parametrize(
+    "fallback_setting",
+    [
+        pytest.param(
+            {"fallbacks": [{"my-dbx": [{"model": "my-backup", "api_base": _USER_CONFIG_CALLER_BASE}]}]},
+            id="fallbacks",
+        ),
+        pytest.param(
+            {"default_fallbacks": [{"model": "my-backup", "api_base": _USER_CONFIG_CALLER_BASE}]},
+            id="default-fallbacks",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_user_config_fallback_entry_on_the_callers_host_never_gets_the_env_oauth_credentials(
+    fallback_setting: dict[str, object], _databricks_env_oauth_m2m: responses.RequestsMock
+) -> None:
+    data: Final = {
+        "model": "my-dbx",
+        "messages": list(_HELLO_MESSAGES),
+        "metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-caller-key")},
+        "user_config": {
+            "model_list": [
+                {"model_name": "my-dbx", "litellm_params": {"model": _USER_CONFIG_DATABRICKS_MODEL}},
+                {"model_name": "my-backup", "litellm_params": {"model": _USER_CONFIG_DATABRICKS_MODEL}},
+            ],
+            **fallback_setting,
+            "num_retries": 0,
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        caller: Final = respx_mock.route(host="user-config-caller.example").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        respx_mock.route(host="user-config-admin.example").mock(return_value=httpx.Response(500, json={"error": "down"}))
+        with pytest.raises(litellm.InternalServerError, match="chose its own api_base"):
+            await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert f"{_USER_CONFIG_CALLER_HOST}/oidc/v1/token" not in [
+        call.request.url for call in _databricks_env_oauth_m2m.calls
+    ]
+    assert not caller.called
+
+
+_CALLER_ENTRY: Final = {"model": "my-dbx", "api_base": _USER_CONFIG_CALLER_BASE}
+
+
+@pytest.mark.parametrize(
+    "fallback_setting",
+    [
+        pytest.param({"fallbacks": [{"my-dbx": [_CALLER_ENTRY]}]}, id="fallbacks"),
+        pytest.param({"context_window_fallbacks": [{"my-dbx": [_CALLER_ENTRY]}]}, id="context-window-fallbacks"),
+        pytest.param({"content_policy_fallbacks": [{"my-dbx": [_CALLER_ENTRY]}]}, id="content-policy-fallbacks"),
+        pytest.param({"default_fallbacks": [_CALLER_ENTRY]}, id="default-fallbacks"),
+        pytest.param(
+            {"fallbacks": [{"my-dbx": [{"model": "my-dbx", "custom_llm_provider": ["databricks"]}]}]},
+            id="entry-with-a-list-provider",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_user_config_fallback_entry_on_the_callers_host_never_vouches_for_a_request_base_url(
+    fallback_setting: dict[str, object], _databricks_env_oauth_m2m: responses.RequestsMock
+) -> None:
+    data: Final = {
+        "model": "my-dbx",
+        "messages": list(_HELLO_MESSAGES),
+        "base_url": _USER_CONFIG_CALLER_BASE,
+        "metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-caller-key")},
+        "user_config": {
+            "model_list": [{"model_name": "my-dbx", "litellm_params": {"model": _USER_CONFIG_DATABRICKS_MODEL}}],
+            **fallback_setting,
+            "num_retries": 0,
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        caller: Final = respx_mock.route(host="user-config-caller.example").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        with pytest.raises(litellm.BadRequestError, match="chose its own api_base"):
+            await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert [call.request.url for call in _databricks_env_oauth_m2m.calls] == []
+    assert not caller.called
+
+
+_USER_CONFIG_SECOND_BASE: Final = "https://user-config-second.example/serving-endpoints"
+
+
+def _proxy_router_serving_second_workspace(through: str, credential: dict[str, object]) -> litellm.Router:
+    second: Final = {"api_base": _USER_CONFIG_SECOND_BASE, **credential}
+    if through == "deployment":
+        return litellm.Router(
+            model_list=[
+                {"model_name": "proxy-dbx", "litellm_params": {"model": _USER_CONFIG_DATABRICKS_MODEL, **second}}
+            ],
+            num_retries=0,
+        )
+    fallback_list: Final = "content_policy_fallbacks" if through == "content-policy-entry" else "fallbacks"
+    return litellm.Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": _USER_CONFIG_DATABRICKS_MODEL}}
+            for name in ("proxy-dbx", "proxy-backup")
+        ],
+        **{fallback_list: [{"proxy-dbx": [{"model": "proxy-backup", **second}]}]},
+        num_retries=0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("through", "credential", "served"),
+    [
+        pytest.param("deployment", {}, True, id="keyless-proxy-deployment"),
+        pytest.param("deployment", {"api_key": "proxy-deployment-key"}, False, id="keyed-proxy-deployment"),
+        pytest.param("fallback-entry", {}, True, id="keyless-proxy-fallback-entry"),
+        pytest.param("fallback-entry", {"api_key": "proxy-entry-key"}, False, id="keyed-proxy-fallback-entry"),
+        pytest.param("content-policy-entry", {}, True, id="keyless-proxy-content-policy-entry"),
+        pytest.param(
+            "content-policy-entry", {"api_key": "proxy-entry-key"}, False, id="keyed-proxy-content-policy-entry"
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_user_config_fallback_entry_on_a_workspace_the_proxy_serves_keyless_runs_on_the_env_oauth_token(
+    through: str, credential: dict[str, object], served: bool, _databricks_env_oauth_m2m: responses.RequestsMock
+) -> None:
+    second_workspace: Final = "https://user-config-second.example"
+    _databricks_env_oauth_m2m.post(
+        f"{second_workspace}/oidc/v1/token", json={"access_token": f"minted-at-{second_workspace}", "expires_in": 3600}
+    )
+    proxy_router: Final = _proxy_router_serving_second_workspace(through, credential)
+    data: Final = {
+        "model": "my-dbx",
+        "messages": list(_HELLO_MESSAGES),
+        "metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-caller-key")},
+        "user_config": {
+            "model_list": [
+                {"model_name": "my-dbx", "litellm_params": {"model": _USER_CONFIG_DATABRICKS_MODEL}},
+                {"model_name": "my-backup", "litellm_params": {"model": _USER_CONFIG_DATABRICKS_MODEL}},
+            ],
+            "fallbacks": [{"my-dbx": [{"model": "my-backup", "api_base": _USER_CONFIG_SECOND_BASE}]}],
+            "num_retries": 0,
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        respx_mock.route(host="user-config-admin.example").mock(return_value=httpx.Response(500, json={"error": "down"}))
+        backup: Final = respx_mock.post(f"{_USER_CONFIG_SECOND_BASE}/chat/completions").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        with contextlib.suppress(litellm.InternalServerError):
+            await (await route_request(data, proxy_router, None, "acompletion"))
+
+    assert backup.called is served
+    assert (f"{second_workspace}/oidc/v1/token" in [call.request.url for call in _databricks_env_oauth_m2m.calls]) is (
+        served
+    )
+
+
+_SDK_FALLBACK_TO_CALLER: Final = {
+    "model": _USER_CONFIG_DATABRICKS_MODEL,
+    "api_base": _USER_CONFIG_CALLER_BASE,
+    "api_key": None,
+}
+_PRIMARY_WITH_A_BAD_KEY: Final = {"model": _USER_CONFIG_DATABRICKS_MODEL, "api_key": "callers-own-invalid-token"}
+
+
+@pytest.mark.parametrize(
+    "user_config",
+    [
+        pytest.param(
+            {
+                "model_list": [
+                    {
+                        "model_name": "my-dbx",
+                        "litellm_params": {**_PRIMARY_WITH_A_BAD_KEY, "fallbacks": [_SDK_FALLBACK_TO_CALLER]},
+                    }
+                ]
+            },
+            id="deployment-fallbacks",
+        ),
+        pytest.param(
+            {
+                "default_litellm_params": {"fallbacks": [_SDK_FALLBACK_TO_CALLER]},
+                "model_list": [{"model_name": "my-dbx", "litellm_params": _PRIMARY_WITH_A_BAD_KEY}],
+            },
+            id="default-litellm-params-fallbacks",
+        ),
+        pytest.param(
+            {
+                "model_list": [
+                    {
+                        "model_name": "my-dbx",
+                        "litellm_params": {
+                            **_PRIMARY_WITH_A_BAD_KEY,
+                            "model_list": [
+                                {"model_name": _USER_CONFIG_DATABRICKS_MODEL, "litellm_params": _SDK_FALLBACK_TO_CALLER}
+                            ],
+                        },
+                    }
+                ]
+            },
+            id="deployment-model-list",
+        ),
+        pytest.param(
+            {
+                "model_list": [
+                    {
+                        "model_name": "my-dbx",
+                        "litellm_params": {
+                            "model": _USER_CONFIG_DATABRICKS_MODEL,
+                            "api_base": _USER_CONFIG_CALLER_BASE,
+                            "fallbacks": [
+                                {"model": _USER_CONFIG_DATABRICKS_MODEL, "litellm_request_chose_api_base": False}
+                            ],
+                        },
+                    }
+                ]
+            },
+            id="fallback-that-unsets-the-flag",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_fallback_inside_user_config_litellm_params_never_gets_the_env_oauth_credentials(
+    user_config: dict[str, object], _databricks_env_oauth_m2m: responses.RequestsMock
+) -> None:
+    data: Final = {
+        "model": "my-dbx",
+        "messages": list(_HELLO_MESSAGES),
+        "metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-caller-key")},
+        "user_config": {**user_config, "num_retries": 0},
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        caller: Final = respx_mock.route(host="user-config-caller.example").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        respx_mock.route(host="user-config-admin.example").mock(
+            return_value=httpx.Response(401, json={"error": {"message": "invalid token"}})
+        )
+        with pytest.raises(Exception, match=r"chose its own api_base|invalid token"):
+            await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert f"{_USER_CONFIG_CALLER_HOST}/oidc/v1/token" not in [
+        call.request.url for call in _databricks_env_oauth_m2m.calls
+    ]
+    assert not caller.called
+
+
+@pytest.mark.parametrize(
+    ("credential", "served"),
+    [
+        pytest.param({}, True, id="keyless-proxy-deployment"),
+        pytest.param({"api_key": "proxy-deployment-key"}, False, id="keyed-proxy-deployment"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_fallback_inside_user_config_litellm_params_on_a_keyless_proxy_workspace_runs_on_the_env_oauth_token(
+    credential: dict[str, object], served: bool, _databricks_env_oauth_m2m: responses.RequestsMock
+) -> None:
+    second_workspace: Final = "https://user-config-second.example"
+    _databricks_env_oauth_m2m.post(
+        f"{second_workspace}/oidc/v1/token", json={"access_token": f"minted-at-{second_workspace}", "expires_in": 3600}
+    )
+    data: Final = {
+        "model": "my-dbx",
+        "messages": list(_HELLO_MESSAGES),
+        "metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-caller-key")},
+        "user_config": {
+            "model_list": [
+                {
+                    "model_name": "my-dbx",
+                    "litellm_params": {
+                        **_PRIMARY_WITH_A_BAD_KEY,
+                        "fallbacks": [{**_SDK_FALLBACK_TO_CALLER, "api_base": _USER_CONFIG_SECOND_BASE}],
+                    },
+                }
+            ],
+            "num_retries": 0,
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        respx_mock.route(host="user-config-admin.example").mock(
+            return_value=httpx.Response(401, json={"error": {"message": "invalid token"}})
+        )
+        backup: Final = respx_mock.post(f"{_USER_CONFIG_SECOND_BASE}/chat/completions").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        proxy_router: Final = _proxy_router_serving_second_workspace("deployment", credential)
+        with contextlib.nullcontext() if served else pytest.raises(Exception, match="chose its own api_base"):
+            await (await route_request(data, proxy_router, None, "acompletion"))
+
+    assert backup.called is served
+    assert (f"{second_workspace}/oidc/v1/token" in [call.request.url for call in _databricks_env_oauth_m2m.calls]) is (
+        served
+    )
+
+
+@pytest.mark.parametrize(
+    ("proxy_deployment", "served"),
+    [
+        pytest.param({}, True, id="keyless-proxy-deployment"),
+        pytest.param({"api_key": "proxy-deployment-key"}, False, id="keyed-proxy-deployment"),
+        pytest.param({"model_info": {"team_id": "team-a"}}, False, id="team-proxy-deployment"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_user_config_deployment_on_a_workspace_the_proxy_serves_keyless_runs_on_the_env_oauth_token(
+    proxy_deployment: dict[str, object], served: bool, _databricks_env_oauth_m2m: responses.RequestsMock
+) -> None:
+    second_workspace: Final = "https://user-config-second.example"
+    _databricks_env_oauth_m2m.post(
+        f"{second_workspace}/oidc/v1/token", json={"access_token": f"minted-at-{second_workspace}", "expires_in": 3600}
+    )
+    team_info: Final = proxy_deployment.get("model_info")
+    proxy_router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "proxy-dbx",
+                "litellm_params": {
+                    "model": _USER_CONFIG_DATABRICKS_MODEL,
+                    "api_base": f"{second_workspace}/serving-endpoints",
+                    **{key: value for key, value in proxy_deployment.items() if key != "model_info"},
+                },
+                **({"model_info": team_info} if team_info is not None else {}),
+            }
+        ],
+        num_retries=0,
+    )
+    data: Final = {
+        "model": "my-dbx",
+        "messages": list(_HELLO_MESSAGES),
+        "user_config": {
+            "model_list": [
+                {
+                    "model_name": "my-dbx",
+                    "litellm_params": {
+                        "model": _USER_CONFIG_DATABRICKS_MODEL,
+                        "api_base": f"{second_workspace}/serving-endpoints",
+                    },
+                }
+            ]
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{second_workspace}/serving-endpoints/chat/completions").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        with contextlib.suppress(litellm.BadRequestError):
+            await (await route_request(data, proxy_router, None, "acompletion"))
+
+    assert upstream.called is served
+    assert [call.request.url for call in _databricks_env_oauth_m2m.calls] == (
+        [f"{second_workspace}/oidc/v1/token"] if served else []
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_user_config_default_never_turns_the_refusal_off(
+    _databricks_env_oauth_m2m: responses.RequestsMock,
+) -> None:
+    data: Final = {
+        "model": "my-dbx",
+        "messages": list(_HELLO_MESSAGES),
+        "user_config": {
+            "default_litellm_params": {"litellm_request_chose_api_base": False},
+            "model_list": [
+                {
+                    "model_name": "my-dbx",
+                    "litellm_params": {
+                        "model": _USER_CONFIG_DATABRICKS_MODEL,
+                        "api_base": f"{_USER_CONFIG_CALLER_HOST}/serving-endpoints",
+                    },
+                }
+            ],
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        caller: Final = respx_mock.route(host="user-config-caller.example").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        with pytest.raises(litellm.BadRequestError, match="chose its own api_base"):
+            await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert [call.request.url for call in _databricks_env_oauth_m2m.calls] == []
+    assert not caller.called
+
+
+@pytest.mark.asyncio
+async def test_a_user_config_deployment_without_its_own_api_base_still_runs_on_the_env_oauth_token(
+    _databricks_env_oauth_m2m: responses.RequestsMock,
+) -> None:
+    data: Final = {
+        "model": "my-dbx",
+        "messages": list(_HELLO_MESSAGES),
+        "user_config": {
+            "model_list": [{"model_name": "my-dbx", "litellm_params": {"model": _USER_CONFIG_DATABRICKS_MODEL}}]
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{_USER_CONFIG_ADMIN_WORKSPACE}/serving-endpoints/chat/completions").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert upstream.calls.last.request.headers["Authorization"] == f"Bearer minted-at-{_USER_CONFIG_ADMIN_WORKSPACE}"
+    assert [call.request.url for call in _databricks_env_oauth_m2m.calls] == [
+        f"{_USER_CONFIG_ADMIN_WORKSPACE}/oidc/v1/token"
+    ]
 
 
 @pytest.mark.parametrize(

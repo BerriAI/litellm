@@ -9,6 +9,7 @@ the same precedence and the same oddities. Nothing here reads a Python router.
 
 import dataclasses
 import math
+import re
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from functools import cache, partial
 from itertools import product
@@ -29,11 +30,15 @@ from litellm.constants import (
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
 from litellm.litellm_core_utils.clientside_credential_handler import (
     FALLBACK_ENTRY_CREDENTIALS_KWARG,
+    ProxyServedEndpoints,
     blank_request_credentials_over_configured,
     configures_credential,
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    is_blank_credential,
     is_clientside_credential,
     is_whitespace_only,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    provider_of,
+    redirects_api_base,
     uses_claude_subscription,
     without_credential_and_endpoint_params,
     without_fallback_entry_holdings,
@@ -66,7 +71,7 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     set_io_token_rate_limit_request_kwargs,
 )
 from litellm.router_utils.stream_usage_injection import router_config_requests_stream_usage
-from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
+from litellm.types.litellm_params import REQUEST_CHOSE_API_BASE_FIELD, STREAM_USAGE_INJECTED_FIELD
 from litellm.types.router import (
     Deployment,
     ForwardedClientHeaders,
@@ -86,6 +91,7 @@ if TYPE_CHECKING:
 # only names a Redis span when a read misses through to Redis.
 ROUTER_CLIENTS_TARGET: Final = "router_clients"
 _MAPPING: Final = TypeAdapter(Mapping[str, object])
+_OBJECTS: Final = TypeAdapter(tuple[object, ...])
 _RECORDED_AWS_FIELD_PATHS: Final = TypeAdapter(tuple[str, ...])
 _FORWARDED_CREDENTIAL_ISOLATION_PROVIDERS: Final = frozenset({"chatgpt", "anthropic"})
 _CALLER_KEY_ORIGIN_PROVIDERS: Final = frozenset({LlmProviders.ANTHROPIC.value})
@@ -121,6 +127,12 @@ class Shaping:
     stream_timeout: object
     cache_responses: bool
     host: "PythonHost"
+    served_deployments: Callable[[], Iterable[object]] = lambda: ()
+    fallback_targets: tuple[Mapping[str, object], ...] = ()
+    fallback_aliases: Mapping[str, object] = dataclasses.field(default_factory=lambda: MappingProxyType({}))
+
+    def served_endpoints(self) -> ProxyServedEndpoints:
+        return ProxyServedEndpoints(tuple(self.served_deployments()), self.fallback_targets, self.fallback_aliases)
 
 
 def as_dict(value: object) -> dict[str, object]:  # mutable-ok: a fresh dict of a request mapping
@@ -847,6 +859,43 @@ def serves_caller_credentials(kwargs: Mapping[str, object], deployment: Mapping[
     )
 
 
+def _matches_admin_pattern(value: object, patterns: tuple[str, ...]) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        return any(re.fullmatch(pattern, value) is not None or pattern == value for pattern in patterns)
+    except re.error:
+        return False
+
+
+def _api_base_pattern(item: object) -> str | None:
+    entry: Final = _mapping(item)
+    pattern: Final = entry.get("api_base") if entry is not None else None
+    return pattern if isinstance(pattern, str) else None
+
+
+def _admin_api_base_patterns(deployment_params: Mapping[str, object]) -> tuple[str, ...]:
+    try:
+        items: Final = _OBJECTS.validate_python(deployment_params.get("configurable_clientside_auth_params") or ())
+    except ValidationError:
+        return ()
+    return tuple(filter(None, map(_api_base_pattern, items)))
+
+
+def _request_chose_api_base(
+    kwargs: Mapping[str, object], deployment_params: Mapping[str, object], shaping: Shaping
+) -> bool:
+    if request_user_api_key_auth(kwargs) is None or not redirects_api_base(kwargs, deployment_params):
+        return False
+    patterns: Final = _admin_api_base_patterns(deployment_params)
+    sent: Final = tuple(
+        value for value in (kwargs.get("api_base"), kwargs.get("base_url")) if not is_blank_credential(value)
+    )
+    if patterns and all(_matches_admin_pattern(value, patterns) for value in sent):
+        return False
+    return redirects_api_base(kwargs, *shaping.served_endpoints().vouching(provider_of(deployment_params)))
+
+
 def update_kwargs_with_deployment(
     shaping: Shaping,
     deployment: Mapping[str, object],
@@ -867,6 +916,7 @@ def update_kwargs_with_deployment(
     if kwargs.pop(_EFFORT_NONE_TIER_PIN_KWARG, False) and kwargs.get("reasoning_effort") == "none":
         _drop_clear_thinking_edits_the_deployment_cannot_keep(deployment, kwargs, shaping.host)
     kwargs.pop("daily_reset_time", None)
+    kwargs.pop(REQUEST_CHOSE_API_BASE_FIELD, None)
     kwargs.pop("tpm_counts_cached_tokens", None)
     defaults: Final = shaping.default_litellm_params
     merge_tools_from_deployment(deployment_params, kwargs, defaults)
@@ -898,6 +948,8 @@ def update_kwargs_with_deployment(
                 function_name,
             )
         )
+        if _request_chose_api_base(kwargs, deployment_params, shaping):
+            kwargs[REQUEST_CHOSE_API_BASE_FIELD] = True  # rebind-ok: the request kwargs are shaped in place
     model_info = model_info_with_tpm_counts_cached_tokens(  # rebind-ok: rebound as the Python router rebinds it
         deployment_params, model_info
     )

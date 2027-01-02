@@ -35,6 +35,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     UPSTREAM_BOUND_PARAMS,
     aws_identity_fields_a_caller_key_pair_clears,
     blank_request_credentials_over_configured,
+    fallback_entry_targets,
 )
 from litellm.litellm_core_utils.core_helpers import (
     independent_snapshot,  # pyright: ignore[reportUnknownVariableType]  # the shared helper uses untyped dicts
@@ -2199,6 +2200,11 @@ class RustEndpoints:
             stream_timeout=self._stream_timeout,
             cache_responses=self._cache_responses,
             host=self._core.host,
+            served_deployments=self._core.served_deployments,
+            fallback_targets=fallback_entry_targets(
+                resolved.fallbacks, resolved.context_window_fallbacks, resolved.content_policy_fallbacks
+            ),
+            fallback_aliases=resolved.model_group_alias,
         )
 
     def default_litellm_params(self, resolved: "Resolved") -> Mapping[str, object]:
