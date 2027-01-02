@@ -1203,6 +1203,29 @@ def test_a_negative_deployment_input_price_leaves_the_inherited_cache_read_price
         router.retire()
 
 
+@pytest.mark.parametrize(
+    ("prices", "prompt_tokens"),
+    [
+        ({"input_cost_per_token": -1e-07, "input_cost_per_token_above_100k_tokens": 1e-07}, 300000),
+        ({"input_cost_per_token": 1e-07, "input_cost_per_token_above_100k_tokens": -1e-07}, 150000),
+    ],
+    ids=["negative-flat-price-under-a-positive-band", "negative-band-over-a-positive-flat-price"],
+)
+def test_a_negative_deployment_input_price_that_is_not_in_force_still_caps_the_inherited_cache_read_price(
+    monkeypatch: pytest.MonkeyPatch, prices: Mapping[str, float], prompt_tokens: int
+) -> None:
+    fresh_rate_in_force: Final = 1e-07
+    row: Final = {k: v for k, v in _CACHE_RATES_ROW.items() if k != "input_cost_per_token_above_200k_tokens"}
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost, _CACHE_RATES_BACKEND: row})
+    router: Final = Router(model_list=[_priced_deployment("negative-input-not-in-force", prices)])
+    try:
+        assert _prompt_cost("negative-input-not-in-force", prompt_tokens) == pytest.approx(
+            prompt_tokens * fresh_rate_in_force
+        )
+    finally:
+        router.retire()
+
+
 @pytest.mark.usefixtures("cache_rates_backend")
 def test_a_negative_deployment_input_price_leaves_the_inherited_batch_cache_read_price_as_it_is() -> None:
     from litellm.cost.batch.calculator import batch_cost_calculator

@@ -180,8 +180,11 @@ def _pinned_meter(
 
 
 def _quoted_fresh_rate(rates: Mapping[str, object], cache_read_field: str, quote: RustQuote) -> float:
-    """The fresh rate ``quote`` bills beside ``cache_read_field``, or the negative rate ``rates`` sets there, which the
-    biller quotes as unpriced, so a negative price leaves the cached rate as it is on every surface"""
+    """The fresh rate ``quote`` bills beside ``cache_read_field``, or, where it bills none, the negative rate ``rates``
+    sets there, which the biller quotes as unpriced, so a negative price in force leaves the cached rate as it is on
+    every surface. A positive rate another prompt band or tier bills there caps the cached rate"""
+    if quote.input > 0:
+        return quote.input
     row_rate: Final = _fresh_rate(rates, _rate_value(rates.get(_INPUT_RATE)) or 0.0, cache_read_field)
     return row_rate if row_rate is not None and row_rate < 0 else quote.input
 
