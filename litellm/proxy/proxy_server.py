@@ -535,6 +535,7 @@ from litellm.proxy._types import *
 from litellm.proxy.agent_discovery.flag import resource_discovery_enabled
 from litellm.proxy.agent_endpoints.auth.agent_access_groups import CeilingResolver, resolve_agent_access_group_ceiling
 from litellm.proxy.agent_endpoints.change_request_routes import router as change_request_router
+from litellm.proxy.agent_policies.endpoints import router as agent_policies_router
 from litellm.proxy.alerting_endpoints.alerts import router as alerts_router
 from litellm.proxy.alerting_endpoints.model_deprecation_alerts import (
     router as model_deprecation_alerts_router,
@@ -25596,6 +25597,7 @@ include_router(app, workflow_management_router, RouteCategory.INFERENCE)
 include_router(app, memory_router, RouteCategory.INFERENCE)
 include_router(app, memory_settings_router, RouteCategory.MANAGEMENT)
 include_router(app, artifacts_router, RouteCategory.MANAGEMENT)
+include_router(app, agent_policies_router, RouteCategory.MANAGEMENT)
 include_router(app, lens_collection_router, RouteCategory.LENS)
 include_router(app, lens_privacy_router, RouteCategory.LENS)
 include_router(app, lens_router, RouteCategory.LENS)

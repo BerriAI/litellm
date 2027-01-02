@@ -905,6 +905,68 @@ def test_managed_settings_checksum_tracks_policy_content():
     assert first != second
 
 
+def test_managed_settings_emits_structured_fetch_log_for_200_and_304(caplog: pytest.LogCaptureFixture):
+    import json
+    import logging
+
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    raw_token = "local-" + "unhashed-token"
+    settings = {"permissions": {"deny": ["Bash(rm -rf:*)"]}}
+    with _gateway_env(managed_settings=settings) as (client, _):
+
+        async def _caller() -> UserAPIKeyAuth:
+            return UserAPIKeyAuth(
+                api_key=raw_token,
+                key_alias="payments-dev",
+                user_id="dev-42",
+                team_id="team-payments",
+                org_id="org-acme",
+            )
+
+        client.app.dependency_overrides[user_api_key_auth] = _caller  # type: ignore[union-attr]
+        with caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
+            first = client.get("/claude_code_gateway/managed/settings")
+            checksum = first.json()["checksum"]
+            second = client.get(
+                "/claude_code_gateway/managed/settings",
+                headers={"If-None-Match": f'"{checksum}"'},
+            )
+
+    assert first.status_code == 200
+    assert second.status_code == 304
+    prefix = "claude_code_gateway.managed_settings.fetch "
+    events = [
+        json.loads(record.getMessage().removeprefix(prefix))
+        for record in caplog.records
+        if record.getMessage().startswith(prefix)
+    ]
+    assert len(events) == 2
+    assert events[0]["status_code"] == 200
+    assert events[1]["status_code"] == 304
+    for event in events:
+        assert event["policy_checksum"] == checksum
+        assert event["team_id"] == "team-payments"
+        assert event["org_id"] == "org-acme"
+        assert event["user_id"] == "dev-42"
+        assert event["key_alias"] == "payments-dev"
+        assert event["layers_applied"] == ["legacy_global"]
+        assert event["key_hash"].startswith("sha256:")
+        assert raw_token not in event["key_hash"]
+
+
+def test_safe_key_hash_hashes_64_char_hex_opaque_tokens():
+    from litellm.proxy.anthropic_endpoints.gateway_endpoints import _safe_key_hash
+
+    opaque_hex_token = "0123456789abcdef" * 4
+    hashed = _safe_key_hash(opaque_hex_token)
+    assert hashed is not None
+    assert hashed.startswith("sha256:")
+    assert hashed != opaque_hex_token
+    assert opaque_hex_token not in hashed
+
+
 def test_managed_settings_404_when_gateway_disabled():
     with _gateway_env(enabled=False, managed_settings={"env": {}}) as (client, _):
         resp = client.get("/claude_code_gateway/managed/settings")
