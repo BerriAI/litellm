@@ -109,6 +109,8 @@ attributes! {
     gemini_supports_media_resolution: bool,
     gemini_supports_penalty_parameters: bool,
     gemini_supports_response_json_schema: bool,
+    /// Whether the model can answer with text alone. False means every answer carries audio, asked or not.
+    gemini_supports_text_only_output: bool,
     gemini_uses_thinking_level: bool,
     gemini_uses_v1alpha_api: bool,
     input_cost_per_token_cache_hit: UnitPrice,
@@ -763,6 +765,8 @@ mod tests {
     #[case::unforced_json_tool_ask_not_a_name("bedrock_uses_unforced_json_tool_ask", json!(false), false)]
     #[case::gemini_thinking_level("gemini_uses_thinking_level", json!(false), true)]
     #[case::gemini_thinking_level_not_a_flag("gemini_uses_thinking_level", json!("yes"), false)]
+    #[case::gemini_text_only_output("gemini_supports_text_only_output", json!(false), true)]
+    #[case::gemini_text_only_output_not_a_flag("gemini_supports_text_only_output", json!("no"), false)]
     #[case::gemini_media_resolution("gemini_supports_media_resolution", json!(false), true)]
     #[case::gemini_media_resolution_not_a_flag("gemini_supports_media_resolution", json!("yes"), false)]
     #[case::gemini_global_media_resolution("gemini_supports_global_media_resolution", json!(true), true)]
