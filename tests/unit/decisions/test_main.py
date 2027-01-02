@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime
 from functools import partial
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -1408,6 +1409,128 @@ async def test_an_error_about_another_field_that_echoes_drop_params_keeps_the_gl
     )
 
     assert json.loads(route.calls.last.request.content).get("drop_params") is True
+
+
+def _sent_drop_params(route: respx.Route) -> list[object]:
+    return [json.loads(call.request.content).get("drop_params") for call in route.calls]
+
+
+def _json_evidence(message: Mapping[str, object]) -> list[object]:
+    return [part["data"] for part in message["content"] if part["type"] == "input_json"]
+
+
+def _sent_json_evidence(route: respx.Route) -> list[list[object]]:
+    return [
+        list(chain.from_iterable(map(_json_evidence, json.loads(call.request.content)["input"])))
+        for call in route.calls
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reply", "sent"),
+    [
+        pytest.param(
+            lambda request: httpx.Response(200, json=_OPENAI_PREDICATE_RESPONSE, request=request),
+            [None],
+            id="a_next_proxy_that_answers_with_the_json_is_not_told_to_drop_it",
+        ),
+        pytest.param(_needing_drop_params, [None, True], id="a_next_proxy_that_refuses_the_json_is_told_to_drop_it"),
+    ],
+)
+async def test_a_global_drop_params_reaches_the_next_proxy_only_after_it_refuses_input_json(
+    reply: Callable[[httpx.Request], httpx.Response],
+    sent: list[object],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    root: Final = _unique_proxy_root()
+    _mock_liveness(respx_mock, root, _LITELLM_LIVENESS)
+    route: Final = respx_mock.post(f"{root}/v1/decisions").mock(side_effect=reply)
+
+    await litellm.adecisions(
+        model="litellm_proxy/gpt-6-luna",
+        input=[_evidence_message(_ORDER_EVIDENCE)],
+        questions=_PREDICATE_QUESTIONS,
+        api_base=root,
+        api_key="proxy-key",
+    )
+
+    assert _sent_drop_params(route) == sent
+    assert _sent_json_evidence(route) == [[_ORDER_EVIDENCE]] * len(sent)
+
+
+def test_a_sync_global_drop_params_reaches_the_next_proxy_after_it_refuses_input_json(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    root: Final = _unique_proxy_root()
+    _mock_liveness(respx_mock, root, _LITELLM_LIVENESS)
+    route: Final = respx_mock.post(f"{root}/v1/decisions").mock(side_effect=_needing_drop_params)
+
+    litellm.decisions(
+        model="litellm_proxy/gpt-6-luna",
+        input=[_evidence_message(_ORDER_EVIDENCE)],
+        questions=_PREDICATE_QUESTIONS,
+        api_base=root,
+        api_key="proxy-key",
+    )
+
+    assert _sent_drop_params(route) == [None, True]
+    assert _sent_json_evidence(route) == [[_ORDER_EVIDENCE], [_ORDER_EVIDENCE]]
+
+
+@pytest.mark.asyncio
+async def test_a_global_drop_params_that_dropped_an_image_reaches_the_next_proxy_with_the_image_slot(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    root: Final = _unique_proxy_root()
+    _mock_liveness(respx_mock, root, _LITELLM_LIVENESS)
+    route: Final = respx_mock.post(f"{root}/v1/decisions").respond(json=_OPENAI_PREDICATE_RESPONSE)
+
+    await litellm.adecisions(
+        model="litellm_proxy/gpt-6-luna",
+        input=[
+            _evidence_message(_ORDER_EVIDENCE),
+            {"role": "user", "content": [{"type": "input_image", "image_url": "not-an-image-url"}]},
+            {"role": "user", "content": [{"type": "input_image", "image_url": _PNG_DATA_URL}]},
+        ],
+        questions=_PREDICATE_QUESTIONS,
+        api_base=root,
+        api_key="proxy-key",
+    )
+
+    sent: Final = [json.loads(call.request.content) for call in route.calls]
+    assert [body.get("drop_params") for body in sent] == [True]
+    assert [part.get("image_url") for message in sent[0]["input"] for part in message["content"]][-2:] == [
+        "",
+        _PNG_DATA_URL,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_input_json_error_that_drop_params_cannot_fix_is_raised_after_one_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    root: Final = _unique_proxy_root()
+    _mock_liveness(respx_mock, root, _LITELLM_LIVENESS)
+    route: Final = respx_mock.post(f"{root}/v1/decisions").respond(
+        400, json={"error": {"message": "input_json data must be an object", "type": None, "param": None, "code": "400"}}
+    )
+
+    with pytest.raises(litellm.BadRequestError):
+        await litellm.adecisions(
+            model="litellm_proxy/gpt-6-luna",
+            input=[_evidence_message(_ORDER_EVIDENCE)],
+            questions=_PREDICATE_QUESTIONS,
+            api_base=root,
+            api_key="proxy-key",
+        )
+
+    assert _sent_drop_params(route) == [None]
 
 
 def _refusing_drop_params_directly_for(header: str, refused: str) -> Callable[[httpx.Request], httpx.Response]:

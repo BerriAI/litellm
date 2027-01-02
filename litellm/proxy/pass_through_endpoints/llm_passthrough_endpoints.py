@@ -137,7 +137,11 @@ from litellm.proxy.auth.auth_checks import (
     key_model_aliases_for_auth_check,
     team_model_aliases_for_auth_check,
 )
-from litellm.proxy.auth.auth_utils import deployment_clientside_auth_params, get_request_route
+from litellm.proxy.auth.auth_utils import (
+    deployment_clientside_auth_params,
+    get_request_route,
+    watsonx_pass_through_key_allowed_model_group,
+)
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy module exports
     _get_bearer_token,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -5749,11 +5753,17 @@ async def handle_gigachat_passthrough_router_model(
 
 
 async def _watsonx_pass_through_auth(
-    request_body: Mapping[str, object], query_params: Mapping[str, object], endpoint: str, caller: UserAPIKeyAuth
+    request_body: Mapping[str, object],
+    query_params: Mapping[str, object],
+    endpoint: str,
+    caller: UserAPIKeyAuth,
+    preferred_model_group: str | None = None,
 ) -> WatsonxPassThroughAuth:
     from litellm.proxy.proxy_server import caller_tags_allow_deployment
 
-    match passthrough_endpoint_router.select_watsonx_deployment(request_body, query_params, endpoint):
+    match passthrough_endpoint_router.select_watsonx_deployment(
+        request_body, query_params, endpoint, preferred_model_group
+    ):
         case NoWatsonxPassThroughDeployment():
             return WatsonxPassThroughAuth(api_key=None, api_base=None, token=None, zen_api_key=None)
         case UnsafeWatsonxPassThroughPath(endpoint=unsafe):
@@ -5824,7 +5834,11 @@ async def watsonx_proxy_route(
 
     request_body: Final = _OBJECT_MAPPING.validate_python(await read_request_body(request))
     deployment_auth: Final = await _watsonx_pass_through_auth(
-        request_body, request.query_params, endpoint, user_api_key_dict
+        request_body,
+        request.query_params,
+        endpoint,
+        user_api_key_dict,
+        watsonx_pass_through_key_allowed_model_group(request),
     )
 
     # Get complete URL with version parameter

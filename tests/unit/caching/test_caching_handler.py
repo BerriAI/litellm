@@ -4899,3 +4899,52 @@ async def test_response_answered_without_the_web_search_drop_params_dropped_is_n
     assert (await litellm.cache.async_get_cache(**kwargs) is not None) is stored, (
         f"requested={requested_tools} drop_params={drop_params} answered={answered_tools}"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "requested_tools, answered_tools, stored",
+    [
+        pytest.param([{"type": "web_search_preview"}], [], True, id="preview search Bedrock never forwards"),
+        pytest.param([{"type": "web_search_preview_2025_03_11"}], [], True, id="dated preview search"),
+        pytest.param([{"type": "web_search_2025_08_26"}], [], True, id="dated search"),
+        pytest.param(
+            [{"type": "web_search_preview"}, {"type": "function", "name": "f"}],
+            [{"type": "function", "name": "f"}],
+            True,
+            id="preview search never forwarded and function kept",
+        ),
+        pytest.param([{"type": "web_search"}], [], False, id="search the region dropped"),
+        pytest.param(
+            [{"type": "web_search"}, {"type": "web_search_preview"}], [], False, id="search the region dropped beside preview"
+        ),
+        pytest.param([{"type": "web_search"}], [{"type": "web_search"}], True, id="search kept"),
+    ],
+)
+@pytest.mark.parametrize("is_async", [True, False])
+async def test_bedrock_response_is_cached_when_no_region_would_have_searched(
+    requested_tools: Sequence[dict[str, object]],
+    answered_tools: list[dict[str, object]],
+    stored: bool,
+    is_async: bool,
+):
+    setup_cache()
+    kwargs: Final[dict[str, object]] = {
+        "model": "bedrock/global.openai.gpt-5.6-sol",
+        "input": f"search question {uuid.uuid4()}",
+        "tools": requested_tools,
+        "drop_params": True,
+    }
+    handler = LLMCachingHandler(original_function=aresponses, request_kwargs={}, start_time=_FIXED_START)
+
+    if is_async:
+        await handler.async_set_cache(
+            result=_answered_response(answered_tools), original_function=aresponses, kwargs=kwargs
+        )
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+    else:
+        handler.sync_set_cache(result=_answered_response(answered_tools), kwargs=kwargs)
+
+    assert (await litellm.cache.async_get_cache(**kwargs) is not None) is stored, (
+        f"requested={requested_tools} answered={answered_tools}"
+    )

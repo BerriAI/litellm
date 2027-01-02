@@ -204,8 +204,29 @@ def discover_local_providers(
     )
 
 
-def build_local_config(discovery: LocalDiscoveryResult) -> Mapping[str, object]:
-    if discovery.is_empty:
+def _is_served_by_discovery(model: str, discovery: LocalDiscoveryResult) -> bool:
+    return model in (f"ollama/{name}" for name in discovery.ollama_models) or any(
+        model.startswith(f"{item.spec.wildcard_prefix}/") for item in discovery.providers
+    )
+
+
+def build_local_config(
+    discovery: LocalDiscoveryResult,
+    *,
+    cli_model: str | None = None,
+    cli_api_base: str | None = None,
+) -> Mapping[str, object]:
+    cli_model_entries: Final[tuple[Mapping[str, object], ...]] = (
+        (
+            {
+                "model_name": cli_model,
+                "litellm_params": {"model": cli_model, **({"api_base": cli_api_base} if cli_api_base else {})},
+            },
+        )
+        if cli_model and not _is_served_by_discovery(cli_model, discovery)
+        else ()
+    )
+    if discovery.is_empty and not cli_model_entries:
         supported_vars: Final = ", ".join(spec.env_vars[0] for spec in LOCAL_PROVIDERS[:6])
         raise LocalModeError(
             "No provider API keys or local Ollama models were detected for `litellm --local`. "
@@ -235,15 +256,20 @@ def build_local_config(discovery: LocalDiscoveryResult) -> Mapping[str, object]:
     )
 
     return {
-        "model_list": [*provider_entries, *ollama_entries],
+        "model_list": [*provider_entries, *ollama_entries, *cli_model_entries],
         "litellm_settings": {
             "drop_params": True,
         },
     }
 
 
-def write_ephemeral_local_config(discovery: LocalDiscoveryResult) -> Path:
-    config_data: Final = build_local_config(discovery)
+def write_ephemeral_local_config(
+    discovery: LocalDiscoveryResult,
+    *,
+    cli_model: str | None = None,
+    cli_api_base: str | None = None,
+) -> Path:
+    config_data: Final = build_local_config(discovery, cli_model=cli_model, cli_api_base=cli_api_base)
     serialized: Final = yaml.safe_dump(dict(config_data), sort_keys=False)
 
     fd, raw_path = tempfile.mkstemp(prefix="litellm-local-", suffix=".yaml")
@@ -329,8 +355,12 @@ def format_local_banner(
     host: str,
     port: int,
     api_key: str | None = None,
+    cli_model: str | None = None,
 ) -> str:
     base_url: Final = f"http://{host}:{port}"
+    cli_model_lines: Final[tuple[str, ...]] = (
+        (f"  --model   : {cli_model} (serves every request)",) if cli_model else ()
+    )
     provider_lines: Final[tuple[str, ...]] = (
         (
             "  Providers : "
@@ -352,6 +382,7 @@ def format_local_banner(
         f"LiteLLM Local Mode listening on {base_url} (DB-free, loopback)",
         *provider_lines,
         *ollama_lines,
+        *cli_model_lines,
         "",
         "Launch a coding agent with interactive model selection:",
         f"  lite claude --local{port_flag}",

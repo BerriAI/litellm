@@ -73,20 +73,6 @@
       "oauth_client": {"vendor": "slack", "vendor_name": "Slack", "callback_pattern": "^https:", "setup_url": "https://docs.slack.dev/ai/slack-mcp-server/", "scopes": ["search:read.public", "search:read.private", "search:read.im", "search:read.mpim", "search:read.files", "search:read.users", "channels:history", "groups:history", "im:history", "mpim:history", "users:read", "users:read.email", "chat:write", "canvases:read", "canvases:write"]}
     },
     {
-      "name": "discord",
-      "title": "Discord",
-      "description": "Discord server management, messaging, and bot integration",
-      "icon_url": "https://cdn.simpleicons.org/discord",
-      "category": "Communication",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-discord"],
-      "env_vars": [
-        {"name": "DISCORD_BOT_TOKEN", "description": "Discord Bot Token", "secret": true}
-      ]
-    },
-    {
       "name": "postgresql",
       "title": "PostgreSQL",
       "description": "Query and manage PostgreSQL databases with read-only access",
@@ -103,16 +89,14 @@
     {
       "name": "sqlite",
       "title": "SQLite",
-      "description": "Query and manage SQLite databases",
+      "description": "Query and manage SQLite databases. Set --db-path to your database file",
       "icon_url": "https://cdn.simpleicons.org/sqlite",
       "category": "Databases",
       "registry_url": null,
       "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-sqlite"],
-      "env_vars": [
-        {"name": "SQLITE_DB_PATH", "description": "Path to SQLite database file", "secret": false}
-      ]
+      "command": "uvx",
+      "args": ["mcp-server-sqlite", "--db-path", "/path/to/database.db"],
+      "env_vars": []
     },
     {
       "name": "mysql",
@@ -123,12 +107,13 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-mysql"],
+      "args": ["-y", "@benborla29/mcp-server-mysql"],
       "env_vars": [
         {"name": "MYSQL_HOST", "description": "MySQL host", "secret": false},
+        {"name": "MYSQL_PORT", "description": "MySQL port (e.g., 3306)", "secret": false},
         {"name": "MYSQL_USER", "description": "MySQL username", "secret": false},
-        {"name": "MYSQL_PASSWORD", "description": "MySQL password", "secret": true},
-        {"name": "MYSQL_DATABASE", "description": "MySQL database name", "secret": false}
+        {"name": "MYSQL_PASS", "description": "MySQL password", "secret": true},
+        {"name": "MYSQL_DB", "description": "MySQL database name", "secret": false}
       ]
     },
     {
@@ -140,9 +125,9 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-mongodb"],
+      "args": ["-y", "mongodb-mcp-server@latest"],
       "env_vars": [
-        {"name": "MONGODB_CONNECTION_STRING", "description": "MongoDB connection string", "secret": true}
+        {"name": "MDB_MCP_CONNECTION_STRING", "description": "MongoDB connection string", "secret": true}
       ]
     },
     {
@@ -153,10 +138,13 @@
       "category": "Databases",
       "registry_url": null,
       "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-redis"],
+      "command": "uvx",
+      "args": ["--from", "redis-mcp-server@latest", "redis-mcp-server"],
       "env_vars": [
-        {"name": "REDIS_URL", "description": "Redis connection URL (e.g., redis://localhost:6379)", "secret": true}
+        {"name": "REDIS_HOST", "description": "Redis host", "secret": false},
+        {"name": "REDIS_PORT", "description": "Redis port (e.g., 6379)", "secret": false},
+        {"name": "REDIS_USERNAME", "description": "Redis username", "secret": false},
+        {"name": "REDIS_PWD", "description": "Redis password", "secret": true}
       ]
     },
     {
@@ -266,10 +254,12 @@
       "category": "Productivity",
       "registry_url": null,
       "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-obsidian"],
+      "command": "uvx",
+      "args": ["mcp-obsidian"],
       "env_vars": [
-        {"name": "OBSIDIAN_VAULT_PATH", "description": "Path to Obsidian vault directory", "secret": false}
+        {"name": "OBSIDIAN_API_KEY", "description": "API key from the Obsidian Local REST API plugin", "secret": true},
+        {"name": "OBSIDIAN_HOST", "description": "Obsidian host (e.g., 127.0.0.1)", "secret": false},
+        {"name": "OBSIDIAN_PORT", "description": "Obsidian Local REST API port (e.g., 27124)", "secret": false}
       ]
     },
     {
@@ -343,7 +333,7 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-playwright"],
+      "args": ["-y", "@playwright/mcp@latest"],
       "env_vars": []
     },
     {
@@ -355,7 +345,7 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-browserbase"],
+      "args": ["-y", "@browserbasehq/mcp"],
       "env_vars": [
         {"name": "BROWSERBASE_API_KEY", "description": "Browserbase API Key", "secret": true},
         {"name": "BROWSERBASE_PROJECT_ID", "description": "Browserbase Project ID", "secret": false}
@@ -406,8 +396,8 @@
       "category": "System",
       "registry_url": null,
       "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-docker"],
+      "command": "uvx",
+      "args": ["mcp-server-docker"],
       "env_vars": []
     },
     {
@@ -425,32 +415,14 @@
     {
       "name": "shopify",
       "title": "Shopify",
-      "description": "Manage Shopify stores, products, orders, and customers",
+      "description": "Search Shopify developer docs and API schemas, and validate GraphQL, Liquid, and theme code",
       "icon_url": "https://cdn.simpleicons.org/shopify",
       "category": "E-Commerce",
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-shopify"],
-      "env_vars": [
-        {"name": "SHOPIFY_ACCESS_TOKEN", "description": "Shopify Admin API Access Token", "secret": true},
-        {"name": "SHOPIFY_STORE_URL", "description": "Shopify Store URL (e.g., mystore.myshopify.com)", "secret": false}
-      ]
-    },
-    {
-      "name": "twilio",
-      "title": "Twilio",
-      "description": "Send SMS, make calls, and manage communication via Twilio",
-      "icon_url": "/ui/assets/logos/twilio.svg",
-      "category": "Communication",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-twilio"],
-      "env_vars": [
-        {"name": "TWILIO_ACCOUNT_SID", "description": "Twilio Account SID", "secret": false},
-        {"name": "TWILIO_AUTH_TOKEN", "description": "Twilio Auth Token", "secret": true}
-      ]
+      "args": ["-y", "@shopify/dev-mcp@latest"],
+      "env_vars": []
     },
     {
       "name": "supabase",
@@ -760,6 +732,61 @@
       "category": "Developer Tools",
       "transport": "http",
       "url": "https://mcp.postman.com/mcp",
+      "auth_type": "oauth2",
+      "env_vars": []
+    },
+    {
+      "name": "figma",
+      "title": "Figma",
+      "description": "Read designs, components, and variables from Figma files.",
+      "icon_url": "/ui/assets/logos/figma.svg",
+      "category": "Productivity",
+      "transport": "http",
+      "url": "https://mcp.figma.com/mcp",
+      "auth_type": "oauth2",
+      "env_vars": []
+    },
+    {
+      "name": "vercel",
+      "title": "Vercel",
+      "description": "Manage Vercel projects and deployments, and search Vercel docs.",
+      "icon_url": "/ui/assets/logos/vercel.svg",
+      "category": "Developer Tools",
+      "transport": "http",
+      "url": "https://mcp.vercel.com",
+      "auth_type": "oauth2",
+      "env_vars": []
+    },
+    {
+      "name": "pagerduty",
+      "title": "PagerDuty",
+      "description": "Manage incidents, on-call schedules, and services in PagerDuty.",
+      "icon_url": "/ui/assets/logos/mcp/pagerduty.svg",
+      "category": "Developer Tools",
+      "transport": "http",
+      "url": "https://mcp.pagerduty.com/mcp",
+      "auth_type": "oauth2",
+      "env_vars": []
+    },
+    {
+      "name": "canva",
+      "title": "Canva",
+      "description": "Create, search, and export Canva designs.",
+      "icon_url": "/ui/assets/logos/mcp/canva.svg",
+      "category": "Productivity",
+      "transport": "http",
+      "url": "https://mcp.canva.com/mcp",
+      "auth_type": "oauth2",
+      "env_vars": []
+    },
+    {
+      "name": "neon",
+      "title": "Neon",
+      "description": "Manage Neon Postgres projects, branches, and databases.",
+      "icon_url": "/ui/assets/logos/mcp/neon.svg",
+      "category": "Databases",
+      "transport": "http",
+      "url": "https://mcp.neon.tech/mcp",
       "auth_type": "oauth2",
       "env_vars": []
     }

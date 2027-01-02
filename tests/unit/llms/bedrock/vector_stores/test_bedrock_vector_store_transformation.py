@@ -1236,6 +1236,13 @@ def _levels(aws_filter: object) -> int:
     return 1 + max(_levels(member) for member in aws_filter.get("andAll", aws_filter.get("orAll")))
 
 
+def _conditions(aws_filter: object) -> int:
+    if not isinstance(aws_filter, dict):
+        return 0
+    members: Final = aws_filter.get("andAll", aws_filter.get("orAll"))
+    return 1 if members is None else sum(_conditions(member) for member in members)
+
+
 def _has_a_lone_member(aws_filter: object) -> bool:
     if not isinstance(aws_filter, dict) or not ({"andAll", "orAll"} & aws_filter.keys()):
         return False
@@ -1290,6 +1297,8 @@ class _MultimodalKnowledgeBase:
             return httpx.Response(400, json={"message": "You can't nest more than 2 levels of filtering"})
         if _has_a_lone_member(aws_filter):
             return httpx.Response(400, json={"message": "Member must have length greater than or equal to 2"})
+        if _conditions(aws_filter) > 100:
+            return httpx.Response(400, json={"message": "Filter must have at most 100 constraints"})
         if self.follow_up_hits is not None and len(self.searches) > 1:
             return httpx.Response(200, json={"retrievalResults": self.follow_up_hits})
         matching: Final = [hit for hit in self.hits if aws_filter is None or _matches(hit, aws_filter)]
@@ -1708,6 +1717,25 @@ async def test_a_filter_bedrock_rejects_stays_rejected_after_the_worker_learns_t
         )
 
     assert knowledge_base.searches[-1]["filter"] == rejected_filter
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_a_filter_at_bedrocks_condition_limit_is_still_answered_after_the_worker_learns_the_store(
+    asynchronous: bool,
+) -> None:
+    knowledge_base: Final = _MultimodalKnowledgeBase("ITIIT", teams="aaaaa")
+    largest_filter: Final = {"andAll": [{"notEquals": {"key": "team", "value": f"z{n}"}} for n in range(100)]}
+    search: Final = {
+        "max_num_results": 2,
+        "extra_body": {"retrievalConfiguration": {"vectorSearchConfiguration": {"filter": largest_filter}}},
+    }
+
+    await _search_multimodal_knowledge_base(asynchronous, knowledge_base, max_num_results=2)
+    hits: Final = await _search_multimodal_knowledge_base(asynchronous, knowledge_base, **search)
+
+    assert hits == ["text at rank 1"]
+    assert [_conditions(search.get("filter")) for search in knowledge_base.searches] == [0, 1, 100]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

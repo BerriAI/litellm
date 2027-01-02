@@ -344,6 +344,22 @@ def _ranking_query(messages: Sequence[Mapping[str, object]], request: int | None
     return human_text(messages[request].get("content"), harness_markers)
 
 
+def _scores_against_the_last_user_turn(
+    messages: Sequence[Mapping[str, object]], query: str, scores: Sequence[float]
+) -> Sequence[float]:
+    """A request such as "ok" shares no word with the history, so every message ranks the same against it. What the
+    last user turn holds, such as the file a tool just read, then orders the messages that tie."""
+    last_user_text: Final = next(
+        (
+            _content_to_text(message.get("content", ""))
+            for message in reversed(messages)
+            if message.get("role") == "user"
+        ),
+        "",
+    )
+    return scores if last_user_text == query else bm25_score_messages(last_user_text, messages)
+
+
 def _request_limit(model: str, stub_attachments_past_tokens: int | None, compression_trigger: int) -> int:
     if stub_attachments_past_tokens is not None:
         return stub_attachments_past_tokens
@@ -558,6 +574,7 @@ def _select_kept_indices_for_budget(
     tool_exchange_costs: Sequence[tuple[int, int]],
     notes_removed_parts: bool = True,
     kept_whole_for_content: AbstractSet[int] = frozenset(),
+    tie_break_scores: Callable[[], Sequence[float]] | None = None,
 ) -> tuple[set[int], dict[int, dict[str, object]]]:
     kept_indices: Final = set(initial_kept_indices)
     current_tokens = sum(
@@ -584,18 +601,27 @@ def _select_kept_indices_for_budget(
             span_id_by_index[idx] = span_id
 
     # Build single-message candidate units (non-span messages).
-    candidate_units: Final[list[tuple[float, tuple[int, ...], bool, int | None]]] = []
+    scores_to_order: Final = [score for idx, score in enumerate(combined_scores) if idx not in kept_indices]
+    some_tie: Final = len(set(scores_to_order)) < len(scores_to_order)
+    has_room: Final = current_tokens < compression_target
+    ranks: Final = tuple(
+        zip(
+            combined_scores,
+            tie_break_scores() if tie_break_scores is not None and some_tie and has_room else combined_scores,
+        )
+    )
+    candidate_units: Final[list[tuple[tuple[float, float], tuple[int, ...], bool, int | None]]] = []
     for idx in range(len(normalized_messages)):
         if idx in span_id_by_index or idx in kept_indices:
             continue
-        candidate_units.append((combined_scores[idx], (idx,), True, None))
+        candidate_units.append((ranks[idx], (idx,), True, None))
 
     # Build span candidate units (atomic keep/drop for tool exchanges).
     for span, (whole, left_out) in zip(tool_exchange_spans, tool_exchange_costs):
         span_indices = tuple(sorted(span))
         if any(idx in kept_indices for idx in span_indices):
             continue
-        span_score = max(combined_scores[idx] for idx in span_indices)
+        span_score = max(ranks[idx] for idx in span_indices)
         candidate_units.append((span_score, span_indices, False, whole - left_out))
 
     # Sort by descending relevance score.
@@ -1176,6 +1202,7 @@ def compress(
         tool_exchange_costs=tool_exchange_costs,
         notes_removed_parts=not drops_left_out_tool_exchanges,
         kept_whole_for_content=attachments_kept_whole | server_tool_turns,
+        tie_break_scores=partial(_scores_against_the_last_user_turn, normalized_messages, query, combined_scores),
     )
 
     # Build compressed messages and cache

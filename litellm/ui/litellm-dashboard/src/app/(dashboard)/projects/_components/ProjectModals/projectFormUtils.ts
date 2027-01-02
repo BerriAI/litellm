@@ -1,5 +1,7 @@
+import type { components } from "@/lib/http/schema";
 import { ProjectFormValues } from "./ProjectBaseForm";
 
+type ProjectMetadata = NonNullable<components["schemas"]["NewProjectRequest"]["metadata"]>;
 type ModelLimitEntry = NonNullable<ProjectFormValues["modelLimits"]>[number];
 
 const buildModelLimitMap = (
@@ -20,7 +22,7 @@ const withBatchEnqueuedTokenLimit = (
   metadata: Record<string, string> | undefined,
   batchEnqueuedTokenLimit: Record<string, number>,
   clearsRemovedLimits: boolean,
-): Record<string, unknown> | undefined => {
+): ProjectMetadata | undefined => {
   if (Object.keys(batchEnqueuedTokenLimit).length > 0) {
     return { ...metadata, model_batch_enqueued_token_limit: batchEnqueuedTokenLimit };
   }
@@ -30,9 +32,9 @@ const withBatchEnqueuedTokenLimit = (
 const BATCH_ENQUEUED_TOKEN_LIMIT_KEY = "model_batch_enqueued_token_limit";
 
 export const withStoredBatchEnqueuedTokenLimit = (
-  metadata: Record<string, unknown>,
-  storedMetadata: Record<string, unknown> | null,
-): Record<string, unknown> => {
+  metadata: ProjectMetadata,
+  storedMetadata: ProjectMetadata | null,
+): ProjectMetadata => {
   const withoutLimit = Object.fromEntries(
     Object.entries(metadata).filter(([key]) => key !== BATCH_ENQUEUED_TOKEN_LIMIT_KEY),
   );

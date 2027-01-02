@@ -28,6 +28,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from openai.types.responses import ResponseItemList
 from openai.types.responses.response_create_params import ResponseInputParam
+from openai.types.responses.response_input_item_param import ResponseInputItemParam
 from pydantic import BeforeValidator, ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from typing_extensions import NotRequired, ReadOnly, TypedDict
@@ -119,6 +120,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_guardrails_from_policy_engine,
     caller_alias_target,
     client_pricing_fields_stripped_for,
+    directly_enabled_guardrails,
     is_chat_completions_body,
     request_routing_metadata,
     request_served_model,
@@ -1913,7 +1915,7 @@ def _responses_input_as_token_count_messages(
     )
 
     transformed: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
-        input=input_value,
+        input=_reasoning_items_as_model_output(input_value) if isinstance(input_value, list) else input_value,
         responses_api_request={
             "instructions": request_params.get("instructions"),
             "tools": request_params.get("tools"),
@@ -1923,6 +1925,18 @@ def _responses_input_as_token_count_messages(
     return tuple(
         message if isinstance(message, dict) else message.model_dump(exclude_none=True) for message in transformed
     )
+
+
+def _reasoning_items_as_model_output(input_items: ResponseInputParam) -> ResponseInputParam:
+    """A resent reasoning item carries no role, and the transform reads a roleless item as a user message. Counted
+    that way it is one more user turn, so a provider that bills per user turn was charged a turn for each note the
+    model wrote. The note is the model's output, so it counts as assistant text."""
+    return [
+        cast(ResponseInputItemParam, {**item, "role": "assistant"})  # cast-ok: a reasoning item plus the role it lacks
+        if item.get("type") == "reasoning" and not item.get("role")
+        else item
+        for item in input_items
+    ]
 
 
 @router.post(
@@ -2896,14 +2910,19 @@ async def _metadata_with_frame_guardrails(
     level and in its ``response`` body, the body last so its ``guardrail_config`` wins"""
     selections: Final = tuple(chain.from_iterable(_frame_guardrail_selections(source) for source in sources))
     picked_policies: Final = tuple(selection["policies"] for selection in selections if "policies" in selection)
+    selected_guardrails: Final = tuple(chain.from_iterable(selection.get("guardrails", ()) for selection in selections))
     metadata: Final = (
         await _metadata_with_frame_policies(
-            bucket, tuple(chain.from_iterable(picked_policies)), model, metadata_key, user_api_key_dict
+            bucket,
+            tuple(chain.from_iterable(picked_policies)),
+            model,
+            metadata_key,
+            user_api_key_dict,
+            directly_enabled_guardrails(user_api_key_dict, selected_guardrails),
         )
         if picked_policies
         else bucket
     )
-    selected_guardrails: Final = tuple(chain.from_iterable(selection.get("guardrails", ()) for selection in selections))
     selected_config: Final = dict(
         chain.from_iterable(
             selection["guardrail_config"].items() for selection in selections if "guardrail_config" in selection
@@ -2986,14 +3005,21 @@ async def _metadata_with_frame_policies(
     model: object,
     metadata_key: str,
     user_api_key_dict: UserAPIKeyAuth,
+    directly_enabled: frozenset[str],
 ) -> Mapping[str, object]:
+    """The bucket already lists the guardrails the admission's policies added, so the ones enabled by name are passed
+    in: read from the bucket, a default pipeline's own guardrail would look caller-enabled and the pipeline would
+    yield to it"""
     selection: Final = {
         "model": model,
         "policies": list(policies),
         metadata_key: {key: _turn_copy(value) for key, value in bucket.items()},
     }
     await add_guardrails_from_policy_engine(
-        data=selection, metadata_variable_name=metadata_key, user_api_key_dict=user_api_key_dict
+        data=selection,
+        metadata_variable_name=metadata_key,
+        user_api_key_dict=user_api_key_dict,
+        directly_enabled_guardrails=directly_enabled,
     )
     return _WS_FRAME.validate_python(selection[metadata_key])
 

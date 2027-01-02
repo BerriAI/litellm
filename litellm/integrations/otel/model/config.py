@@ -1,6 +1,7 @@
 """Typed configuration for the OpenTelemetry instrumentation."""
 
 import os
+import re
 from collections.abc import Mapping
 from enum import Enum
 from functools import cache, lru_cache
@@ -125,6 +126,22 @@ def ignores_context_propagation() -> bool:
     """Whether OTel V2 is on and ``OTEL_IGNORE_CONTEXT_PROPAGATION`` is ``true``, so each request starts a new trace
     whatever trace context its caller sends."""
     return is_otel_v2_enabled() and (os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION") or "").strip().lower() == "true"
+
+
+#: The ``tracestate`` member a proxy ignoring context propagation sends upstream beside its own ``traceparent``: the
+#: trace id of the caller it did not continue, so a call an agent or tool makes back to the proxy keeps that
+#: caller's LiteLLM trace id and spend-log session.
+CALLER_TRACE_STATE_KEY: Final = "litellm-caller"
+_CALLER_TRACE_ID: Final = re.compile(r"(?!0{32})[0-9a-f]{32}")
+
+
+def caller_trace_id_in_tracestate(tracestate: str) -> str | None:
+    """The caller trace id ``CALLER_TRACE_STATE_KEY`` carries in a ``tracestate`` header value, if it holds one."""
+    for member in tracestate.split(","):
+        key, _, value = member.strip().partition("=")
+        if key == CALLER_TRACE_STATE_KEY:
+            return value if _CALLER_TRACE_ID.fullmatch(value) else None
+    return None
 
 
 class ExporterSpec(LiteLLMBaseModel):

@@ -366,6 +366,19 @@ def _ignored_caller_trace_id(span: "OtelSpan | None") -> str | None:
     return None if trace_id is None else format(trace_id, "032x")
 
 
+def _caller_trace_id_in_tracestate(headers: Mapping[str, object]) -> str | None:
+    """The trace id of the original caller that a proxy ignoring context propagation wrote into the ``tracestate``
+    of a call it sent upstream, when that upstream calls the proxy back with it."""
+    tracestate: Final = headers.get("tracestate")
+    if not isinstance(tracestate, str) or str_to_bool(os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION")) is not True:
+        return None
+    try:
+        from litellm.integrations.otel.model.config import caller_trace_id_in_tracestate, ignores_context_propagation
+    except ImportError:
+        return None
+    return caller_trace_id_in_tracestate(tracestate) if ignores_context_propagation() else None
+
+
 def add_otel_trace_id_to_request(
     data: dict[str, object], _metadata_variable_name: str, parent_otel_span: "OtelSpan | None"
 ) -> None:
@@ -1123,6 +1136,19 @@ def without_client_callback_credentials(body: Mapping[str, object]) -> Mapping[s
 
 def _opts_out_of_message_redaction(fields: Mapping[str, object]) -> bool:
     return "turn_off_message_logging" in fields and _is_false_like(fields["turn_off_message_logging"])
+
+
+def client_message_redaction_fields(
+    fields: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+) -> Mapping[str, object]:
+    if "turn_off_message_logging" not in fields:
+        return {}
+    opt_out_refused: Final = (
+        _opts_out_of_message_redaction(fields)
+        and litellm.turn_off_message_logging is True
+        and not _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
+    )
+    return {} if opt_out_refused else {"turn_off_message_logging": fields["turn_off_message_logging"]}
 
 
 def _strip_client_message_redaction_opt_out(data: dict[str, object]) -> None:
@@ -3065,7 +3091,9 @@ class LiteLLMProxyRequestSetup:
         if "litellm_trace_id" not in data:
             traceparent: Final = normalized_headers.get("traceparent")
             if isinstance(traceparent, str):
-                trace_id_from_traceparent: Final = _trace_id_from_traceparent(traceparent)
+                trace_id_from_traceparent: Final = _caller_trace_id_in_tracestate(
+                    normalized_headers
+                ) or _trace_id_from_traceparent(traceparent)
                 # The caller's metadata wins over the header fallback unless
                 # both carry the same id: stamping the root field then claims
                 # nothing the caller did not already ask for, and keeps the
@@ -5819,6 +5847,19 @@ def _directly_enabled_guardrail_names(data: Mapping[str, object]) -> frozenset[s
     return (
         _guardrail_names(data) | _guardrail_names(data.get("metadata")) | _guardrail_names(data.get("litellm_metadata"))
     )
+
+
+def directly_enabled_guardrails(
+    user_api_key_dict: UserAPIKeyAuth, request_guardrails: Sequence[object] = ()
+) -> frozenset[str]:
+    """Guardrails the key, team, project, or request enables by name, for a caller whose request bucket already
+    holds the guardrails policies added and so can no longer tell the two apart."""
+    auth_buckets: Final = ("metadata", "team_metadata", "project_metadata")
+    sources: Final[tuple[object, ...]] = (
+        *(getattr(user_api_key_dict, field, None) for field in auth_buckets),
+        {"guardrails": list(request_guardrails)},
+    )
+    return frozenset(itertools.chain.from_iterable(_guardrail_names(source) for source in sources))
 
 
 def add_guardrails_from_auth_metadata(

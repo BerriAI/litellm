@@ -831,6 +831,71 @@ def test_sso_key_generate_without_sso_keeps_the_cookie_of_a_live_session_key_own
     assert [cookie.split("=")[0] for cookie in set_cookies] == ["litellm_cp_return_to"], set_cookies
 
 
+_IDP_AUTHORIZE: Final = "https://idp.example.com/authorize"
+
+
+def _with_generic_sso(monkeypatch):
+    _without_sso(monkeypatch)
+    monkeypatch.setenv("GENERIC_CLIENT_ID", "test-client")
+    monkeypatch.setenv("GENERIC_CLIENT_SECRET", "test-secret")
+    monkeypatch.setenv("GENERIC_AUTHORIZATION_ENDPOINT", _IDP_AUTHORIZE)
+    monkeypatch.setenv("GENERIC_TOKEN_ENDPOINT", "https://idp.example.com/token")
+    monkeypatch.setenv("GENERIC_USERINFO_ENDPOINT", "https://idp.example.com/userinfo")
+
+
+def _sso_key_generate(client, *, session: str | None, return_to: str | None):
+    client.cookies.clear()
+    response: Final = client.get(
+        "/sso/key/generate",
+        params={} if return_to is None else {"return_to": return_to},
+        headers={} if session is None else {"cookie": f"token={session}"},
+        follow_redirects=False,
+    )
+    client.cookies.clear()
+    return response
+
+
+def test_sso_key_generate_with_sso_resumes_a_signed_in_browser_without_an_identity_provider_round_trip(
+    client_no_auth, monkeypatch
+):
+    _with_generic_sso(monkeypatch)
+    session: Final = _dashboard_session_cookie(monkeypatch, _stored_session_key(monkeypatch, _LIVE))
+
+    response: Final = _sso_key_generate(client_no_auth, session=session, return_to="/mcp/authorize?client_id=abc")
+
+    assert response.status_code == 303
+    assert response.headers["location"].endswith("/login/resume")
+    set_cookies: Final = response.headers.get_list("set-cookie")
+    assert [cookie.split("=")[0] for cookie in set_cookies] == ["litellm_cp_return_to"], set_cookies
+
+
+@pytest.mark.parametrize(
+    "session_state, return_to",
+    [
+        pytest.param("none", "/mcp/authorize?client_id=abc", id="no_session"),
+        pytest.param("expired", "/mcp/authorize?client_id=abc", id="expired_session_key"),
+        pytest.param("deleted", "/mcp/authorize?client_id=abc", id="deleted_session_key"),
+        pytest.param("other_user", "/mcp/authorize?client_id=abc", id="session_key_owned_by_another_user"),
+        pytest.param("live", None, id="live_session_without_return_to"),
+    ],
+)
+def test_sso_key_generate_with_sso_still_signs_in_at_the_identity_provider(
+    client_no_auth, monkeypatch, session_state, return_to
+):
+    _with_generic_sso(monkeypatch)
+    session_key: Final = _stored_session_key(
+        monkeypatch,
+        {"expired": _EXPIRED, "deleted": None}.get(session_state, _LIVE),
+        key_user_id="proxy-admin-id" if session_state == "other_user" else "u-1",
+    )
+    session: Final = None if session_state == "none" else _dashboard_session_cookie(monkeypatch, session_key)
+
+    response: Final = _sso_key_generate(client_no_auth, session=session, return_to=return_to)
+
+    assert response.status_code in (302, 303, 307)
+    assert response.headers["location"].startswith(_IDP_AUTHORIZE)
+
+
 def test_restructure_ui_html_files_handles_nested_routes(tmp_path):
     ui_root = tmp_path / "ui"
     ui_root.mkdir()

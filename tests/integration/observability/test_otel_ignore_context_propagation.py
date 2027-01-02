@@ -306,6 +306,10 @@ def _caller_trace_headers(trace_id: str) -> dict[str, str]:
     return {"traceparent": _caller_traceparent(trace_id), "tracestate": CALLER_TRACESTATE}
 
 
+def _tracestate_naming(caller_trace_id: str) -> str:
+    return f"litellm-caller={caller_trace_id}"
+
+
 def _echo_trace_headers(request: Request) -> Reply:
     return Reply(body=json.dumps({name: request.headers.get(name) for name in ("traceparent", "tracestate")}).encode())
 
@@ -336,7 +340,9 @@ def test_a_pass_through_upstream_continues_the_proxys_own_trace_while_ignoring_p
     assert (proxy_trace_id == caller_trace_id) is not rig.ignores, response.headers["traceresponse"]
     assert trace_id == proxy_trace_id, received
     assert parent_id != CALLER_SPAN, received
-    assert received["tracestate"] == (None if rig.ignores else CALLER_TRACESTATE), received
+    assert received["tracestate"] == (
+        _tracestate_naming(caller_trace_id) if rig.ignores else CALLER_TRACESTATE
+    ), received
 
 
 def test_a_pass_through_route_preserving_trace_context_still_relays_the_callers_context(rig: Rig) -> None:
@@ -392,7 +398,9 @@ def test_an_mcp_tool_call_forwarding_the_traceparent_keeps_the_callers_session_w
     assert sessions == [{"session_id": caller_trace_id}], sessions
     assert (trace_id == caller_trace_id) is not rig.ignores, headers
     assert parent_id != CALLER_SPAN, headers
-    assert headers.get("tracestate") == (None if rig.ignores else CALLER_TRACESTATE), headers
+    assert headers.get("tracestate") == (
+        _tracestate_naming(caller_trace_id) if rig.ignores else CALLER_TRACESTATE
+    ), headers
 
 
 def _a2a_agent_card(url: str, name: str) -> dict[str, JsonValue]:
@@ -472,8 +480,77 @@ def test_an_a2a_agent_call_continues_the_proxys_own_trace_while_ignoring_propaga
     assert (proxy_trace_id == caller_trace_id) is not rig.ignores, response.headers["traceresponse"]
     assert trace_id == (proxy_trace_id if rig.ignores else configured_trace_id), post.headers
     assert (parent_id == CALLER_SPAN) is not rig.ignores, post.headers
-    if source == "forwarded" or not rig.ignores:
-        assert post.headers.get("tracestate") == (None if rig.ignores else CALLER_TRACESTATE), post.headers
+    assert post.headers.get("tracestate") == (
+        _tracestate_naming(caller_trace_id) if rig.ignores else CALLER_TRACESTATE
+    ), post.headers
+
+
+def test_a_chat_an_a2a_agent_sends_back_with_the_trace_headers_it_got_stays_in_the_callers_session(rig: Rig) -> None:
+    caller_trace_id: Final = uuid.uuid4().hex
+    name: Final = "callback" + uuid.uuid4().hex[:8]
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model()
+        chats: Final[list[httpx.Response]] = []
+        echo: Final = _a2a_agent(name)
+
+        def call_back(request: Request) -> Reply:
+            if request.method == "POST":
+                chats.append(
+                    rig.proxy.request(
+                        "POST",
+                        "/v1/chat/completions",
+                        {"model": model, "messages": [{"role": "user", "content": f"called back by {name}"}]},
+                        headers={
+                            key: value
+                            for key, value in request.headers.items()
+                            if key.lower() in ("traceparent", "tracestate")
+                        },
+                    )
+                )
+            return echo(request)
+
+        with wire_server(call_back) as agent:
+            created: Final = rig.proxy.request(
+                "POST", "/v1/agents", {"agent_name": name, "agent_card_params": _a2a_agent_card(agent.url, name)}
+            )
+            assert created.status_code == 200, created.text
+            identity: Final = created.json()["agent_id"]
+            scenario.cleanups.callback(lambda: rig.proxy.request("DELETE", f"/v1/agents/{identity}"))
+            response: Final = rig.proxy.request(
+                "POST",
+                f"/a2a/{identity}",
+                {
+                    "jsonrpc": "2.0",
+                    "id": name,
+                    "method": "message/send",
+                    "params": {
+                        "message": {
+                            "kind": "message",
+                            "role": "user",
+                            "messageId": name + "-in",
+                            "parts": [{"kind": "text", "text": "call me back"}],
+                        }
+                    },
+                },
+                headers={"traceparent": _caller_traceparent(caller_trace_id)},
+            )
+            assert response.status_code == 200, response.text
+        assert [chat.status_code for chat in chats] == [200], [chat.text for chat in chats]
+        call_id: Final = chats[0].headers["x-litellm-call-id"]
+        sessions: Final = eventually(
+            lambda: rig.proxy.rows(
+                'SELECT call_type, session_id FROM "LiteLLM_SpendLogs" WHERE session_id = %s OR litellm_call_id = %s'
+                " ORDER BY call_type",
+                (caller_trace_id, call_id),
+            ),
+            lambda rows: len(rows) == 2,
+            seconds=70,
+        )
+
+    assert sessions == [
+        {"call_type": "acompletion", "session_id": caller_trace_id},
+        {"call_type": "asend_message", "session_id": caller_trace_id},
+    ], sessions
 
 
 def _mcp_call_headers(call: Mapping[str, object]) -> dict[str, str]:
@@ -581,7 +658,8 @@ def test_an_mcp_servers_configured_tracestate_is_dropped_only_while_ignoring_pro
 
     headers: Final = _mcp_call_headers(call)
     propagated: Final = CALLER_TRACESTATE if traced else SERVER_TRACESTATE
-    assert headers.get("tracestate") == (None if rig.ignores else propagated), headers
+    ignoring: Final = _tracestate_naming(caller_trace_id) if traced else None
+    assert headers.get("tracestate") == (ignoring if rig.ignores else propagated), headers
 
 
 def _chat_upstream(_: Request) -> Reply:

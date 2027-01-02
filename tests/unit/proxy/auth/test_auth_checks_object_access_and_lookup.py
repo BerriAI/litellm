@@ -8014,6 +8014,8 @@ def _validation_cache():
     cache = MagicMock()
     cache.async_get_cache = AsyncMock(return_value=None)
     cache.async_set_cache = AsyncMock()
+    cache.lease = AsyncMock()
+    cache.async_set_leased = AsyncMock(return_value=True)
     return cache
 
 
@@ -8088,10 +8090,8 @@ async def test_resolve_end_user_matches_end_user_table(_validate_flag_on, monkey
         user_api_key_cache=cache,
     )
     assert result == "customer-123"
-    cache.async_set_cache.assert_awaited_once()
-    kwargs = cache.async_set_cache.await_args.kwargs
-    assert kwargs["key"] == AuthObject.end_user_validation("customer-123")
-    assert kwargs["value"] == "valid"
+    cache.lease.assert_awaited_once_with(AuthObject.end_user_validation("customer-123"))
+    cache.async_set_leased.assert_awaited_once_with(cache.lease.return_value, "valid", 300)
 
 
 @pytest.mark.asyncio
@@ -8172,9 +8172,7 @@ async def test_resolve_end_user_drops_codex_opaque_identifier(_validate_flag_on,
         user_api_key_cache=cache,
     )
     assert result is None
-    cache.async_set_cache.assert_awaited_once()
-    kwargs = cache.async_set_cache.await_args.kwargs
-    assert kwargs["value"] == "invalid"
+    cache.async_set_leased.assert_awaited_once_with(cache.lease.return_value, "invalid", 60)
 
 
 @pytest.mark.asyncio
@@ -11836,7 +11834,7 @@ async def _run_common_checks(
         llm_router=llm_router,
         proxy_logging_obj=MagicMock(),
         valid_token=valid_token or UserAPIKeyAuth(token="test-token"),
-        request=MagicMock(spec=Request),
+        request=MagicMock(spec=Request, scope={}),
     )
 
 
@@ -13903,3 +13901,37 @@ async def test_one_rows_skipped_email_does_not_hold_back_another_rows_fill() -> 
     third: Final = await _sign_in(table, claim_id="third", email="owner@example.com", cache=third_cache)
 
     assert third is not None and third.user_email == "owner@example.com"
+
+
+@pytest.mark.asyncio
+async def test_resolve_end_user_does_not_remember_unknown_when_the_id_is_registered_during_the_lookup(
+    _validate_flag_on, monkeypatch
+):
+    """A lookup that started before the customer was registered must not put "unknown" back after the
+    registration evicted it, or the new customer stays unbilled and unrestricted for another minute."""
+    from litellm.proxy.auth import auth_checks
+    from litellm.proxy.auth.auth_checks import resolve_and_validate_end_user_id
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    cache = UserApiKeyCache()
+    key = AuthObject.end_user_validation("customer-123")
+    registered = {"done": False}
+
+    async def _end_user_lookup(**_: object) -> object:
+        return MagicMock() if registered["done"] else None
+
+    async def _user_lookup_during_which_the_customer_is_registered(**_: object) -> None:
+        registered["done"] = True
+        await cache.async_delete_cache(key=key.key)
+
+    monkeypatch.setattr(auth_checks, "get_end_user_object", _end_user_lookup)
+    monkeypatch.setattr(auth_checks, "get_user_object", _user_lookup_during_which_the_customer_is_registered)
+
+    async def resolved() -> str | None:
+        return await resolve_and_validate_end_user_id(
+            raw_end_user_id="customer-123", prisma_client=MagicMock(), user_api_key_cache=cache
+        )
+
+    assert await resolved() is None
+    assert await cache.async_get_cache(key=key) is None
+    assert await resolved() == "customer-123"

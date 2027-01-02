@@ -39,6 +39,7 @@ from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.proxy.litellm_pre_call_utils import (
     ROUTER_RESERVED_METADATA_FIELDS,
     LiteLLMProxyRequestSetup,
+    client_message_redaction_fields,
     client_pricing_fields_stripped_for,
     client_pricing_metadata_fields_stripped_for,
     metadata_variable_name_for_route,
@@ -773,6 +774,7 @@ class LiteLLMExecutedBatchRunner:
             **_provider_metadata(body, own),
             "litellm_metadata": {
                 **caller_fields,
+                **client_message_redaction_fields(caller, run.user_api_key_dict),
                 **_requester_metadata(body, own),
                 **self._row_metadata(run),
                 **routing_tags,

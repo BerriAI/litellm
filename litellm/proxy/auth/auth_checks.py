@@ -1361,6 +1361,56 @@ async def _check_opaque_team_member_budget(
     check_opaque_inference_controls(default_budget.model_copy(update={"max_budget": effective_budget}).model_dump())
 
 
+async def team_and_key_allow_model(
+    model: str,
+    team_object: LiteLLM_TeamTable | None,
+    valid_token: UserAPIKeyAuth,
+    llm_router: Router | None,
+    request: Request,
+) -> bool:
+    """Whether the key's team, when it has one, and the key itself are both allowed `model`."""
+    return (
+        team_object is None or await _team_allows_model(model, team_object, valid_token, llm_router)
+    ) and await _key_allows_model(model, valid_token, llm_router, request)
+
+
+async def _team_allows_model(
+    model: str, team_object: LiteLLM_TeamTable, valid_token: UserAPIKeyAuth, llm_router: Router | None
+) -> bool:
+    key_model_aliases: Final = key_model_aliases_for_auth_check(valid_token)
+    try:
+        await can_team_access_model(
+            model=model,
+            team_object=team_object,
+            llm_router=llm_router,
+            team_model_aliases=valid_token.team_model_aliases,
+            key_model_aliases=key_model_aliases,
+        )
+    except ProxyException as team_denial:
+        return team_denial.type == ProxyErrorTypes.team_model_access_denied and await key_access_group_grants_model(
+            model=model,
+            valid_token=valid_token,
+            team_object=team_object,
+            llm_router=llm_router,
+            key_model_aliases=key_model_aliases,
+        )
+    return True
+
+
+async def _key_allows_model(
+    model: str, valid_token: UserAPIKeyAuth, llm_router: Router | None, request: Request
+) -> bool:
+    if _key_inherits_team_models(valid_token):
+        return True
+    try:
+        await can_key_call_model(
+            model=model, llm_model_list=None, valid_token=valid_token, llm_router=llm_router, request=request
+        )
+    except ProxyException:
+        return False
+    return True
+
+
 async def common_checks(
     request_body: dict[str, object],
     team_object: LiteLLM_TeamTable | None,
@@ -1679,7 +1729,7 @@ async def common_checks(
                 llm_router=llm_router,
                 user_object=user_object,
                 key_model_aliases=key_model_aliases_for_auth_check(valid_token),
-                teamless_caller=teamless_caller_auth(valid_token),
+                teamless_caller=teamless_caller_auth(valid_token, request),
             )
 
     if end_user_object is not None and end_user_object.models:
@@ -1690,6 +1740,7 @@ async def common_checks(
                     end_user_object=end_user_object,
                     llm_router=llm_router,
                     valid_token=valid_token,
+                    request=request,
                 )
             for fallback_model in request_fallback_model_names(_typed_request_body(request_body)):
                 can_customer_access_model(
@@ -2646,6 +2697,7 @@ async def resolve_and_validate_end_user_id(
     if cached == "invalid":
         return raw_end_user_id if has_default_budget else None
 
+    lease: Final = await user_api_key_cache.lease(cache_key)
     is_valid: Final = await _end_user_id_exists_in_db(
         end_user_id=raw_end_user_id,
         prisma_client=prisma_client,
@@ -2655,11 +2707,12 @@ async def resolve_and_validate_end_user_id(
         route=route,
     )
 
-    await user_api_key_cache.async_set_cache(
-        key=cache_key,
-        value="valid" if is_valid else "invalid",
-        ttl=(_END_USER_VALIDATION_POSITIVE_TTL if is_valid else _END_USER_VALIDATION_NEGATIVE_TTL),
-    )
+    if not await user_api_key_cache.async_set_leased(
+        lease,
+        "valid" if is_valid else "invalid",
+        _END_USER_VALIDATION_POSITIVE_TTL if is_valid else _END_USER_VALIDATION_NEGATIVE_TTL,
+    ):
+        verbose_proxy_logger.debug("End user validation answer was evicted during its read, so it is not remembered")
 
     return raw_end_user_id if is_valid or has_default_budget else None
 
@@ -5214,8 +5267,30 @@ def _resolve_all_team_model_sentinel_for_auth_check(
     return list(dict.fromkeys(non_sentinel_models + proxy_models))
 
 
-def teamless_caller_auth(valid_token: UserAPIKeyAuth | None) -> UserAPIKeyAuth | None:
+_ROUTE_TEMPLATES_THAT_SELECT_NO_DEPLOYMENT: Final = frozenset(
+    {
+        "/openai/{endpoint:path}",
+        "/openai_passthrough/{endpoint:path}",
+        "/anthropic/{endpoint:path}",
+        "/containers",
+        "/v1/containers",
+    }
+)
+
+
+def request_selects_no_deployment(request: Request | None) -> bool:
+    """
+    The native OpenAI and Anthropic pass-throughs and the containers API forward with the gateway's own provider
+    credential and never ask the router for a deployment, so no team's deployment can serve or refuse the call.
+    Matching the route template keeps routed aliases such as ``/openai/v1/responses`` out.
+    """
+    return request is not None and get_request_route_template(request) in _ROUTE_TEMPLATES_THAT_SELECT_NO_DEPLOYMENT
+
+
+def teamless_caller_auth(valid_token: UserAPIKeyAuth | None, request: Request | None = None) -> UserAPIKeyAuth | None:
     if valid_token is None or valid_token.team_id is not None or is_proxy_admin(valid_token):
+        return None
+    if request_selects_no_deployment(request):
         return None
     return valid_token
 
@@ -5919,6 +5994,7 @@ async def can_key_call_model(
     llm_router: RegistryReader | None,
     prisma_client: DatabaseClient | None = None,
     team_aliases_grant_access: bool = False,
+    request: Request | None = None,
 ) -> Literal[True]:
     """
     Checks if token can call a given model
@@ -5965,7 +6041,7 @@ async def can_key_call_model(
             key_model_aliases=key_model_aliases_for_auth_check(valid_token),
             object_type="key",
             team_aliases_grant_access=inherits_team_models,
-            teamless_caller=teamless_caller_auth(valid_token),
+            teamless_caller=teamless_caller_auth(valid_token, request),
         )
     except ProxyException:
         # Fallback: check key's access_group_ids
@@ -5985,7 +6061,7 @@ async def can_key_call_model(
                     key_model_aliases=key_model_aliases_for_auth_check(valid_token),
                     object_type="key",
                     team_aliases_grant_access=inherits_team_models,
-                    teamless_caller=teamless_caller_auth(valid_token),
+                    teamless_caller=teamless_caller_auth(valid_token, request),
                 )
         raise
 
@@ -6351,6 +6427,7 @@ def _can_customer_scope_call_model(
     models: Sequence[str],
     llm_router: RegistryReader | None,
     valid_token: UserAPIKeyAuth | None,
+    request: Request | None = None,
 ) -> Literal[True]:
     team_model_aliases: Final = team_model_aliases_for_auth_check(valid_token) if valid_token is not None else None
     team_id: Final = valid_token.team_id if valid_token is not None else None
@@ -6368,7 +6445,7 @@ def _can_customer_scope_call_model(
             models=list(models),
             key_model_aliases=key_model_aliases,
             object_type="customer",
-            teamless_caller=teamless_caller_auth(valid_token),
+            teamless_caller=teamless_caller_auth(valid_token, request),
         )
 
     for name in (model,) if isinstance(model, str) else model:
@@ -6381,8 +6458,9 @@ def can_customer_access_model(
     end_user_object: LiteLLM_EndUserTable,
     llm_router: RegistryReader | None,
     valid_token: UserAPIKeyAuth | None,
+    request: Request | None = None,
 ) -> Literal[True]:
-    return _can_customer_scope_call_model(model, end_user_object.models or (), llm_router, valid_token)
+    return _can_customer_scope_call_model(model, end_user_object.models or (), llm_router, valid_token, request)
 
 
 def check_customer_model_access(

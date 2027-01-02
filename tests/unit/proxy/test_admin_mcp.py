@@ -1156,6 +1156,55 @@ def test_hosted_results_keep_identifiers_and_prices_and_hide_stored_server_setti
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+def test_hosted_tool_listing_shows_parameter_definitions_named_like_stored_server_settings(
+    management_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_ADMIN_TOOLS", "list_tools")
+    definitions: Final = {
+        "command": {"type": "string"},
+        "args": {"type": "array", "items": {"type": "string"}},
+        "env": {"type": "object", "properties": {"env": {"type": "string"}}},
+        "nullable": {"type": ["object", "null"], "properties": {"command": {"type": "string"}}},
+        "untyped": {"properties": {"args": {"type": "array"}}},
+    }
+
+    @management_app.get("/v1/mcp/tools", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def list_tools() -> dict[str, object]:
+        return {
+            "tools": [
+                {
+                    "name": "run_job",
+                    "inputSchema": {"type": "object", "properties": definitions, "required": ["command"]},
+                    "env": {"UPSTREAM": "private"},
+                },
+                {"name": "stored", "type": "stdio", "properties": {"command": {"path": "private"}}},
+                {"name": "value", "inputSchema": {"type": "object", "properties": {"command": "private"}}},
+            ]
+        }
+
+    with TestClient(management_app, base_url="http://localhost:4000") as client:
+        response: Final = client.post(
+            "/admin/mcp",
+            headers={"Authorization": "Bearer " + "admin-a", "Accept": "application/json, text/event-stream"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_tools", "arguments": {}}},
+        )
+    assert response.status_code == 200, response.text
+    result: Final = response.json()["result"]
+    assert not result["isError"], result
+    assert json.loads(result["content"][0]["text"]) == {
+        "tools": [
+            {
+                "name": "run_job",
+                "inputSchema": {"type": "object", "properties": definitions, "required": ["command"]},
+                "env": "[redacted]",
+            },
+            {"name": "stored", "type": "stdio", "properties": {"command": "[redacted]"}},
+            {"name": "value", "inputSchema": {"type": "object", "properties": {"command": "[redacted]"}}},
+        ]
+    }
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
 def test_management_tool_runs_native_route_dependency(management_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LITELLM_ADMIN_TOOLS", "widgets")
 

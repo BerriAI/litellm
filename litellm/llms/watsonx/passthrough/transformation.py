@@ -3,7 +3,6 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import reduce
 from itertools import chain
-from operator import itemgetter
 from typing import TYPE_CHECKING, Final, TypeAlias
 from urllib.parse import unquote
 from weakref import WeakKeyDictionary
@@ -255,13 +254,13 @@ def _selector(
     )
 
 
-def select_watsonx_pass_through_deployment(
+def _equal_best_matches(
     llm_router: "Router | None",
     request_body: Mapping[str, object],
     query_params: Mapping[str, object],
     endpoint: str,
     effective_params: EffectiveParams,
-) -> WatsonxPassThroughSelection:
+) -> WatsonxPassThroughSelection | tuple[MatchedWatsonxPassThroughDeployment, ...]:
     decoded_path: Final = _decoded_path(endpoint)
     if _has_unsafe_segment(decoded_path):
         return UnsafeWatsonxPassThroughPath(endpoint=endpoint)
@@ -278,7 +277,42 @@ def select_watsonx_pass_through_deployment(
     )
     if not ranked:
         return NoMatchingWatsonxPassThroughDeployment(selector=selector)
-    return min(ranked, key=itemgetter(0))[1]
+    best_rank: Final = min(rank for rank, _ in ranked)
+    return tuple(match for rank, match in ranked if rank == best_rank)
+
+
+def watsonx_pass_through_equal_model_groups(
+    llm_router: "Router | None",
+    request_body: Mapping[str, object],
+    query_params: Mapping[str, object],
+    endpoint: str,
+    effective_params: EffectiveParams,
+) -> tuple[str, ...]:
+    """The model groups of every deployment that matches the request as well as the picked one, in
+    ``model_list`` order. More than one only when the request does not tell them apart, such as a
+    catalog GET with two flagged deployments in one project.
+    """
+    matches: Final = _equal_best_matches(llm_router, request_body, query_params, endpoint, effective_params)
+    if not isinstance(matches, tuple):
+        return ()
+    return tuple(dict.fromkeys(match.model_group for match in matches))
+
+
+def select_watsonx_pass_through_deployment(
+    llm_router: "Router | None",
+    request_body: Mapping[str, object],
+    query_params: Mapping[str, object],
+    endpoint: str,
+    effective_params: EffectiveParams,
+    preferred_model_group: str | None = None,
+) -> WatsonxPassThroughSelection:
+    """Pick the flagged deployment that serves the request. When several match equally the first in
+    ``model_list`` wins, unless ``preferred_model_group`` names one of them.
+    """
+    matches: Final = _equal_best_matches(llm_router, request_body, query_params, endpoint, effective_params)
+    if not isinstance(matches, tuple):
+        return matches
+    return next((match for match in matches if match.model_group == preferred_model_group), matches[0])
 
 
 def watsonx_pass_through_model_group(selection: WatsonxPassThroughSelection) -> str | None:

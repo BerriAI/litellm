@@ -385,7 +385,7 @@ pub fn classify_auth(
     if let Some(role) = config.role_name.clone() {
         return AwsAuthFlow::AssumeRole {
             role,
-            session_name: config.session_name.clone(),
+            session_name: config.session_name.clone().filter(|name| !name.is_empty()),
             web_identity_role,
             web_identity_token_file,
             sts_region,
@@ -1227,7 +1227,14 @@ impl RunningAs {
     }
 }
 
-/// An AssumeRole provider that, when STS denies a role the gateway already runs as and nothing
+/// Whether STS refused the assume itself: a trust policy denial, or a session name or other input
+/// it rejects.
+fn assume_was_refused(error: &CredentialsError) -> bool {
+    let error = format!("{error:?}");
+    error.contains("AccessDenied") || error.contains("ValidationError")
+}
+
+/// An AssumeRole provider that, when STS refuses a role the gateway already runs as and nothing
 /// requires the session to be attributed, signs with the ambient credentials instead.
 #[derive(Debug)]
 struct AssumedRole {
@@ -1250,14 +1257,14 @@ impl ProvideCredentials for AssumedRole {
             };
             match &self.fallback {
                 Some(running_as)
-                    if format!("{error:?}").contains("AccessDenied")
+                    if assume_was_refused(&error)
                         && running_as
                             .is_target(self.web_identity_role.as_deref())
                             .await =>
                 {
                     tracing::warn!(
                         role = %running_as.role,
-                        "AssumeRole was denied for the role the gateway already runs as, so the request is signed with the ambient credentials"
+                        "AssumeRole was refused for the role the gateway already runs as, so the request is signed with the ambient credentials"
                     );
                     running_as
                         .source_credentials()
@@ -3823,6 +3830,7 @@ region = us-east-1
         requests: Arc<std::sync::Mutex<Vec<StsRequest>>>,
         outage: Option<u16>,
         deny_assume_role: bool,
+        reject_session_name: bool,
         reject_web_identity: Option<&'static str>,
         unreachable: bool,
         caller_arns: Arc<std::sync::Mutex<Vec<Option<&'static str>>>>,
@@ -3861,6 +3869,7 @@ region = us-east-1
             }
             match request.action() {
                 "AssumeRole" if self.deny_assume_role => (403, error("AccessDenied")),
+                "AssumeRole" if self.reject_session_name => (400, error("ValidationError")),
                 "AssumeRoleWithWebIdentity" if self.reject_web_identity.is_some() => {
                     (400, error(self.reject_web_identity.unwrap_or_default()))
                 }
@@ -4406,6 +4415,104 @@ region = us-east-1
             expected_actions
         );
         assert_eq!(sent[0].form["RoleSessionName"], "named");
+    }
+
+    #[rstest::rstest]
+    #[case::gateway_runs_as_the_role(
+        "arn:aws:sts::123456789012:assumed-role/target/gateway",
+        Some("ambient-access")
+    )]
+    #[case::gateway_runs_as_another_role(
+        "arn:aws:sts::123456789012:assumed-role/other/gateway",
+        None
+    )]
+    #[tokio::test]
+    async fn a_session_name_sts_rejects_falls_back_only_on_the_role_the_gateway_runs_as(
+        #[case] caller_arn: &'static str,
+        #[case] expected_key: Option<&str>,
+    ) {
+        let sts = Sts {
+            reject_session_name: true,
+            caller_arns: Arc::new(std::sync::Mutex::new(vec![Some(caller_arn)])),
+            ..Sts::default()
+        };
+        let source = AwsCredentialSource::Chain(Box::new(AwsAuthConfig {
+            role_name: Some(TARGET_ROLE.into()),
+            session_name: Some("not a valid name".into()),
+            ..AwsAuthConfig::default()
+        }));
+
+        let credentials = source
+            .resolve(
+                &sts_service(&sts, None),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &no_env,
+            )
+            .await
+            .ok();
+
+        assert_eq!(
+            credentials.as_ref().map(Credentials::access_key_id),
+            expected_key
+        );
+        assert_eq!(
+            sts.sent()
+                .iter()
+                .map(StsRequest::action)
+                .collect::<Vec<_>>(),
+            ["AssumeRole", "GetCallerIdentity"]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::gateway_runs_as_the_role(
+        "arn:aws:sts::123456789012:assumed-role/target/gateway",
+        "ambient-access",
+        &["GetCallerIdentity"]
+    )]
+    #[case::gateway_runs_as_another_role(
+        "arn:aws:sts::123456789012:assumed-role/other/gateway",
+        "role-access",
+        &["GetCallerIdentity", "AssumeRole"]
+    )]
+    #[tokio::test]
+    async fn an_empty_session_name_counts_as_no_session_name(
+        #[case] caller_arn: &'static str,
+        #[case] expected_key: &str,
+        #[case] expected_actions: &[&str],
+    ) {
+        let sts = Sts {
+            caller_arns: Arc::new(std::sync::Mutex::new(vec![Some(caller_arn)])),
+            ..Sts::default()
+        };
+        let source = AwsCredentialSource::Chain(Box::new(AwsAuthConfig {
+            role_name: Some(TARGET_ROLE.into()),
+            session_name: Some(String::new()),
+            ..AwsAuthConfig::default()
+        }));
+
+        let credentials = source
+            .resolve(
+                &sts_service(&sts, None),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &no_env,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(credentials.access_key_id(), expected_key);
+        let sent = sts.sent();
+        assert_eq!(
+            sent.iter().map(StsRequest::action).collect::<Vec<_>>(),
+            expected_actions
+        );
+        assert!(
+            sent.iter()
+                .filter_map(|request| request.form.get("RoleSessionName"))
+                .all(|name| name.starts_with(DEFAULT_SESSION_NAME_PREFIX))
+        );
     }
 
     #[rstest::rstest]

@@ -42,6 +42,7 @@ from litellm._logging import (
     drain_rust_log_lines,
     print_startup_message,
     print_startup_warning,
+    routed_request_correlation,
     turn_on_json,
     format_base64_size,
     session_id_var,
@@ -2693,3 +2694,45 @@ def test_access_logger_bounds_a_scrubbed_access_record_like_any_other_line(monke
     with _access_messages() as messages:
         verbose_access_logger.error("%s", "x" * 1_000, extra=SCRUBBED_ACCESS_RECORD_LOG_EXTRA)
     assert len(messages) == 1 and messages[0].startswith("x" * 50) and len(messages[0]) < 300, messages
+
+
+def test_a_routed_request_ids_yield_to_the_ids_of_the_attempt_in_progress(monkeypatch):
+    monkeypatch.setattr(litellm, "request_correlation_in_logs", True)
+    lg, cap = _make_capture_logger("test.routed_request_correlation")
+
+    with routed_request_correlation({"litellm_session_id": "routed-session", "litellm_trace_id": "routed-trace"}):
+        lg.info("between attempts")
+        attempt = set_trace_id("attempt-trace")
+        lg.info("inside an attempt")
+        trace_id_var.reset(attempt)
+        lg.info("after the attempt")
+    lg.info("after the request")
+
+    assert [(record.get("session_id"), record.get("trace_id")) for record in cap.records] == [
+        ("routed-session", "routed-trace"),
+        (None, "attempt-trace"),
+        ("routed-session", "routed-trace"),
+        (None, None),
+    ]
+
+
+def test_a_routed_request_adds_no_ids_when_correlation_is_off(monkeypatch):
+    monkeypatch.setattr(litellm, "request_correlation_in_logs", False)
+    lg, cap = _make_capture_logger("test.routed_request_correlation_off")
+
+    with routed_request_correlation({"litellm_session_id": "routed-session", "litellm_trace_id": "routed-trace"}):
+        monkeypatch.setattr(litellm, "request_correlation_in_logs", True)
+        lg.info("line")
+
+    assert "session_id" not in cap.records[0]
+    assert "trace_id" not in cap.records[0]
+
+
+def test_a_routed_request_id_cannot_forge_a_log_line(monkeypatch):
+    monkeypatch.setattr(litellm, "request_correlation_in_logs", True)
+    lg, cap = _make_capture_logger("test.routed_request_correlation_forged")
+
+    with routed_request_correlation({"litellm_trace_id": "real\nforged line"}):
+        lg.info("line")
+
+    assert "\n" not in cap.records[0]["trace_id"]

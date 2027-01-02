@@ -50,7 +50,7 @@ spec:
         {{- include "litellm.podLabels" (dict "podLabels" . "componentName" "backend") | nindent 8 }}
         {{- end }}
     spec:
-      serviceAccountName: {{ include "litellm.backend.serviceAccountName" . }}
+      serviceAccountName: {{ include "litellm.backend.serviceAccountName" . | include "litellm.stringScalar" }}
       automountServiceAccountToken: {{ .Values.serviceAccounts.backend.automount }}
       {{- with .Values.backend.podSecurityContext }}
       securityContext:

@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.clientside_credential_handler import UPSTREAM_BOUND_PARAMS
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     filter_internal_params,
     prompt_management_callback_names,
     safe_deep_copy,
@@ -27,6 +28,7 @@ from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED_FIELD
 from litellm.types.utils import CallTypes, CustomPricingLiteLLMParams
 
 FALLBACK_ATTEMPT_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}fallback_attempt"
+MESSAGES_FIELDS_LEFT_OUT_OF_RESPONSES_KWARG: Final = "_litellm_messages_fields_left_out_of_responses"
 
 FallbackChain: TypeAlias = tuple[str | dict[str, object], ...]
 _FALLBACK_CHAIN: Final = TypeAdapter(FallbackChain)
@@ -158,6 +160,18 @@ def _without_the_applied_prompt_when_the_fallback_renders_its_own(
     return {key: value for key, value in inherited.items() if key != PROMPT_MANAGEMENT_APPLIED_FIELD}
 
 
+def _with_messages_fields_the_target_takes(request: Mapping[str, object], model: str) -> Mapping[str, object]:
+    left_out: Final = as_str_mapping(request.get(MESSAGES_FIELDS_LEFT_OUT_OF_RESPONSES_KWARG))
+    if left_out is None:
+        return request
+    from litellm.responses.bridge_check import chat_request_ends_in_responses_api
+
+    sendable: Final = {
+        key: value for key, value in request.items() if key != MESSAGES_FIELDS_LEFT_OUT_OF_RESPONSES_KWARG
+    }
+    return sendable if chat_request_ends_in_responses_api({**sendable, "model": model}) else {**left_out, **sendable}
+
+
 def _fallback_attempt(plan: _FallbackPlan, fallback: str | Mapping[str, object]) -> _FallbackAttempt:
     overrides: Final = _NO_OVERRIDES if isinstance(fallback, str) else fallback
     model: Final = fallback if isinstance(fallback, str) else str(overrides.get("model", plan.original_model))
@@ -166,7 +180,9 @@ def _fallback_attempt(plan: _FallbackPlan, fallback: str | Mapping[str, object])
         model,
         overrides,
     )
-    request: Final = filter_internal_params(safe_deep_copy({**inherited, **overrides}))
+    request: Final = _with_messages_fields_the_target_takes(
+        filter_internal_params(safe_deep_copy({**inherited, **overrides})), model
+    )
     return _FallbackAttempt(
         model=model,
         kwargs={**request, "model": model, "litellm_logging_obj": plan.logging_obj, FALLBACK_ATTEMPT_KWARG: True},

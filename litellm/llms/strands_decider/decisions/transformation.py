@@ -25,6 +25,9 @@ _RUNTIME_ARN: Final = re.compile(
     r"\Aarn:aws(?:-[a-z]+)*:bedrock-agentcore:(?P<region>[a-z0-9-]+):[0-9]{12}:runtime/[A-Za-z0-9_-]+\Z"
 )
 _INVOCATIONS_PATH: Final = re.compile(r"\A/runtimes/(?P<arn>[^/]+)/invocations\Z")
+_STOP_SESSION_PATH: Final = "stopruntimesession"
+_FAILED_CONTAINER_STATUS: Final = 424
+_FAILED_CONTAINER_MESSAGE: Final = re.compile(r"\AReceived error \(5[0-9]{2}\) from runtime\.")
 _RUNTIME_ERROR_STATUS: Final = MappingProxyType({"bad_request": 400, "invalid_request": 400, "loading": 503})
 
 
@@ -37,6 +40,10 @@ class AgentCoreRuntime:
     def invocations_url(self) -> str:
         host: Final = f"bedrock-agentcore.{self.region}.{get_aws_dns_suffix(self.region)}"
         return f"https://{host}/runtimes/{quote(self.arn, safe='')}/invocations"
+
+    @property
+    def stop_session_url(self) -> str:
+        return f"{self.invocations_url.removesuffix('invocations')}{_STOP_SESSION_PATH}"
 
     @property
     def default_session_id(self) -> str:
@@ -74,6 +81,22 @@ def _runtime_error(content: bytes) -> _RuntimeError | None:
     except ValidationError:
         return None
     return reply.error if reply.answers is None else None
+
+
+class _AgentCoreError(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    message: str
+
+
+def _container_failed(response: httpx.Response) -> bool:
+    if response.status_code != _FAILED_CONTAINER_STATUS:
+        return False
+    try:
+        error: Final = _AgentCoreError.model_validate_json(response.content)
+    except ValidationError:
+        return False
+    return _FAILED_CONTAINER_MESSAGE.match(error.message) is not None
 
 
 class _SessionParams(BaseModel):
@@ -114,6 +137,12 @@ class StrandsDeciderDecisionsConfig(BaseDecisionsConfig):
 
     def signs_with_aws(self, api_base: str) -> bool:
         return agentcore_runtime(api_base) is not None
+
+    def broken_session_stop_url(self, error: httpx.HTTPError, api_base: str) -> str | None:
+        runtime: Final = agentcore_runtime(api_base)
+        if runtime is None or not isinstance(error, httpx.HTTPStatusError):
+            return None
+        return runtime.stop_session_url if _container_failed(error.response) else None
 
     def sign_request(
         self,

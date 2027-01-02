@@ -397,7 +397,7 @@ def build_entity_rollup_sql(
             FROM "{pg_table}"
             WHERE {where_clause}
             GROUP BY {entity_id}
-            ORDER BY SUM(spend) DESC, SUM(api_requests) DESC, {entity_id}
+            ORDER BY SUM((GREATEST(LEAST(spend, 9e9), -9e9) * 1e9)::bigint) DESC, SUM(api_requests) DESC, {entity_id}
             LIMIT ${top_entities_limit_param}
         ),"""
         if capped

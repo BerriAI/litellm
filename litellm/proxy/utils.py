@@ -11945,6 +11945,12 @@ def get_custom_url(request_base_url: str, route: str | None = None) -> str:
         return join_paths(base_url, server_root_path)
 
 
+def get_browser_redirect_url(request_base_url: str, route: str | None = None) -> str:
+    """Where to send the caller's own browser on this proxy. An empty PROXY_BASE_URL keeps it a path, so the
+    browser stays on the address it used instead of the one the proxy received."""
+    return get_custom_url("" if get_proxy_base_url() == "" else request_base_url, route=route)
+
+
 def get_proxy_base_url() -> str | None:
     """
     Get the proxy base url from the environment variables.

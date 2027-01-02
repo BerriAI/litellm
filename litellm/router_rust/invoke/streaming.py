@@ -74,7 +74,7 @@ from openai.types.responses import ResponseFunctionWebSearch
 import litellm
 import litellm.exceptions as litellm_exceptions
 from litellm._internal_context import resent_on
-from litellm._logging import verbose_router_logger
+from litellm._logging import routed_request_correlation, verbose_router_logger
 from litellm.exceptions import MidStreamFallbackError, is_stream_ttft_expiry
 from litellm.files.types import FileContentStreamingResult
 from litellm.google_genai.streaming_iterator import AsyncGoogleGenAIGenerateContentStreamingIterator
@@ -204,6 +204,8 @@ class StreamAttempt:
     caller_key_origin: str | None = None
     # The sync call's total_timeout, which still decides whether a fallback starts after the call has returned.
     total_deadline: TotalDeadline | None = None
+    # Made for an attempt on a ``litellm_agent/`` deployment, whose own stream recovers in its place.
+    behind_an_agent: bool = False
     outcome_reported: bool = False
     # A text-completion stream's provider error before its first chunk counts nothing, as it does when
     # the client reads that chunk, so only the router's own first-output expiry is held against it.
@@ -271,6 +273,9 @@ class StreamAttempt:
 
     def refusal_fallback_available(self) -> bool:
         return self.policy().get("refusal_fallback") is True
+
+    def content_filter_fallback_available(self) -> bool:
+        return self.policy().get("content_filter_fallback") is True
 
     def retry_budget(self, trigger: BaseException) -> tuple[int, bool]:
         policy: Final = self.policy(trigger)
@@ -738,6 +743,24 @@ def _chat_chunk_is_output(chunk: object) -> bool:
     )
 
 
+def _chat_chunk_is_content_filtered(chunk: object) -> bool:
+    """Whether the chunk ends the first choice the way ``_Driver._blocked`` reads a whole response."""
+    return any(
+        getattr(choice, "index", None) == 0 and getattr(choice, "finish_reason", None) == "content_filter"
+        for choice in _chunk_choices(chunk)
+    )
+
+
+def _chat_chunk_ends_preamble(chunk: object) -> bool:
+    return _chat_chunk_is_output(chunk) or _chat_chunk_is_content_filtered(chunk)
+
+
+def _first_output_ends(attempt: StreamAttempt) -> Callable[[object], bool]:
+    """What ends a chat attempt's wait for its first output: model output, or the ``content_filter`` finish a
+    fallback would answer. Without that fallback the wait reads on, so the stream is handed over read to its end."""
+    return _chat_chunk_ends_preamble if attempt.content_filter_fallback_available() else _chat_chunk_is_output
+
+
 def _is_visible_or_signed_reasoning_detail(detail: object) -> bool:
     fields: Final = as_str_mapping(detail)
     return fields is not None and bool(fields.get("text") or fields.get("summary") or fields.get("signature"))
@@ -761,6 +784,7 @@ async def _aread_first_chunk(
     stream: AsyncIterable[object],
     deadline: float | None = None,
     expired: Callable[[], MidStreamFallbackError] | None = None,
+    is_first_output: Callable[[object], bool] = _chat_chunk_is_output,
 ) -> _FirstChunk[AsyncIterator[object]]:
     """Read the first chunk while the attempt still holds the request, so a stream that fails before
     any token fails the attempt. Under a first-output deadline, the chunks without model output before it
@@ -769,12 +793,12 @@ async def _aread_first_chunk(
     returned."""
     timed: Final = deadline is not None and expired is not None
     rest: Final = (
-        _until_first_output(stream.__aiter__(), deadline, _chat_chunk_is_output, expired)
+        _until_first_output(stream.__aiter__(), deadline, is_first_output, expired)
         if deadline is not None and expired is not None
         else stream.__aiter__()
     )
     try:
-        return await _aread_until(rest, _chat_chunk_is_output if timed else lambda _chunk: True)
+        return await _aread_until(rest, is_first_output if timed else lambda _chunk: True)
     except MidStreamFallbackError as e:
         raise _mid_stream_retry_trigger(e) from e
 
@@ -920,7 +944,9 @@ class _FirstOutputGate:
         close_if_supported(self.source)
 
 
-def _read_through_gate(stream: CustomStreamWrapper, due: FirstOutputDue) -> _FirstChunk[Iterator[object]]:
+def _read_through_gate(
+    stream: CustomStreamWrapper, due: FirstOutputDue, is_first_output: Callable[[object], bool]
+) -> _FirstChunk[Iterator[object]]:
     def fetch() -> None:
         call_due_by(due, stream.fetch_sync_stream)
 
@@ -928,14 +954,14 @@ def _read_through_gate(stream: CustomStreamWrapper, due: FirstOutputDue) -> _Fir
         _call_before(fetch, due, lambda _late: stream.close())
     source: Final = cast("object", stream.completion_stream)  # cast-ok: an untyped attribute
     if not isinstance(source, Iterator):
-        return _read_until(iter(stream), _chat_chunk_is_output)
+        return _read_until(iter(stream), is_first_output)
     chunks: Final = cast("Iterator[object]", source)  # cast-ok: a provider's chunks
     response: Final = _source_response(chunks)
     if response is not None:
         due.record(response)
     gate: Final = _FirstOutputGate(chunks, due, stream)
     stream.completion_stream = gate  # rebind-ok: the stream reads its provider through the deadline
-    taken: Final = _read_until(iter(stream), _chat_chunk_is_output)
+    taken: Final = _read_until(iter(stream), is_first_output)
     if stream.completion_stream is gate:
         stream.completion_stream = source  # rebind-ok: output arrived, so the provider is read directly again
     return taken
@@ -945,7 +971,7 @@ def _read_first_output_sync(
     attempt: StreamAttempt, stream: CustomStreamWrapper, first_output: "SyncFirstOutputDeadline"
 ) -> _FirstChunk[Iterator[object]]:
     try:
-        return _read_through_gate(stream, first_output.due)
+        return _read_through_gate(stream, first_output.due, _first_output_ends(attempt))
     except _FirstOutputReadAbandoned:
         raise _mid_stream_retry_trigger(
             _first_output_expiry_logged(
@@ -1162,6 +1188,189 @@ def _context_window_stream_fallback_error(
     return error
 
 
+class _FilteredBeforeOutputError(MidStreamFallbackError):
+    """A stream the provider blocked before any output, with the chunks it ended on, which the client still
+    gets when no fallback answers, followed by the rest of that stream, whose end logs what the provider billed
+    through the attempt's own copy of the logging object, which a fallback has since taken over."""
+
+    blocked_chunks: tuple[object, ...] = ()
+    blocked_stream: CustomStreamWrapper | None = None
+    blocked_logging: "LiteLLMLogging | None" = None
+
+
+def _content_filter_stream_error(
+    attempt: StreamAttempt,
+    model_response: CustomStreamWrapper,
+    blocked: _FirstChunk[_RestT],
+    blocked_logging: "LiteLLMLogging",
+    trailing: tuple[object, ...] = (),
+) -> _FilteredBeforeOutputError:
+    llm_provider: Final = model_response.custom_llm_provider or ""
+    error: Final = _FilteredBeforeOutputError(
+        message="Response output was blocked.",
+        model=attempt.group,
+        llm_provider=llm_provider,
+        original_exception=litellm_exceptions.ContentPolicyViolationError(
+            message="Response output was blocked.", model=attempt.group, llm_provider=llm_provider
+        ),
+        is_pre_first_chunk=True,
+    )
+    error.blocked_chunks = (*blocked.held, blocked.chunk, *trailing)
+    error.blocked_stream = model_response
+    error.blocked_logging = blocked_logging
+    return error
+
+
+def _unanswered_block(
+    error: MidStreamFallbackError, fallback_response: object, fallback_error: Exception
+) -> _FilteredBeforeOutputError:
+    """The blocked stream no fallback opened a stream to answer, else the fallback's failure raises."""
+    if isinstance(error, _FilteredBeforeOutputError) and fallback_response is None:
+        return error
+    _raise_fallback_failure(fallback_error)
+
+
+async def _ablocked_ending(
+    error: MidStreamFallbackError, fallback_response: object, fallback_error: Exception
+) -> AsyncIterator[object]:
+    blocked: Final = _unanswered_block(error, fallback_response, fallback_error)
+    for chunk in blocked.blocked_chunks:
+        yield chunk
+    stream: Final = blocked.blocked_stream
+    if stream is not None and blocked.blocked_logging is not None:
+        stream.logging_obj = blocked.blocked_logging
+        async for chunk in stream:
+            yield chunk
+
+
+def _blocked_ending(
+    error: MidStreamFallbackError, fallback_response: object, fallback_error: Exception
+) -> Iterator[object]:
+    blocked: Final = _unanswered_block(error, fallback_response, fallback_error)
+    yield from blocked.blocked_chunks
+    stream: Final = blocked.blocked_stream
+    if stream is not None and blocked.blocked_logging is not None:
+        stream.logging_obj = blocked.blocked_logging
+        yield from stream
+
+
+def _close_unless_it_may_end_the_stream(error: MidStreamFallbackError, close: Callable[[], None]) -> None:
+    """A blocked stream stays open while its fallback runs, since it ends the response when that fallback fails."""
+    if not isinstance(error, _FilteredBeforeOutputError):
+        close()
+
+
+def _blocked_stream_logging_apart(
+    error: MidStreamFallbackError, fallback_response: object
+) -> CustomStreamWrapper | None:
+    """The blocked stream, logging as its own attempt, when the fallback that answers logs through another logging
+    object (an SDK call), so its own log is the only one that carries what the blocked provider billed. Attempts
+    of a proxy request share one, and the fallback's log carries it."""
+    if not isinstance(error, _FilteredBeforeOutputError) or error.blocked_stream is None:
+        return None
+    if (
+        fallback_response is None
+        or error.blocked_logging is None
+        or getattr(fallback_response, "logging_obj", None) is error.blocked_stream.logging_obj
+    ):
+        return None
+    stream: Final = error.blocked_stream
+    stream.logging_obj = error.blocked_logging
+    return stream
+
+
+async def _alog_blocked_stream_apart(error: MidStreamFallbackError, fallback_response: object) -> None:
+    stream: Final = _blocked_stream_logging_apart(error, fallback_response)
+    if stream is not None:
+        with contextlib.suppress(Exception):
+            async for _ in stream:
+                pass
+
+
+async def _alog_blocked_stream_apart_on_close(error: MidStreamFallbackError, fallback_response: object) -> None:
+    """``_alog_blocked_stream_apart`` that also runs once the caller closed or cancelled the fallback's answer,
+    bounded as the proxy's read of a stream after its client disconnected is."""
+    from litellm.constants import CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS
+
+    with anyio.move_on_after(CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS, shield=True):
+        await _alog_blocked_stream_apart(error, fallback_response)
+
+
+def _log_blocked_stream_apart(error: MidStreamFallbackError, fallback_response: object) -> None:
+    stream: Final = _blocked_stream_logging_apart(error, fallback_response)
+    if stream is not None:
+        with contextlib.suppress(Exception):
+            for _ in stream:
+                pass
+
+
+def _is_filtered_before_output(chunk: object) -> bool:
+    return _chat_chunk_is_content_filtered(chunk) and not _chat_chunk_is_output(chunk)
+
+
+def _owes_a_usage_chunk(model_response: CustomStreamWrapper) -> bool:
+    """Whether the next read is the usage chunk an async stream sends after its finish, which comes before the
+    read that ends the stream and logs it. A sync stream logs its end on that same read."""
+    return model_response.send_stream_usage and not model_response.sent_stream_usage
+
+
+async def _aread_trailing_usage(model_response: CustomStreamWrapper, rest: AsyncIterator[object]) -> tuple[object, ...]:
+    if _owes_a_usage_chunk(model_response):
+        with contextlib.suppress(Exception):
+            usage_chunk: Final = await anext(rest, None)
+            return () if usage_chunk is None else (usage_chunk,)
+    return ()
+
+
+def _owe_blocked_attempt(model_response: CustomStreamWrapper) -> None:
+    """What the provider billed for a stream it blocked is owed by the attempt that answers instead, the way a
+    blocked whole response is."""
+    blocked: Final = model_response.partial_response()
+    served: Final = model_response.logging_obj.served_round(blocked) if blocked is not None else None
+    model_response.logging_obj.record_served_rounds_for_failure(() if served is None else (served,))
+
+
+async def _achat_chunks(
+    attempt: StreamAttempt, model_response: CustomStreamWrapper, first_chunk: _FirstChunk[AsyncIterator[object]]
+) -> AsyncIterator[object]:
+    """The attempt's chunks. Where a fallback would answer a content-filtered response, the chunks before the
+    first output are held, so a stream the provider filters before any output fails over as that response does."""
+    chunks: Final = _achunks_with_first(model_response, first_chunk)
+    if not attempt.content_filter_fallback_available():
+        async for item in chunks:
+            yield item
+        return
+    taken: Final = await _aread_until(chunks, _chat_chunk_ends_preamble)
+    if _is_filtered_before_output(taken.chunk):
+        trailing: Final = await _aread_trailing_usage(model_response, taken.rest)
+        blocked_logging: Final = model_response.logging_obj.attempt_scoped_copy()
+        _owe_blocked_attempt(model_response)
+        raise _content_filter_stream_error(attempt, model_response, taken, blocked_logging, trailing)
+    async for item in _achunks_with_first(model_response, taken):
+        yield item
+
+
+def _chat_chunks(
+    attempt: StreamAttempt, model_response: CustomStreamWrapper, first_chunk: _FirstChunk[Iterator[object]]
+) -> Iterator[object]:
+    chunks: Final = _chunks_with_first(model_response, first_chunk)
+    if not attempt.content_filter_fallback_available():
+        yield from chunks
+        return
+    taken: Final = _read_until(chunks, _chat_chunk_ends_preamble)
+    if _is_filtered_before_output(taken.chunk):
+        blocked_logging: Final = model_response.logging_obj.attempt_scoped_copy()
+        _owe_blocked_attempt(model_response)
+        raise _content_filter_stream_error(attempt, model_response, taken, blocked_logging)
+    yield from _chunks_with_first(model_response, taken)
+
+
+_ERRORS_WITH_THEIR_OWN_FALLBACK_LIST: Final = (
+    litellm_exceptions.ContextWindowExceededError,
+    litellm_exceptions.ContentPolicyViolationError,
+)
+
+
 def _is_context_window(error: "MidStreamFallbackError | litellm_exceptions.ContextWindowExceededError") -> bool:
     return isinstance(error, litellm_exceptions.ContextWindowExceededError) or isinstance(
         error.original_exception, litellm_exceptions.ContextWindowExceededError
@@ -1203,6 +1412,11 @@ def _apply_fallback_hidden_params_to_item(
             "additional_headers": {**cast("dict[str, object]", item_headers), **fallback_headers},  # cast-ok: checked
         },
     )
+
+
+def _combine_fallback_item_usage(fallback_item: object, complete_response_object_usage: Usage | None) -> None:
+    if fallback_item and isinstance(fallback_item, ModelResponseStream) and hasattr(fallback_item, "usage"):
+        _combine_fallback_usage(fallback_item, complete_response_object_usage)
 
 
 def _combine_fallback_usage(fallback_item: ModelResponseStream, complete_response_object_usage: Usage | None) -> None:
@@ -1751,7 +1965,7 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
         try:
             async for item in _areported(
                 attempt,
-                _achunks_with_first(model_response, first_chunk),
+                _achat_chunks(attempt, model_response, first_chunk),
                 _chat_total_tokens,
                 cache_read_tokens=_chat_cache_read_tokens,
             ):
@@ -1769,8 +1983,11 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                 else cast("MidStreamFallbackError", stream_error)  # cast-ok: not a context window error
             )
             with anyio.CancelScope(shield=True):
-                await close_model_response()
+                if not isinstance(e, _FilteredBeforeOutputError):
+                    await close_model_response()
                 slot.close()
+            if attempt.behind_an_agent:
+                raise e
             committed: Final = bool(
                 not e.is_pre_first_chunk
                 and (e.generated_content or _stream_chunks_have_generated_content(model_response.chunks))
@@ -1778,7 +1995,7 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
             cut_deployment_id: Final = (get_hidden_params(model_response) or {}).get("model_id")
             if committed and not _mid_stream_continuation_eligible(attempt, e, cut_deployment_id):
                 _raise_original_mid_stream_error(e)
-            trigger: Final = _fallback_trigger(e, (litellm_exceptions.ContextWindowExceededError,))
+            trigger: Final = _fallback_trigger(e, _ERRORS_WITH_THEIR_OWN_FALLBACK_LIST)
             try:
                 continuation: Final = await _chat_continuation(attempt, e, model_response) if committed else None
                 fallback_response = await attempt.fallback(  # rebind-ok: rebound as the stream advances
@@ -1799,23 +2016,23 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                             # a fallback that failed over again only repoints itself once it yields
                             prepared = _adopt_fallback_response_headers(wrapper_ref, fallback_response)
                         _apply_fallback_hidden_params_to_item(fallback_item, prepared)
-                        if (
-                            fallback_item
-                            and isinstance(fallback_item, ModelResponseStream)
-                            and hasattr(fallback_item, "usage")
-                        ):
-                            _combine_fallback_usage(
-                                fallback_item,
-                                continuation.usage if continuation is not None else None,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # a Usage
-                            )
+                        _combine_fallback_item_usage(
+                            fallback_item,
+                            continuation.usage if continuation is not None else None,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # a Usage
+                        )
                         yield fallback_item
                     _adopt_final_response_cost(wrapper_ref, fallback_response)
                 else:
                     # A fallback that answers without a stream yields None (an oddity kept as is).
                     yield None
             except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
-                verbose_router_logger.error("Fallback also failed: %s", fallback_error)
-                _raise_fallback_failure(fallback_error)
+                with routed_request_correlation(attempt.request):
+                    verbose_router_logger.error("Fallback also failed: %s", fallback_error)
+                await _alog_blocked_stream_apart(e, fallback_response)
+                async for blocked_chunk in _ablocked_ending(e, fallback_response, fallback_error):
+                    yield blocked_chunk
+            finally:
+                await _alog_blocked_stream_apart_on_close(e, fallback_response)
         finally:
             # An attempt the proxy can still drain after a client disconnect stays open.
             # The wrapper's aclose closes it once the drain is done.
@@ -1857,7 +2074,7 @@ def wrap_chat_stream_sync(
     def stream_with_fallbacks() -> Generator[object, None, None]:
         fallback_response: object = None  # rebind-ok: tracked for cleanup
         try:
-            yield from _reported(attempt, _chunks_with_first(model_response, first_chunk))
+            yield from _reported(attempt, _chat_chunks(attempt, model_response, first_chunk))
             _adopt_final_response_cost(wrapper_ref, model_response)
         except (MidStreamFallbackError, litellm_exceptions.ContextWindowExceededError) as stream_error:
             e: Final = (
@@ -1870,15 +2087,17 @@ def wrap_chat_stream_sync(
                 if _is_context_window(stream_error)
                 else cast("MidStreamFallbackError", stream_error)  # cast-ok: not a context window error
             )
+            if attempt.behind_an_agent:
+                raise e
             if attempt.request.get("disable_fallbacks") is True or (
                 not e.is_pre_first_chunk
                 and (e.generated_content or _stream_chunks_have_generated_content(model_response.chunks))
             ):
                 _raise_original_mid_stream_error(e)
-            trigger: Final = _fallback_trigger(e, (litellm_exceptions.ContextWindowExceededError,))
+            trigger: Final = _fallback_trigger(e, _ERRORS_WITH_THEIR_OWN_FALLBACK_LIST)
             skipped_for_total_timeout: Final = attempt.total_timeout_spent()
             try:
-                close_model_response()
+                _close_unless_it_may_end_the_stream(e, close_model_response)
                 fallback_response = attempt.fallback_sync(trigger)  # rebind-ok: rebound as the stream advances
                 if hasattr(fallback_response, "__iter__"):
                     prepared = _adopt_fallback_response_headers(wrapper_ref, fallback_response)  # rebind-ok: re-adopted
@@ -1901,7 +2120,10 @@ def wrap_chat_stream_sync(
             except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
                 if not skipped_for_total_timeout:
                     verbose_router_logger.error("Fallback also failed: %s", fallback_error)
-                _raise_fallback_failure(fallback_error)
+                _log_blocked_stream_apart(e, fallback_response)
+                yield from _blocked_ending(e, fallback_response, fallback_error)
+            finally:
+                _log_blocked_stream_apart(e, fallback_response)
         finally:
             close_model_response()
             close: Final = getattr(fallback_response, "close", None)
@@ -2257,6 +2479,12 @@ def _anthropic_stream_error_is_gateway_verdict(chunk: object) -> bool:
     return is_server_fulfilled_tool_leak_error(chunk)
 
 
+def _holds_back_server_fulfilled_tools(source_iterator: object) -> bool:
+    """Whether the stream runs tools LiteLLM fulfils itself (web search interception), so a refusal is delivered
+    as is: a fallback would rerun the tools the loop already ran."""
+    return getattr(source_iterator, "holds_back_server_fulfilled_tools", False) is True
+
+
 def _anthropic_stream_should_decline_fallback(has_generated_content: bool, error: MidStreamFallbackError) -> bool:
     return has_generated_content or not error.is_pre_first_chunk
 
@@ -2400,6 +2628,7 @@ def wrap_anthropic_stream(
 
     source_iterator: Final = response
     replays_a_finished_agentic_turn: Final = isinstance(source_iterator, FakeAnthropicMessagesStreamIterator)
+    runs_an_agentic_loop: Final = replays_a_finished_agentic_turn or _holds_back_server_fulfilled_tools(source_iterator)
     model: Final = attempt.group
     usage: Final = _AnthropicStreamUsage()
     attempt.take_outcome()
@@ -2460,7 +2689,7 @@ def wrap_anthropic_stream(
                 )
                 if (
                     refusal_stop_details is not None
-                    and not replays_a_finished_agentic_turn
+                    and not runs_an_agentic_loop
                     and attempt.refusal_fallback_available()
                 ):
                     refusal_error = safeguard_refusal_error(model=model, stop_details=refusal_stop_details)
@@ -2730,7 +2959,8 @@ async def _anthropic_fallback_attempt(
             for held_item in held:
                 yield held_item
     except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
-        verbose_router_logger.error("Anthropic messages streaming fallback also failed: %s", fallback_error)
+        with routed_request_correlation(attempt.request):
+            verbose_router_logger.error("Anthropic messages streaming fallback also failed: %s", fallback_error)
         wrapper.await_fallback(holding)
         _raise_stream_failure(attempt, fallback_error, not content_seen, trigger_message)
 
@@ -3484,7 +3714,8 @@ async def _responses_fallback_attempt(
             fallback_yielded = True  # rebind-ok: rebound as the stream advances
             yield fallback_response
     except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
-        verbose_router_logger.error("Responses streaming fallback also failed: %s", fallback_error)
+        with routed_request_correlation(attempt.request):
+            verbose_router_logger.error("Responses streaming fallback also failed: %s", fallback_error)
         if not fallback_yielded:
             for held_event in held:
                 yield held_event
@@ -3807,7 +4038,7 @@ async def _open_attempt_stream(
                         await stream.fetch_stream()
                     if fetch_scope.cancelled_caught:
                         raise _mid_stream_retry_trigger(expired())
-                return await _aread_first_chunk(stream, chat_deadline, expired)
+                return await _aread_first_chunk(stream, chat_deadline, expired, _first_output_ends(attempt))
             except BaseException:
                 with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
                     await stream.aclose()
