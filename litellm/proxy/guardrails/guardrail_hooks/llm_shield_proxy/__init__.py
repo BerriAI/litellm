@@ -14,6 +14,7 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
     _llm_shield_guardrail_callback: Final = LLMShieldProxyGuardrail(
         api_key=litellm_params.api_key,
         api_base=litellm_params.api_base,
+        timeout=litellm_params.timeout,
         guardrail_name=guardrail.get("guardrail_name", ""),
         event_hook=litellm_params.mode,
         default_on=litellm_params.default_on,
