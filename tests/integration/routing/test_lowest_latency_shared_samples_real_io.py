@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Final
 
 import pytest
+import redis
 from redis import Redis
 from redis.exceptions import ResponseError
 
@@ -283,7 +285,6 @@ async def test_a_worker_retrying_with_a_stale_older_version_map_keeps_what_was_m
     }
 
 
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "lost_as",
@@ -336,3 +337,87 @@ async def test_a_saved_sample_that_is_not_a_number_does_not_stop_new_samples(
     await _succeed(_worker(redis_server), "new", 2.0, sync_mode)
 
     assert await _shared_samples(redis_server, "latency_normalized") == {"saved": [1.5], "new": [1.0, 2.0]}
+
+
+async def _pick(
+    worker: LowestLatencyLoggingHandler, deployment_ids: Sequence[str], sync_mode: bool
+) -> tuple[str, Mapping[str, object]]:
+    request: Final[dict[str, object]] = {"metadata": {}}
+    deployments: Final = [_deployment(deployment_id) for deployment_id in deployment_ids]
+    picked: Final = (
+        await asyncio.to_thread(worker.get_available_deployments, _GROUP, deployments, request_kwargs=request)
+        if sync_mode
+        else await worker.async_get_available_deployments(_GROUP, deployments, request_kwargs=request)
+    )
+    deployment_id: Final = picked["model_info"]["id"]
+    call: Final = _call(deployment_id)["litellm_params"]
+    return deployment_id, {
+        "litellm_params": {**call, "metadata": {**request["metadata"], **call["metadata"]}},
+        "litellm_call_id": f"call-{uuid.uuid4().hex}",
+    }
+
+
+async def _start(
+    worker: LowestLatencyLoggingHandler, call: Mapping[str, object], sync_mode: bool, server: OwnedRedis, running: int
+) -> None:
+    """Start ``call`` as a sync caller does, on a thread without an event loop, or on the loop itself, and
+    wait until the server counts ``running`` calls."""
+    if sync_mode:
+        await asyncio.to_thread(worker.log_pre_api_call, "stub", [], call)
+    else:
+        worker.log_pre_api_call("stub", [], call)
+    counts: Final = redis.Redis(host="127.0.0.1", port=server.port, decode_responses=True)
+    async with asyncio.timeout(5):
+        while sum(int(counts.get(key) or 0) for key in counts.scan_iter("*_request_count:*")) != running:
+            await asyncio.sleep(0.01)
+
+
+async def _finish(
+    worker: LowestLatencyLoggingHandler, call: Mapping[str, object], seconds: float, sync_mode: bool
+) -> None:
+    if sync_mode:
+        await asyncio.to_thread(worker.log_success_event, call, litellm.EmbeddingResponse(), 0.0, seconds)
+    else:
+        await worker.async_log_success_event(call, litellm.EmbeddingResponse(), 0.0, seconds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_a_request_running_on_another_worker_makes_its_deployment_busy_here(
+    redis_server: OwnedRedis, sync_mode: bool
+) -> None:
+    calling: Final = _worker(redis_server)
+    picking: Final = _worker(redis_server)
+    await _succeed(calling, "fast", 1.0, sync_mode)
+    await _succeed(picking, "slow", 1.5, sync_mode)
+    running: Final = {**_call("fast"), "litellm_call_id": "running"}
+    await _start(calling, running, sync_mode, redis_server, running=1)
+
+    assert (await _pick(picking, ["fast", "slow"], sync_mode))[0] == "slow"
+
+    await _finish(calling, running, 1.0, sync_mode)
+
+    assert (await _pick(picking, ["fast", "slow"], sync_mode))[0] == "fast"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_the_load_one_worker_timed_a_deployment_under_counts_on_every_worker(
+    redis_server: OwnedRedis, sync_mode: bool
+) -> None:
+    timing: Final = _worker(redis_server)
+    picking: Final = _worker(redis_server)
+    await _succeed(timing, "slowest", 100.0, sync_mode)
+    await _succeed(timing, "slower", 2.0, sync_mode)
+    for index in range(4):
+        steady = {**_call("fast"), "litellm_call_id": f"steady-{index}"}
+        await _start(picking, steady, sync_mode, redis_server, running=index + 1)
+    for _ in range(timing.routing_args.max_latency_list_size):
+        await _succeed(timing, "fast", 1.0, sync_mode)
+        picked, timed = await _pick(timing, ["fast", "slowest"], sync_mode)
+        assert picked == "fast"
+        await _start(timing, timed, sync_mode, redis_server, running=5)
+        await _finish(timing, timed, 1.0, sync_mode)
+    await _succeed(picking, "slower", 2.0, sync_mode)
+
+    assert (await _pick(picking, ["fast", "slower"], sync_mode))[0] == "fast"

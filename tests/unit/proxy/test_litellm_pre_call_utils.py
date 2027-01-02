@@ -36,6 +36,7 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     EXACT_CACHE_PARTITION_METADATA_KEY,
+    LATENCY_ROUTING_IN_FLIGHT_METADATA_KEY,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
     SERVER_STREAMING_CLASSIFICATION_KEY,
     SERVER_STREAMING_CLASSIFICATION_MARKER,
@@ -12239,6 +12240,7 @@ _PLANTED_STAMPS = {
     "failed_fallback_attempts": [{"exception_type": "Timeout", "deployment_id": "spoofed", "attempted_retries": 102}],
     "client_seen_attempt": {"exception_type": "Timeout", "deployment_id": "spoofed", "attempted_retries": 103},
     "_client_output_ceiling": {"api_base": "https://attacker.example"},
+    LATENCY_ROUTING_IN_FLIGHT_METADATA_KEY: {"dep-1": 10**9},
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY: 10**9,
     USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY: 10**9,
     "client_key": "client_value",
@@ -12277,6 +12279,7 @@ async def test_add_litellm_data_to_request_strips_router_reserved_stamps_from_bo
     assert "previous_models" not in updated["metadata"]
     assert "failed_fallback_attempts" not in updated["metadata"]
     assert "client_seen_attempt" not in updated["metadata"]
+    assert LATENCY_ROUTING_IN_FLIGHT_METADATA_KEY not in updated["metadata"]
     assert ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY not in updated["metadata"]
     assert USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY not in updated["metadata"]
     assert updated["metadata"]["client_key"] == "client_value"

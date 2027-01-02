@@ -1897,6 +1897,7 @@ VECTOR_STORE_CALLER_METADATA_KWARG: Final = "litellm_vector_store_caller_metadat
 GOOGLE_DECISIONS_REQUEST_KWARG: Final = "litellm_google_decisions_request"
 ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY: Final = "_litellm_router_usage_counted_tokens"
 USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY: Final = "_litellm_usage_based_routing_counted_tokens"
+LATENCY_ROUTING_IN_FLIGHT_METADATA_KEY: Final = "_litellm_latency_routing_in_flight"
 INTERNAL_CALL_ORIGIN_METADATA_KEY: Final = "internal_call_origin"
 ROUTE_CALL_TYPE_METADATA_KEY: Final = "route_call_type"
 RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY: Final = "responses_websocket_call_id"

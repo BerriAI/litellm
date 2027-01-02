@@ -77,8 +77,8 @@ def build_selector(
     reservations: "InMemoryCache | None" = None,
 ) -> Selector | None:
     """``_build_strategy_selector`` without registering: ``None`` for simple-shuffle and every
-    strategy without a selector. Every least-busy selector of a router keeps its pick
-    reservations in the router's one ``reservations`` store."""
+    strategy without a selector. Every least-busy and latency-based selector of a router keeps its
+    pick reservations in the router's one ``reservations`` store."""
     routing_args: Final = dict(args)
     match strategy:
         case "least-busy":
@@ -88,7 +88,9 @@ def build_selector(
         case "usage-based-routing-v2":
             return LowestTPMLoggingHandler_v2(usage=usage, routing_args=routing_args)
         case "latency-based-routing":
-            return LowestLatencyLoggingHandler(router_cache=cache, routing_args=routing_args)
+            return LowestLatencyLoggingHandler(
+                router_cache=cache, routing_args=routing_args, reservation_store=reservations
+            )
         case "cost-based-routing":
             return LowestCostLoggingHandler(router_cache=cache, routing_args={})
         case _:
@@ -110,7 +112,8 @@ class StrategySelectors:
         self._host: Final = host
         self._cache: Final = cache
         self._usage: Final = usage
-        # `_core_least_busy_reservations`: the picks least-busy reserved, shared by its selectors.
+        # `_core_least_busy_reservations`: the picks least-busy and latency-based routing reserved, shared by
+        # their selectors.
         self.reservations: Final = InMemoryCache(max_size_in_memory=SELECTION_RESERVATION_MAX_KEYS)
         self._strategy: str | None = None
         # The router's `routing_strategy`, which a direct `routing_strategy_init` leaves as it was.
@@ -124,9 +127,9 @@ class StrategySelectors:
     # -- building ------------------------------------------------------------------------------
 
     def _register(self, selector: CustomLogger) -> None:
-        """``_register_router_selector``: least-busy also counts calls as they start."""
+        """``_register_router_selector``: least-busy and latency-based routing also count calls as they start."""
         host: Final = self._host
-        if isinstance(selector, LeastBusyLoggingHandler):
+        if isinstance(selector, LeastBusyLoggingHandler | LowestLatencyLoggingHandler):
             if isinstance(host.callback_list("input_callback"), list):  # pyright: ignore[reportUnnecessaryIsInstance]  # a process list a user may have reassigned
                 host.callbacks.add_litellm_input_callback(selector)
             else:
@@ -276,7 +279,8 @@ async def pick_async(
     reserve: bool = False,
     routable_group: RoutableGroup = no_routable_group,
 ) -> object:
-    """``_select_deployment_async``; ``reserve``: least-busy holds the pick for the request's call."""
+    """``_select_deployment_async``; ``reserve``: least-busy and latency-based routing hold the pick for
+    the request's call."""
     match selector:
         case LeastBusyLoggingHandler() if strategy == "least-busy":
             return await selector.async_get_available_deployments(
@@ -314,6 +318,8 @@ async def pick_async(
                 messages=messages,  # pyright: ignore[reportArgumentType]  # same
                 input=input,  # pyright: ignore[reportArgumentType]  # same
                 request_kwargs=request_kwargs,
+                reserve=reserve,
+                call_id=call_id_of(CALL_IDENTITY.validate_python(request_kwargs or {})),
             )
         case _:
             return None
@@ -361,6 +367,8 @@ def pick_sync(
                 messages=messages,  # pyright: ignore[reportArgumentType]  # same
                 input=input,  # pyright: ignore[reportArgumentType]  # same
                 request_kwargs=request_kwargs,
+                reserve=reserve,
+                call_id=call_id_of(CALL_IDENTITY.validate_python(request_kwargs or {})),
             )
         case _:
             return None

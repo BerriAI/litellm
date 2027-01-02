@@ -23,7 +23,8 @@ import inspect
 import itertools
 import json
 import os
-from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Mapping, Sequence
+import weakref
+from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Generator, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import date, datetime, time
 from functools import partial
@@ -670,6 +671,11 @@ def retry_after_seconds(error: BaseException) -> float | None:
         return None
     seconds: Final = _get_retry_after_from_exception_header(response_headers=headers)  # pyright: ignore[reportUnknownVariableType]  # an untyped helper's int or None
     return float(min(seconds, _LONGEST_RETRY_AFTER_SECONDS)) if seconds is not None and seconds >= 0 else None
+
+
+def _call_soon(loop: asyncio.AbstractEventLoop, call: Callable[[], object]) -> None:
+    with contextlib.suppress(RuntimeError):  # the loop is closed
+        _ = loop.call_soon_threadsafe(call)
 
 
 def attempt_failure(error: BaseException) -> Mapping[str, object]:
@@ -6086,6 +6092,22 @@ class _Driver:
         )
         return tuple(release for release in releases if release is not None)
 
+    def _release_when_dropped(self, response: object, attempt: RoutedAttempt) -> None:
+        """A caller that stops reading a stream logs neither a success nor a failure, so the attempt's
+        in-flight count is released once the stream is gone. The finalizer can run inside a garbage
+        collection that interrupted the counting itself, so it leaves the release to the event loop."""
+        if not isinstance(response, AsyncIterable):
+            return
+        core: Final = self._core
+        release: Final = partial(
+            release_started_attempt,
+            core._selectors.reservations,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+            core._cache,  # pyright: ignore[reportPrivateUsage]  # see above
+            attempt.attempt_id,
+        )
+        with contextlib.suppress(TypeError):  # a stream that cannot be weakly referenced
+            _ = weakref.finalize(response, _call_soon, asyncio.get_running_loop(), release)
+
     async def _admit(
         self, request: Mapping[str, object], deployment: Mapping[str, object], call: "AttemptCall"
     ) -> Admission | None:
@@ -6291,6 +6313,7 @@ class _Driver:
                 reading_stream = stream  # rebind-ok: None until the attempt opens a stream
                 response: Final = await open_attempt_stream(stream, answered, first_output)  # pyright: ignore[reportUnknownArgumentType]  # see above
                 self._track_pod_stream(response, stream)
+                self._release_when_dropped(response, attempt)
                 logs_failure = False  # rebind-ok: see above
                 in_call = False  # rebind-ok: see above
                 # `self.success_calls[model_name] += 1`, inside the try: a counter replaced with a
