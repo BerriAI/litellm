@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, ClassVar, Final, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, TypeAlias, cast
 
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
@@ -33,6 +33,7 @@ from litellm.cost.shared.guardrail_cost import (
 )
 from litellm.cost.shared.response_usage import served_service_tier
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.batch_utils import defers_batch_cost, repeat_poll_cost
 from litellm.litellm_core_utils.core_helpers import (
     budget_reservation_from_metadata,
@@ -40,6 +41,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_litellm_metadata_from_kwargs,
     get_metadata_variable_name_from_kwargs,
     get_parent_otel_span_from_kwargs,
+    is_provider_owned_metadata_call_type,
 )
 from litellm.litellm_core_utils.litellm_logging import (
     StandardLoggingPayloadSetup,
@@ -52,7 +54,7 @@ from litellm.litellm_core_utils.redact_messages import (
 )
 from litellm.litellm_core_utils.service_tier_utils import normalize_requested_service_tier
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
-from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import CLAUDE_CODE_GATEWAY_PREFIX, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import (
     get_key_object,
     get_team_object,
@@ -70,6 +72,7 @@ from litellm.proxy.db.db_spend_update_writer import (
 from litellm.proxy.hooks.search_free_tier import apply_search_free_tier
 from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
+    is_cursor_responses_request,
     is_custom_guardrail_billing_prepared,
     metadata_variable_name_for_request,
 )
@@ -239,6 +242,28 @@ def _proxy_stamped_metadata(request_data: Mapping[str, object], request_route: s
         else metadata_variable_name_for_request(request_route, request_data)
     )
     return _str_keyed_fields(request_data.get(proxy_bucket))
+
+
+def _failure_row_bucket(
+    request_data: Mapping[str, object], request_route: str | None
+) -> Literal["metadata", "litellm_metadata"]:
+    if request_route is None:
+        return "metadata"
+    route_call_types: Final = get_call_types_for_route(request_route.removeprefix(CLAUDE_CODE_GATEWAY_PREFIX)) or ()
+    provider_owned: Final = is_cursor_responses_request(request_route, request_data) or any(
+        is_provider_owned_metadata_call_type(call_type.value) for call_type in route_call_types
+    )
+    return metadata_variable_name_for_request(request_route, request_data) if provider_owned else "metadata"
+
+
+def _failure_row_metadata(
+    request_data: Mapping[str, object], request_route: str | None
+) -> dict[str, object]:  # mutable-ok: the hook stamps this dict, the request's own on metadata routes, a copy otherwise
+    if _failure_row_bucket(request_data, request_route) == "litellm_metadata":
+        return dict(_str_keyed_fields(request_data.get("litellm_metadata")))
+    return cast(  # cast-ok: the hook updates the request metadata dictionary in place
+        "dict[str, object]", request_data.get("metadata") or {}
+    )
 
 
 def _proxy_stamped_used_client_oauth_token(
@@ -682,11 +707,12 @@ def _failure_spend_request(
     request_route: str | None,
     billable_entries: tuple[Mapping[str, object], ...],
 ) -> Mapping[str, object]:
+    bucket: Final = _failure_row_bucket(request_data, request_route)
     litellm_metadata: Final = _str_keyed_fields(request_data.get("litellm_metadata"))
     stamped: Final = {
         **{
             k: v
-            for k, v in _str_keyed_fields(request_data.get("metadata")).items()
+            for k, v in _str_keyed_fields(request_data.get(bucket)).items()
             if k not in PROXY_STAMPED_AGENT_METADATA_KEYS
         },
         **_routed_metadata_fallback(request_data),
@@ -703,7 +729,7 @@ def _failure_spend_request(
     params: Final = _str_keyed_fields(request_data.get("litellm_params"))
     params_metadata: Final = _str_keyed_fields(params.get("metadata"))
     existing: Final = {**with_guardrails, **({"tags": params_metadata["tags"]} if params_metadata.get("tags") else {})}
-    held: Final = request_data.get("metadata")
+    held: Final = request_data.get("metadata") if bucket == "metadata" else None
     _apply_failure_metadata(held, existing)
     logging_obj: Final = request_data.get("litellm_logging_obj")
     return {
@@ -985,9 +1011,7 @@ class _ProxyDBLogger(CustomLogger):
             include_custom=_bills_all_guardrail_entries_on_failure(),
         )
 
-        existing_metadata: Final = cast(  # cast-ok: the hook updates the request metadata dictionary in place
-            "dict[str, object]", request_view.get("metadata") or {}
-        )
+        existing_metadata: Final = _failure_row_metadata(request_view, request_route)
         _apply_failure_metadata(
             existing_metadata,
             {

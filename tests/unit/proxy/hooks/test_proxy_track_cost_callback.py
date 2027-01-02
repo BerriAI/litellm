@@ -48,6 +48,7 @@ from litellm.proxy.hooks.proxy_track_cost_callback import (
     _IncrementSpendCounters,
     _should_track_cost_callback,
     _update_database_and_spend_counters,
+    failure_spend_rows,
     is_pre_routing_rejection,
     run_spend_event,
 )
@@ -769,6 +770,86 @@ async def test_async_post_call_failure_hook_logs_the_proxy_stamped_ip_and_user_a
     )
     assert payload["requester_ip_address"] == "127.0.0.1"
     assert json.loads(payload["metadata"])["user_agent"] == "Cursor/1.0"
+
+
+async def _failure_hook_row(request_data: dict[str, object], user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
+    writer: Final = create_autospec(DBSpendUpdateWriter, instance=True)
+    await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+        request_data=request_data,
+        original_exception=Exception("max_tokens: must be at least 1"),
+        user_api_key_dict=user_api_key_dict,
+    )
+    return writer.update_database.call_args.kwargs["kwargs"]
+
+
+async def _rust_input_failure_row(
+    request_data: dict[str, object], user_api_key_dict: UserAPIKeyAuth
+) -> Mapping[str, object]:
+    return failure_spend_rows(request_data, Exception("max_tokens: must be at least 1"), user_api_key_dict, None)[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_row", [_failure_hook_row, _rust_input_failure_row], ids=["hook", "rust_input"])
+@pytest.mark.parametrize(
+    ("request_route", "logged_bucket"),
+    [
+        ("/v1/messages", "litellm_metadata"),
+        ("/claude_code_gateway/v1/messages", "litellm_metadata"),
+        ("/v1/responses", "litellm_metadata"),
+        ("/chat/completions", "metadata"),
+        ("/v1/batches", "metadata"),
+        ("/v1/files", "metadata"),
+    ],
+)
+async def test_the_failure_row_logs_spend_logs_metadata_from_the_routes_own_litellm_bucket(
+    failure_row: Callable[[dict[str, object], UserAPIKeyAuth], Awaitable[Mapping[str, object]]],
+    request_route: str,
+    logged_bucket: str,
+):
+    litellm_metadata: Final = {"spend_logs_metadata": {"source": "litellm_metadata"}, "user_api_key_hash": "proxy"}
+    request_data: Final[dict[str, object]] = {
+        "model": "claude-sonnet-5-6",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "metadata": {"spend_logs_metadata": {"source": "metadata"}},
+        "litellm_metadata": dict(litellm_metadata),
+        "proxy_server_request": {"request_id": "test_request_id"},
+    }
+
+    row: Final = await failure_row(request_data, UserAPIKeyAuth(api_key="test_api_key", request_route=request_route))
+
+    payload: Final = get_logging_payload(
+        kwargs=dict(row), response_obj={}, start_time=_TIMED_OUT_AT, end_time=_TIMED_OUT_AT
+    )
+    assert json.loads(payload["metadata"])["spend_logs_metadata"] == {"source": logged_bucket}
+    assert request_data["litellm_metadata"] == litellm_metadata, "the proxy's own bucket is never stamped in place"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_route", ["/v1/messages", "/v1/responses"])
+async def test_a_failed_messages_or_responses_call_keeps_the_clients_metadata_as_sent_and_logs_the_error_on_its_row(
+    request_route: str,
+):
+    client_metadata: Final = {"user_id": "u", "spend_logs_metadata": {"source": "metadata"}}
+    request_data: Final[dict[str, object]] = {
+        "model": "claude-sonnet-5-6",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "metadata": dict(client_metadata),
+        "litellm_metadata": {"spend_logs_metadata": {"source": "litellm_metadata"}},
+        "proxy_server_request": {"request_id": "test_request_id"},
+    }
+
+    row: Final = await _failure_hook_row(
+        request_data, UserAPIKeyAuth(api_key="test_api_key", request_route=request_route)
+    )
+
+    row_metadata: Final = json.loads(
+        get_logging_payload(kwargs=dict(row), response_obj={}, start_time=_TIMED_OUT_AT, end_time=_TIMED_OUT_AT)[
+            "metadata"
+        ]
+    )
+    assert row_metadata["status"] == "failure"
+    assert row_metadata["error_information"]["error_message"] == "max_tokens: must be at least 1"
+    assert request_data["metadata"] == client_metadata, "the stored request body keeps the provider metadata as sent"
 
 
 @pytest.mark.asyncio

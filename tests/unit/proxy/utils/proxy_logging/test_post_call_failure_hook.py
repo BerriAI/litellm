@@ -1780,3 +1780,117 @@ async def test_opt_out_passthrough_without_initial_metadata_survives_logging_obj
         11.0,
         [{"guardrail_name": "qa-pass-raw", "guardrail_cost": 11.0}],
     )
+
+
+class _TagsAndAnnotatesTheRequest(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        litellm_metadata: Final = data["litellm_metadata"]
+        assert isinstance(litellm_metadata, dict)
+        litellm_metadata["tags"] = [*(litellm_metadata.get("tags") or []), "hook-tag"]
+        litellm_metadata["spend_logs_metadata"] = {**(litellm_metadata.get("spend_logs_metadata") or {}), "hook": "on"}
+        return data
+
+
+class _RefusesTheRequest(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        raise HTTPException(status_code=400, detail="refused by a later hook")
+
+
+class _FailureLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final[list[Mapping[str, object]]] = []
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.logged.append(kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "call_type", "body", "provider_fields_logged"),
+    [
+        (
+            "/v1/messages",
+            "aanthropic_messages",
+            {
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 16,
+                "metadata": {"user_id": "claude-code-user", "spend_logs_metadata": {"source": "body"}},
+            },
+            {"user_id": "claude-code-user"},
+        ),
+        (
+            "/v1/responses",
+            "aresponses",
+            {"input": "hi", "metadata": {"order": "o-1", "spend_logs_metadata": {"source": "body"}}},
+            {},
+        ),
+    ],
+    ids=["messages", "responses"],
+)
+async def test_a_request_a_later_pre_call_hook_refuses_logs_what_earlier_hooks_added_beside_the_callers_fields(
+    proxy_logging: ProxyLogging,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    call_type: str,
+    body: Mapping[str, object],
+    provider_fields_logged: Mapping[str, object],
+) -> None:
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter, update_database=AsyncMock())
+    failure_log: Final = _FailureLog()
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [failure_log, _TagsAndAnnotatesTheRequest(), _RefusesTheRequest(), ProxyDBLogger(spend_writer=lambda: writer)],
+    )
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key", team_id="team-1", request_route=route)
+    received: Final = await add_litellm_data_to_request(
+        data={"model": "claude-sonnet-5-6", "litellm_call_id": "refused-call", **json.loads(json.dumps(body))},
+        request=Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": route,
+                "query_string": b"",
+                "headers": [(b"x-litellm-spend-logs-metadata", b'{"source": "header"}')],
+            }
+        ),
+        user_api_key_dict=auth,
+        proxy_config=MagicMock(),
+    )
+    logging_obj, request_data = function_setup(
+        original_function=call_type, rules_obj=Rules(), start_time=datetime(2026, 12, 31), **received
+    )
+    request_data["litellm_logging_obj"] = logging_obj
+
+    with pytest.raises(HTTPException) as refused:
+        await proxy_logging.pre_call_hook(user_api_key_dict=auth, data=request_data, call_type=call_type)
+    await proxy_logging.post_call_failure_hook(
+        request_data=request_data, original_exception=refused.value, user_api_key_dict=auth, route=route
+    )
+
+    assert len(failure_log.logged) == 1
+    logged: Final = failure_log.logged[0]
+    payload: Final = logged["standard_logging_object"]
+    assert isinstance(payload, dict)
+    assert payload["metadata"]["spend_logs_metadata"] == {"source": "header", "hook": "on"}
+    assert "hook-tag" in payload["request_tags"]
+    logged_params: Final = logged["litellm_params"]
+    assert isinstance(logged_params, dict)
+    assert {key: logged_params["metadata"][key] for key in body["metadata"] if key in logged_params["metadata"]} == {
+        **provider_fields_logged,
+        "spend_logs_metadata": {"source": "header", "hook": "on"},
+    }
+    row: Final = writer.update_database.await_args.kwargs["kwargs"]
+    when: Final = datetime(2026, 12, 31)
+    assert "hook-tag" in json.loads(
+        get_logging_payload(kwargs=dict(row), response_obj={}, start_time=when, end_time=when)["request_tags"]
+    )

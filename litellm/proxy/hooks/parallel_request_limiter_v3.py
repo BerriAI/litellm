@@ -133,6 +133,7 @@ from litellm.types.utils import (
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
 
+    from litellm.proxy.hooks.parallel_request_limiter import GlobalParallelSlot
     from litellm.proxy.utils import InternalUsageCache as _InternalUsageCache
     from litellm.router import Router
     from litellm.rust_bridge._rust import (
@@ -842,6 +843,7 @@ class RequestRateLimiterStash:
     token_estimate: RememberedTokenEstimate | None = None
     rate_limit_response: RateLimitResponse | None = None
     parallel_slot: ParallelSlotAcquisition | None = None
+    legacy_global_slot: "GlobalParallelSlot | None" = None
     parallel_slot_reused_at: datetime | None = None
     parallel_slot_passes_to_realtime_session: bool = False
     parallel_slot_release_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)

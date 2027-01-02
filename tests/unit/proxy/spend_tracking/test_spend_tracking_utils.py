@@ -10411,15 +10411,18 @@ def test_passthrough_spend_row_ignores_proxy_only_agent_fields_in_the_body(
         ),
     ],
 )
+@pytest.mark.parametrize(
+    ("route", "bucket"), [("/v1/chat/completions", "metadata"), ("/v1/responses", "litellm_metadata")]
+)
 def test_failure_spend_request_takes_proxy_only_agent_fields_from_the_key(
-    agent: str | None, expected: Mapping[str, object]
+    agent: str | None, expected: Mapping[str, object], route: str, bucket: str
 ) -> None:
     from litellm.proxy.hooks.proxy_track_cost_callback import _failure_metadata, _failure_spend_request
 
     auth: Final = UserAPIKeyAuth(api_key="hashed-key", agent_id=agent)
-    request_data: Final = {"model": 123, "metadata": dict(_PROXY_ONLY_AGENT_FIELDS_FROM_THE_BODY)}
+    request_data: Final = {"model": 123, bucket: dict(_PROXY_ONLY_AGENT_FIELDS_FROM_THE_BODY)}
     failure_request: Final = _failure_spend_request(
-        request_data, _failure_metadata(auth, ValueError("model must be a string"), None), "/v1/responses", ()
+        request_data, _failure_metadata(auth, ValueError("model must be a string"), None), route, ()
     )
     params: Final = failure_request["litellm_params"]
     assert isinstance(params, dict)

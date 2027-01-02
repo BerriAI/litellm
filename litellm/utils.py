@@ -117,6 +117,7 @@ from litellm.litellm_core_utils.core_helpers import (
     has_attributes,
     iter_items,
     json_contains,
+    logged_litellm_metadata,
     normalize_drop_params,
     require_attributes,
     subscript,
@@ -1902,7 +1903,7 @@ def function_setup(
         ## check if metadata is passed in
         litellm_params: Final[dict[str, object]] = {"api_base": ""}
         if "metadata" in kwargs:
-            litellm_params["metadata"] = kwargs["metadata"]
+            litellm_params["metadata"] = logged_litellm_metadata(kwargs, call_type)
         if "litellm_metadata" in kwargs and isinstance(kwargs["litellm_metadata"], dict):
             litellm_params["litellm_metadata"] = kwargs["litellm_metadata"]
             # For endpoints like /v1/messages that use "litellm_metadata" instead

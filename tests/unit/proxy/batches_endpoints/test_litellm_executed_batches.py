@@ -1760,6 +1760,61 @@ async def test_team_scope_batch_rows_share_cached_replies_within_a_team_only(res
     assert await run_cached_batch(provider, TEAM_B, row, ExactCacheScope.TEAM) == "reply 3"
 
 
+async def test_a_responses_batch_row_served_from_the_response_cache_logs_its_key_team_tags_and_batch_id(
+    response_cache: Cache, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": BATCH_MODEL,
+                "litellm_params": {
+                    "model": "hosted_vllm/upstream-model",
+                    "api_base": UPSTREAM_BASE,
+                    "api_key": "<API_KEY>",
+                },
+            }
+        ],
+        cache_responses=True,
+    )
+    line: Final = {
+        "custom_id": "row-1",
+        "method": "POST",
+        "url": "/v1/responses",
+        "body": {"model": "m", "input": "hi"},
+    }
+    partition: Final = LiteLLMProxyRequestSetup.get_exact_cache_partition(TEAM_A, ExactCacheScope.KEY)
+    logged: Final[list[tuple[str, Mapping[str, object]]]] = []
+    with respx.mock() as upstream:
+        provider: Final = upstream.post(f"{UPSTREAM_BASE}/responses").mock(
+            return_value=httpx.Response(200, json=dict(RESPONSES_REPLY))
+        )
+        for _ in range(2):
+            harness = make_runner(content=jsonl(line), user=TEAM_A, cache_partition=partition)
+            harness.router.aresponses.side_effect = router.aresponses
+            _, finished = await harness.create_and_finish("/v1/responses")
+            await asyncio.gather(*_PENDING_CACHE_WRITES)
+            logged.append((finished.id, await asyncio.wait_for(success_log.logged.get(), timeout=10)))
+
+    rows: Final = [
+        (
+            batch_id,
+            as_str_mapping(kwargs["standard_logging_object"]) or {},
+            as_str_mapping(as_str_mapping(kwargs["litellm_params"]) or {}).get("metadata"),
+        )
+        for batch_id, kwargs in logged
+    ]
+    assert provider.call_count == 1
+    assert [payload.get("cache_hit") is True for _, payload, _ in rows] == [False, True]
+    for batch_id, payload, metadata in rows:
+        payload_metadata = as_str_mapping(payload["metadata"]) or {}
+        assert payload_metadata["user_api_key_hash"] == LiteLLMProxyRequestSetup.get_logged_api_key(TEAM_A)
+        assert payload_metadata["user_api_key_team_id"] == "team-a"
+        assert payload["request_tags"] == ["tag-a"]
+        assert (as_str_mapping(metadata) or {}).get("batch_id") == batch_id
+
+
 @pytest.mark.parametrize(
     "pinned",
     [{"cache_key": "pinned-key"}, {"litellm_params": {"preset_cache_key": "pinned-key"}}],

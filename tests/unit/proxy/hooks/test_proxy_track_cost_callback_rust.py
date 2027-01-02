@@ -263,7 +263,9 @@ async def test_a_stored_failure_body_shows_the_failure_stamps_and_released_reser
             "proxy_server_request": {"body": {"model": "gpt-4o", "metadata": metadata}},
         },
         original_exception=ValueError("upstream failed"),
-        user_api_key_dict=_auth(budget_reservation=reservation),
+        user_api_key_dict=_auth(budget_reservation=reservation).model_copy(
+            update={"request_route": "/v1/chat/completions"}
+        ),
     )
 
     rows: Final = await proxy.rows()

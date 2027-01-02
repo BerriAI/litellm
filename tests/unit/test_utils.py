@@ -10343,6 +10343,34 @@ def _logged_request_messages(original_function: str, *args: object, **kwargs: ob
 
 
 @pytest.mark.parametrize(
+    ("original_function", "logged_bucket"),
+    [
+        ("anthropic_messages", "litellm_metadata"),
+        ("aanthropic_messages", "litellm_metadata"),
+        ("responses", "litellm_metadata"),
+        ("aresponses", "litellm_metadata"),
+        ("acompletion", "metadata"),
+        ("aembedding", "metadata"),
+    ],
+)
+def test_function_setup_logs_litellm_metadata_where_the_request_metadata_is_the_providers_field(
+    original_function: str, logged_bucket: str
+) -> None:
+    logging_obj, _ = litellm.utils.function_setup(
+        original_function,
+        litellm.utils.Rules(),
+        datetime(2026, 12, 25),
+        model="gpt-6.3-astra",
+        litellm_call_id="metadata-bucket-call",
+        metadata={"spend_logs_metadata": {"source": "metadata"}},
+        litellm_metadata={"spend_logs_metadata": {"source": "litellm_metadata"}},
+    )
+
+    logged: Final = logging_obj.model_call_details["litellm_params"]["metadata"]
+    assert logged == {"spend_logs_metadata": {"source": logged_bucket}}
+
+
+@pytest.mark.parametrize(
     ("original_function", "args", "kwargs", "expected"),
     [
         ("search", (), {"query": "Eiffel Tower"}, "Eiffel Tower"),
