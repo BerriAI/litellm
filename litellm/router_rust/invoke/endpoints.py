@@ -1192,7 +1192,7 @@ def _attempt_call(
         case "moderation":
             update_kwargs_with_deployment(shaping, deployment, kwargs, usage=core.router_usage)
             kwargs["model"] = model_name
-            kwargs.update(without(data, "timeout"))
+            kwargs.update(without(data, "timeout", "additional_drop_params"))
             return AttemptCall(plan.host_op, kwargs, kwargs, model_name, group)
         case "search":
             return _search_attempt(core, plan, kwargs, group)

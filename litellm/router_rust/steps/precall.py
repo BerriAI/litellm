@@ -40,6 +40,7 @@ from litellm.litellm_core_utils.token_counter import (
     split_embedding_input_tokens,
     token_counter,
 )
+from litellm.litellm_core_utils.tool_fields import merged_additional_drop_params
 from litellm.router_attempt import for_requested_model
 from litellm.router_python_host import python_host
 from litellm.router_strategy.complexity_router.context_compaction import compaction_pending
@@ -407,15 +408,18 @@ def _rejects_params(
     deployment: Mapping[str, object], group: str, params: frozenset[str], request_kwargs: Mapping[str, object]
 ) -> bool:
     """``_deployment_rejects_params``: lacks a param neither the deployment nor the request drops or allows."""
+    deployment_params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
     call_settings: Final[Mapping[str, object]] = {
-        **(as_str_mapping(deployment.get("litellm_params")) or {}),
+        **deployment_params,
         **request_kwargs,
     }
     if call_settings.get("drop_params") is True:
         return False
-    dropped: Final = call_settings.get("additional_drop_params")
     dropped_names: Final = frozenset(
-        entry for entry in (_items(dropped) if _is_list(dropped) else ()) if isinstance(entry, str)
+        merged_additional_drop_params(
+            deployment_params.get("additional_drop_params"), request_kwargs.get("additional_drop_params")
+        )
+        or ()
     )
     return _lacks_params(deployment, group, params - _declared_param_allowlist(call_settings) - dropped_names)
 

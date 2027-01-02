@@ -301,6 +301,17 @@ def drop_policy(params: Mapping[str, object]) -> DropPolicy:
     )
 
 
+def _named_drop_params(value: list[object] | tuple[object, ...]) -> tuple[str, ...]:
+    return tuple(name for name in value if isinstance(name, str))
+
+
+def merged_additional_drop_params(*values: object, strict_last: bool = False) -> list[str] | None:
+    lists: Final = tuple(value for value in values if isinstance(value, (list, tuple)))
+    if not lists:
+        return None
+    return list(dict.fromkeys(chain.from_iterable(map(_named_drop_params, lists))))
+
+
 def first_validation_error(e: ValidationError, prefix: tuple[str | int, ...] = ()) -> str:
     error: Final = e.errors(include_url=False)[0]
     return f"{'.'.join(str(part) for part in (*prefix, *error['loc']))}: {error['msg']}"
@@ -397,10 +408,10 @@ def resolve_tool_fields(
     return _resolve_malformed_fields(data, _malformed_tool_fields(data), candidates)
 
 
-def _the_call_holds_the_client_drop_list(kwargs: Mapping[str, object]) -> bool:
+def _client_drop_list(kwargs: Mapping[str, object]) -> tuple[bool, object]:
     proxy_request: Final = as_str_mapping(kwargs.get("proxy_server_request")) or {}
     body: Final = as_str_mapping(proxy_request.get("body")) or {}
-    return "additional_drop_params" in body and body["additional_drop_params"] == kwargs.get("additional_drop_params")
+    return "additional_drop_params" in body, body.get("additional_drop_params")
 
 
 def _drop_param_entries(value: object) -> tuple[object, ...] | None:
@@ -449,9 +460,14 @@ def resolve_deployment_request_fields(
 ) -> Mapping[str, object] | MalformedField:
     if "proxy_server_request" not in kwargs:
         return kwargs
-    from_the_client: Final = _the_call_holds_the_client_drop_list(kwargs)
+    client_sent_drop_list, client_drop_list = _client_drop_list(kwargs)
+    from_the_client: Final = client_sent_drop_list and client_drop_list == kwargs.get("additional_drop_params")
     request: Final = kwargs if from_the_client else _with_a_configured_drop_list_the_call_can_read(kwargs)
-    drop_list: Final = (_malformed_additional_drop_params(request),) if from_the_client else ()
+    drop_list: Final = (
+        (_malformed_additional_drop_params({"additional_drop_params": client_drop_list}),)
+        if client_sent_drop_list
+        else ()
+    )
     tool_fields: Final = _malformed_tool_fields(request) if route in ROUTES_WITH_TOOLS else ()
     return _resolve_malformed_fields(request, (*drop_list, *tool_fields), lambda: (_request_drop_policy(request),))
 

@@ -14,9 +14,10 @@ from litellm import Router
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.tool_fields import (
-    _warn_once_about_ignored_drop_params,
     DropPolicy,
     MalformedField,
+    _warn_once_about_ignored_drop_params,
+    merged_additional_drop_params,
     resolve_tool_fields,
     tool_params_without_hosted_mcp,
     tools_without_hosted_mcp,
@@ -489,7 +490,7 @@ async def test_a_router_call_drops_the_parameter_a_configured_list_with_a_non_na
 
 
 @pytest.mark.asyncio
-async def test_a_client_drop_list_replaces_a_configured_list_with_a_non_name_entry() -> None:
+async def test_a_client_drop_list_merges_with_a_configured_list_with_a_non_name_entry() -> None:
     upstream: Final = _Upstream("acompletion")
 
     await _call_upstream(
@@ -502,7 +503,30 @@ async def test_a_client_drop_list_replaces_a_configured_list_with_a_non_name_ent
     )
 
     (body,) = upstream.bodies
-    assert ("temperature" in body, "top_p" in body) == (True, False)
+    assert ("temperature" in body, "top_p" in body) == (False, False)
+
+
+def test_merged_additional_drop_params_keeps_named_entries_from_every_list() -> None:
+    assert merged_additional_drop_params(["a"], ["b", 1], strict_last=True) == ["a", "b"]
+    assert merged_additional_drop_params(["a", 1], ["r", None], ["b"], strict_last=True) == ["a", "r", "b"]
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_client_drop_list_dropped_by_drop_params_keeps_the_configured_drops() -> None:
+    upstream: Final = _Upstream("acompletion")
+
+    await _call_upstream(
+        _upstream_router("acompletion", ["temperature"]),
+        "acompletion",
+        upstream,
+        temperature=0.2,
+        top_p=0.5,
+        drop_params=True,
+        additional_drop_params=["top_p", 5],
+    )
+
+    (body,) = upstream.bodies
+    assert ("temperature" in body, "top_p" in body) == (False, False)
 
 
 @pytest.mark.asyncio

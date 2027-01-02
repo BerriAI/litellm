@@ -50,7 +50,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     metadata_defaults_under_request,
     request_user_api_key_auth,
 )
-from litellm.litellm_core_utils.tool_fields import TOOL_FIELDS, drop_policy
+from litellm.litellm_core_utils.tool_fields import TOOL_FIELDS, drop_policy, merged_additional_drop_params
 from litellm.responses.retrieve_stream_query import requests_streamed_retrieval, without_retrieve_stream_defaults
 from litellm.router_api import deployment_id as generate_deployment_id
 from litellm.router_strategy.tag_based_routing import (
@@ -869,6 +869,14 @@ def update_kwargs_with_deployment(
     kwargs.pop("daily_reset_time", None)
     kwargs.pop("tpm_counts_cached_tokens", None)
     defaults: Final = shaping.default_litellm_params
+    merged_drop_params: Final = merged_additional_drop_params(
+        deployment_params.get("additional_drop_params"),
+        defaults.get("additional_drop_params"),
+        kwargs.get("additional_drop_params"),
+        strict_last=True,
+    )
+    if merged_drop_params is not None:
+        kwargs["additional_drop_params"] = merged_drop_params  # rebind-ok: the attempt's kwargs, shaped in place
     merge_tools_from_deployment(deployment_params, kwargs, defaults)
 
     model_info: Mapping[str, object] = as_dict(  # rebind-ok: rebound as the Python router rebinds it

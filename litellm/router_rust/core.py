@@ -88,6 +88,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
 )
 from litellm.litellm_core_utils.routing_groups import validate_routing_strategy
 from litellm.litellm_core_utils.secret_redaction import redact_string
+from litellm.litellm_core_utils.tool_fields import merged_additional_drop_params
 from litellm.litellm_core_utils.total_deadline import (
     TotalTimeoutNotApplicable,
     async_total_deadline,
@@ -3552,7 +3553,14 @@ class RustCore(
         params: Final = as_str_mapping((as_str_mapping(record) or {}).get("litellm_params")) or {}
         defaults: Final = {k: v for k, v in self._resolved.default_litellm_params.items() if v is not None}
         tool_choice: Final = {"tool_choice": params["tool_choice"]} if params.get("tool_choice") is not None else {}
-        return MappingProxyType({**params, **defaults, **tool_choice, **request})
+        merged_drop_params: Final = merged_additional_drop_params(
+            params.get("additional_drop_params"),
+            defaults.get("additional_drop_params"),
+            request.get("additional_drop_params"),
+            strict_last=True,
+        )
+        drop_params: Final = {"additional_drop_params": merged_drop_params} if merged_drop_params is not None else {}
+        return MappingProxyType({**params, **defaults, **tool_choice, **request, **drop_params})
 
     def _drive_sync_steps(self, call: "RouterCall[_FailureReportSteps | _SuccessReportSteps]") -> Mapping[str, object]:
         """Drive a call whose only steps are cache ops (``report_failure``) to its end."""
