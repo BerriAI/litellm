@@ -60,6 +60,7 @@ from litellm.proxy._types import (
     SpendUpdateQueueItem,
     ToolDiscoveryQueueItem,
 )
+from litellm.proxy.common_utils.timezone_utils import reporting_date_from_start_time
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.db.daily_spend_bulk_upsert import (
@@ -85,7 +86,7 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
 )
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner, is_conflict_key_mismatch
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_write_failure_is_requeue_safe
-from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction, utc_date_from_start_time
+from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction
 from litellm.proxy.db.request_error_tracking import request_error_accumulator
 from litellm.proxy.db.rollup_lock_timeout import apply_rollup_lock_timeout
 from litellm.proxy.db.routing_prisma_wrapper import writer_wrapper
@@ -3675,12 +3676,9 @@ class DBSpendUpdateWriter:
         verbose_db_logger.debug("Logged request status: %s", request_status)
         _metadata: Final = _parse_spend_log_metadata(payload)
         usage_obj: Final = _metadata.get("usage_object", {}) or {}
-        if isinstance(payload["startTime"], datetime):
-            start_time: Final = payload["startTime"].isoformat()
-            date = start_time.split("T")[0]
-        elif isinstance(payload["startTime"], str):
-            date = payload["startTime"].split("T")[0]
-        else:
+        start_time: Final = payload["startTime"]
+        date: Final = reporting_date_from_start_time(start_time) if isinstance(start_time, (datetime, str)) else None
+        if date is None:
             verbose_db_logger.debug(
                 "Invalid start time: %s, skipping from daily_user_spend_transactions", payload["startTime"]
             )
@@ -3900,7 +3898,7 @@ class DBSpendUpdateWriter:
         )
         if base is None:
             return
-        date: Final = utc_date_from_start_time(payload["startTime"])
+        date: Final = reporting_date_from_start_time(payload["startTime"])
         if date is None:
             return
         transaction: Final[DailyCustomerMemberSpendTransaction] = {

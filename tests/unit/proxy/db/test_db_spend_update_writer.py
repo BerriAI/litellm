@@ -4708,6 +4708,27 @@ async def test_daily_transaction_rolls_up_response_time_for_successful_requests(
 
 
 @pytest.mark.asyncio
+async def test_daily_transaction_buckets_by_reporting_timezone(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "reporting_timezone", "Asia/Kathmandu")
+    writer = DBSpendUpdateWriter()
+    mock_prisma = MagicMock()
+    mock_prisma.get_request_status = MagicMock(return_value="success")
+    payload = _response_time_payload(10)
+    payload["startTime"] = "2026-12-30T18:30:00+00:00"
+
+    transaction = await writer._common_add_spend_log_transaction_to_daily_transaction(
+        payload=payload,
+        prisma_client=mock_prisma,
+        type="user",
+    )
+
+    assert transaction is not None
+    assert transaction["date"] == "2026-12-31"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("request_status", "request_duration_ms", "metadata"),
     [

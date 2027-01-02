@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType as MappingProxyType  # noqa: PLC0414  # public re-export
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, TypeAlias
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from pydantic import (
@@ -2740,6 +2741,20 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     @classmethod
     def validate_access_group_rules(cls, value: object) -> tuple[AccessGroupRule, ...] | None:
         return _validate_rules(value) if value is not None else None
+
+    reporting_timezone: str = Field(
+        "UTC",
+        description="IANA timezone used to bucket daily usage and spend rollups, for example Asia/Kathmandu. Defaults to UTC.",
+    )
+
+    @field_validator("reporting_timezone")
+    @classmethod
+    def validate_reporting_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except ZoneInfoNotFoundError as error:
+            raise ValueError(f"Unknown reporting_timezone {value!r}") from error
+        return value
 
     use_spend_logs_ledger: bool | None = Field(
         None,

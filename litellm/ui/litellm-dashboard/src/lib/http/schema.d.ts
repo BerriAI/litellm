@@ -35566,6 +35566,12 @@ export interface components {
              */
             reject_unregistered_guardrails: boolean;
             /**
+             * Reporting Timezone
+             * @description IANA timezone used to bucket daily usage and spend rollups, for example Asia/Kathmandu. Defaults to UTC.
+             * @default UTC
+             */
+            reporting_timezone?: string;
+            /**
              * Request Tag Mappings
              * @description Map W3C baggage values to request tags. Exact value/tag rules take precedence over tag_prefix fallbacks.
              */

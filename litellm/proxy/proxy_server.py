@@ -8034,6 +8034,7 @@ class ProxyConfig:
                 {
                     name: typed_general_settings[name]
                     for name in (
+                        "reporting_timezone",
                         "vector_store_deny_by_default",
                         "search_tool_deny_by_default",
                         "claude_code_marketplace_auth_required",
