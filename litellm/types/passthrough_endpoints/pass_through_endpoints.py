@@ -107,6 +107,18 @@ class WebSocketSessionMeter(Protocol):
     def price(self, total: int) -> WebSocketSessionUsage: ...
 
 
+@dataclass(frozen=True, slots=True)
+class WebSocketRoutedDeployment:
+    model_group: str
+    model_info: Mapping[str, object]
+    custom_llm_provider: str
+
+
+@dataclass(frozen=True, slots=True)
+class WebSocketClientFrameAnswer:
+    text: str
+
+
 class PassThroughGuardrailSettings(LiteLLMPydanticObjectBase):
     """
     Settings for a specific guardrail on a passthrough endpoint.

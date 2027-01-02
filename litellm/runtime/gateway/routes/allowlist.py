@@ -102,6 +102,7 @@ GATEWAY_PATH_PREFIXES: tuple[str, ...] = (
     "/eu.assemblyai/",
     "/deepgram/",
     "/fal_ai/",
+    "/gnani/",
     "/langfuse/",
     "/vllm/",
     "/mistral/",

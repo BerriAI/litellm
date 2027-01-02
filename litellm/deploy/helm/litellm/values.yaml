@@ -75,10 +75,11 @@ ingress:
   #          the rest to stay under Azure's 100 path rules per URL map. It
   #          skips the alb-only grouping annotations and the /*.txt wildcard,
   #          which AGIC cannot express. An MCP server whose name starts with
-  #          batches, comprehendmedical, containers, health, interactions,
-  #          messages, metrics, models, realtime, responses, search,
-  #          transcribe, ui, vector_stores, or videos is not reachable at
-  #          /<name>/mcp here, so connect to it at /mcp/<name> instead.
+  #          batches, comprehendmedical, containers, fine, health,
+  #          interactions, messages, metrics, models, realtime, responses,
+  #          search, transcribe, ui, vector_stores, or videos is not
+  #          reachable at /<name>/mcp here, so connect to it at /mcp/<name>
+  #          instead.
   #   nginx  ingress-nginx: its admission webhook rejects a dot in an Exact or
   #          Prefix path (strict-validate-path-type, on by default from v1.12.0
   #          until v1.12.6 / v1.13.2 allowed dots again), so /favicon.ico and

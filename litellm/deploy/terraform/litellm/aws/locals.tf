@@ -91,7 +91,7 @@ locals {
     "/vertex_ai/*", "/vertex-ai/*",
     "/assemblyai/*", "/eu.assemblyai/*",
     "/langfuse/*", "/vllm/*",
-    "/mistral/*", "/groq/*", "/voyage/*", "/cursor/*", "/milvus/*",
+    "/mistral/*", "/groq/*", "/voyage/*", "/cursor/*", "/milvus/*", "/gnani/*",
     "/openai_passthrough/*",
     "/toolset/*",
     "/v1/realtime*", "/realtime*",
