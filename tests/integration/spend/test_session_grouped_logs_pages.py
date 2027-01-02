@@ -275,13 +275,14 @@ class _Call:
     call_type: str
     status: str | None
     second: int
+    request_id_suffix: str = ""
 
 
 def _calls(calls: tuple[_Call, ...]) -> tuple[sql.SQL, tuple[object, ...]]:
     """One row per call, `second` seconds into the window, ending a second later."""
     seeded: Final = tuple(
         {
-            "request_id": f"{call.session}-{call.second}",
+            "request_id": f"{call.session}-{call.second}{call.request_id_suffix}",
             "call_type": call.call_type,
             "session_id": call.session,
             "status": call.status,
@@ -472,18 +473,20 @@ _OUTCOME_CALLS: Final = (
     _Call("failed", "acompletion", "failure", 50),
     _Call("recovered", "acompletion", "failure", 2),
     _Call("recovered", "acompletion", "success", 45),
+    _Call("refused", "acompletion", "success", 55),
+    _Call("refused", "acompletion", "failure", 55, "_failure"),
 )
 
 
 @pytest.mark.parametrize(
     "status, expected",
-    [("failure", ("failed", "mcp", "agent")), ("success", ("recovered", "unknown"))],
+    [("failure", ("refused", "failed", "mcp", "agent")), ("success", ("recovered", "unknown"))],
 )
 async def test_a_status_filter_keeps_sessions_whose_representative_call_has_that_status(
     status: str, expected: tuple[str, ...]
 ) -> None:
-    """An agent message stands for its session, then the newest call that is not an MCP tool call, and a missing status
-    counts as success. The page stays ordered by each session's newest call."""
+    """An agent message stands for its session, then the newest call that is not an MCP tool call, its failure row ahead
+    of its success row, and a missing status counts as success. The page stays ordered by each session's newest call."""
     async with _spend_logs_copy(*_calls(_OUTCOME_CALLS)) as database:
         session_page: Final = await read_session_page(
             _ExplainedReads(database),
@@ -498,3 +501,18 @@ async def test_a_status_filter_keeps_sessions_whose_representative_call_has_that
         )
         assert tuple(session.key for session in session_page.sessions) == expected
         assert (session_page.total, session_page.total_is_capped) == (len(expected), False)
+
+
+async def test_a_refused_calls_failure_row_stands_for_its_session() -> None:
+    async with _spend_logs_copy(*_calls(_OUTCOME_CALLS)) as database:
+        reads: Final = _ExplainedReads(database)
+        representatives: Final = await _fetch_session_representatives(
+            prisma_client=_ExplainedPrisma(reads),  # pyright: ignore[reportArgumentType]  # only .read_db is used
+            where_clause=_COPY_WINDOW,
+            sql_params=_COPY_WINDOW_PARAMS,
+            next_param_index=len(_COPY_WINDOW_PARAMS) + 1,
+            session_keys=(("refused", "key-1"),),
+        )
+        assert tuple((row["request_id"], row["status"]) for row in representatives) == (
+            ("refused-55_failure", "failure"),
+        )

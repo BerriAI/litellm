@@ -3639,6 +3639,7 @@ class CustomStreamWrapper:
         return complete
 
     async def _finalize_completed_stream(self, cache_hit: bool) -> "ModelResponseStream":
+        from litellm.litellm_core_utils.litellm_logging import AssembledStreamSuccess
         from litellm.responses.streaming_iterator import spawn_logging_task
 
         if self.sent_last_chunk is True and self._caller_logs_whole_response:
@@ -3687,6 +3688,8 @@ class CustomStreamWrapper:
                 _apply_provider_fields_litellm_left_unset(response, self._usage_chunk_attributes)
                 return response
 
+            if complete_streaming_response is not None:
+                self.logging_obj.hand_off_stream_success(AssembledStreamSuccess(complete_streaming_response, cache_hit))
             _deferred_cb: Final = getattr(
                 self.logging_obj,
                 "_on_deferred_stream_complete",

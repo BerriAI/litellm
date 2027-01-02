@@ -497,6 +497,41 @@ async def test_langfuse_e2e_sync(langfuse_export: tuple[respx.Route, str]) -> No
     assert _exported_spans(route)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [pytest.param(False, id="completion"), pytest.param(True, id="stream")])
+async def test_langfuse_leaves_out_the_markers_otel_keeps_in_the_request_metadata(
+    monkeypatch: pytest.MonkeyPatch, langfuse_export: tuple[respx.Route, str], stream: bool
+) -> None:
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from litellm.integrations.opentelemetry import OpenTelemetry
+
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    for global_list in ("_async_success_callback", "failure_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, global_list, [])
+    monkeypatch.setattr(litellm, "callbacks", [OpenTelemetry(tracer_provider=provider)])
+    route, trace_id = langfuse_export
+    response: Final = await litellm.acompletion(
+        model="gpt-3.5-turbo",
+        messages=[{"role": "user", "content": "Hello!"}],
+        mock_response="Hello! How can I assist you today?",
+        metadata={"trace_id": trace_id, "trace_metadata": {"team": "search"}, "debug_langfuse": True},
+        stream=stream,
+    )
+    if stream:
+        assert [chunk async for chunk in response]
+    await _flush_langfuse()
+
+    exported: Final = json.dumps([span["attributes"] for span in _exported_spans(route)], default=str)
+    assert exporter.get_finished_spans()
+    assert "search" in exported
+    assert "_otel_internal" not in exported
+
+
 _TEXT_PART: Final = {"type": "text", "text": "What is in this picture?"}
 _IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": "https://images.invalid/red-square.png"}}
 

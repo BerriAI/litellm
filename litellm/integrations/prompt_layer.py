@@ -17,7 +17,11 @@ _REQUEST_MESSAGES: Final = TypeAdapter(object)
 
 
 def _tracked_metadata(metadata: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: sent as is
-    return {key: value for key, value in metadata.items() if key not in ("pl_tags", "litellm_parent_otel_span")}
+    return {
+        key: value
+        for key, value in metadata.items()
+        if key not in ("pl_tags", "litellm_parent_otel_span", "_otel_internal")
+    }
 
 
 class PromptLayerLogger:

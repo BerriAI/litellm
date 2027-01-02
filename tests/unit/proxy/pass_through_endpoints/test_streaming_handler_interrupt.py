@@ -192,7 +192,7 @@ async def test_chunk_processor_routes_logging_through_logging_worker():
 
     enqueued = []
 
-    def _capture(async_coroutine):
+    def _capture(async_coroutine, on_discard=None):
         enqueued.append(async_coroutine)
         async_coroutine.close()
 
@@ -234,7 +234,7 @@ async def test_chunk_processor_routes_logging_through_logging_worker_on_disconne
 
     enqueued = []
 
-    def _capture(async_coroutine):
+    def _capture(async_coroutine, on_discard=None):
         enqueued.append(async_coroutine)
         async_coroutine.close()
 

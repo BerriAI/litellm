@@ -152,7 +152,9 @@ class ChatStreamRoundBilling:
             return
         self._first = None
         setattr(self._logging_obj, PARKED_DISPATCH, None)
-        self._log_through_the_release((*first.parked, first.banked.guardrail_scoped_copy()))
+        logged_alone: Final = (*first.parked, first.banked.guardrail_scoped_copy())
+        self._hand_off(logged_alone)
+        self._log_through_the_release(logged_alone)
 
     def follow_up_started(self, partial_follow_up: PartialAnswer) -> None:
         self._partial_follow_up = partial_follow_up
@@ -263,10 +265,16 @@ class ChatStreamRoundBilling:
         return release == self._log_success
 
     def _release(self, parked: Parked) -> None:
+        self._hand_off(parked)
         if getattr(self._logging_obj, DISPATCH_RELEASE, None) is not None and not self._owns_release():
             setattr(self._logging_obj, PARKED_DISPATCH, parked)
             return
         self._log_through_the_release(parked)
+
+    def _hand_off(self, parked: Parked) -> None:
+        success: Final = parked_success(parked)
+        if success is not None:
+            self._logging_obj.hand_off_stream_success(success.stream_success)
 
     def _log_through_the_release(self, parked: Parked) -> None:
         armed: Final[DeferredStreamRelease | None] = getattr(self._logging_obj, DISPATCH_RELEASE, None)
@@ -276,7 +284,9 @@ class ChatStreamRoundBilling:
         if idle_reading_loop is not None:
             idle_reading_loop.run_until_complete(logged)
             return
-        spawn_logging_task(asyncio.get_running_loop(), logged, task_name="Chat completions MCP stream success log")
+        self._logging_obj.track_stream_success_log(
+            spawn_logging_task(asyncio.get_running_loop(), logged, task_name="Chat completions MCP stream success log")
+        )
 
     def _idle_reading_loop(self) -> asyncio.AbstractEventLoop | None:
         loop: Final = self._reading_loop

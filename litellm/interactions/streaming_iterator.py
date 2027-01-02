@@ -25,7 +25,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
     stream_cost_injection_requested,
 )
-from litellm.litellm_core_utils.litellm_logging import COMPLETED_INTERACTION_EVENT_TYPES
+from litellm.litellm_core_utils.litellm_logging import COMPLETED_INTERACTION_EVENT_TYPES, AssembledStreamSuccess
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.thread_pool_executor import executor
@@ -274,16 +274,19 @@ class InteractionsAPIStreamingIterator(BaseInteractionsAPIStreamingIterator):
         """Handle logging for completed responses in async context."""
         logging_response: Final = self._completed_response_for_logging()
 
-        spawn_logging_task(
-            asyncio.get_running_loop(),
-            self.logging_obj.dispatch_success_handlers(
-                logging_response,
-                start_time=self.start_time,
-                end_time=datetime.now(),
-                cache_hit=None,
-                prefer_async_handlers=True,
-            ),
-            task_name="Interactions API stream success logging",
+        self.logging_obj.hand_off_stream_success(AssembledStreamSuccess(logging_response, None))
+        self.logging_obj.track_stream_success_log(
+            spawn_logging_task(
+                asyncio.get_running_loop(),
+                self.logging_obj.dispatch_success_handlers(
+                    logging_response,
+                    start_time=self.start_time,
+                    end_time=datetime.now(),
+                    cache_hit=None,
+                    prefer_async_handlers=True,
+                ),
+                task_name="Interactions API stream success logging",
+            )
         )
 
 

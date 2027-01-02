@@ -116,6 +116,7 @@ from litellm.proxy.utils import (
     STREAM_SUCCESS_BILLS_THE_FAILURE_KEY,
     BilledFailedAttempt,
     ProxyUpdateSpend,
+    failure_row_end_time,
 )
 from litellm.types.proxy.auth.customer_hierarchy import (
     customer_budget_scopes_from_request,
@@ -748,6 +749,14 @@ def failure_spend_start_time(request_data: Mapping[str, object]) -> datetime:
     return getattr(request_data.get("litellm_logging_obj"), "start_time", None) or datetime.now()
 
 
+def failure_spend_end_time(request_data: Mapping[str, object], completed_cost: bool) -> datetime:
+    failed_at: Final = failure_row_end_time(request_data)
+    ended: Final = failed_at if failed_at is not None else datetime.now(timezone.utc)
+    if completed_cost:
+        return ended.astimezone(timezone.utc)
+    return datetime.fromtimestamp(ended.timestamp())  # noqa: DTZ006  # legacy rows take naive local times, fold kept
+
+
 def _priced_failure_spend_rows(
     request_data: Mapping[str, object],
     original_exception: Exception,
@@ -863,6 +872,7 @@ def charged_failure_rows(
 
 class _ProxyDBLogger(CustomLogger):
     runs_on_no_log_requests: ClassVar[bool] = True
+    failure_hook_waits_for_stream_success_log: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -918,7 +928,7 @@ class _ProxyDBLogger(CustomLogger):
         user_api_key_dict: UserAPIKeyAuth,
         traceback_str: str | None = None,
     ) -> None:
-        finished_at: Final = datetime.now(timezone.utc)
+        finished_at: Final = failure_row_end_time(request_data) or datetime.now(timezone.utc)
         completed_cost: Final = (
             _str_keyed_fields(request_data.get("standard_logging_object")).get("cost_finalized") is True
         )
@@ -1075,6 +1085,7 @@ class _ProxyDBLogger(CustomLogger):
             user_api_key_dict=user_api_key_dict,
             original_exception=original_exception,
             start_time=actual_start_time,
+            end_time=failure_spend_end_time(request_data, completed_cost),  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request dict
             finished_at=finished_at,
             spend_rows=tuple(
                 _failure_row_with_customer_surcharge(row_cost, row_kwargs)
@@ -1092,6 +1103,7 @@ class _ProxyDBLogger(CustomLogger):
         user_api_key_dict: UserAPIKeyAuth,
         original_exception: Exception,
         start_time: datetime,
+        end_time: datetime,
         spend_rows: Sequence[tuple[float, Mapping[str, object]]],
         completed_cost: bool = False,
         request_tags: list[str] | None = None,
@@ -1121,7 +1133,7 @@ class _ProxyDBLogger(CustomLogger):
                     kwargs=dict(row_kwargs),
                     completion_response=original_exception,
                     start_time=start_time,
-                    end_time=failed_at,
+                    end_time=end_time,
                     budget_reservation=user_api_key_dict.budget_reservation,
                     request_tags=await tags_counting_spend(request_tags, failed_at),
                     model_access_groups=debitable_model_access_groups(
@@ -1161,7 +1173,7 @@ class _ProxyDBLogger(CustomLogger):
                 kwargs=row_kwargs,
                 completion_response=original_exception,
                 start_time=start_time,
-                end_time=failed_at.astimezone().replace(tzinfo=None),  # naive local, like the row's start time
+                end_time=end_time,
                 org_id=user_api_key_dict.org_id,
                 project_id=user_api_key_dict.project_id,
                 **_customer_counter_options(customer_counters),
