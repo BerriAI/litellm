@@ -237,6 +237,7 @@ from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
+    as_object_list,
     attribute_or_none,
     coerce_token_limit,
     get_or_create_metadata_bucket,
@@ -428,6 +429,7 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
+from litellm.router_api import RoutingContext
 from litellm.router_attempt import for_requested_model
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.integrations.slack_alerting import DEFAULT_ALERT_TYPES
@@ -2667,6 +2669,36 @@ def _ships_with_litellm(cls: type) -> bool:
     return cls.__module__.partition(".")[0] in LITELLM_PACKAGES
 
 
+def _is_custom_input_hook(callback: object) -> bool:
+    if isinstance(callback, CustomGuardrail) or _ships_with_litellm(type(callback)):
+        return False
+    return any(
+        hook_subscribers(hook, (callback,)).entries
+        for hook in (Hook.pre_call, Hook.during_call, Hook.pre_deployment_call)
+    )
+
+
+def _guardrails_in(litellm_params: Mapping[str, object]) -> tuple[object, ...]:
+    guardrails: Final = litellm_params.get("guardrails")
+    if isinstance(guardrails, str):
+        return (guardrails,)
+    return tuple(as_object_list(guardrails) or ())
+
+
+def _deployment_guardrails(deployment: Mapping[str, object]) -> tuple[object, ...]:
+    return _guardrails_in(_as_str_mapping(deployment.get("litellm_params")))
+
+
+def _model_level_guardrails(llm_router: Router | None) -> tuple[object, ...]:
+    if llm_router is None:
+        return ()
+    deployments: Final = llm_router.registry().deployments() or ()
+    return (
+        *chain.from_iterable(_deployment_guardrails(deployment) for deployment in deployments),
+        *_guardrails_in(RoutingContext(llm_router).default_litellm_params()),
+    )
+
+
 def _overrides_hook(callback: object, hook_name: str) -> bool:
     return subclass_overrides_hook(type(callback), hook_name)
 
@@ -4303,6 +4335,28 @@ class ProxyLogging:
                 and any(policy.pipeline for policy in get_policy_registry().get_all_policies().values())
             )
         )
+
+    def request_input_may_be_read(self, request_data: Mapping[str, object], llm_router: Router | None) -> bool:
+        """
+        Whether a guardrail or hook may read this request's content before the provider call, on the model it names
+        or on any model a fallback, alias, or auto router can send it to. A model-level input guardrail anywhere on
+        the proxy counts, since any of those hops can reach it, as does one in the router's default_litellm_params,
+        which the router adds to every call, and so does a moderation callback, which reads every
+        request's messages during the call, and a pre-call, during-call, or pre-deployment-call hook that does not
+        ship with LiteLLM, since what it reads is its own.
+        """
+        capabilities: Final = ProxyLogging.callback_capabilities()
+        if capabilities.has_moderation_override or any(map(_is_custom_input_hook, capabilities.hook_callbacks)):
+            return True
+        if self._input_guardrails_read(request_data):
+            return True
+        model_level: Final = _model_level_guardrails(llm_router)
+        return bool(model_level) and self._input_guardrails_read({**request_data, "guardrails": list(model_level)})
+
+    def _input_guardrails_read(self, request_data: Mapping[str, object]) -> bool:
+        return self.request_has_pre_call_guardrails(
+            request_data, GuardrailEventHooks.pre_call
+        ) or self.request_has_pre_call_guardrails(request_data, GuardrailEventHooks.during_call)
 
     def request_has_pre_call_guardrails(
         self,

@@ -16755,3 +16755,53 @@ def test_clean_headers_never_forwards_the_claude_code_connection_token():
     )
     assert "x-litellm-claude-connection-token" not in result
     assert result.get("content-type") == "application/json"
+
+
+_CLIENT_PROMPT_TEXT_PARAMS: Final = (
+    ("assistant_continue_message", {"role": "assistant", "content": "zebracorn"}),
+    ("user_continue_message", {"role": "user", "content": "zebracorn"}),
+    ("initial_prompt_value", "zebracorn"),
+    ("final_prompt_value", "zebracorn"),
+    ("roles", {"user": {"pre_message": "zebracorn", "post_message": ""}}),
+    ("bos_token", "zebracorn"),
+    ("eos_token", "zebracorn"),
+    ("hf_model_name", "zebracorn/chat-template"),
+)
+
+
+@pytest.mark.parametrize(("field", "value"), _CLIENT_PROMPT_TEXT_PARAMS)
+def test_client_prompt_text_params_are_dropped_wherever_a_request_can_carry_them(field: str, value: object) -> None:
+    from litellm.proxy.litellm_pre_call_utils import without_client_prompt_text_params
+
+    target: Final = {"model": "gpt-5.4-nano", field: value, "temperature": 0}
+    cleaned: Final = without_client_prompt_text_params(
+        {
+            "model": "gpt-5.4-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+            "ensure_alternating_roles": True,
+            field: value,
+            "fallbacks": [target],
+            "content_policy_fallbacks": [{"gpt-5.4-mini": [target]}],
+            "router_settings_override": {"context_window_fallbacks": [target], "num_retries": 1},
+            "user_config": {
+                "model_list": [{"model_name": "own", "litellm_params": {"model": "openai/gpt-5.4-mini", field: value}}],
+                "default_litellm_params": {field: value, "temperature": 0},
+                "fallbacks": [{"own": [target]}],
+            },
+        }
+    )
+
+    kept_target: Final = {"model": "gpt-5.4-nano", "temperature": 0}
+    assert cleaned == {
+        "model": "gpt-5.4-mini",
+        "messages": [{"role": "user", "content": "hi"}],
+        "ensure_alternating_roles": True,
+        "fallbacks": [kept_target],
+        "content_policy_fallbacks": [{"gpt-5.4-mini": [kept_target]}],
+        "router_settings_override": {"context_window_fallbacks": [kept_target], "num_retries": 1},
+        "user_config": {
+            "model_list": [{"model_name": "own", "litellm_params": {"model": "openai/gpt-5.4-mini"}}],
+            "default_litellm_params": {"temperature": 0},
+            "fallbacks": [{"own": [kept_target]}],
+        },
+    }

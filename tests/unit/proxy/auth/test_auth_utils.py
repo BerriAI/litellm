@@ -10,7 +10,7 @@ import traceback
 from collections.abc import Callable, Iterator, Mapping
 from functools import partial
 from types import MappingProxyType, SimpleNamespace
-from typing import Final, Optional
+from typing import Final, Literal, Optional
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -9629,3 +9629,32 @@ def test_is_request_body_safe_does_not_judge_the_deployment_params_an_admin_stor
         is_request_body_safe(request_body=body, general_settings={}, llm_router=None, model="", route="/model/new")
         is True
     )
+
+
+@pytest.mark.parametrize("entity", ["key", "team"])
+@pytest.mark.parametrize(
+    ("role", "refused"),
+    [(LitellmUserRoles.INTERNAL_USER, True), (LitellmUserRoles.PROXY_ADMIN, False)],
+    ids=["internal_user", "proxy_admin"],
+)
+def test_only_a_proxy_admin_lets_a_key_or_team_send_prompt_text_params(
+    entity: Literal["key", "team"], role: LitellmUserRoles, refused: bool
+) -> None:
+    from litellm.proxy._types import UpdateKeyRequest, UpdateTeamRequest
+    from litellm.proxy.auth.auth_utils import enforce_batch_limits_are_admin_only
+
+    metadata: Final = {"allow_client_prompt_text_params": True}
+    request: Final = (
+        UpdateKeyRequest(key="sk-1", metadata=metadata)
+        if entity == "key"
+        else UpdateTeamRequest(team_id="t1", metadata=metadata)
+    )
+    caller: Final = UserAPIKeyAuth(user_role=role, user_id="u1")
+
+    if not refused:
+        enforce_batch_limits_are_admin_only(data=request, existing_metadata={}, user_api_key_dict=caller, entity=entity)
+        return
+    with pytest.raises(HTTPException) as rejection:
+        enforce_batch_limits_are_admin_only(data=request, existing_metadata={}, user_api_key_dict=caller, entity=entity)
+    assert rejection.value.status_code == 403
+    assert f"Only proxy admins can set allow_client_prompt_text_params on a {entity}." in str(rejection.value.detail)

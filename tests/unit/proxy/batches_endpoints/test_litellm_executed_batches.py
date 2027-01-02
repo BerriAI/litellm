@@ -17,8 +17,9 @@ from openai.types.batch_request_counts import BatchRequestCounts
 
 import litellm
 from litellm.caching.caching import Cache
-from litellm.integrations.code_interpreter_interception.handler import _SANDBOX_KEY, CodeInterpreterInterceptionLogger
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+from litellm.integrations.code_interpreter_interception.handler import _SANDBOX_KEY, CodeInterpreterInterceptionLogger
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
@@ -293,6 +294,8 @@ class FakeRegistry:
 
 
 class FakeSettings:
+    default_litellm_params: dict[str, object] | None = None
+
     def is_set(self, name: str) -> bool:
         return False
 
@@ -424,6 +427,7 @@ def make_runner(
     completion_window_seconds: float = 24 * 60 * 60,
     user: UserAPIKeyAuth | None = None,
     cache_partition: str | None = None,
+    proxy_logging_obj: ProxyLogging | None = None,
 ) -> Harness:
     store = store_factory({INPUT_FILE_ID: managed_input_file()} if files is None else files)
     router = FakeRouter()
@@ -439,7 +443,7 @@ def make_runner(
         prisma_client=cast("PrismaClient", prisma),
         managed_files=store,
         batches=ManagedBatchRepository(prisma),
-        proxy_logging_obj=MagicMock(spec=ProxyLogging),
+        proxy_logging_obj=proxy_logging_obj or MagicMock(spec=ProxyLogging),
         general_settings=general_settings,
         concurrency=concurrency,
         heartbeat_seconds=heartbeat_seconds,
@@ -1817,6 +1821,35 @@ async def test_batch_line_cannot_claim_another_keys_semantic_cache_scope(caller:
     team_a_key, own_key, claimed_key = (semantic_cache.get_cache_key(**params) for params in provider.params)
     assert own_key != team_a_key
     assert claimed_key == own_key
+
+
+
+class _DefaultOnInputGuardrail(CustomGuardrail):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        return data
+
+
+@pytest.mark.parametrize("guarded", [True, False], ids=["guarded", "unguarded"])
+async def test_a_row_keeps_its_own_continue_message_only_where_no_guardrail_reads_it(
+    monkeypatch: pytest.MonkeyPatch, guarded: bool
+) -> None:
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    guardrail: Final = _DefaultOnInputGuardrail(
+        guardrail_name="input-filter", event_hook=GuardrailEventHooks.pre_call, default_on=True
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail] if guarded else [])
+    continue_message: Final = {"role": "assistant", "content": "zebracorn"}
+    harness: Final = make_runner(
+        content=jsonl(chat_row("row-1", "hi", assistant_continue_message=continue_message, initial_prompt_value="x")),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+    )
+    await harness.create_and_finish(CHAT_ENDPOINT)
+
+    call: Final = harness.router.acompletion.await_args
+    sent: Final = {key: call.kwargs.get(key) for key in ("assistant_continue_message", "initial_prompt_value")}
+    assert sent == ({"assistant_continue_message": None, "initial_prompt_value": None} if guarded else {"assistant_continue_message": continue_message, "initial_prompt_value": "x"})
 
 
 CALLER_TRUSTED_CALLBACK_VARS: Final = MappingProxyType(

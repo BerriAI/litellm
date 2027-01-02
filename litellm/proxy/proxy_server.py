@@ -895,6 +895,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     add_litellm_data_to_request,
     caller_credential_fields,
+    drop_client_prompt_text_when_guarded,
     drop_client_set_user_api_key_fields,
     parse_litellm_settings_drop_params,
     request_routing_metadata,
@@ -22182,6 +22183,12 @@ async def async_queue_request(
         )
         queued_priority, _ = router.health().split_priority(request_body["model"], data)
         queued_headers: Final = {"x-litellm-priority": str(queued_priority), LITELLM_CALL_ID_HEADER: litellm_call_id}
+
+        drop_client_prompt_text_when_guarded(
+            cast("MutableMapping[str, object]", data),  # cast-ok: the request body is an untyped JSON dict
+            user_api_key_dict,
+            partial(proxy_logging_obj.request_input_may_be_read, llm_router=router),
+        )
 
         async def schedule_queued_call() -> object:
             try:

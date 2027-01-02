@@ -21364,3 +21364,264 @@ async def test_a_passthrough_block_raised_after_content_went_out_still_ends_a_me
     ]
 
     assert [event["type"] for event in events] == ["message_start", "content_block_start", "error"], frames
+
+
+_PROMPT_TEXT_PRIMARY_API_BASE: Final = "https://prompt-text-primary.example/v1"
+_PROMPT_TEXT_FALLBACK_API_BASE: Final = "https://prompt-text-fallback.example/v1"
+_CLIENT_CONTINUE: Final = {"role": "assistant", "content": "zebracorn"}
+_TWO_USER_TURNS: Final = ({"role": "user", "content": "hi"}, {"role": "user", "content": "again"})
+
+
+class _DefaultOnInputGuardrail(CustomGuardrail):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        return data
+
+
+def _input_guardrail(*, default_on: bool) -> CustomGuardrail:
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    return _DefaultOnInputGuardrail(
+        guardrail_name="input-filter", event_hook=GuardrailEventHooks.pre_call, default_on=default_on
+    )
+
+
+class _ContentReadingHook(CustomLogger):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        return data
+
+
+async def _outbound_messages(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    guarded: bool,
+    caller: ProxyUserAPIKeyAuth,
+    body: Mapping[str, object],
+    callbacks: Sequence[object] | None = None,
+    fallback_guardrails: Sequence[str] = (),
+    router_default_guardrails: Sequence[str] = (),
+) -> tuple[str, str]:
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        list(callbacks) if callbacks is not None else [_input_guardrail(default_on=True)] if guarded else [],
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "prompt-text-primary",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "api_key": "<API_KEY>",
+                    "api_base": _PROMPT_TEXT_PRIMARY_API_BASE,
+                },
+            },
+            {
+                "model_name": "prompt-text-fallback",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "api_key": "<API_KEY>",
+                    "api_base": _PROMPT_TEXT_FALLBACK_API_BASE,
+                    "ensure_alternating_roles": True,
+                    "assistant_continue_message": {"role": "assistant", "content": "deployment continue"},
+                    **({"guardrails": list(fallback_guardrails)} if fallback_guardrails else {}),
+                },
+            },
+        ],
+        num_retries=0,
+        default_litellm_params={"guardrails": list(router_default_guardrails)} if router_default_guardrails else None,
+    )
+    with respx.mock(assert_all_called=True) as respx_mock:
+        primary: Final = respx_mock.post(f"{_PROMPT_TEXT_PRIMARY_API_BASE}/chat/completions").mock(
+            return_value=httpx.Response(500, json={"error": {"message": "primary down", "type": "server_error"}})
+        )
+        fallback: Final = respx_mock.post(f"{_PROMPT_TEXT_FALLBACK_API_BASE}/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "gpt-5.4-mini",
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                },
+            )
+        )
+        await ProxyBaseLLMRequestProcessing(data={"model": "prompt-text-primary", **body}).base_process_llm_request(
+            request=Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/v1/chat/completions",
+                    "query_string": b"",
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            ),
+            fastapi_response=Response(),
+            user_api_key_dict=caller,
+            route_type="acompletion",
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            general_settings={},
+            proxy_config=RealProxyConfig(),
+            llm_router=router,
+        )
+    return (
+        json.dumps(json.loads(primary.calls.last.request.content)["messages"]),
+        json.dumps(json.loads(fallback.calls.last.request.content)["messages"]),
+    )
+
+
+_CLIENT_CONTINUE_BODY: Final = {
+    "messages": list(_TWO_USER_TURNS),
+    "ensure_alternating_roles": True,
+    "assistant_continue_message": _CLIENT_CONTINUE,
+    "fallbacks": [{"model": "prompt-text-fallback", "assistant_continue_message": _CLIENT_CONTINUE}],
+}
+
+
+@pytest.mark.asyncio
+async def test_a_guarded_request_never_sends_the_callers_continue_message_while_the_deployments_still_applies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary, fallback = await _outbound_messages(
+        monkeypatch, guarded=True, caller=ProxyUserAPIKeyAuth(api_key="hashed-key"), body=_CLIENT_CONTINUE_BODY
+    )
+
+    assert "zebracorn" not in primary
+    assert json.loads(fallback) == [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "deployment continue"},
+        {"role": "user", "content": "again"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("guarded", "caller"),
+    [
+        (False, ProxyUserAPIKeyAuth(api_key="hashed-key")),
+        (True, ProxyUserAPIKeyAuth(api_key="hashed-key", metadata={"allow_client_prompt_text_params": True})),
+        (True, ProxyUserAPIKeyAuth(api_key="hashed-key", team_metadata={"allow_client_prompt_text_params": True})),
+    ],
+    ids=["no_guardrail", "key_opt_in", "team_opt_in"],
+)
+@pytest.mark.asyncio
+async def test_the_callers_continue_message_still_applies_without_a_guardrail_or_with_the_opt_in(
+    monkeypatch: pytest.MonkeyPatch, guarded: bool, caller: ProxyUserAPIKeyAuth
+) -> None:
+    primary, fallback = await _outbound_messages(monkeypatch, guarded=guarded, caller=caller, body=_CLIENT_CONTINUE_BODY)
+
+    assert "zebracorn" in primary
+    assert "zebracorn" in fallback
+
+
+@pytest.mark.asyncio
+async def test_a_guarded_request_drops_prompt_text_from_the_keys_router_settings_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    caller: Final = ProxyUserAPIKeyAuth(
+        api_key="hashed-key",
+        router_settings={
+            "fallbacks": [
+                {"prompt-text-primary": [{"model": "prompt-text-fallback", "assistant_continue_message": _CLIENT_CONTINUE}]}
+            ]
+        },
+    )
+
+    _, fallback = await _outbound_messages(
+        monkeypatch, guarded=True, caller=caller, body={"messages": list(_TWO_USER_TURNS)}
+    )
+
+    assert "zebracorn" not in fallback
+    assert "deployment continue" in fallback
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_can_fall_back_to_a_model_with_its_own_guardrail_drops_the_callers_continue_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary, fallback = await _outbound_messages(
+        monkeypatch,
+        guarded=False,
+        caller=ProxyUserAPIKeyAuth(api_key="hashed-key"),
+        body=_CLIENT_CONTINUE_BODY,
+        callbacks=[_input_guardrail(default_on=False)],
+        fallback_guardrails=("input-filter",),
+    )
+
+    assert "zebracorn" not in primary
+    assert "zebracorn" not in fallback
+    assert "deployment continue" in fallback
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_the_router_adds_to_every_call_drops_the_callers_continue_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary, fallback = await _outbound_messages(
+        monkeypatch,
+        guarded=False,
+        caller=ProxyUserAPIKeyAuth(api_key="hashed-key"),
+        body=_CLIENT_CONTINUE_BODY,
+        callbacks=[_input_guardrail(default_on=False)],
+        router_default_guardrails=("input-filter",),
+    )
+
+    assert "zebracorn" not in primary
+    assert "zebracorn" not in fallback
+    assert "deployment continue" in fallback
+
+
+@pytest.mark.asyncio
+async def test_a_custom_pre_call_hook_counts_as_reading_the_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    primary, fallback = await _outbound_messages(
+        monkeypatch,
+        guarded=False,
+        caller=ProxyUserAPIKeyAuth(api_key="hashed-key"),
+        body=_CLIENT_CONTINUE_BODY,
+        callbacks=[_ContentReadingHook()],
+    )
+
+    assert "zebracorn" not in primary
+    assert "zebracorn" not in fallback
+
+
+@pytest.mark.asyncio
+async def test_a_pre_call_hook_that_ships_with_litellm_does_not_count_as_reading_the_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.hooks.cache_control_check import _PROXY_CacheControlCheck
+
+    primary, fallback = await _outbound_messages(
+        monkeypatch,
+        guarded=False,
+        caller=ProxyUserAPIKeyAuth(api_key="hashed-key"),
+        body=_CLIENT_CONTINUE_BODY,
+        callbacks=[_PROXY_CacheControlCheck()],
+    )
+
+    assert "zebracorn" in primary
+    assert "zebracorn" in fallback
+
+
+class _DeploymentStepHook(CustomLogger):
+    async def async_pre_call_deployment_hook(self, kwargs, call_type):
+        return kwargs
+
+
+@pytest.mark.asyncio
+async def test_a_custom_deployment_step_hook_counts_as_reading_the_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    primary, fallback = await _outbound_messages(
+        monkeypatch,
+        guarded=False,
+        caller=ProxyUserAPIKeyAuth(api_key="hashed-key"),
+        body=_CLIENT_CONTINUE_BODY,
+        callbacks=[_DeploymentStepHook()],
+    )
+
+    assert "zebracorn" not in primary
+    assert "zebracorn" not in fallback
