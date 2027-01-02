@@ -119,7 +119,7 @@ async def test_semantic_filter_basic_filtering():
     )
 
     # Build router with the tools before filtering
-    filter_instance._build_router(tools)
+    await filter_instance._build_router(tools)
 
     # Filter tools with email-related query
     filtered = await filter_instance.filter_tools(
@@ -203,7 +203,7 @@ async def test_semantic_filter_top_k_limiting():
     )
 
     # Build router with the tools before filtering
-    filter_instance._build_router(tools)
+    await filter_instance._build_router(tools)
 
     # Filter tools
     filtered = await filter_instance.filter_tools(
@@ -380,7 +380,7 @@ async def test_semantic_filter_hook_triggers_on_completion():
     ]
 
     # Build router with the tools before filtering
-    filter_instance._build_router(tools)
+    await filter_instance._build_router(tools)
 
     # Create hook
     hook = SemanticToolFilterHook(filter_instance)
@@ -511,7 +511,7 @@ async def test_semantic_filter_hook_preserves_native_tools():
         )
         for i in range(5)
     ]
-    filter_instance._build_router(mcp_tools)
+    await filter_instance._build_router(mcp_tools)
 
     # --- Native OpenAI-format function tools (NOT in _tool_map) ---
     native_tools = [
@@ -643,7 +643,7 @@ async def test_semantic_filter_hook_all_native_tools():
     mock_router.embedding = mock_embedding_sync
     mock_router.aembedding = mock_embedding_async
 
-    filter_instance._build_router(mcp_tools)
+    await filter_instance._build_router(mcp_tools)
 
     # --- Only native tools in the request ---
     native_tools = [
@@ -743,7 +743,7 @@ async def test_semantic_filter_hook_responses_api_name_collision():
             inputSchema={"type": "object"},
         )
     ]
-    filter_instance._build_router(mcp_tools)
+    await filter_instance._build_router(mcp_tools)
 
     # Responses API native tool with SAME name as MCP canonical
     responses_api_tool = {
@@ -839,7 +839,7 @@ async def test_semantic_filter_hook_filters_expanded_litellm_proxy_tools():
         )
         for i in range(5)
     ]
-    filter_instance._build_router(registry_tools)
+    await filter_instance._build_router(registry_tools)
 
     expanded_tools = [
         {
@@ -961,7 +961,7 @@ async def test_semantic_filter_hook_narrows_mcp_reference_for_chat_completions()
         )
         for i in range(5)
     ]
-    filter_instance._build_router(registry_tools)
+    await filter_instance._build_router(registry_tools)
 
     expanded_tools = [
         {
@@ -1069,7 +1069,7 @@ async def test_semantic_filter_hook_zero_matches_exposes_all_tools_on_both_paths
         for i in range(3)
     ]
 
-    def build_hook():
+    async def build_hook():
         filter_instance = SemanticMCPToolFilter(
             embedding_model="text-embedding-3-small",
             litellm_router_instance=mock_router,
@@ -1077,8 +1077,9 @@ async def test_semantic_filter_hook_zero_matches_exposes_all_tools_on_both_paths
             similarity_threshold=0.3,
             enabled=True,
         )
-        filter_instance._build_router(registry_tools)
-        zero_match_router = Mock(return_value=[])
+        await filter_instance._build_router(registry_tools)
+        zero_match_router = Mock()
+        zero_match_router.acall = AsyncMock(return_value=[])
         zero_match_router.top_k = 2
         filter_instance.tool_router = zero_match_router
         return SemanticToolFilterHook(filter_instance)
@@ -1093,7 +1094,7 @@ async def test_semantic_filter_hook_zero_matches_exposes_all_tools_on_both_paths
         for i in range(3)
     ]
 
-    reference_hook = build_hook()
+    reference_hook = await build_hook()
     reference_hook._expand_mcp_tools = AsyncMock(  # type: ignore[method-assign]
         return_value=expanded_tools
     )
@@ -1117,7 +1118,7 @@ async def test_semantic_filter_hook_zero_matches_exposes_all_tools_on_both_paths
         "A zero-match query must leave every expanded tool reachable through the reference"
     )
 
-    plain_hook = build_hook()
+    plain_hook = await build_hook()
     plain_data = {
         "model": "gpt-4",
         "messages": [{"role": "user", "content": "something entirely unrelated"}],
@@ -1185,7 +1186,7 @@ async def test_semantic_filter_hook_filters_expanded_tools_with_string_input():
         )
         for i in range(5)
     ]
-    filter_instance._build_router(registry_tools)
+    await filter_instance._build_router(registry_tools)
 
     expanded_tools = [
         {
@@ -1332,7 +1333,7 @@ async def test_semantic_filter_hook_preserves_tool_order():
         description="Create GitHub issue",
         inputSchema={"type": "object"},
     )
-    filter_instance._build_router([mcp_tool_a, mcp_tool_b])
+    await filter_instance._build_router([mcp_tool_a, mcp_tool_b])
 
     # Mock filter_tools to return both MCP tools (deterministic)
     filter_instance.filter_tools = AsyncMock(  # type: ignore[method-assign]
@@ -1685,7 +1686,7 @@ async def test_semantic_filter_fails_closed_on_query_time_context_window_error()
         MCPTool(name=f"tool_{i}", description=f"Tool {i}", inputSchema={"type": "object"})
         for i in range(5)
     ]
-    filter_instance._build_router(tools)
+    await filter_instance._build_router(tools)
     assert filter_instance.tool_router is not None
 
     state["raise_context_error"] = True
@@ -1718,7 +1719,7 @@ async def test_semantic_filter_records_build_time_context_window_error():
         MCPTool(name=f"tool_{i}", description=f"Tool {i}", inputSchema={"type": "object"})
         for i in range(5)
     ]
-    filter_instance._build_router(tools)
+    await filter_instance._build_router(tools)
 
     assert filter_instance.tool_router is None
     assert filter_instance.context_window_error is not None
@@ -1752,7 +1753,7 @@ async def test_semantic_filter_hook_fails_closed_on_context_window_error():
         MCPTool(name=f"tool_{i}", description=f"Tool {i}", inputSchema={"type": "object"})
         for i in range(5)
     ]
-    filter_instance._build_router(tools)
+    await filter_instance._build_router(tools)
     hook = SemanticToolFilterHook(filter_instance)
 
     state["raise_context_error"] = True
@@ -1800,7 +1801,7 @@ async def test_semantic_filter_hook_fails_closed_on_expanded_tools_context_windo
         MCPTool(name=f"srv-tool_{i}", description=f"Registry tool {i}", inputSchema={"type": "object"})
         for i in range(5)
     ]
-    filter_instance._build_router(registry_tools)
+    await filter_instance._build_router(registry_tools)
 
     expanded_tools = [
         {
@@ -1864,7 +1865,7 @@ async def test_semantic_filter_hook_ignores_build_error_for_native_only_tools():
         MCPTool(name=f"tool_{i}", description=f"Tool {i}", inputSchema={"type": "object"})
         for i in range(3)
     ]
-    filter_instance._build_router(mcp_tools)
+    await filter_instance._build_router(mcp_tools)
     assert filter_instance.context_window_error is not None
 
     hook = SemanticToolFilterHook(filter_instance)
@@ -2075,7 +2076,7 @@ async def test_filter_indexes_tools_missing_from_partial_index():
     """
     recorded_inputs = []
     filter_instance = _make_keyword_filter(recorded_inputs)
-    filter_instance._build_router([_weather_tool()])
+    await filter_instance._build_router([_weather_tool()])
     assert filter_instance.tool_router is not None
 
     tools = [_linear_issue_tool(), _weather_tool()]
@@ -2104,7 +2105,7 @@ async def test_filter_fails_open_when_matches_are_not_in_available_tools():
     the zero-match fallback.
     """
     filter_instance = _make_keyword_filter([])
-    filter_instance._build_router([_weather_tool()])
+    await filter_instance._build_router([_weather_tool()])
 
     tools = [_linear_issue_tool(), _linear_list_tool()]
     filtered = await filter_instance.filter_tools(
@@ -2174,7 +2175,7 @@ async def test_foreign_index_routes_cannot_displace_available_tools():
         )
         for i in range(6)
     ]
-    filter_instance._build_router(foreign_tools)
+    await filter_instance._build_router(foreign_tools)
 
     my_kanban = MCPTool(
         name="mine-kanban_board",
@@ -2188,6 +2189,95 @@ async def test_foreign_index_routes_cannot_displace_available_tools():
 
     assert [t.name for t in filtered] == ["mine-kanban_board"]
     print("✅ Foreign index routes cannot displace the caller's own tools")
+
+
+@requires_semantic_router
+@pytest.mark.asyncio
+async def test_concurrent_queries_embed_concurrently_without_blocking_the_event_loop():
+    """
+    Regression test: filter_tools embedded the user query through
+    SemanticRouter.__call__, a synchronous HTTP call on the proxy's event loop.
+    Concurrent requests on a worker were serialized behind each other's
+    embedding round trip (and every other request on the worker stalled),
+    which customers saw as multi-second tool search latency under load.
+    Both queries must be in flight at once, which only the async path allows.
+    """
+    from litellm.proxy.mcp_server.semantic_tool_filter import (
+        SemanticMCPToolFilter,
+    )
+    from litellm.types.utils import Embedding, EmbeddingResponse
+
+    queries = {"what is Linear ticket LIT-1 about", "what is Linear ticket LIT-2 about"}
+    in_flight: set[str] = set()
+    both_in_flight = asyncio.Event()
+
+    def _vector(text):
+        return [1.0, 0.0] if "linear" in text.lower() else [0.0, 1.0]
+
+    async def aembedding(*args, **kwargs):
+        texts = kwargs["input"]
+        if len(texts) == 1 and texts[0] in queries:
+            in_flight.add(texts[0])
+            if in_flight == queries:
+                both_in_flight.set()
+            await both_in_flight.wait()
+        return EmbeddingResponse(
+            data=[Embedding(embedding=_vector(t), index=i, object="embedding") for i, t in enumerate(texts)],
+            model="text-embedding-3-small",
+            object="list",
+            usage={"prompt_tokens": 10, "total_tokens": 10},
+        )
+
+    router = Mock(spec=["aembedding"])
+    router.aembedding = aembedding
+    filter_instance = SemanticMCPToolFilter(
+        embedding_model="text-embedding-3-small",
+        litellm_router_instance=router,
+        top_k=1,
+        similarity_threshold=0.3,
+        enabled=True,
+    )
+    tools = [_linear_issue_tool(), _weather_tool()]
+    await filter_instance._build_router(tools)
+
+    results = await asyncio.wait_for(
+        asyncio.gather(*(filter_instance.filter_tools(query=q, available_tools=tools) for q in sorted(queries))),
+        timeout=10,
+    )
+
+    assert [[t.name for t in r] for r in results] == [["linear_stub-get_issue"], ["linear_stub-get_issue"]]
+
+
+@requires_semantic_router
+@pytest.mark.asyncio
+async def test_changed_tool_description_is_reembedded_without_restart():
+    """
+    Regression test: the index was keyed by tool name only, so when an MCP
+    server changed a tool's description the old embedding stayed in place
+    until the proxy restarted and the tool kept matching its old meaning.
+    A changed description must be re-embedded on the next request.
+    """
+    recorded_inputs = []
+    filter_instance = _make_keyword_filter(recorded_inputs, top_k=1)
+    renamed_purpose = MCPTool(
+        name="srv-multi_tool",
+        description="Get the current weather conditions for a city",
+        inputSchema={"type": "object"},
+    )
+    await filter_instance._build_router([renamed_purpose, _weather_tool()])
+
+    updated = MCPTool(
+        name="srv-multi_tool",
+        description="Get a Linear issue (ticket) by its identifier",
+        inputSchema={"type": "object"},
+    )
+    filtered = await filter_instance.filter_tools(
+        query="what is Linear ticket LIT-3794 about",
+        available_tools=[updated, _weather_tool()],
+    )
+
+    assert [t.description for t in filtered] == ["Get a Linear issue (ticket) by its identifier"]
+    assert ["Get a Linear issue (ticket) by its identifier"] in recorded_inputs
 
 
 @pytest.mark.asyncio
