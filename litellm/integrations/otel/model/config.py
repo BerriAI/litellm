@@ -4,7 +4,16 @@ from enum import Enum
 from functools import lru_cache
 from typing import Annotated, Final
 
-from pydantic import AliasChoices, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings, NoDecode, PydanticBaseSettingsSource, SettingsConfigDict
 
@@ -119,6 +128,15 @@ class ExporterSpec(LiteLLMBaseModel):
             "export keyless traffic and produce a 4xx for every span batch."
         ),
     )
+    _is_unconfigured_placeholder: bool = PrivateAttr(default=False)
+
+    def is_unconfigured_placeholder(self) -> bool:
+        return self._is_unconfigured_placeholder
+
+
+def is_unconfigured_placeholder(spec: ExporterSpec) -> bool:
+    """Whether ``spec`` is the one ``_normalize`` folds in when nothing was configured."""
+    return spec.is_unconfigured_placeholder()
 
 
 class _EnvWithoutBareExcludedServices(PydanticBaseSettingsSource):
@@ -348,7 +366,7 @@ class OpenTelemetryV2Config(BaseSettings):
                     headers=self.headers,
                 )
                 if not self.model_fields_set.isdisjoint(("exporter", "endpoint", "headers"))
-                else ExporterSpec()
+                else ExporterSpec.model_construct(_is_unconfigured_placeholder=True)
             ]
         # Ensure ``genai`` is always present and first.
         names = list(self.mapper_names)
