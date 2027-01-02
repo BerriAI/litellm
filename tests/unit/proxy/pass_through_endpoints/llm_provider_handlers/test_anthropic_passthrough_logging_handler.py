@@ -3,7 +3,7 @@ import json
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from itertools import chain
-from typing import Final
+from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
@@ -15,6 +15,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.messages.stream_assembly import extract_sse_data
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict, UserAPIKeyAuth
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _upstream_headers_for_anthropic_route
@@ -23,6 +24,7 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passth
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
 from litellm.types.passthrough_endpoints.pass_through_endpoints import PassthroughStandardLoggingPayload
+from litellm.types.utils import ModelResponse, Usage
 from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
 
 
@@ -3543,6 +3545,100 @@ def test_a_stream_the_rust_route_priced_is_billed_at_that_price_without_pricing_
 
     assert result["kwargs"]["response_cost"] == 0.0421, result["kwargs"]
     assert logging_obj.model_call_details["response_cost"] == 0.0421
+
+
+def _sse(event: Mapping[str, object]) -> str:
+    return f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+
+
+_STARTED_USAGE: Final = {
+    "input_tokens": 621,
+    "output_tokens": 1,
+    "cache_creation_input_tokens": 300,
+    "cache_read_input_tokens": 7000,
+}
+
+
+@pytest.mark.parametrize(
+    "final_usage",
+    [
+        pytest.param(
+            {
+                "input_tokens": None,
+                "output_tokens": 20,
+                "cache_creation_input_tokens": None,
+                "cache_read_input_tokens": None,
+            },
+            id="null",
+        ),
+        pytest.param(
+            {"input_tokens": 0, "output_tokens": 20, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
+            id="zero",
+        ),
+        pytest.param(
+            {
+                "input_tokens": 621,
+                "output_tokens": 20,
+                "cache_creation_input_tokens": None,
+                "cache_read_input_tokens": None,
+            },
+            id="input_restated_with_null_cache_counts",
+        ),
+        pytest.param(
+            {"input_tokens": 621, "output_tokens": 20, "cache_read_input_tokens": 0},
+            id="partly_restated",
+        ),
+    ],
+)
+def test_a_route_priced_stream_logs_the_usage_the_route_priced_whatever_its_final_event_restates(
+    monkeypatch: pytest.MonkeyPatch, final_usage: Mapping[str, int | None]
+) -> None:
+    logging_obj: Final = _deployment_priced_logging_obj(monkeypatch, stream=True)
+    logging_obj.optional_params = {}
+    route_usage: Final = {**_STARTED_USAGE, "output_tokens": 20}
+    logging_obj.record_route_cost(0.0421)
+    logging_obj.record_route_usage(route_usage)
+    chunks: Final = [
+        _sse(
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_route_usage",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-5",
+                    "content": [],
+                    "stop_reason": None,
+                    "usage": _STARTED_USAGE,
+                },
+            }
+        ),
+        _sse({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        _sse({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello there"}}),
+        _sse({"type": "content_block_stop", "index": 0}),
+        _sse({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {**final_usage, "cost": 0.0421}}),
+        _sse({"type": "message_stop"}),
+    ]
+
+    result: Final = AnthropicPassthroughLoggingHandler.handle_logging_anthropic_collected_chunks(  # pyright: ignore[reportUnknownMemberType]  # the handler leaves its passthrough logging object untyped
+        litellm_logging_obj=logging_obj,
+        passthrough_success_handler_obj=MagicMock(),
+        url_route="/v1/messages",
+        request_body={"model": "claude-sonnet-4-5", "stream": True, "messages": []},
+        endpoint_type=MagicMock(),
+        start_time=datetime(2025, 1, 1),
+        all_chunks=chunks,
+        end_time=datetime(2025, 1, 1),
+    )
+
+    logged: Final = result["result"]
+    assert isinstance(logged, ModelResponse)
+    usage: Final = cast(Usage, getattr(logged, "usage"))
+    assert usage == AnthropicConfig().calculate_usage(usage_object=route_usage, reasoning_content=None).model_copy(
+        update={"cost": 0.0421}
+    )
+    assert usage.prompt_tokens == 7921
+    assert result["kwargs"]["response_cost"] == 0.0421
 
 
 _MANTLE_MESSAGES_URL: Final = "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages"

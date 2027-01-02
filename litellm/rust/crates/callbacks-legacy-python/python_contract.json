@@ -51,7 +51,8 @@
     "receipt",
     "service_tier",
     "data_residency",
-    "vertex_location"
+    "vertex_location",
+    "usage"
   ],
   "retried_request": [
     "logger",
