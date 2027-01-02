@@ -287,17 +287,24 @@ async def public_model_hub():
     if isinstance(rows, NoModelsConfigured):
         raise HTTPException(status_code=400, detail=CommonProxyErrors.no_llm_router.value)
 
-    health_checks_map: Final = await _legacy_health_checks()
+    health_checks_map: Final = await _legacy_health_checks(rows)
     return [_with_legacy_health(row, health_checks_map) for row in rows]
 
 
-async def _legacy_health_checks() -> Mapping[str, Mapping[str, object]]:
-    from litellm.proxy.proxy_server import prisma_client
+async def _legacy_health_checks(rows: Sequence[HubRow]) -> Mapping[str, Mapping[str, object]]:
+    from litellm.proxy.proxy_server import llm_router, prisma_client
 
-    if prisma_client is None:
+    if prisma_client is None or llm_router is None:
         return MappingProxyType({})
     try:
         latest_checks: Final = await prisma_client.get_all_latest_health_checks()
+        active_model_ids: Final = MappingProxyType(
+            {
+                row.info.model_group: frozenset(llm_router.registry().names(row.info.model_group, kind="ids"))
+                for row in rows
+                if isinstance(row, ModelGroupRow)
+            }
+        )
         return MappingProxyType(
             {
                 model_name: MappingProxyType(
@@ -307,7 +314,7 @@ async def _legacy_health_checks() -> Mapping[str, Mapping[str, object]]:
                         "checked_at": check.checked_at.isoformat() if check.checked_at else None,
                     }
                 )
-                for model_name, check in latest_by_model_name(latest_checks).items()
+                for model_name, check in latest_by_model_name(latest_checks, active_model_ids).items()
             }
         )
     except Exception:
