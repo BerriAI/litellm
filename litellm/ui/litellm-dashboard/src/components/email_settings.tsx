@@ -61,9 +61,10 @@ const FIELD_HELP: Record<string, React.ReactNode> = {
   ),
   EMAIL_LOGO_URL: <Trans i18nKey="loggingAndAlerts.emailSettings.help.emailLogoUrl" />,
   EMAIL_SUPPORT_CONTACT: <Trans i18nKey="loggingAndAlerts.emailSettings.help.emailSupportContact" />,
+  EMAIL_SIGNATURE: <Trans i18nKey="loggingAndAlerts.emailSettings.help.emailSignature" />,
 };
 
-const PREMIUM_ONLY_FIELDS = ["EMAIL_LOGO_URL", "EMAIL_SUPPORT_CONTACT"];
+const PREMIUM_ONLY_FIELDS = ["EMAIL_LOGO_URL", "EMAIL_SUPPORT_CONTACT", "EMAIL_SIGNATURE"];
 
 const SENSITIVE_FIELD_PATTERN = /(PASSWORD|SECRET|KEY|TOKEN)/i;
 

@@ -21,6 +21,7 @@ EMAIL_DESCRIPTORS: Final[tuple[FieldDescriptor, ...]] = (
     FieldDescriptor("TEST_EMAIL_ADDRESS", "TEST_EMAIL_ADDRESS", "TEST_EMAIL_ADDRESS"),
     FieldDescriptor("EMAIL_LOGO_URL", "EMAIL_LOGO_URL", "EMAIL_LOGO_URL"),
     FieldDescriptor("EMAIL_SUPPORT_CONTACT", "EMAIL_SUPPORT_CONTACT", "EMAIL_SUPPORT_CONTACT"),
+    FieldDescriptor("EMAIL_SIGNATURE", "EMAIL_SIGNATURE", "EMAIL_SIGNATURE"),
 )
 
 SLACK_DESCRIPTORS: Final[tuple[FieldDescriptor, ...]] = (
