@@ -101,7 +101,20 @@ class TestMCPRegistryFile:
             assert server["auth_type"] in {auth.value for auth in MCPAuth}, server["name"]
 
     @pytest.mark.parametrize(
-        "name", ["notion", "linear", "granola", "attio", "pylon", "figma", "vercel", "pagerduty", "canva", "neon"]
+        "name",
+        [
+            "notion",
+            "linear",
+            "granola",
+            "attio",
+            "pylon",
+            "figma",
+            "vercel",
+            "pagerduty",
+            "canva",
+            "neon",
+            "atomicmail",
+        ],
     )
     def test_hosted_oauth_servers_prefill_streamable_http_and_oauth(self, registry_path: str, name: str) -> None:
         with open(registry_path, "r") as f:
