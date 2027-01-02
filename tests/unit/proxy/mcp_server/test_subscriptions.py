@@ -1653,3 +1653,120 @@ async def test_legacy_resource_subscribe_reports_an_unreachable_upstream() -> No
     finally:
         listener.cancel()
         await asyncio.gather(listener, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_active_listener_does_not_retain_mcp_server_copies(monkeypatch: pytest.MonkeyPatch) -> None:
+    import gc
+    import weakref
+
+    retained_refs: list[weakref.ref[MCPServer]] = []
+    relay_running: Final = asyncio.Event()
+
+    async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        servers = tuple(
+            MCPServer(
+                server_id=f"upstream-{idx}",
+                name=f"upstream-{idx}",
+                url=f"http://127.0.0.1:9999/{idx}",
+                transport=MCPTransport.http,
+                protocol_version="2025-11-25",
+            )
+            for idx in range(3)
+        )
+        if not retained_refs:
+            retained_refs.extend(weakref.ref(server) for server in servers)
+
+        targets = []
+        for server in servers:
+            client = Mock(spec=MCPClient)
+
+            async def run_with_session(cb, *, on_notification=None) -> None:
+                upstream_session = Mock()
+                upstream_session.protocol_version = "2025-11-25"
+                upstream_session.server_capabilities = ServerCapabilities(tools=ToolsCapability(listChanged=True))
+                relay_running.set()
+                await cb(upstream_session)
+
+            client.run_with_session = AsyncMock(side_effect=run_with_session)
+            targets.append(subscriptions.SubscriptionTarget(server, client, f"fp-{server.server_id}"))
+        return subscriptions._SubscriptionTargets(tuple(targets), scope_servers=servers)
+
+    monkeypatch.setattr(subscriptions, "_listing", AsyncMock(return_value=[]))
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve)
+    caller: Final = OperationContext(_caller=UserAPIKeyAuth(user_id="alice"))
+    authorize: Final = AsyncMock(return_value=caller)
+    session: Final = Mock(spec=ServerSession)
+    session.client_params = Mock()
+    session.send_notification = AsyncMock()
+    legacy: Final = context(session, "2025-11-25")
+
+    listener: Final = asyncio.create_task(
+        service.legacy_session(legacy, subscriptions.SubscriptionAuthorization(caller, authorize, lambda *_: "alice"))
+    )
+    try:
+        await asyncio.wait_for(relay_running.wait(), 1)
+        for _ in range(50):
+            if service._session_listeners:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.02)
+        gc.collect()
+        assert len(retained_refs) == 3
+        assert [ref() for ref in retained_refs] == [None, None, None]
+    finally:
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+
+
+def test_shared_mcp_listing_releases_servers_while_withholding_fanout_authorization() -> None:
+    import gc
+    import weakref
+
+    from litellm.proxy.mcp_server.operations import _prepare_mcp_server_headers, shared_mcp_listing
+    from litellm.types.mcp import MCPAuth
+
+    alpha = MCPServer(
+        server_id="alpha",
+        name="alpha",
+        url="https://alpha.example.com/mcp",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.true_passthrough,
+        extra_headers=["Authorization"],
+    )
+    beta = MCPServer(
+        server_id="beta",
+        name="beta",
+        url="https://beta.example.com/mcp",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.true_passthrough,
+    )
+    beta_ref = weakref.ref(beta)
+
+    cm = shared_mcp_listing([alpha, beta])
+    del beta
+    with cm:
+        gc.collect()
+        assert beta_ref() is None
+        _, extra_headers = _prepare_mcp_server_headers(
+            server=alpha,
+            mcp_server_auth_headers=None,
+            mcp_auth_header=None,
+            oauth2_headers=None,
+            raw_headers={"authorization": "Bearer caller-secret"},
+            user_api_key_auth=None,
+            scope_servers=[alpha],
+        )
+        assert extra_headers is None
+
+    _, outside_extra = _prepare_mcp_server_headers(
+        server=alpha,
+        mcp_server_auth_headers=None,
+        mcp_auth_header=None,
+        oauth2_headers=None,
+        raw_headers={"authorization": "Bearer caller-secret"},
+        user_api_key_auth=None,
+        scope_servers=[alpha],
+    )
+    assert outside_extra is not None
+    assert {k.lower(): v for k, v in outside_extra.items()}["authorization"] == "Bearer caller-secret"

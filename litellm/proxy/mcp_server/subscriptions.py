@@ -68,6 +68,7 @@ from litellm.proxy.mcp_server.catalog import (
 )
 from litellm.proxy.mcp_server.contracts import OperationContext
 from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
+from litellm.proxy.mcp_server.mcp_server_manager import caller_authorization_consumer_ids
 from litellm.proxy.mcp_server.upstream import checks_forwarded_token
 from litellm.types.mcp import MCP_LEGACY_VERSIONS
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -210,6 +211,21 @@ class SubscriptionTarget:
     credential: str
 
 
+@dataclass(frozen=True)
+class _ActiveRelayTarget:
+    server_id: str
+    server_name: str
+    client: MCPClient
+
+
+@dataclass(frozen=True)
+class _PreparedListener:
+    relays: tuple[_ActiveRelayTarget, ...]
+    expected_identities: tuple[tuple[str, str], ...]
+    server_ids: tuple[str, ...]
+    consuming_scope_ids: frozenset[str]
+
+
 def _raise_unwrapped_group_error(exc_group: BaseExceptionGroup[BaseException]) -> NoReturn:
     unwrapped: Final = _unwrap_startup_error(exc_group)
     if unwrapped is not exc_group:
@@ -244,11 +260,11 @@ def _validate_listen_targets(
 
 class _RelayStarter(Protocol):
     def __call__(
-        self, target: SubscriptionTarget, *, task_status: TaskStatus[SubscriptionFilter]
+        self, target: _ActiveRelayTarget, *, task_status: TaskStatus[SubscriptionFilter]
     ) -> Coroutine[object, object, None]: ...
 
 
-async def _start_relay(group: TaskGroup, relay: _RelayStarter, target: SubscriptionTarget) -> SubscriptionFilter:
+async def _start_relay(group: TaskGroup, relay: _RelayStarter, target: _ActiveRelayTarget) -> SubscriptionFilter:
     return SubscriptionFilter.model_validate(
         await group.start(relay, target)  # pyright: ignore[reportAny]  # anyio.TaskGroup.start returns Any
     )
@@ -257,7 +273,7 @@ async def _start_relay(group: TaskGroup, relay: _RelayStarter, target: Subscript
 async def _start_relays(
     group: TaskGroup,
     relay: _RelayStarter,
-    targets: tuple[SubscriptionTarget, ...],
+    targets: tuple[_ActiveRelayTarget, ...],
 ) -> tuple[SubscriptionFilter, ...]:
     started: Final = await asyncio.gather(
         *(_start_relay(group, relay, target) for target in targets), return_exceptions=True
@@ -293,7 +309,7 @@ def _upstream_is_lost(error: Exception, *, session_opened: bool) -> bool:
 
 
 async def _run_relay(
-    target: SubscriptionTarget,
+    target: _ActiveRelayTarget,
     connected: Callable[[ClientSession], Awaitable[None]],
     legacy: "LegacyNotifications",
     lost_upstream_is_tolerated: Callable[[Exception], bool],
@@ -304,14 +320,14 @@ async def _run_relay(
     try:
         await target.client.run_with_session(connected, on_notification=legacy.receive)
     except Exception as error:  # noqa: BLE001  # a legacy client is never told, so a lost upstream must not end its siblings' relays
-        ended[target.server.server_id].set()
+        ended[target.server_id].set()
         if not lost_upstream_is_tolerated(error) or all(event.is_set() for event in ended.values()):
             raise
         lost.set()
-        verbose_proxy_logger.warning("MCP subscription relay lost server %s: %r", target.server.name, error)
+        verbose_proxy_logger.warning("MCP subscription relay lost server %s: %r", target.server_name, error)
         start.skip()
     else:
-        ended[target.server.server_id].set()
+        ended[target.server_id].set()
         if lost.is_set() and all(event.is_set() for event in ended.values()):
             raise UpstreamSessionLost(code=-32001, message="Every MCP subscription upstream is lost")
 
@@ -514,20 +530,48 @@ async def _admitted() -> ProxyRateLimitError | None:
 
 
 @asynccontextmanager
-async def _listener_admission(targets: tuple[SubscriptionTarget, ...]) -> AsyncGenerator[None]:
+async def _listener_admission(
+    server_ids: tuple[str, ...],
+    consuming_scope_ids: frozenset[str],
+) -> AsyncGenerator[None]:
     scope: Final = operations._mcp_server_admission_memo.set(  # pyright: ignore[reportPrivateUsage]  # the listener's own catalog refreshes reuse its admission
-        {target.server.server_id: asyncio.create_task(_admitted()) for target in targets}
+        {server_id: asyncio.create_task(_admitted()) for server_id in server_ids}
     )
+    try:
+        with operations._shared_mcp_listing_scope(consuming_scope_ids):  # pyright: ignore[reportPrivateUsage]  # retain only server IDs across long-lived listener sessions
+            yield
+    finally:
+        operations._mcp_server_admission_memo.reset(scope)  # pyright: ignore[reportPrivateUsage]  # restore the caller's admission scope
+
+
+async def _prepare_listen_session(
+    ctx: ServerRequestContext,
+    params: SubscriptionsListenRequestParams,
+    context: OperationContext,
+    resolve: Callable[[OperationContext], Awaitable[tuple[SubscriptionTarget, ...]]],
+    admit: Callable[[OperationContext, MCPServer], Awaitable[None]],
+) -> _PreparedListener:
+    targets: Final = await resolve(context)
+    _validate_listen_targets(ctx, params, targets)
+    for target in targets:
+        await admit(context, target.server)
     scope_servers: Final = (
         targets.scope_servers
         if isinstance(targets, _SubscriptionTargets) and targets.scope_servers
         else tuple(item.server for item in targets)
     )
-    try:
-        with operations.shared_mcp_listing(scope_servers):
-            yield
-    finally:
-        operations._mcp_server_admission_memo.reset(scope)  # pyright: ignore[reportPrivateUsage]  # restore the caller's admission scope
+    return _PreparedListener(
+        relays=tuple(
+            _ActiveRelayTarget(item.server.server_id, item.server.name, item.client)
+            for item in targets
+        ),
+        expected_identities=tuple(
+            (configuration_identity(item.server), item.credential)
+            for item in targets
+        ),
+        server_ids=tuple(item.server.server_id for item in targets),
+        consuming_scope_ids=caller_authorization_consumer_ids(scope_servers),
+    )
 
 
 async def _recheck_authorization(check: Callable[[], Awaitable[OperationContext]]) -> None:
@@ -775,26 +819,24 @@ class GatewaySubscriptions:
             if params.notifications.resource_subscriptions and self._resolve_targets is _targets
             else self._resolve_targets
         )
-        targets: Final = await resolve(context)
-        _validate_listen_targets(ctx, params, targets)
-        for target in targets:
-            await admit(context, target.server)
+        prepared: Final = await _prepare_listen_session(ctx, params, context, resolve, admit)
         bus: Final = _ListenerBus()
         handler: Final = ListenHandler(bus, max_subscriptions=1, max_buffered_events=128)
 
         async def check() -> OperationContext:
             fresh: Final = await authorize()
             current: Final = await resolve(fresh)
-            if tuple((configuration_identity(item.server), item.credential) for item in current) != tuple(
-                (configuration_identity(item.server), item.credential) for item in targets
+            if (
+                tuple((configuration_identity(item.server), item.credential) for item in current)
+                != prepared.expected_identities
             ):
                 raise MCPError(code=-32001, message="Subscription authorization or upstream configuration changed")
             return fresh
 
-        ended: Final[Mapping[str, anyio.Event]] = {item.server.server_id: anyio.Event() for item in targets}
+        ended: Final[Mapping[str, anyio.Event]] = {server_id: anyio.Event() for server_id in prepared.server_ids}
         lost: Final = lost_upstream if lost_upstream is not None else anyio.Event()
 
-        async def relay(target: SubscriptionTarget, *, task_status: TaskStatus[SubscriptionFilter]) -> None:
+        async def relay(target: _ActiveRelayTarget, *, task_status: TaskStatus[SubscriptionFilter]) -> None:
             legacy: Final = LegacyNotifications()
             reached: Final = anyio.Event()
             start: Final = _RelayStart(task_status)
@@ -814,7 +856,7 @@ class GatewaySubscriptions:
                     for event in (ToolsListChanged(), PromptsListChanged(), ResourcesListChanged())
                     if event_matches(requested, frozenset(), event)
                 )
-                server_scope: Final = (target.server.server_id,)
+                server_scope: Final = (target.server_id,)
                 baseline: Final = {
                     event: await _listing(event, replace(context, mcp_servers=server_scope))
                     for event in requested_events
@@ -836,8 +878,8 @@ class GatewaySubscriptions:
                     )
                     setup_context: Final = await check()
                     catalog: Final = operations.global_mcp_server_manager
-                    catalog.invalidate_discovery_lists(target.server.server_id)
-                    catalog._drop_listed_tools(target.server.server_id)  # pyright: ignore[reportPrivateUsage]  # refresh the setup snapshot through the same catalog owner as event delivery
+                    catalog.invalidate_discovery_lists(target.server_id)
+                    catalog._drop_listed_tools(target.server_id)  # pyright: ignore[reportPrivateUsage]  # refresh the setup snapshot through the same catalog owner as event delivery
                     previous: Final = {
                         event: await _listing(event, replace(setup_context, mcp_servers=server_scope))
                         for event in events
@@ -850,8 +892,8 @@ class GatewaySubscriptions:
                     async for event in subscription:
                         fresh = await check()
                         manager = operations.global_mcp_server_manager
-                        manager.invalidate_discovery_lists(target.server.server_id)
-                        manager._drop_listed_tools(target.server.server_id)  # pyright: ignore[reportPrivateUsage]  # evict served catalogs without invalidating OAuth metadata
+                        manager.invalidate_discovery_lists(target.server_id)
+                        manager._drop_listed_tools(target.server_id)  # pyright: ignore[reportPrivateUsage]  # evict served catalogs without invalidating OAuth metadata
                         listing = await _listing(event, replace(fresh, mcp_servers=server_scope))
                         if not isinstance(event, ResourceUpdated):
                             if previous.get(event) == listing:
@@ -881,9 +923,9 @@ class GatewaySubscriptions:
                 self._upstream_slots.release()
 
         try:
-            async with _listener_admission(targets), anyio.create_task_group() as group:
+            async with _listener_admission(prepared.server_ids, prepared.consuming_scope_ids), anyio.create_task_group() as group:
                 async with operations.global_mcp_server_manager.catalog.operation():
-                    honored: Final = await _start_relays(group, relay, targets)
+                    honored: Final = await _start_relays(group, relay, prepared.relays)
                 notifications: Final = _merge_honored_filters(honored)
                 group.start_soon(_recheck_authorization, check)
                 try:
