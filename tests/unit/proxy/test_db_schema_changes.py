@@ -74,3 +74,75 @@ def test_only_the_renamed_customer_member_fields_may_be_removed() -> None:
     assert check_breaking_changes(previous, parse_model_fields(ORIGINAL + without_alias)) == (
         "Breaking: Field LiteLLM_CustomerMemberTable.alias was removed",
     )
+
+
+RETIRED_COLUMNS: Final = "date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint"
+RETIRED_KEYS: Final = (
+    ("LiteLLM_DailyAgentSpend", "agent_id"),
+    ("LiteLLM_DailyEndUserSpend", "end_user_id"),
+    ("LiteLLM_DailyOrganizationSpend", "organization_id"),
+    ("LiteLLM_DailyTagSpend", "tag"),
+    ("LiteLLM_DailyTeamSpend", "team_id"),
+    ("LiteLLM_DailyUserSpend", "user_id"),
+)
+
+
+def _daily_table_changes(table: str, old: tuple[str, ...], new: tuple[str, ...]) -> tuple[str, ...]:
+    def schema(keys: tuple[str, ...]) -> str:
+        return f"model {table} {{\n id String @id\n" + "".join(f" {key}\n" for key in keys) + "}\n"
+
+    return check_breaking_changes(parse_model_fields(schema(old)), parse_model_fields(schema(new)))
+
+
+@pytest.mark.parametrize(("table", "column"), RETIRED_KEYS)
+def test_the_retired_daily_spend_key_may_be_removed(table: str, column: str) -> None:
+    retired: Final = f"@@unique([{column}, {RETIRED_COLUMNS}])"
+    unrelated: Final = f"@@unique([{column}, endpoint])"
+
+    assert _daily_table_changes(table, (retired,), ()) == ()
+    assert _daily_table_changes(table, (retired, unrelated), (unrelated,)) == ()
+    assert _daily_table_changes(table, (unrelated, retired), (unrelated,)) == ()
+
+
+@pytest.mark.parametrize(("table", "column"), RETIRED_KEYS)
+@pytest.mark.parametrize(
+    "columns",
+    (
+        "endpoint])",
+        f"{RETIRED_COLUMNS.removesuffix(', endpoint')}])",
+        f"{RETIRED_COLUMNS}, model_group])",
+        "api_key, date, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint])",
+        f'{RETIRED_COLUMNS}], map: "other_key")',
+    ),
+)
+def test_another_unique_key_that_starts_like_the_retired_one_may_not_be_removed(
+    table: str, column: str, columns: str
+) -> None:
+    removed: Final = (f"Breaking: Field {table}.@@unique([{column}, was removed",)
+    retired: Final = f"@@unique([{column}, {RETIRED_COLUMNS}])"
+    unrelated: Final = f"@@unique([{column}, {columns}"
+
+    assert _daily_table_changes(table, (unrelated,), ()) == removed
+    assert _daily_table_changes(table, (retired, unrelated), ()) == removed
+    assert _daily_table_changes(table, (unrelated, retired), ()) == removed
+
+
+def test_a_retired_key_is_only_exempt_on_its_own_table() -> None:
+    team_key: Final = f"@@unique([team_id, {RETIRED_COLUMNS}])"
+
+    assert _daily_table_changes("LiteLLM_DailyUserSpend", (team_key,), ()) == (
+        "Breaking: Field LiteLLM_DailyUserSpend.@@unique([team_id, was removed",
+    )
+
+
+@pytest.mark.parametrize("order", ((0, 1), (1, 0)))
+def test_a_retired_key_does_not_hide_the_removal_of_another_key(order: tuple[int, int]) -> None:
+    keys: Final = (f"@@unique([user_id, {RETIRED_COLUMNS}])", "@@unique([user_id, endpoint])")
+
+    assert _daily_table_changes("LiteLLM_DailyUserSpend", tuple(keys[i] for i in order), keys[:1]) != ()
+
+
+def test_the_retired_key_may_not_be_narrowed() -> None:
+    retired: Final = f"@@unique([user_id, {RETIRED_COLUMNS}])"
+
+    assert _daily_table_changes("LiteLLM_DailyUserSpend", (retired,), ("@@unique([user_id, date])",)) != ()

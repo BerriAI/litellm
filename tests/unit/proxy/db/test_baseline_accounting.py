@@ -11,7 +11,19 @@ from litellm.proxy.db.baseline_accounting import (
     DailyBaselineAttribution,
     DailyBaselineTarget,
 )
-from litellm.proxy.db.destructive_migrations import WIDE_TEAM_SPEND_KEY_COLUMNS, destructive_migration_runner
+from litellm.proxy.db.destructive_migrations import destructive_migration_runner
+
+_NINE_COLUMN_KEY: Final = (
+    "team_id",
+    "date",
+    "api_key",
+    "model",
+    "custom_llm_provider",
+    "mcp_namespaced_tool_name",
+    "endpoint",
+    "user_id",
+    "ai_tool",
+)
 
 
 class _RecordingDatabase:
@@ -45,18 +57,22 @@ def _team_savings_change() -> baseline_accounting._Change:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("wide_key", [True, False])
-async def test_team_savings_adjustment_names_the_unique_key_that_is_live(
-    monkeypatch: pytest.MonkeyPatch, wide_key: bool
+@pytest.mark.parametrize(
+    ("retired_keys", "target"),
+    [({"LiteLLM_DailyTeamSpend": _NINE_COLUMN_KEY}, _NINE_COLUMN_KEY), ({}, ("id",))],
+    ids=["retired_key_left", "retired_key_dropped"],
+)
+async def test_team_savings_adjustment_arbitrates_on_the_key_that_is_live(
+    monkeypatch: pytest.MonkeyPatch, retired_keys: dict[str, tuple[str, ...]], target: tuple[str, ...]
 ):
-    monkeypatch.setattr(destructive_migration_runner, "_wide_team_spend_key", wide_key)
+    monkeypatch.setattr(destructive_migration_runner, "_retired_keys", retired_keys)
     db: Final = _RecordingDatabase()
 
     await baseline_accounting._publish(db, (_team_savings_change(),))
 
     (team_upsert,) = (statement for statement in db.statements if '"LiteLLM_DailyTeamSpend"' in statement)
-    conflict_target: Final = team_upsert.split("ON CONFLICT", 1)[1].split(")", 1)[0]
-    assert all((f'"{column}"' in conflict_target) is wide_key for column in WIDE_TEAM_SPEND_KEY_COLUMNS)
+    conflict_target: Final = team_upsert.split("ON CONFLICT (", 1)[1].split(")", 1)[0]
+    assert conflict_target == ", ".join(f'"{column}"' for column in target)
 
 
 class _NineColumnKeyDatabase(_RecordingDatabase):
@@ -64,7 +80,7 @@ class _NineColumnKeyDatabase(_RecordingDatabase):
 
     async def query_raw(self, sql: str, *args: object) -> list[dict[str, object]]:
         assert not self.in_transaction, "a read on the pool while the transaction holds a connection can starve"
-        return [{"present": 1}] if "pg_indexes" in sql else []
+        return [{"table_name": "LiteLLM_DailyTeamSpend", "key_columns": _NINE_COLUMN_KEY}] if "pg_index" in sql else []
 
     @asynccontextmanager
     async def tx(self, timeout: object = None) -> AsyncIterator["_NineColumnKeyDatabase"]:
@@ -91,7 +107,7 @@ class _Prisma:
 async def test_only_a_savings_write_rejected_for_its_key_rechecks_the_live_key(
     monkeypatch: pytest.MonkeyPatch, error: str, rechecked: bool
 ):
-    monkeypatch.setattr(destructive_migration_runner, "_wide_team_spend_key", False)
+    monkeypatch.setattr(destructive_migration_runner, "_retired_keys", {})
     monkeypatch.setattr(destructive_migration_runner, "_finished", False)
     monkeypatch.setattr(destructive_migration_runner, "_pending", ())
     store: Final = baseline_accounting.BaselineAccountingStore.for_client(_Prisma(db=_NineColumnKeyDatabase()))
@@ -100,4 +116,4 @@ async def test_only_a_savings_write_rejected_for_its_key_rechecks_the_live_key(
         async with store.transaction():
             raise RuntimeError(error)
 
-    assert bool(destructive_migration_runner.defaulted_key_columns("LiteLLM_DailyTeamSpend")) is rechecked
+    assert bool(destructive_migration_runner.retired_key_columns("LiteLLM_DailyTeamSpend")) is rechecked

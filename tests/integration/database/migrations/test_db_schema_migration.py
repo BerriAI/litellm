@@ -4,7 +4,9 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import psycopg
 import pytest
+from litellm_proxy_extras.destructive_migrations import shipped_destructive_migrations
 from litellm_proxy_extras.request_log_indexes import filter_request_log_index_diff
 
 
@@ -15,7 +17,7 @@ from litellm_proxy_extras.request_log_indexes import filter_request_log_index_di
 def test_schema_migration_in_sync():
     """Fail if schema.prisma has changes not captured by the committed migrations.
 
-    Applies every committed migration to an empty database, then diffs the result
+    Applies every committed migration and destructive migration to an empty database, then diffs the result
     against schema.prisma. A non-empty diff means the schema was changed without a
     matching migration being generated. The request-log indexes the migration job
     builds are declared in the schema and deliberately absent from the migrations,
@@ -45,6 +47,11 @@ def test_schema_migration_in_sync():
             check=True,
             env={**os.environ, "DATABASE_URL": db_url},
         )
+
+        with psycopg.connect(db_url.split("?")[0], autocommit=True) as connection:
+            for _, statements in shipped_destructive_migrations():
+                for statement in statements:
+                    connection.execute(statement.encode())
 
         diff = subprocess.run(
             [

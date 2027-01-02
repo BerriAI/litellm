@@ -35,10 +35,6 @@ class DailySpendTable:
     entity_id_column: str
     carries_request_id: bool = False
     parent_id_columns: tuple[str, ...] = ()
-    # The customer table arbitrates on a bounded hash of its identity (model group
-    # included) stored in ``id``, so three long customer ids never exceed an index entry
-    # and rows already written under that identity keep accumulating.
-    hashed_identity: bool = False
     records_cache_cost: bool = False
 
 
@@ -48,7 +44,6 @@ DAILY_SPEND_TABLES: Final[Mapping[DailySpendEntity, DailySpendTable]] = MappingP
             name="LiteLLM_DailyCustomerMemberSpend",
             entity_id_column="customer_member_id",
             parent_id_columns=("customer_team_id", "customer_org_id", "app_id", "app_group_id"),
-            hashed_identity=True,
             records_cache_cost=True,
         ),
         "user": DailySpendTable(name="LiteLLM_DailyUserSpend", entity_id_column="user_id"),
@@ -104,9 +99,8 @@ def daily_spend_entity_ids(payload: Mapping[str, object], entity: DailySpendEnti
     return (value,)
 
 
-# The unique constraint's columns after the entity id, in constraint order. A NULL can
-# never match itself in a unique index, so every one of these is normalized to '': the
-# conflict target has to be NULL-free or the row is re-inserted on every single flush.
+# A NULL can never match itself in a unique index, so every one of these is normalized to
+# '': the conflict target has to be NULL-free or the row is re-inserted on every single flush.
 _KEY_COLUMNS: Final = ("date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint")
 
 _COUNTER_COLUMNS: Final = (
@@ -158,21 +152,25 @@ def _as_float(value: object) -> float:
 
 
 def _identity_columns(table: DailySpendTable) -> tuple[str, ...]:
-    return (
-        table.entity_id_column,
-        *table.parent_id_columns,
-        *_KEY_COLUMNS,
-        *(("model_group",) if table.hashed_identity else ()),
-    )
+    return (table.entity_id_column, *table.parent_id_columns, *_KEY_COLUMNS, "model_group")
+
+
+def retired_key_columns(table: DailySpendTable) -> tuple[str, ...]:
+    """The unique key earlier releases arbitrate on, which leaves ``model_group`` out."""
+    return (table.entity_id_column, *_KEY_COLUMNS)
+
+
+def _values(columns: Sequence[str], transaction: SpendRow) -> tuple[str, ...]:
+    return tuple(_as_text(transaction.get(column)) for column in columns)
 
 
 def conflict_key(table: DailySpendTable, transaction: SpendRow) -> tuple[str, ...]:
-    """The tuple the database arbitrates the upsert on, normalized free of NULLs."""
-    return tuple(_as_text(transaction.get(column)) for column in _identity_columns(table))
+    """The identity of the row a transaction belongs to, normalized free of NULLs."""
+    return _values(_identity_columns(table), transaction)
 
 
 def hashed_row_id(table: DailySpendTable, key: tuple[str, ...]) -> str:
-    """The ``id`` of a hashed-identity row, identical for every writer of the same identity."""
+    """The ``id`` of a daily row, identical for every writer of the same identity."""
     pairs: Final = sorted(
         (column, value)
         for column, value in zip(_identity_columns(table), key, strict=True)
@@ -217,17 +215,28 @@ def merge_by_conflict_key(
     )
 
 
+def _merge_by_retired_key(
+    table: DailySpendTable, batch: Sequence[tuple[tuple[str, ...], SpendRow]], retired_key: tuple[str, ...]
+) -> Sequence[SpendRow]:
+    """The batch with one row for each value of the retired key. Rows that share one are already next to each other,
+    because ``model_group``, the only part of the identity it leaves out, sorts last."""
+    rows: Final = tuple(row for _, row in batch)
+    if not retired_key:
+        return rows
+    columns: Final = retired_key_columns(table)
+    return tuple(_merge(table, tuple(group)) for _, group in groupby(rows, key=lambda row: _values(columns, row)))
+
+
 def _row_params(
     table: DailySpendTable,
-    key: tuple[str, ...],
     transaction: SpendRow,
+    retired_key: tuple[str, ...],
 ) -> tuple[SqlValue, ...]:
     request_id: Final = transaction.get("request_id")
-    model_group: Final = transaction.get("model_group")
+    identity: Final = conflict_key(table, transaction)
     return (
-        hashed_row_id(table, key) if table.hashed_identity else str(uuid.uuid4()),
-        *key[: len(key) - 1 if table.hashed_identity else len(key)],
-        _as_text(model_group) if table.hashed_identity or model_group is not None else None,
+        str(uuid.uuid4()) if retired_key else hashed_row_id(table, identity),
+        *identity,
         *(_as_int(transaction.get(column)) for column in _COUNTER_COLUMNS),
         *(_as_float(transaction.get(column)) for column in _SPEND_COLUMNS),
         *(
@@ -242,10 +251,7 @@ def _row_params(
 def _insert_columns(table: DailySpendTable) -> tuple[str, ...]:
     return (
         "id",
-        table.entity_id_column,
-        *table.parent_id_columns,
-        *_KEY_COLUMNS,
-        "model_group",
+        *_identity_columns(table),
         *_COUNTER_COLUMNS,
         *_SPEND_COLUMNS,
         *(("cache_cost", "priced_cache_tokens") if table.records_cache_cost else ()),
@@ -256,13 +262,16 @@ def _insert_columns(table: DailySpendTable) -> tuple[str, ...]:
 def build_bulk_upsert(
     table: DailySpendTable,
     batch: Sequence[tuple[tuple[str, ...], SpendRow]],
-    defaulted_key_columns: tuple[str, ...] = (),
+    retired_key: tuple[str, ...] = (),
 ) -> tuple[str, tuple[SqlValue, ...]]:
     """The single statement writing one merged batch, plus its positional arguments.
 
-    ``defaulted_key_columns`` are columns of a wider unique key an older release still
-    writes against. They are left to their column default on insert and only named in the
-    conflict target, so the statement arbitrates on that key until its destructive migration runs."""
+    Rows arbitrate on their hashed ``id``. ``retired_key`` is the unique key of an older release
+    for as long as the table still has it, and is arbitrated on instead. A hashed ``id`` is not
+    written until that key is gone, because Postgres raises a unique violation when two writers
+    insert the same row at once and collide on an index that is not the conflict target. Columns
+    only that key has are left to their default."""
+    transactions: Final = _merge_by_retired_key(table, batch, retired_key)
     columns: Final = _insert_columns(table)
     quoted_table: Final = f'"{table.name}"'
     rows: Final = ", ".join(
@@ -272,7 +281,7 @@ def build_bulk_upsert(
             for offset, column in enumerate(columns)
         )
         + ", (NOW() AT TIME ZONE 'UTC'))"
-        for row_index in range(len(batch))
+        for row_index in range(len(transactions))
     )
     increments: Final = ", ".join(
         f'"{column}" = {quoted_table}."{column}" + EXCLUDED."{column}"' for column in columns if column in _CASTS
@@ -284,7 +293,7 @@ def build_bulk_upsert(
         if table.carries_request_id
         else ""
     )
-    conflict_columns: Final = ("id",) if table.hashed_identity else (*_identity_columns(table), *defaulted_key_columns)
+    conflict_columns: Final = retired_key or ("id",)
     sql: Final = (
         f'INSERT INTO {quoted_table} ({_quoted(columns)}, "updated_at")\n'
         f"VALUES {rows}\n"
@@ -292,4 +301,4 @@ def build_bulk_upsert(
         f"  {increments}{request_id_update},\n"
         f"  \"updated_at\" = (NOW() AT TIME ZONE 'UTC')"
     )
-    return sql, tuple(value for key, transaction in batch for value in _row_params(table, key, transaction))
+    return sql, tuple(value for row in transactions for value in _row_params(table, row, retired_key))

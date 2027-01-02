@@ -421,7 +421,7 @@ async def _publish(db: SupportsRawQueries, changes: Sequence[_Change]) -> None:
             statement, values = build_bulk_upsert(
                 table,
                 merge_by_conflict_key(table, adjustments),
-                destructive_migration_runner.defaulted_key_columns(table.name),
+                destructive_migration_runner.retired_key_columns(table.name),
             )
             await db.execute_raw(statement, *values)
     await db.execute_raw(_UPDATE_PUBLICATIONS, serialized)

@@ -1362,6 +1362,7 @@ class PrismaManager:
                         stdout=None,
                         stderr=None,
                     )
+                    ProxyExtrasDBManager.record_destructive_migrations_after_push()  # pyright: ignore[reportUnknownMemberType]  # litellm-proxy-extras is an optional install
                     PrismaManager._apply_environment_variables_revision_trigger()
                     if not PrismaManager._apply_memory_owner_deletion_triggers():
                         return False

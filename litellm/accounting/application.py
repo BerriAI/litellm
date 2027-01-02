@@ -119,7 +119,7 @@ async def apply_deliveries(
         merged = merge_by_conflict_key(table, rows)
         for offset in range(0, len(merged), 100):
             sql, params = build_bulk_upsert(
-                table, merged[offset : offset + 100], destructive_migration_runner.defaulted_key_columns(table.name)
+                table, merged[offset : offset + 100], destructive_migration_runner.retired_key_columns(table.name)
             )
             async with db_span("upsert_daily_spend", table.name):
                 await transaction.execute_raw(sql, *params)

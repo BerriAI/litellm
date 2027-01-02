@@ -16,6 +16,9 @@ _COMMENT: Final = r"--[^\n]*|/\*.*?\*/"
 _QUOTED: Final = r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|(\$[A-Za-z_]*\$).*?\1"""
 _UNSPLITTABLE_OR_SEMICOLON: Final = re.compile(f"{_COMMENT}|{_QUOTED}|;", re.DOTALL)
 _COMMENTS: Final = re.compile(_COMMENT, re.DOTALL)
+_DROPPED_INDEX: Final = re.compile(
+    r'\bDROP\s+INDEX\s+(?:IF\s+EXISTS\s+)?(?:"[^"]+"\.)?"(?P<index>[^"]+)"', re.IGNORECASE
+)
 
 
 def split_statements(sql: str) -> tuple[str, ...]:
@@ -32,3 +35,30 @@ def shipped_destructive_migrations(
     if not destructive_dir.is_dir():
         return ()
     return tuple((path.stem, split_statements(path.read_text())) for path in sorted(destructive_dir.glob("*.sql")))
+
+
+def record_shipped_destructive_migrations_sql() -> str:
+    names: Final = ", ".join(f"('{name}')" for name, _ in shipped_destructive_migrations())
+    return f'INSERT INTO "LiteLLM_DestructiveMigration" ("migration_name") VALUES {names} ON CONFLICT DO NOTHING;'
+
+
+def filter_destructive_migration_diff(
+    diff_sql: str, migrations: tuple[tuple[str, tuple[str, ...]], ...] | None = None
+) -> str:
+    """A schema diff without the index drops a shipped destructive migration makes, which the proxy runs once no
+    older release is live. The schema already leaves those indexes out, so the diff would drop them at startup."""
+    shipped: Final = shipped_destructive_migrations() if migrations is None else migrations
+    owned: Final = frozenset(
+        match["index"]
+        for _, statements in shipped
+        for statement in statements
+        for match in _DROPPED_INDEX.finditer(statement)
+    )
+    statements: Final = split_statements(diff_sql)
+    kept: Final = tuple(statement for statement in statements if not _drops_only(statement, owned))
+    return diff_sql if len(kept) == len(statements) else "\n\n".join(kept)
+
+
+def _drops_only(statement: str, owned: frozenset[str]) -> bool:
+    match: Final = _DROPPED_INDEX.match(_COMMENTS.sub("", statement).strip())
+    return match is not None and match["index"] in owned

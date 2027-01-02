@@ -16,6 +16,7 @@ from litellm.proxy.db.daily_spend_bulk_upsert import (
     conflict_key,
     hashed_row_id,
     merge_by_conflict_key,
+    retired_key_columns,
 )
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import DailySpendUpdateQueue
@@ -102,25 +103,100 @@ def test_one_statement_carries_every_row_in_the_batch():
     assert sql.count("(NOW() AT TIME ZONE 'UTC')") == 100 + 1
 
 
-def test_conflict_target_is_the_full_unique_constraint():
-    sql, _ = build_bulk_upsert(TAG_TABLE, merge_by_conflict_key(TAG_TABLE, (tag_txn(),)))
-
+def _conflict_target(sql: str) -> str:
     conflict_target = re.search(r"ON CONFLICT \(([^)]*)\)", sql)
     assert conflict_target is not None
-    assert conflict_target.group(1) == (
-        '"tag", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint"'
+    return conflict_target.group(1)
+
+
+def _written_rows(sql: str, params: tuple[object, ...]) -> list[dict[str, object]]:
+    columns = re.findall(r'"([^"]+)"', sql.split("\nVALUES")[0])[1:-1]
+    return [
+        dict(zip(columns, params[start : start + len(columns)], strict=True))
+        for start in range(0, len(params), len(columns))
+    ]
+
+
+ENTITIES_WITH_A_RETIRED_KEY = ("user", "team", "org", "end_user", "agent", "tag")
+
+
+def _entity_txn(entity: str, **overrides: object) -> dict[str, object]:
+    base = {k: v for k, v in tag_txn().items() if k not in ("tag", "request_id")}
+    return {**base, DAILY_SPEND_TABLES[entity].entity_id_column: "entity-1", **overrides}
+
+
+@pytest.mark.parametrize("entity", ENTITIES_WITH_A_RETIRED_KEY)
+def test_direct_and_routed_requests_on_one_deployment_keep_their_own_row(entity: str):
+    table = DAILY_SPEND_TABLES[entity]
+    direct = _entity_txn(entity, model_group="tier-simple", spend=0.25)
+    routed = _entity_txn(entity, model_group="smart-router", spend=1.0)
+
+    rows = _written_rows(*build_bulk_upsert(table, merge_by_conflict_key(table, (direct, routed, routed))))
+
+    assert sorted((row["model_group"], row["spend"], row["api_requests"]) for row in rows) == [
+        ("smart-router", 2.0, 2),
+        ("tier-simple", 0.25, 1),
+    ]
+    assert len({row["id"] for row in rows}) == 2
+
+
+@pytest.mark.parametrize("entity", ENTITIES_WITH_A_RETIRED_KEY)
+def test_every_flush_of_one_identity_arbitrates_on_the_same_id(entity: str):
+    table = DAILY_SPEND_TABLES[entity]
+    first_sql, first = build_bulk_upsert(table, merge_by_conflict_key(table, (_entity_txn(entity, spend=1.0),)))
+    _, second = build_bulk_upsert(table, merge_by_conflict_key(table, (_entity_txn(entity, spend=9.0),)))
+
+    assert _conflict_target(first_sql) == '"id"'
+    assert first[0] == second[0]
+
+
+def test_a_missing_and_an_empty_model_group_are_one_identity():
+    merged = merge_by_conflict_key(TAG_TABLE, (tag_txn(model_group=None), tag_txn(model_group="")))
+
+    (row,) = _written_rows(*build_bulk_upsert(TAG_TABLE, merged))
+    assert row["model_group"] == ""
+    assert row["api_requests"] == 2
+
+
+@pytest.mark.parametrize("entity", ENTITIES_WITH_A_RETIRED_KEY)
+def test_while_the_retired_key_is_on_the_table_rows_merge_and_arbitrate_on_it(entity: str):
+    table = DAILY_SPEND_TABLES[entity]
+    retired_key = retired_key_columns(table)
+    transactions = (_entity_txn(entity, model_group="tier-simple"), _entity_txn(entity, model_group="smart-router"))
+
+    sql, params = build_bulk_upsert(table, merge_by_conflict_key(table, transactions), retired_key)
+
+    assert _conflict_target(sql) == (
+        f'"{table.entity_id_column}", "date", "api_key", "model", "custom_llm_provider", '
+        '"mcp_namespaced_tool_name", "endpoint"'
     )
+    (row,) = _written_rows(sql, params)
+    assert row["spend"] == pytest.approx(0.5)
+    assert row["api_requests"] == 2
 
 
-def test_defaulted_key_columns_widen_the_conflict_target_without_being_inserted():
-    team_txn = {**{k: v for k, v in tag_txn().items() if k not in ("tag", "request_id")}, "team_id": "team-a"}
-    sql, _ = build_bulk_upsert(
-        TEAM_TABLE, merge_by_conflict_key(TEAM_TABLE, (team_txn,)), defaulted_key_columns=("user_id", "ai_tool")
+def test_no_stable_id_is_written_while_the_retired_key_arbitrates():
+    """Two writers inserting one new row at once would collide on the id, which is not the conflict
+    target then, and Postgres would reject the second one's spend instead of adding it."""
+    retired_key = retired_key_columns(USER_TABLE)
+    batch = merge_by_conflict_key(USER_TABLE, (_entity_txn("user"),))
+
+    ids = {build_bulk_upsert(USER_TABLE, batch, retired_key)[1][0] for _ in range(2)}
+
+    assert len(ids) == 2
+    assert hashed_row_id(USER_TABLE, conflict_key(USER_TABLE, batch[0][1])) not in ids
+
+
+def test_columns_only_the_retired_key_has_are_named_in_the_target_without_being_inserted():
+    retired_key = (*retired_key_columns(TEAM_TABLE), "user_id", "ai_tool")
+    batch = merge_by_conflict_key(
+        TEAM_TABLE,
+        (_entity_txn("team", model_group="tier-simple"), _entity_txn("team", model_group="smart-router")),
     )
+    sql, params = build_bulk_upsert(TEAM_TABLE, batch, retired_key)
 
-    conflict_target = re.search(r"ON CONFLICT \(([^)]*)\)", sql)
-    assert conflict_target is not None
-    assert conflict_target.group(1) == (
+    assert len(_written_rows(sql, params)) == 1
+    assert _conflict_target(sql) == (
         '"team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint", '
         '"user_id", "ai_tool"'
     )

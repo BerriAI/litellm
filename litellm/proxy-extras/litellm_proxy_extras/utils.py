@@ -17,6 +17,10 @@ from typing import TYPE_CHECKING, Final, Protocol
 from litellm_proxy_extras import prisma_toolchain
 from litellm_proxy_extras._logging import logger
 from litellm_proxy_extras._redaction import _redact_credentials
+from litellm_proxy_extras.destructive_migrations import (
+    filter_destructive_migration_diff,
+    record_shipped_destructive_migrations_sql,
+)
 from litellm_proxy_extras.migration_dry_run import dry_run
 from litellm_proxy_extras.migration_dry_run import report as dry_run_report
 from litellm_proxy_extras.migration_lock import held_migration_lock
@@ -489,9 +493,10 @@ class ProxyExtrasDBManager:
     @staticmethod
     def _filter_migration_job_owned_drift(diff_sql: str, partitioned: bool | None = None) -> str:
         """The drift script without the indexes the migration job builds (the schema
-        declares them, the migrations deliberately do not) and, when LiteLLM_SpendLogs
+        declares them, the migrations deliberately do not), without the index drops a
+        destructive migration makes later and, when LiteLLM_SpendLogs
         is partitioned, without its primary-key rewrite and partitioning artifacts."""
-        without_indexes: Final = filter_request_log_index_diff(diff_sql)
+        without_indexes: Final = filter_destructive_migration_diff(filter_request_log_index_diff(diff_sql))
         is_partitioned: Final = ProxyExtrasDBManager.spend_logs_is_partitioned() if partitioned is None else partitioned
         if not is_partitioned:
             return without_indexes
@@ -1504,6 +1509,34 @@ class ProxyExtrasDBManager:
         return row is not None and row[0] == 3
 
     @staticmethod
+    def record_destructive_migrations_after_push() -> None:
+        """`prisma db push` already leaves out whatever a destructive migration removes, so the shipped ones are
+        recorded as run. Running one later could fail on, or bring back, what the push removed."""
+        with tempfile.TemporaryDirectory(prefix="litellm_destructive_migrations_") as directory:
+            script: Final = Path(directory) / "record.sql"
+            script.write_text(record_shipped_destructive_migrations_sql(), encoding="utf-8")
+            try:
+                prisma_toolchain.run_prisma(
+                    [
+                        _get_prisma_command(),
+                        "db",
+                        "execute",
+                        "--schema",
+                        ProxyExtrasDBManager._get_prisma_dir() + "/schema.prisma",
+                        "--file",
+                        str(script),
+                    ],
+                    timeout=prisma_command_timeout(),
+                    env=_get_prisma_env(),
+                )
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+                logger.warning(
+                    "Could not record the shipped destructive migrations after prisma db push, so the proxy will "
+                    "try to run them: %s",
+                    e,
+                )
+
+    @staticmethod
     def apply_memory_owner_deletion_triggers() -> bool:
         """`prisma db push` applies the schema without running migrations, so the
         owner-delete triggers that clear scoped memory notes have to be installed
@@ -1578,8 +1611,9 @@ class ProxyExtrasDBManager:
             return False
         ProxyExtrasDBManager.repair_invalid_indexes()
         ProxyExtrasDBManager.apply_replica_identity_full_if_requested()
-        if not use_migrate and not ProxyExtrasDBManager.apply_memory_owner_deletion_triggers():
-            return False
+        if not use_migrate:
+            ProxyExtrasDBManager.record_destructive_migrations_after_push()
+            return ProxyExtrasDBManager.apply_memory_owner_deletion_triggers()
         return True
 
     @staticmethod

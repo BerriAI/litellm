@@ -23,10 +23,11 @@ from litellm.proxy.db.baseline_accounting import (
     DailyBaselineTarget,
 )
 from litellm.proxy.db.create_views import SupportsRawQueries
+from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 from litellm.proxy.spend_tracking.baseline_accounting import BaselineObservation
 from litellm.proxy.spend_tracking.savings import BaselineCostSnapshot
 from litellm.types.utils import Usage
-from tests.integration._support.prisma_clients import connected_prisma
+from tests.integration._support.prisma_clients import connected_prisma, connected_proxy_prisma
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -43,6 +44,7 @@ _ISOLATED_TABLES: Final = (
     "LiteLLM_DailyTagSpend",
     "LiteLLM_DailyTeamSpend",
     "LiteLLM_DailyUserSpend",
+    "LiteLLM_DestructiveMigration",
     "LiteLLM_SpendLogs",
 )
 
@@ -63,6 +65,9 @@ async def db() -> AsyncIterator[Prisma]:
                 await admin.execute_raw(f'CREATE TABLE "{schema}"."{table}" (LIKE "{table}" INCLUDING ALL)')
             with pytest.MonkeyPatch.context() as environment:
                 environment.setenv("DATABASE_URL", _with_schema(os.environ["DATABASE_URL"], schema))
+                # The proxy reads which unique keys the daily tables have at startup, before anything writes to them.
+                async with connected_proxy_prisma() as proxy_client:
+                    _ = await destructive_migration_runner.refresh(proxy_client)
                 async with connected_prisma() as client:
                     yield client
         finally:

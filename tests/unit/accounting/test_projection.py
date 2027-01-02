@@ -7,13 +7,14 @@ from typing import Final
 import pytest
 from pydantic import TypeAdapter
 
-from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
 from litellm.accounting.application import _window
+from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
 from litellm.accounting.projection import project
 from litellm.accounting.snapshot import build_accounting_payload
 from litellm.constants import BILLED_RETRY_ATTEMPT_METADATA_KEY, INTERNAL_CALL_ORIGIN_METADATA_KEY
 from litellm.proxy._types import SpendLogsPayload
 from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
+from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.proxy_server import proxy_logging_obj
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
@@ -274,6 +275,38 @@ def test_projection_uses_frozen_savings_and_keeps_duplicate_entity_tags() -> Non
         "gateway_injected_caching_savings_spend": 3.0,
         "autorouter_savings_spend": 4.0,
     }
+
+
+def test_the_model_group_is_part_of_every_daily_rows_identity() -> None:
+    row: Final = {
+        "request_id": "routed",
+        "startTime": _NOW,
+        "api_key": "key",
+        "user": "user",
+        "team_id": "team",
+        "end_user": "customer",
+        "agent_id": "agent",
+        "model": "unpriced-projection-test",
+        "custom_llm_provider": "openai",
+        "request_tags": '["tag"]',
+        "spend": 0.5,
+        "metadata": json.dumps({"accounting_entities": {"organization_id": "org"}}),
+    }
+
+    def keys(model_group: str | None) -> dict[str, tuple[tuple[str, str], ...]]:
+        return {
+            item.table: item.key
+            for item in project({**row, "model_group": model_group})
+            if item.table in {table.name for table in DAILY_SPEND_TABLES.values()}
+        }
+
+    direct, routed = keys("tier-simple"), keys("smart-router")
+    assert set(direct) == {
+        f"LiteLLM_Daily{entity}Spend" for entity in ("User", "Team", "Organization", "EndUser", "Agent", "Tag")
+    }
+    assert all(dict(direct[table])["model_group"] == "tier-simple" for table in direct)
+    assert all(direct[table] != routed[table] for table in direct)
+    assert keys(None) == keys("")
 
 
 def test_projection_carries_windows_and_does_not_reprice_guardrails() -> None:

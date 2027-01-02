@@ -25,8 +25,8 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._service_logger import ServiceTypes
 from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
-from litellm.integrations.customer_budget_webhook import CustomerBudgetWebhook
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.customer_budget_webhook import CustomerBudgetWebhook
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import (
@@ -36,6 +36,7 @@ from litellm.proxy._types import (
     SpendUpdateQueueItem,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, retired_key_columns
 from litellm.proxy.db.db_spend_update_writer import (
     _SPEND_TABLE_COMMIT_ORDER,
     _TEAM_ADVISORY_LOCK_SQL,
@@ -45,14 +46,13 @@ from litellm.proxy.db.db_spend_update_writer import (
     _SpendTableName,
     request_uses_spend_logs_ledger,
 )
-from litellm.proxy.spend_tracking.spend_logs_ledger_setting import capture_spend_logs_ledger_setting
-from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyIds
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import DailySpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
 from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     build_window_spend_transaction,
 )
+from litellm.proxy.db.destructive_migrations import RETIRED_KEYS_SQL, destructive_migration_runner
 from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
 from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.spend_event import (
@@ -61,9 +61,11 @@ from litellm.proxy.spend_tracking.spend_event import (
     decode_spend_event,
     spend_event_callback_args,
 )
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import capture_spend_logs_ledger_setting
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.caching import RedisPipelineLpopOperation, RedisPipelineRpushOperation
+from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyIds
 from litellm.types.utils import ModelResponse
 from tests.unit.proxy.db.fake_prisma_engine import engine_call
 
@@ -2295,7 +2297,7 @@ async def test_endpoint_field_is_correctly_mapped_from_call_type():
 
     for key, transaction in update_dict.items():
         # Verify endpoint is included in the key
-        assert key == "test-user_2024-01-01_test-key_gpt-4_openai_/chat/completions"
+        assert json.loads(key) == ["test-user", "2024-01-01", "test-key", "gpt-4", "openai", "", "/chat/completions", "gpt-4-group"]
 
         # Verify endpoint is set in the transaction
         assert transaction["endpoint"] == "/chat/completions"
@@ -2341,7 +2343,7 @@ async def test_endpoint_field_maps_retrieve_batch_spend_row_to_batches_endpoint(
     assert len(update_dict) == 1
 
     for key, transaction in update_dict.items():
-        assert key == "test-user_2024-01-01_test-key_gpt-4_openai_/batches"
+        assert json.loads(key) == ["test-user", "2024-01-01", "test-key", "gpt-4", "openai", "", "/batches", "gpt-4-group"]
         assert transaction["endpoint"] == "/batches"
 
 
@@ -4184,6 +4186,114 @@ async def test_failed_daily_spend_commit_is_requeued_only_when_the_rows_are_prov
 
     assert len(_daily_upserts(db, "LiteLLM_DailyUserSpend")) == (1 if lands_on_the_next_tick else 0)
     assert db_writer.daily_spend_update_queue.update_queue.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sqlstate", "message", "stale_keys", "live_keys"),
+    [
+        pytest.param(
+            "42P10",
+            "ERROR: there is no unique or exclusion constraint matching the ON CONFLICT specification",
+            ("LiteLLM_DailyUserSpend",),
+            (),
+            id="another worker dropped the retired key",
+        ),
+        pytest.param(
+            "23505",
+            "ERROR: duplicate key value violates unique constraint",
+            (),
+            ("LiteLLM_DailyUserSpend",),
+            id="a rollback restored the retired key",
+        ),
+    ],
+)
+async def test_daily_spend_lands_in_the_same_flush_when_the_unique_key_changed_under_the_writer(
+    monkeypatch: pytest.MonkeyPatch, sqlstate: str, message: str, stale_keys: tuple[str, ...], live_keys: tuple[str, ...]
+):
+    key: Final = retired_key_columns(DAILY_SPEND_TABLES["user"])
+    monkeypatch.setattr(destructive_migration_runner, "_retired_keys", {table: key for table in stale_keys})
+    monkeypatch.setattr(destructive_migration_runner, "_finished", not stale_keys)
+    statements: Final[list[str]] = []
+
+    class _Db:
+        async def query_raw(self, sql: str, *_: object) -> list[dict[str, object]]:
+            if sql != RETIRED_KEYS_SQL:
+                return []
+            return [{"table_name": table, "key_columns": key} for table in live_keys]
+
+        async def execute_raw(self, sql: str, *_: object) -> int:
+            if not sql.startswith("INSERT"):
+                return 0
+            statements.append(sql)
+            if len(statements) == 1:
+                raise RawQueryError(data={"user_facing_error": {"meta": {"code": sqlstate, "message": message}}})
+            return 1
+
+        @asynccontextmanager
+        async def tx(self, timeout: object = None) -> AsyncIterator["_Db"]:
+            yield self
+
+    transactions: Final = {"row": _daily_txn(user_id="user-1")}
+    await DBSpendUpdateWriter.update_daily_user_spend(
+        n_retry_times=0,
+        prisma_client=SimpleNamespace(db=_Db()),
+        proxy_logging_obj=MagicMock(),
+        daily_spend_transactions=transactions,
+    )
+
+    targets: Final = [statement.split("ON CONFLICT (", 1)[1].split(")", 1)[0] for statement in statements]
+    retired: Final = ", ".join(f'"{column}"' for column in key)
+    assert targets == ([retired, '"id"'] if stale_keys else ['"id"', retired])
+    assert transactions == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entity", "queue_name"),
+    [
+        ("user", "daily_spend_update_queue"),
+        ("team", "daily_team_spend_update_queue"),
+        ("org", "daily_org_spend_update_queue"),
+        ("end_user", "daily_end_user_spend_update_queue"),
+        ("agent", "daily_agent_spend_update_queue"),
+        ("tag", "daily_tag_spend_update_queue"),
+    ],
+)
+async def test_direct_and_routed_requests_stay_apart_in_the_queue(entity: str, queue_name: str):
+    writer: Final = DBSpendUpdateWriter()
+    prisma: Final = MagicMock()
+    prisma.get_request_status = MagicMock(return_value="success")
+    enqueue: Final = getattr(writer, f"add_spend_log_transaction_to_daily_{entity}_transaction")
+    payload: Final = {
+        "request_id": "req",
+        "user": "u",
+        "team_id": "t",
+        "end_user": "e",
+        "agent_id": "a",
+        "request_tags": '["tag"]',
+        "startTime": "2026-12-29T10:00:00",
+        "api_key": "key",
+        "model": "openai/gpt-5.4-nano",
+        "custom_llm_provider": "openai",
+        "call_type": "acompletion",
+        "prompt_tokens": 1,
+        "completion_tokens": 1,
+        "spend": 0.5,
+        "metadata": '{"usage_object": {}}',
+    }
+    for model_group in ("tier-simple", "smart-router", "smart-router"):
+        await enqueue(
+            payload={**payload, "model_group": model_group},
+            prisma_client=prisma,
+            **({"org_id": "o"} if entity == "org" else {}),
+        )
+
+    queued: Final = await getattr(writer, queue_name).flush_and_get_aggregated_daily_spend_update_transactions()
+    assert sorted((row["model_group"], row["api_requests"], row["spend"]) for row in queued.values()) == [
+        ("smart-router", 2, 1.0),
+        ("tier-simple", 1, 0.5),
+    ]
 
 
 @pytest.mark.asyncio
