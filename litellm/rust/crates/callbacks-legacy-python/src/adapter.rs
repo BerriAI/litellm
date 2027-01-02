@@ -806,7 +806,7 @@ impl LegacyLogging {
         self.stream_starts_on_first_read = self.operation == LoggingOperation::Messages;
         self.cache_key = match &facts.source {
             ResultSource::Provider => None,
-            ResultSource::Cache { key } => Some(key.clone()),
+            ResultSource::Cache { key, .. } => Some(key.clone()),
             ResultSource::Host => {
                 self.host_responded = true;
                 return Ok(HookStep::Ready(()));
@@ -1591,6 +1591,7 @@ logger._provider_reported_cost = None
             let source = if cache_hit {
                 litellm_host::interceptors::ResultSource::Cache {
                     key: "cached-test".into(),
+                    age: None,
                 }
             } else {
                 litellm_host::interceptors::ResultSource::Provider
@@ -1611,6 +1612,7 @@ logger._provider_reported_cost = None
                 cost: litellm_host::interceptors::Cost::CacheHit,
                 source: litellm_host::interceptors::ResultSource::Cache {
                     key: "earlier-hit".into(),
+                    age: None,
                 },
             };
             logging.result_ready(py, &previous).unwrap();

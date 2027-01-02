@@ -33,7 +33,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     CallType,
-    record::{self, AttemptRecord, CallState, ErrorResponse},
+    record::{self, CallState, ErrorResponse},
 };
 
 /// `LITELLM_UI_ALLOW_HEADERS` in `litellm/constants.py`.
@@ -53,6 +53,8 @@ pub enum ExposedHeader {
     GuardrailScanMetadata,
     #[strum(serialize = "x-litellm-cache-key")]
     CacheKey,
+    #[strum(serialize = "x-litellm-cache-age")]
+    CacheAge,
 }
 
 impl From<ExposedHeader> for HeaderName {
@@ -129,7 +131,7 @@ pub(crate) async fn render_response_headers(request: Request, next: Next) -> Res
 /// Writes the head `entries` give a response over `headers`, the route's own, as `now`. Each
 /// layer replaces a header of the same name an earlier one set:
 ///
-/// 1. the served attempt's cache key, on a served response
+/// 1. the served attempt's cache key and the entry's age, on a served response
 /// 2. what the router did for the call, or for the attempt an error ended on
 /// 3. the call's details on a served response, or what the proxy's handler adds to an error
 /// 4. the headers callbacks and Rust code added, on a served response, as Python applies
@@ -140,7 +142,7 @@ pub(crate) async fn render_response_headers(request: Request, next: Next) -> Res
 fn head(entries: &mut CallState, headers: &mut HeaderMap, now: Instant) {
     let error = entries.error_response().cloned();
     let served = error.is_none();
-    let mut layers = cache_key(entries, served);
+    let mut layers = cache_hit(entries, served);
     layers.extend(routing_headers(entries.routing()));
     layers.extend(match &error {
         None => served_details(entries, now),
@@ -185,21 +187,25 @@ fn as_text(headers: &Map<String, Value>) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `x-litellm-cache-key`, the key of the cached response a served call came from.
-fn cache_key(entries: &CallState, served: bool) -> Vec<(String, String)> {
-    entries
-        .attempt
-        .as_ref()
-        .and_then(AttemptRecord::cache_key)
-        .filter(|_| served)
-        .map(|key| {
-            (
-                <&str>::from(ExposedHeader::CacheKey).to_owned(),
-                key.to_owned(),
-            )
-        })
-        .into_iter()
-        .collect()
+/// `x-litellm-cache-key` and `x-litellm-cache-age`, the key of the cached response a served call
+/// came from and the seconds since it was first written, in the digits the Python proxy sends.
+fn cache_hit(entries: &CallState, served: bool) -> Vec<(String, String)> {
+    let Some(attempt) = entries.attempt.as_ref().filter(|_| served) else {
+        return Vec::new();
+    };
+    let age = attempt
+        .cache_age()
+        .map(|age| float_repr(round(age.as_secs_f64(), 3)));
+    [
+        (
+            ExposedHeader::CacheKey,
+            attempt.cache_key().map(str::to_owned),
+        ),
+        (ExposedHeader::CacheAge, age),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((<&str>::from(name).to_owned(), value?)))
+    .collect()
 }
 
 /// The routing headers in the order the proxy sends them, each only when the call has its value.
@@ -550,12 +556,12 @@ mod tests {
         adjust::{Discount, Margin},
         money::Usd,
     };
-    use litellm_host::interceptors::{PricedCost, StreamMeter};
+    use litellm_host::interceptors::{PricedCost, ResultSource, StreamMeter};
     use rstest::rstest;
     use serde_json::json;
 
     use super::*;
-    use crate::record::{HeadSent, ServedDeployment};
+    use crate::record::{AttemptRecord, HeadSent, ServedDeployment};
 
     fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
         expected
@@ -627,6 +633,28 @@ mod tests {
         #[case] expected: &[(&str, &str)],
     ) {
         assert_eq!(written(&mut entries(added, ended)), pairs(expected));
+    }
+
+    #[rstest]
+    #[case::an_entry_with_a_write_time(Some(Duration::from_micros(52_000_400)), Some("52.0"))]
+    #[case::a_fraction_of_a_second(Some(Duration::from_millis(12_345)), Some("12.345"))]
+    #[case::an_entry_written_just_now(Some(Duration::ZERO), Some("0.0"))]
+    #[case::an_entry_without_a_write_time(None, None)]
+    fn a_cache_hit_tells_the_seconds_since_its_entry_was_written(
+        #[case] age: Option<Duration>,
+        #[case] expected: Option<&str>,
+    ) {
+        let mut entries = entries(&[], false);
+        entries.attempt.as_mut().unwrap().source = Some(ResultSource::Cache {
+            key: "k1".to_owned(),
+            age,
+        });
+        let sent = written(&mut entries);
+        let header = sent
+            .iter()
+            .find(|(name, _)| name == "x-litellm-cache-age")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(header, expected);
     }
 
     #[rstest]

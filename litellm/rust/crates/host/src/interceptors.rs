@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use bytes::Bytes;
 use serde_json::Value;
@@ -100,7 +101,11 @@ pub struct ProviderIdentity {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResultSource {
     Provider,
-    Cache { key: String },
+    Cache {
+        key: String,
+        /// How long ago the entry was first written, `None` when the cache does not say.
+        age: Option<Duration>,
+    },
     Host,
 }
 
@@ -374,7 +379,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::cache(ResultSource::Cache { key: "k".into() }, Some(1), Cost::CacheHit)]
+    #[case::cache(ResultSource::Cache { key: "k".into(), age: None }, Some(1), Cost::CacheHit)]
     #[case::host(ResultSource::Host, Some(1), Cost::Deferred)]
     #[case::reported(ResultSource::Provider, Some(1), Cost::Reported { amount: 1.into() })]
     #[case::unreported(ResultSource::Provider, None, Cost::Deferred)]

@@ -8,8 +8,8 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use litellm_cache_response::{
-    CacheOptions, CachePolicy, ResponseCacheRequest, ResponseCacheService, ResponseEnvelope,
-    ScopedCache, cache_key,
+    CacheOptions, CachePolicy, CachedResponse, ResponseCacheRequest, ResponseCacheService,
+    ResponseEnvelope, ScopedCache, cache_key,
 };
 use litellm_host::{
     call::{CallOutput, OutputOf},
@@ -107,7 +107,7 @@ impl CacheSession {
         Some(Self { service, request })
     }
 
-    async fn lookup<P: Cachable>(&self) -> Option<CachedOutput<P::Response>>
+    async fn lookup<P: Cachable>(&self) -> Option<(CachedOutput<P::Response>, ResultSource)>
     where
         P::Response: DeserializeOwned,
     {
@@ -115,10 +115,12 @@ impl CacheSession {
             return None;
         }
         match self.service.lookup(&self.request, now()).await {
-            Ok(Some(value)) => {
-                serde_json::from_value::<ResponseEnvelope<CachedOutput<P::Response>>>(value)
-                    .ok()
-                    .and_then(|entry| entry.decode(P::SURFACE))
+            Ok(Some(CachedResponse { response, age })) => {
+                let entry =
+                    serde_json::from_value::<ResponseEnvelope<CachedOutput<P::Response>>>(response)
+                        .ok()?;
+                let key = cache_key(&self.request.key);
+                Some((entry.decode(P::SURFACE)?, ResultSource::Cache { key, age }))
             }
             Ok(None) => None,
             Err(_) => {
@@ -179,13 +181,13 @@ where
     let session = CacheSession::prepare::<P>(cache, options, &request);
     let hit = match &session {
         Some(session) => session.lookup::<P>().await.and_then(|entry| match entry {
-            CachedOutput::Response(response) => Some((response, cache_key(&session.request.key))),
-            CachedOutput::Stream(_) => None,
+            (CachedOutput::Response(response), source) => Some((response, source)),
+            (CachedOutput::Stream(_), _) => None,
         }),
         None => None,
     };
     let (response, source) = match hit {
-        Some((response, key)) => (response, ResultSource::Cache { key }),
+        Some(hit) => hit,
         None => (provider().await?, ResultSource::Provider),
     };
     let from_provider = source == ResultSource::Provider;
@@ -277,16 +279,12 @@ impl<P: StreamCachable> CallCache<P> {
         P::Response: DeserializeOwned,
     {
         let session = self.session.as_ref()?;
-        let output = match session.lookup::<P>().await? {
+        let (cached, source) = session.lookup::<P>().await?;
+        let output = match cached {
             CachedOutput::Response(response) => CallOutput::Complete(response),
             CachedOutput::Stream(data) => P::replay(Bytes::from(data))?,
         };
-        Some((
-            output,
-            ResultSource::Cache {
-                key: cache_key(&session.request.key),
-            },
-        ))
+        Some((output, source))
     }
 
     pub async fn finish(self, output: OutputOf<P>, source: &ResultSource) -> OutputOf<P>
@@ -429,7 +427,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case::provider(ResultSource::Provider, false)]
-    #[case::cache(ResultSource::Cache { key: "cached".into() }, true)]
+    #[case::cache(ResultSource::Cache { key: "cached".into(), age: None }, true)]
     #[tokio::test]
     async fn result_rejection_only_declines_without_a_provider_call(
         #[case] source: ResultSource,

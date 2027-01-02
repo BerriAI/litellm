@@ -66,13 +66,17 @@ impl ResponseCacheService for InvalidEntryCache {
         &'a self,
         request: &'a litellm_cache_response::ResponseCacheRequest,
         now: Duration,
-    ) -> futures_util::future::BoxFuture<'a, Result<Option<Value>, litellm_cache::Error>> {
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<Option<litellm_cache_response::CachedResponse>, litellm_cache::Error>,
+    > {
         Box::pin(async move {
-            Ok(self
-                .0
-                .async_lookup(request, now)
-                .await?
-                .or_else(|| Some(self.1.clone())))
+            Ok(self.0.async_lookup_aged(request, now).await?.or_else(|| {
+                Some(litellm_cache_response::CachedResponse {
+                    response: self.1.clone(),
+                    age: None,
+                })
+            }))
         })
     }
 
@@ -298,8 +302,12 @@ async fn responses_cache_identity_follows_resolved_configuration_and_request_cal
         let facts = hooks.facts.lock().unwrap();
         assert_eq!(facts[0].source, ResultSource::Provider);
         assert_eq!(facts[2].source, ResultSource::Provider);
-        let (ResultSource::Cache { key: first_key }, ResultSource::Cache { key: second_key }) =
-            (&facts[1].source, &facts[3].source)
+        let (
+            ResultSource::Cache { key: first_key, .. },
+            ResultSource::Cache {
+                key: second_key, ..
+            },
+        ) = (&facts[1].source, &facts[3].source)
         else {
             panic!("unchanged effective requests must hit the cache");
         };

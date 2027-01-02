@@ -17,6 +17,6 @@ pub use exact::{ConnectionProbe, ExactResponseCache};
 pub use response::{ResponseCache, ResponseCacheRequest};
 
 pub use service::{
-    CacheOptions, CachePolicy, CacheScope, ResponseCacheConfig, ResponseCacheService,
-    ResponseEnvelope, ScopedCache,
+    CacheOptions, CachePolicy, CacheScope, CachedResponse, ResponseCacheConfig,
+    ResponseCacheService, ResponseEnvelope, ScopedCache,
 };
