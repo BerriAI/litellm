@@ -463,6 +463,11 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     input_cost_per_image_token_batches: ReadOnly[float | None]
     cost_per_second: ReadOnly[float | None]
     input_cost_per_second: float | None  # for OpenAI Speech models
+    input_cost_per_second_480p: ReadOnly[float | None]
+    input_cost_per_second_720p: ReadOnly[float | None]
+    input_cost_per_second_1080p: ReadOnly[float | None]
+    input_cost_per_second_4k: ReadOnly[float | None]
+    input_cost_per_second_4k_hdr: ReadOnly[float | None]
     input_cost_per_text_message: ReadOnly[float | None]
     input_cost_per_token_batches: float | None
     input_cost_per_video_token_batches: ReadOnly[float | None]
@@ -534,6 +539,7 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     output_cost_per_second_768p: ReadOnly[float | None]
     output_cost_per_second_2k: ReadOnly[float | None]
     output_cost_per_second_4k: ReadOnly[float | None]
+    output_cost_per_second_4k_hdr: ReadOnly[float | None]
     output_cost_per_image_512: ReadOnly[float | None]
     output_cost_per_image_1024: ReadOnly[float | None]
     output_cost_per_image_1536: ReadOnly[float | None]
@@ -4384,6 +4390,11 @@ class CustomPricingLiteLLMParams(MirroredPricingParams):
     ## CUSTOM PRICING ##
     cost_per_second: float | None = None
     input_cost_per_second: float | None = None
+    input_cost_per_second_480p: float | None = None
+    input_cost_per_second_720p: float | None = None
+    input_cost_per_second_1080p: float | None = None
+    input_cost_per_second_4k: float | None = None
+    input_cost_per_second_4k_hdr: float | None = None
     input_cost_per_text_message: float | None = None
     output_cost_per_second: float | None = None
     output_cost_per_second_1080p: float | None = None
@@ -4393,6 +4404,7 @@ class CustomPricingLiteLLMParams(MirroredPricingParams):
     output_cost_per_second_768p: float | None = None
     output_cost_per_second_2k: float | None = None
     output_cost_per_second_4k: float | None = None
+    output_cost_per_second_4k_hdr: float | None = None
     output_cost_per_image_512: float | None = None
     output_cost_per_image_1024: float | None = None
     output_cost_per_image_1536: float | None = None

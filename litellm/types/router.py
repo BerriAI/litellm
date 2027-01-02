@@ -957,6 +957,11 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     output_cost_per_token: float | None
     cost_per_second: ReadOnly[float | None]
     input_cost_per_second: float | None
+    input_cost_per_second_480p: ReadOnly[float | None]
+    input_cost_per_second_720p: ReadOnly[float | None]
+    input_cost_per_second_1080p: ReadOnly[float | None]
+    input_cost_per_second_4k: ReadOnly[float | None]
+    input_cost_per_second_4k_hdr: ReadOnly[float | None]
     input_cost_per_text_message: ReadOnly[float | None]
     output_cost_per_video: ReadOnly[float | None]
     output_cost_per_second: float | None
@@ -967,6 +972,7 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     output_cost_per_second_1080p: float | None
     output_cost_per_video_clip: ReadOnly[Mapping[str, Mapping[str, float]] | None]
     output_cost_per_second_4k: ReadOnly[float | None]
+    output_cost_per_second_4k_hdr: ReadOnly[float | None]
     num_retries: int | None
     ## MOCK RESPONSES ##
     mock_response: str | ModelResponse | Exception | None

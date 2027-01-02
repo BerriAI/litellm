@@ -7631,6 +7631,83 @@ def test_completion_cost_video_status_poll_bills_nothing_on_a_per_second_video_m
     assert cost == 0.0
 
 
+@pytest.mark.parametrize(
+    "call_type",
+    [
+        CallTypes.video_retrieve.value,
+        CallTypes.avideo_retrieve.value,
+        "video_status",
+        "avideo_status",
+    ],
+)
+def test_completion_cost_video_status_poll_bills_only_input_video_seconds(monkeypatch, call_type):
+    """DashScope reports the input video's seconds on the completed task, and the create call already
+    billed the output seconds, so the poll bills the input seconds at the delivered tier's input rate."""
+    model = "test-happywan-poll"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "input_cost_per_second": 0.2,
+            "input_cost_per_second_720p": 0.1,
+            "output_cost_per_second": 0.4,
+            "output_cost_per_second_720p": 0.2,
+            "litellm_provider": "dashscope",
+            "mode": "video_generation",
+        },
+    )
+    video = VideoObject(
+        id="video_1",
+        object="video",
+        status="completed",
+        model=model,
+        progress=100,
+        usage={"duration_seconds": 8.0, "input_video_duration_seconds": 3.0, "video_resolution": "720p"},
+    )
+
+    cost = completion_cost(
+        completion_response=video,
+        model=model,
+        custom_llm_provider="dashscope",
+        call_type=call_type,
+        litellm_logging_obj=_logging_obj_with_call_window(9000.0),
+    )
+
+    assert cost == pytest.approx(3.0 * 0.1)
+
+
+def test_completion_cost_video_create_bills_output_seconds_not_input_seconds(monkeypatch):
+    model = "test-happywan-create"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "input_cost_per_second_720p": 0.1,
+            "output_cost_per_second": 0.4,
+            "output_cost_per_second_720p": 0.2,
+            "litellm_provider": "dashscope",
+            "mode": "video_generation",
+        },
+    )
+    video = VideoObject(
+        id="video_1",
+        object="video",
+        status="queued",
+        model=model,
+        progress=0,
+        usage={"duration_seconds": 8.0, "input_video_duration_seconds": 3.0, "video_resolution": "720p"},
+    )
+
+    cost = completion_cost(
+        completion_response=video,
+        model=model,
+        custom_llm_provider="dashscope",
+        call_type=CallTypes.create_video.value,
+    )
+
+    assert cost == pytest.approx(8.0 * 0.2)
+
+
 def _batch_cache_usage() -> Usage:
     return Usage(
         prompt_tokens=11000,
@@ -10158,8 +10235,7 @@ def test_ocr_cost_bills_add_on_pages_for_unmapped_model_priced_only_for_add_ons(
     )
     assert cost == pytest.approx(expected)
     assert any(
-        "no ocr_cost_per_page is configured" in record.getMessage()
-        and "for add-on pages only" in record.getMessage()
+        "no ocr_cost_per_page is configured" in record.getMessage() and "for add-on pages only" in record.getMessage()
         for record in caplog.records
     )
 
@@ -10178,9 +10254,7 @@ def test_ocr_cost_unpriced_call_without_add_ons_warns_without_mentioning_add_on_
         model_info={},
     )
     warnings: Final = tuple(
-        record.getMessage()
-        for record in caplog.records
-        if "no ocr_cost_per_page is configured" in record.getMessage()
+        record.getMessage() for record in caplog.records if "no ocr_cost_per_page is configured" in record.getMessage()
     )
     assert cost == 0.0
     assert warnings
@@ -10214,9 +10288,7 @@ def test_completion_cost_ocr_deployment_add_on_override_keeps_mapped_query_field
         custom_pricing=True,
         litellm_logging_obj=logging_obj,
     )
-    assert cost == pytest.approx(
-        rates["ocr_cost_per_page"] * 2 + 0.5 * 6 + rates["ocr_query_fields_cost_per_page"] * 2
-    )
+    assert cost == pytest.approx(rates["ocr_cost_per_page"] * 2 + 0.5 * 6 + rates["ocr_query_fields_cost_per_page"] * 2)
 
 
 def test_completion_cost_prices_responses_websocket_turns_per_service_tier():

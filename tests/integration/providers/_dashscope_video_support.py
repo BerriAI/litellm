@@ -61,6 +61,19 @@ def succeeded(task_id: str, origin: str) -> Mapping[str, JsonValue]:
     }
 
 
+def succeeded_with_input_video(task_id: str, origin: str) -> Mapping[str, JsonValue]:
+    succeeded_task: Final = dict(succeeded(task_id, origin))
+    succeeded_task["usage"] = {
+        "duration": 8,
+        "input_video_duration": 3,
+        "output_video_duration": 5,
+        "SR": 720,
+        "ratio": "16:9",
+        "video_count": 1,
+    }
+    return succeeded_task
+
+
 def unknown(task_id: str, origin: str) -> Mapping[str, JsonValue]:
     return {"request_id": f"req-{task_id}", "output": {"task_id": task_id, "task_status": "UNKNOWN"}}
 

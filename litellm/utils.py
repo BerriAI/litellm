@@ -8471,6 +8471,43 @@ _PUBLIC_MODEL_INFO_KEYS: Final = frozenset(ModelInfo.__required_keys__ | ModelIn
 }
 
 
+def _huggingface_fallback_model_info(
+    model: str,
+    custom_llm_provider: str | None,
+    potential_model_names: PotentialModelNamesAndCustomLLMProvider,
+    model_cost_custom_llm_provider: str | None,
+    *,
+    catalog_only: bool,
+) -> ModelInfoBase | None:
+    if catalog_only or custom_llm_provider != "huggingface":
+        return None
+    if _has_registered_price(_own_model_cost_names(model, potential_model_names), model_cost_custom_llm_provider):
+        return None
+    max_tokens: Final = _get_max_position_embeddings(model_name=model)
+    return ModelInfoBase(
+        key=model,
+        max_tokens=max_tokens,
+        max_input_tokens=None,
+        max_output_tokens=None,
+        input_cost_per_token=0,
+        output_cost_per_token=0,
+        litellm_provider="huggingface",
+        mode="chat",
+        supports_system_messages=None,
+        supports_response_schema=None,
+        supports_function_calling=None,
+        supports_tool_choice=None,
+        supports_assistant_prefill=None,
+        supports_prompt_caching=None,
+        supports_prompt_cache_breakpoint=None,
+        supports_openai_prompt_cache_breakpoint=None,
+        supports_bedrock_converse_cache_point=None,
+        supports_thinking_cache_preservation=None,
+        supports_computer_use=None,
+        supports_pdf_input=None,
+    )
+
+
 def _is_projected_cost_key(cost_key: str, declared_keys: AbstractSet[str]) -> bool:
     return cost_key in declared_keys or _ABOVE_THRESHOLD_COST_KEY.search(cost_key) is not None
 
@@ -8570,36 +8607,15 @@ def _look_up_model_info(
                         e,
                     )
 
-        if (
-            not catalog_only
-            and custom_llm_provider == "huggingface"
-            and not _has_registered_price(
-                _own_model_cost_names(model, potential_model_names), model_cost_custom_llm_provider
-            )
-        ):
-            max_tokens: Final = _get_max_position_embeddings(model_name=model)
-            return ModelInfoBase(
-                key=model,
-                max_tokens=max_tokens,
-                max_input_tokens=None,
-                max_output_tokens=None,
-                input_cost_per_token=0,
-                output_cost_per_token=0,
-                litellm_provider="huggingface",
-                mode="chat",
-                supports_system_messages=None,
-                supports_response_schema=None,
-                supports_function_calling=None,
-                supports_tool_choice=None,
-                supports_assistant_prefill=None,
-                supports_prompt_caching=None,
-                supports_prompt_cache_breakpoint=None,
-                supports_openai_prompt_cache_breakpoint=None,
-                supports_bedrock_converse_cache_point=None,
-                supports_thinking_cache_preservation=None,
-                supports_computer_use=None,
-                supports_pdf_input=None,
-            )
+        huggingface_fallback: Final = _huggingface_fallback_model_info(
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            potential_model_names=potential_model_names,
+            model_cost_custom_llm_provider=model_cost_custom_llm_provider,
+            catalog_only=catalog_only,
+        )
+        if huggingface_fallback is not None:
+            return huggingface_fallback
         else:
             """
             Check if: (in order of specificity)
@@ -8826,6 +8842,11 @@ def _look_up_model_info(
                 input_cost_per_query=_model_info.get("input_cost_per_query", None),
                 cost_per_second=_model_info.get("cost_per_second", None),
                 input_cost_per_second=_model_info.get("input_cost_per_second", None),
+                input_cost_per_second_480p=_model_info.get("input_cost_per_second_480p", None),
+                input_cost_per_second_720p=_model_info.get("input_cost_per_second_720p", None),
+                input_cost_per_second_1080p=_model_info.get("input_cost_per_second_1080p", None),
+                input_cost_per_second_4k=_model_info.get("input_cost_per_second_4k", None),
+                input_cost_per_second_4k_hdr=_model_info.get("input_cost_per_second_4k_hdr", None),
                 input_cost_per_text_message=_model_info.get("input_cost_per_text_message", None),
                 input_cost_per_audio_token=_model_info.get("input_cost_per_audio_token", None),
                 input_cost_per_audio_token_flex=_model_info.get("input_cost_per_audio_token_flex", None),
@@ -8932,6 +8953,7 @@ def _look_up_model_info(
                 output_cost_per_second_768p=_model_info.get("output_cost_per_second_768p", None),
                 output_cost_per_second_2k=_model_info.get("output_cost_per_second_2k", None),
                 output_cost_per_second_4k=_model_info.get("output_cost_per_second_4k", None),
+                output_cost_per_second_4k_hdr=_model_info.get("output_cost_per_second_4k_hdr", None),
                 output_cost_per_video=_model_info.get("output_cost_per_video", None),
                 output_cost_per_video_per_second=_model_info.get("output_cost_per_video_per_second", None),
                 output_cost_per_image=_model_info.get("output_cost_per_image", None),

@@ -27,7 +27,7 @@ pub enum TokenKind {
     Video,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InputUnit {
     Token(TokenKind),
     Character,
@@ -35,7 +35,7 @@ pub enum InputUnit {
     Pixel,
     Query { over_results: Option<NonZeroU64> },
     Request,
-    Second,
+    Second(Option<Resolution>),
     TextMessage,
     AudioSecond,
     VideoSecond { over_seconds: Option<NonZeroU64> },
@@ -146,7 +146,8 @@ impl ImageSize {
 
 impl Resolution {
     pub fn new(label: &str) -> Option<Self> {
-        let digits = label.strip_suffix(['p', 'k'])?;
+        let base = label.strip_suffix("_hdr").unwrap_or(label);
+        let digits = base.strip_suffix(['p', 'k'])?;
         is_digits(digits).then(|| Self(label.into()))
     }
     pub fn as_str(&self) -> &str {
@@ -179,6 +180,7 @@ mod tests {
     #[rstest]
     #[case::progressive("720p", true)]
     #[case::kilo("4k", true)]
+    #[case::hdr_kilo("4k_hdr", true)]
     #[case::bare("720", false)]
     #[case::word("hd", false)]
     fn resolution_labels_are_numbers_with_p_or_k(#[case] label: &str, #[case] valid: bool) {

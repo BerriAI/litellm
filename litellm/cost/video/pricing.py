@@ -54,6 +54,24 @@ def video_output_cost_per_second(
 _video_output_cost_per_second = video_output_cost_per_second
 
 
+def video_input_cost_per_second(
+    model_info: Mapping[str, object],
+    video_resolution: str | None,
+) -> float | None:
+    """Per-second input video rate from model_info, at ``video_resolution`` then the base rate."""
+    r: Final = (video_resolution or "").strip().lower()
+    if r:
+        suffix: Final = _video_resolution_to_cost_field_suffix(r)
+        if suffix is not None:
+            tier_rate: Final = model_info.get(f"input_cost_per_second_{suffix}")
+            if tier_rate is not None:
+                return _native_float(tier_rate)
+    base: Final = model_info.get("input_cost_per_second")
+    if base is not None:
+        return _native_float(base)
+    return None
+
+
 _VIDEO_CLIP_PRICES: Final = TypeAdapter(Mapping[str, Mapping[str, float]])
 
 

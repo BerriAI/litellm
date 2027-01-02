@@ -27,6 +27,18 @@ class VideoGenerationCostCalculator(Protocol):
     def calculate(self, request: VideoGenerationCostRequest) -> float: ...
 
 
+@dataclass(frozen=True, slots=True)
+class VideoStatusCostRequest:
+    model: str
+    custom_llm_provider: str | None
+    usage: object
+    model_info: ModelInfo | None = None
+
+
+class VideoStatusCostCalculator(Protocol):
+    def calculate(self, request: VideoStatusCostRequest) -> float: ...
+
+
 class ProviderVideoGenerationCostCalculator:
     def calculate(self, request: VideoGenerationCostRequest) -> float:
         from litellm.cost.video.pricing import video_generation_cost
@@ -59,6 +71,36 @@ class ProviderVideoGenerationCostCalculator:
             model_info=request.model_info,
             video_resolution=video_resolution,
         ) * _video_count(request.usage)
+
+
+class ProviderVideoStatusCostCalculator:
+    def calculate(self, request: VideoStatusCostRequest) -> float:
+        from litellm.cost.video.pricing import video_input_cost_per_second
+
+        input_video_seconds: Final = _VIDEO_USAGE_NUMBER.validate_python(
+            _video_usage_value(request.usage, "input_video_duration_seconds")
+        )
+        if input_video_seconds is None or input_video_seconds <= 0:
+            return 0.0
+        resolution_value: Final = _video_usage_value(request.usage, "video_resolution")
+        video_resolution: Final = str(resolution_value).strip().lower() if resolution_value is not None else None
+        cost_info: Final = (
+            request.model_info
+            if request.model_info is not None
+            else litellm.get_model_info(
+                model=request.model, custom_llm_provider=request.custom_llm_provider or "openai"
+            )
+        )
+        input_cost_per_second: Final = video_input_cost_per_second(cost_info, video_resolution)
+        if input_cost_per_second is None:
+            verbose_logger.warning(
+                "No input video per-second cost found for video model %s at resolution %s. "
+                "Please add input_cost_per_second pricing to model_prices_and_context_window.json",
+                request.model,
+                video_resolution,
+            )
+            return 0.0
+        return input_cost_per_second * input_video_seconds
 
 
 def _video_usage_value(usage: object, field: str) -> object:

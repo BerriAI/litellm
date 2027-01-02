@@ -83,8 +83,8 @@ struct RegistryDocument {
 
 pub(crate) const FLAT_KEY_PATTERN: &str = concat!(
     r"^(",
-    r"input_cost_per_((audio_|image_|video_)?token|character|image|pixel|query|request|second|text_message|audio_per_second|video_per_second(_above_\d+s_interval)?)",
-    r"|output_cost_per_((audio_|image_|video_|reasoning_)?token|character|image(_\d+(\.\d+)?[Kk]?)?|pixel|second(_\d+[pk])?|video|video_per_second|billable_unit)",
+    r"input_cost_per_((audio_|image_|video_)?token|character|image|pixel|query|request|second(_\d+[pk](_hdr)?)?|text_message|audio_per_second|video_per_second(_above_\d+s_interval)?)",
+    r"|output_cost_per_((audio_|image_|video_|reasoning_)?token|character|image(_\d+(\.\d+)?[Kk]?)?|pixel|second(_\d+[pk](_hdr)?)?|video|video_per_second|billable_unit)",
     r"|cache_read_input_(audio_|image_|video_)?token_cost",
     r"|explicit_cache_read_input_token_cost",
     r"|cache_creation_input_(audio_|image_|video_)?token_cost(_above_1hr|_above_12hr)?",
@@ -314,6 +314,9 @@ mod tests {
     #[case::image_label("output_cost_per_image_0.5K")]
     #[case::lowercase_image_label("output_cost_per_image_2k")]
     #[case::resolution_tier("output_cost_per_second_4k_flex")]
+    #[case::hdr_resolution_tier("output_cost_per_second_4k_hdr")]
+    #[case::input_resolution_tier("input_cost_per_second_720p")]
+    #[case::input_hdr_resolution_tier("input_cost_per_second_4k_hdr")]
     #[case::latency_optimized_tier("output_cost_per_token_latency_optimized")]
     #[case::latency_optimized_cache_write("cache_creation_input_token_cost_latency_optimized")]
     #[case::latency_optimized_band("input_cost_per_token_above_200k_tokens_latency_optimized")]

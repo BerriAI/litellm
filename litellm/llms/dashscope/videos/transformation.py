@@ -4,11 +4,11 @@ delete or remix endpoint, so those raise.
 """
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from math import log
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Final
+from typing import TYPE_CHECKING, Annotated, Final, Literal
 
 import httpx
 from httpx._types import RequestFiles
@@ -70,6 +70,7 @@ class _TaskUsage(BaseModel, frozen=True):
     fps: int | None = None
     SR: int | None = None
     ratio: str | None = None
+    dynamic_range: str | None = None
 
 
 class _TaskResponse(BaseModel, frozen=True):
@@ -78,6 +79,7 @@ class _TaskResponse(BaseModel, frozen=True):
     request_id: str | None = None
     code: str | None = None
     message: str | None = None
+    model: str | None = None
 
 
 DASHSCOPE_VIDEO_DEFAULT_API_BASE: Final = "https://dashscope.aliyuncs.com"
@@ -89,6 +91,9 @@ _EMPTY_PARAMS: Final[dict[str, object]] = {}  # mutable-ok: BaseVideoConfig cont
 
 _TASK_RESPONSE_ADAPTER: Final = TypeAdapter(_TaskResponse)
 _PARAMETERS_ADAPTER: Final = TypeAdapter(dict[str, object])
+_PROVIDER_SPECIFIC_ADAPTER: Final = TypeAdapter(dict[str, object])
+_FRAMES_ADAPTER: Final = TypeAdapter(dict[str, dict[str, str]])
+_MEDIA_LIMITS_ADAPTER: Final = TypeAdapter(dict[str, int])
 
 _STATUS_MAP: Final = MappingProxyType(
     {
@@ -123,6 +128,18 @@ _INPUT_KEYS: Final = ("media", "negative_prompt", *_LEGACY_INPUT_KEYS)
 
 _REFERENCE_INPUT_FIELD: Final = "dashscope_video_reference_input"
 _MEDIA_REFERENCE_TYPES: Final = frozenset({"first_frame", "reference_image"})
+_DEFAULT_DURATION_FIELD: Final = "dashscope_video_default_duration"
+_MIN_DURATION_FIELD: Final = "dashscope_video_min_duration"
+_MAX_DURATION_FIELD: Final = "dashscope_video_max_duration"
+_MEDIA_LIMITS_FIELD: Final = "dashscope_video_media_limits"
+_FRAMES_FIELD: Final = "dashscope_video_frames"
+_ADAPTIVE_RATIO: Final = "adaptive"
+_USAGE_RATIO_ALIASES: Final = MappingProxyType({"17:9": "DCI"})
+_FRAME_MEDIA_TYPES: Final = frozenset({"first_frame", "last_frame"})
+_REFERENCE_MEDIA_TYPES: Final = frozenset({"reference_image", "reference_video", "reference_audio"})
+_FRAMES_TIER_ORDER: Final = ("480p", "720p", "1080p", "4k")
+_EMPTY_FRAMES: Final[Mapping[str, Mapping[str, str]]] = MappingProxyType({})
+_EMPTY_TIER_FRAMES: Final[Mapping[str, str]] = MappingProxyType({})
 
 DASHSCOPE_DEFAULT_DURATION_SECONDS: Final = 5
 DASHSCOPE_DEFAULT_RESOLUTION: Final = "1080P"
@@ -136,6 +153,10 @@ _PARAMETER_KEYS: Final = (
     "seed",
     "prompt_extend",
     "watermark",
+    "dynamic_range",
+    "reference_task_type",
+    "return_last_frame",
+    "output_format",
 )
 
 # Rebuilt into the body by transform_video_create_request, consumed by the http handler, or stamped by the
@@ -151,7 +172,8 @@ _CALLER_PARAMETERS_FIELD: Final = "dashscope_parameters"
 
 _NOT_CALLER_PARAMETERS: Final = frozenset({*_INPUT_KEYS, *_REQUEST_METADATA, "input_reference", "parameters"})
 
-# DashScope bills a reference video's own seconds on top of the output (usage.duration = input + output).
+# DashScope bills a reference video's own seconds on top of the output (usage.duration = input + output) and reports
+# them as usage.input_video_duration, which litellm bills on the first completed status poll.
 _INPUT_VIDEO_MEDIA_TYPE: Final = "reference_video"
 
 _TIER_COST_FIELDS: Final = MappingProxyType(
@@ -159,15 +181,21 @@ _TIER_COST_FIELDS: Final = MappingProxyType(
         "480P": "output_cost_per_second_480p",
         "720P": "output_cost_per_second_720p",
         "1080P": "output_cost_per_second",
+        "4K": "output_cost_per_second_4k",
+        "4K HDR": "output_cost_per_second_4k_hdr",
     }
 )
 
-_RESOLUTION_TIERS: Final = MappingProxyType({480: "480p", 720: "720p", 1080: "1080p"})
+_RESOLUTION_TIERS: Final = MappingProxyType({480: "480p", 720: "720p", 1080: "1080p", 2160: "4k"})
 
 _RESOLUTION_HEIGHT_TIERS: Final[tuple[tuple[int, str], ...]] = (
     (600, "480p"),
     (900, "720p"),
+    (2000, "1080p"),
 )
+
+_RESOLUTION_TIER_ORDER: Final[tuple[str, ...]] = ("480P", "720P", "1080P", "4K")
+_RESOLUTION_TIER_RANK: Final = MappingProxyType({tier: rank for rank, tier in enumerate(_RESOLUTION_TIER_ORDER)})
 
 _SUPPORTED_RATIOS: Final[tuple[tuple[int, int], ...]] = ((16, 9), (9, 16), (1, 1), (4, 3), (3, 4))
 
@@ -182,6 +210,10 @@ class _KnownParameters(BaseModel, frozen=True):
     watermark: StrictBool | None = None
     resolution: StrictStr | None = None
     ratio: StrictStr | None = None
+    dynamic_range: Literal["sdr", "hdr"] | None = None
+    reference_task_type: Literal["auto", "reference", "edit", "extend"] | None = None
+    return_last_frame: StrictBool | None = None
+    output_format: Literal["mp4", "mov"] | None = None
 
 
 def _video_error(raw_response: httpx.Response, status_code: int, message: str) -> DashScopeVideoError:
@@ -249,8 +281,19 @@ def _resolution_from_size(size: str) -> str | None:
     shortest_side: Final = min(dimensions)
     return next(
         (label.upper() for threshold, label in _RESOLUTION_HEIGHT_TIERS if shortest_side < threshold),
-        "1080P",
+        "4K",
     )
+
+
+def _priced_resolution(nominal: str, priced_tiers: tuple[str, ...]) -> str:
+    """A size above the highest tier the model is offered at bills at the highest tier it does offer."""
+    if nominal in priced_tiers:
+        return nominal
+    nominal_rank: Final = _RESOLUTION_TIER_RANK.get(nominal, len(_RESOLUTION_TIER_ORDER))
+    lower: Final = tuple(
+        (rank, tier) for tier, rank in _RESOLUTION_TIER_RANK.items() if tier in priced_tiers and rank < nominal_rank
+    )
+    return max(lower)[1] if lower else nominal
 
 
 def _duration_param(seconds: object) -> int | None:
@@ -275,6 +318,10 @@ def _unsupported_value(model: str, message: str) -> UnsupportedParamsError:
     )
 
 
+def _invalid_request(model: str, message: str) -> UnsupportedParamsError:
+    return UnsupportedParamsError(message=message, model=model, llm_provider="dashscope")
+
+
 def _duration_fields(seconds: object, model: str, drop_params: bool) -> Mapping[str, object]:
     if seconds is None:
         return _EMPTY_PARAMS
@@ -286,10 +333,121 @@ def _duration_fields(seconds: object, model: str, drop_params: bool) -> Mapping[
     raise _unsupported_value(model, f"seconds must be a whole number of seconds, got {seconds!r}")
 
 
+def _invalid_size(model: str, size: object) -> UnsupportedParamsError:
+    return _unsupported_value(model, f"size must be WIDTHxHEIGHT or a WIDTH:HEIGHT ratio, got {size!r}")
+
+
+def _ratio_dimensions(size: str) -> tuple[int, int] | None:
+    width_str, separator, height_str = size.partition(":")
+    if not separator or not (width_str.isdigit() and height_str.isdigit()):
+        return None
+    width, height = int(width_str), int(height_str)
+    return (width, height) if width and height else None
+
+
+def _ratio_aspects(tier_frames: Mapping[str, str]) -> Mapping[str, float]:
+    return MappingProxyType(
+        {
+            ratio_name: dimensions[0] / dimensions[1]
+            for ratio_name, pixels in tier_frames.items()
+            if (dimensions := _size_dimensions(pixels)) is not None and dimensions[0] and dimensions[1]
+        }
+    )
+
+
+def _snap_ratio(width: int, height: int, aspects: Mapping[str, float]) -> str | None:
+    if not width or not height or not aspects:
+        return None
+    aspect: Final = width / height
+    return min(aspects, key=lambda ratio: abs(log(aspect / aspects[ratio])))
+
+
+def _frames_tier_key(tier: str) -> str:
+    return tier.removesuffix(" HDR").strip().lower()
+
+
+def _available_frames(
+    frames: Mapping[str, Mapping[str, str]], priced_tiers: tuple[str, ...]
+) -> Mapping[str, Mapping[str, str]]:
+    return MappingProxyType(
+        {
+            tier: frames[tier]
+            for tier in _FRAMES_TIER_ORDER
+            if tier in frames and any(_frames_tier_key(priced) == tier for priced in priced_tiers)
+        }
+    )
+
+
+def _available_sizes(available: Mapping[str, Mapping[str, str]]) -> Iterator[tuple[str, str, str]]:
+    for tier, tier_frames in available.items():
+        for ratio_name, pixels in tier_frames.items():
+            yield ratio_name, tier.upper(), pixels
+
+
+def _frames_size_fields(
+    size: str,
+    frames: Mapping[str, Mapping[str, str]],
+    priced_tiers: tuple[str, ...],
+) -> Mapping[str, object] | None:
+    available: Final = _available_frames(frames, priced_tiers)
+    ratio_dimensions: Final = _ratio_dimensions(size)
+    if ratio_dimensions is not None:
+        default_frames: Final = available.get("1080p") or next(iter(available.values()), _EMPTY_TIER_FRAMES)
+        chosen: Final = _snap_ratio(ratio_dimensions[0], ratio_dimensions[1], _ratio_aspects(default_frames))
+        return None if chosen is None else MappingProxyType({"ratio": chosen})
+    dimensions: Final = _size_dimensions(size)
+    if dimensions is None:
+        return None
+    exact: Final = next(
+        (
+            (ratio_name, tier)
+            for ratio_name, tier, pixels in _available_sizes(available)
+            if _size_dimensions(pixels) == dimensions
+        ),
+        None,
+    )
+    if exact is not None:
+        return MappingProxyType({"ratio": exact[0], "resolution": exact[1]})
+    nominal: Final = _resolution_from_size(size)
+    resolution: Final = _priced_resolution(nominal, priced_tiers) if nominal is not None else None
+    if resolution is None:
+        return None
+    tier_frames: Final = available.get(_frames_tier_key(resolution), _EMPTY_TIER_FRAMES)
+    tier_chosen: Final = _snap_ratio(dimensions[0], dimensions[1], _ratio_aspects(tier_frames))
+    if tier_chosen is None:
+        return None
+    return MappingProxyType({"ratio": tier_chosen, "resolution": resolution})
+
+
+def _ratio_problem(ratio: object, tier: str, frames: Mapping[str, Mapping[str, str]]) -> str | None:
+    if ratio is None:
+        return None
+    tier_key: Final = _frames_tier_key(tier)
+    tier_frames: Final = frames.get(tier_key, _EMPTY_TIER_FRAMES)
+    if isinstance(ratio, str):
+        value: Final = ratio.strip()
+        if value == _ADAPTIVE_RATIO or value in tier_frames:
+            return None
+    options: Final = ", ".join((_ADAPTIVE_RATIO, *tier_frames))
+    return f"ratio {ratio!r} is not accepted at resolution {tier_key.upper()}, use one of {options}"
+
+
+def _extend_ratio_problem(task_type: object, ratio: object, ratio_dropped: bool) -> str | None:
+    if task_type != "extend" or ratio_dropped or not isinstance(ratio, str):
+        return None
+    if ratio.strip() == _ADAPTIVE_RATIO:
+        return None
+    return (
+        "reference_task_type 'extend' requires ratio 'adaptive'; pass parameters ratio='adaptive' with an explicit "
+        "resolution instead of size"
+    )
+
+
 def _size_fields(size: object, model: str, drop_params: bool) -> Mapping[str, object]:
     if size is None:
         return _EMPTY_PARAMS
-    if not _priced_tiers(model):
+    priced_tiers: Final = _priced_tiers(model)
+    if not priced_tiers:
         if drop_params:
             return _EMPTY_PARAMS
         raise _unsupported_value(
@@ -297,12 +455,25 @@ def _size_fields(size: object, model: str, drop_params: bool) -> Mapping[str, ob
             f"size only maps onto DashScope video models in litellm's cost map, and {model} is not one, so send "
             "DashScope's own size fields inside parameters",
         )
-    ratio: Final = _ratio_from_size(size) if isinstance(size, str) else None
-    if ratio is None or not isinstance(size, str):
+    if not isinstance(size, str):
         if drop_params:
             return _EMPTY_PARAMS
-        raise _unsupported_value(model, f"size must be WIDTHxHEIGHT or a WIDTH:HEIGHT ratio, got {size!r}")
-    resolution: Final = _resolution_from_size(size)
+        raise _invalid_size(model, size)
+    frames: Final = _frames(model)
+    if frames:
+        mapped: Final = _frames_size_fields(size, frames, priced_tiers)
+        if mapped is not None:
+            return mapped
+        if drop_params:
+            return _EMPTY_PARAMS
+        raise _invalid_size(model, size)
+    ratio: Final = _ratio_from_size(size)
+    if ratio is None:
+        if drop_params:
+            return _EMPTY_PARAMS
+        raise _invalid_size(model, size)
+    nominal: Final = _resolution_from_size(size)
+    resolution: Final = _priced_resolution(nominal, priced_tiers) if nominal is not None else None
     return MappingProxyType({"ratio": ratio} if resolution is None else {"ratio": ratio, "resolution": resolution})
 
 
@@ -351,19 +522,68 @@ def _caller_parameters(parameters: Mapping[str, object], extra_body: object) -> 
     )
 
 
-class _MediaEntry(BaseModel, frozen=True):
-    type: str | None = None
+class _MediaItem(BaseModel, frozen=True):
+    type: StrictStr
+    url: StrictStr
 
 
-_MEDIA_ADAPTER: Final = TypeAdapter(tuple[_MediaEntry, ...])
+_MEDIA_ITEMS_ADAPTER: Final = TypeAdapter(tuple[_MediaItem, ...])
 
 
-def _has_input_video(media: object) -> bool:
+def _is_oss_url(value: object) -> bool:
+    return isinstance(value, str) and value.startswith("oss://")
+
+
+def _media_entries(media: object) -> tuple[_MediaItem, ...]:
     try:
-        entries: Final = _MEDIA_ADAPTER.validate_python(media)
+        return _MEDIA_ITEMS_ADAPTER.validate_python(media)
     except ValidationError:
-        return False
-    return any(entry.type == _INPUT_VIDEO_MEDIA_TYPE for entry in entries)
+        return ()
+
+
+def _uses_oss_resource(request_input: Mapping[str, object]) -> bool:
+    if any(_is_oss_url(entry.url) for entry in _media_entries(request_input.get("media"))):
+        return True
+    return any(_is_oss_url(request_input.get(key)) for key in _LEGACY_INPUT_KEYS)
+
+
+def _media_problem(media: object, task_type: str | None, limits: Mapping[str, int]) -> str | None:
+    if task_type == "edit":
+        return (
+            "reference_task_type 'edit' is not supported through litellm: it takes smart duration (duration=-1) and "
+            "an adaptive ratio, and smart duration cannot be billed when the task is created"
+        )
+    if media is None:
+        if task_type in ("reference", "extend"):
+            return f"reference_task_type {task_type!r} needs reference media in the media array"
+        return None
+    entries: Final = _media_entries(media)
+    if not entries:
+        return "media must be a non-empty array of objects with a string 'type' and a string 'url'"
+    unsupported: Final = next((entry.type for entry in entries if entry.type not in limits), None)
+    if unsupported is not None:
+        return f"media type {unsupported!r} is not supported, use one of: {', '.join(limits)}"
+    over_limit: Final = next(
+        (
+            (medium, limits[medium])
+            for medium in limits
+            if sum(1 for entry in entries if entry.type == medium) > limits[medium]
+        ),
+        None,
+    )
+    if over_limit is not None:
+        medium, limit = over_limit
+        occurrences: Final = sum(1 for entry in entries if entry.type == medium)
+        noun: Final = "entry" if limit == 1 else "entries"
+        return f"media array accepts at most {limit} {noun} of type {medium}, got {occurrences}"
+    types: Final = frozenset(entry.type for entry in entries)
+    if types & _FRAME_MEDIA_TYPES and types & _REFERENCE_MEDIA_TYPES:
+        return "first_frame and last_frame cannot be combined with reference_image, reference_video or reference_audio"
+    if task_type == "extend" and types != frozenset({_INPUT_VIDEO_MEDIA_TYPE}):
+        return "reference_task_type 'extend' accepts only reference_video media"
+    if task_type == "reference" and not types & _REFERENCE_MEDIA_TYPES:
+        return "reference_task_type 'reference' needs reference_image, reference_video or reference_audio media"
+    return None
 
 
 def _dashscope_model_info(model: str) -> ModelInfo | None:
@@ -384,33 +604,97 @@ def _priced_tiers(model: str) -> tuple[str, ...] | None:
     return tuple(tier for tier, cost_field in _TIER_COST_FIELDS.items() if info.get(cost_field) is not None)
 
 
-def _is_priced_tier(resolution: object, priced_tiers: tuple[str, ...]) -> bool:
-    return isinstance(resolution, str) and resolution.strip().upper() in priced_tiers
+def _is_priced_tier(tier: object, priced_tiers: tuple[str, ...]) -> bool:
+    return isinstance(tier, str) and tier.strip().upper() in priced_tiers
+
+
+def _is_hdr(dynamic_range: object) -> bool:
+    return isinstance(dynamic_range, str) and dynamic_range.strip().lower() == "hdr"
+
+
+def _requested_tier(resolution: object, dynamic_range: object) -> str | None:
+    if not isinstance(resolution, str) or not resolution.strip():
+        return None
+    tier: Final = resolution.strip().upper()
+    return f"{tier} HDR" if _is_hdr(dynamic_range) else tier
+
+
+def _provider_specific(model: str) -> Mapping[str, object]:
+    info: Final = _dashscope_model_info(model)
+    provider_specific: Final = info.get("provider_specific_entry") if info is not None else None
+    try:
+        return MappingProxyType(_PROVIDER_SPECIFIC_ADAPTER.validate_python(provider_specific))
+    except ValidationError:
+        return _EMPTY_PARAMS
+
+
+def _default_duration_seconds(model: str) -> int:
+    value: Final = _provider_specific(model).get(_DEFAULT_DURATION_FIELD)
+    return value if isinstance(value, int) and not isinstance(value, bool) else DASHSCOPE_DEFAULT_DURATION_SECONDS
 
 
 def _media_reference_type(model: str) -> str | None:
     """Models without the field predate the media array and take the image on the flat ``img_url`` field."""
-    info: Final = _dashscope_model_info(model)
-    if info is None:
-        return None
-    provider_specific: Final = info.get("provider_specific_entry")
-    value: Final = provider_specific.get(_REFERENCE_INPUT_FIELD) if isinstance(provider_specific, Mapping) else None
+    value: Final = _provider_specific(model).get(_REFERENCE_INPUT_FIELD)
     return value if isinstance(value, str) and value in _MEDIA_REFERENCE_TYPES else None
 
 
-def _resolution_label(usage: _TaskUsage | None, requested_resolution: object) -> str | None:
+def _plain_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _duration_range(model: str) -> tuple[int, int] | None:
+    specific: Final = _provider_specific(model)
+    minimum: Final = _plain_int(specific.get(_MIN_DURATION_FIELD))
+    maximum: Final = _plain_int(specific.get(_MAX_DURATION_FIELD))
+    if minimum is not None and maximum is not None:
+        return min(minimum, maximum), max(minimum, maximum)
+    return None
+
+
+def _frames(model: str) -> Mapping[str, Mapping[str, str]]:
+    value: Final = _provider_specific(model).get(_FRAMES_FIELD)
+    try:
+        return MappingProxyType(_FRAMES_ADAPTER.validate_python(value))
+    except ValidationError:
+        return _EMPTY_FRAMES
+
+
+def _duration_problem(duration: object, model: str) -> str | None:
+    bounds: Final = _duration_range(model)
+    if bounds is None or not isinstance(duration, int) or isinstance(duration, bool):
+        return None
+    minimum, maximum = bounds
+    if minimum <= duration <= maximum:
+        return None
+    return f"duration must be between {minimum} and {maximum} seconds for {model}, got {duration}"
+
+
+def _media_limits(model: str) -> Mapping[str, int] | None:
+    value: Final = _provider_specific(model).get(_MEDIA_LIMITS_FIELD)
+    try:
+        return MappingProxyType(_MEDIA_LIMITS_ADAPTER.validate_python(value))
+    except ValidationError:
+        return None
+
+
+def _resolution_label(
+    usage: _TaskUsage | None, requested_resolution: object, requested_dynamic_range: object
+) -> str | None:
     if usage is not None and isinstance(usage.SR, int) and not isinstance(usage.SR, bool):
         tier: Final = _RESOLUTION_TIERS.get(usage.SR)
         if tier is not None:
-            return tier
+            return f"{tier}_hdr" if _is_hdr(usage.dynamic_range) else tier
     if isinstance(requested_resolution, str) and requested_resolution.strip():
-        return requested_resolution.strip().lower()
+        label: Final = requested_resolution.strip().lower()
+        return f"{label}_hdr" if _is_hdr(requested_dynamic_range) else label
     return None
 
 
 def _video_usage(usage: _TaskUsage | None, requested: Mapping[str, object]) -> Mapping[str, object]:
     """
     ``usage.duration`` is DashScope's billed duration, including input video seconds, so it beats the request.
+    ``usage.input_video_duration`` is carried separately because those seconds are billed once the task completes.
     """
     billed_duration: Final = usage.duration if usage is not None else None
     requested_duration: Final = requested.get("duration")
@@ -423,11 +707,21 @@ def _video_usage(usage: _TaskUsage | None, requested: Mapping[str, object]) -> M
         and requested_duration > 0
         else None
     )
-    resolution: Final = _resolution_label(usage, requested.get("resolution"))
+    input_duration: Final = usage.input_video_duration if usage is not None else None
+    input_video_duration_seconds: Final = (
+        float(input_duration)
+        if isinstance(input_duration, (int, float)) and not isinstance(input_duration, bool) and input_duration > 0
+        else None
+    )
+    resolution: Final = _resolution_label(usage, requested.get("resolution"), requested.get("dynamic_range"))
     return MappingProxyType(
         {
             key: value
-            for key, value in (("duration_seconds", duration_seconds), ("video_resolution", resolution))
+            for key, value in (
+                ("duration_seconds", duration_seconds),
+                ("input_video_duration_seconds", input_video_duration_seconds),
+                ("video_resolution", resolution),
+            )
             if value is not None
         }
     )
@@ -454,10 +748,18 @@ def _error_block(output: _TaskOutput) -> Mapping[str, object] | None:
     )
 
 
-def _size_from_usage(usage: _TaskUsage | None) -> str | None:
+def _size_from_usage(usage: _TaskUsage | None, model: str | None = None) -> str | None:
     if usage is None or not isinstance(usage.SR, int) or isinstance(usage.SR, bool) or usage.SR <= 0:
         return None
-    if not usage.ratio or ":" not in usage.ratio:
+    if not usage.ratio:
+        return None
+    tier: Final = _RESOLUTION_TIERS.get(usage.SR)
+    if tier is not None and model is not None:
+        ratio_key: Final = _USAGE_RATIO_ALIASES.get(usage.ratio, usage.ratio)
+        listed: Final = _frames(model).get(tier, _EMPTY_TIER_FRAMES).get(ratio_key)
+        if listed is not None:
+            return listed
+    if ":" not in usage.ratio:
         return None
     width_str, _, height_str = usage.ratio.partition(":")
     if not (width_str.isdigit() and height_str.isdigit()):
@@ -493,6 +795,7 @@ def _video_object_from_task(
     usage: Final = _video_usage(task.usage, requested or _EMPTY_PARAMS)
     seconds: Final = usage.get("duration_seconds")
     error_block: Final = _error_block(output)
+    size_model: Final = model if model is not None and _frames(model) else task.model
     return VideoObject(
         id=output.task_id,
         object="video",
@@ -501,7 +804,7 @@ def _video_object_from_task(
         completed_at=_timestamp(output.end_time) if status == "completed" else None,
         error=dict(error_block) if error_block is not None else None,
         seconds=str(seconds) if seconds is not None else None,
-        size=_size_from_usage(task.usage),
+        size=_size_from_usage(task.usage, model=size_model),
         model=model,
         usage=dict(usage) if usage else None,
     )
@@ -550,6 +853,10 @@ class DashScopeVideoConfig(BaseVideoConfig):
             "watermark",
             "negative_prompt",
             "parameters",
+            "dynamic_range",
+            "reference_task_type",
+            "return_last_frame",
+            "output_format",
             *_LEGACY_INPUT_KEYS,
         ]
 
@@ -678,7 +985,18 @@ class DashScopeVideoConfig(BaseVideoConfig):
                 **(_object_fields(video_create_optional_request_params.get(_CALLER_PARAMETERS_FIELD)) or _EMPTY_PARAMS),
             }
         )
-        if requested_parameters.get("duration") == DASHSCOPE_SMART_DURATION:
+        if _uses_oss_resource(request_input):
+            headers["X-DashScope-OssResourceResolve"] = "enable"  # rebind-ok: request headers are mutable
+        drop_params: Final = _drops_params(litellm_params)
+        malformed: Final = _malformed_parameters(requested_parameters)
+        if malformed and not drop_params:
+            raise _unsupported_value(model, "; ".join(f"invalid {field}: {message}" for field, message in malformed))
+        malformed_fields: Final = frozenset(field for field, _ in malformed)
+        accepted: Final = {key: value for key, value in requested_parameters.items() if key not in malformed_fields}
+        duration: Final = accepted.get("duration")
+        if duration == DASHSCOPE_SMART_DURATION or (
+            duration is None and _default_duration_seconds(model) == DASHSCOPE_SMART_DURATION
+        ):
             raise UnsupportedParamsError(
                 message=(
                     "Smart duration (duration=-1) is not supported through litellm: the video is billed when the task "
@@ -687,31 +1005,53 @@ class DashScopeVideoConfig(BaseVideoConfig):
                 model=model,
                 llm_provider="dashscope",
             )
-        if _has_input_video(request_input.get("media")):
-            raise UnsupportedParamsError(
-                message=(
-                    "Video input (a reference_video media entry) is not supported through litellm: DashScope bills "
-                    "the input video's seconds on top of the output, and the video is billed when the task is "
-                    "created, before that length is known."
-                ),
-                model=model,
-                llm_provider="dashscope",
-            )
-        drop_params: Final = _drops_params(litellm_params)
-        malformed: Final = _malformed_parameters(requested_parameters)
-        if malformed and not drop_params:
-            raise _unsupported_value(model, "; ".join(f"invalid {field}: {message}" for field, message in malformed))
-        resolution: Final = requested_parameters.get("resolution")
-        priced_tiers: Final = _priced_tiers(model) if resolution is not None else None
-        drops_resolution: Final = priced_tiers is not None and not _is_priced_tier(resolution, priced_tiers)
+        resolution: Final = accepted.get("resolution")
+        tier: Final = _requested_tier(
+            resolution if resolution is not None else DASHSCOPE_DEFAULT_RESOLUTION,
+            accepted.get("dynamic_range"),
+        )
+        priced_tiers: Final = _priced_tiers(model)
+        drops_resolution: Final = priced_tiers is not None and not _is_priced_tier(tier, priced_tiers)
         if drops_resolution and not drop_params:
             raise _unsupported_value(
                 model,
-                f"{model} is not offered at resolution {resolution!r}, only at {', '.join(priced_tiers or ())}",
+                f"{model} is not offered at resolution {tier!r}, only at {', '.join(priced_tiers or ())}",
             )
-        dropped: Final = frozenset({*(field for field, _ in malformed), *(("resolution",) if drops_resolution else ())})
+        dropped: Final = frozenset(
+            {
+                *malformed_fields,
+                *(("resolution", "dynamic_range") if drops_resolution else ()),
+            }
+        )
+        duration_problem: Final = _duration_problem(duration, model)
+        if duration_problem is not None:
+            raise _invalid_request(model, duration_problem)
+        effective_tier: Final = DASHSCOPE_DEFAULT_RESOLUTION if drops_resolution or tier is None else tier
+        frames: Final = _frames(model)
+        ratio: Final = accepted.get("ratio")
+        ratio_problem: Final = _ratio_problem(ratio, effective_tier, frames) if frames else None
+        if ratio_problem is not None and not drop_params:
+            raise _unsupported_value(model, ratio_problem)
+        ratio_dropped: Final = ratio_problem is not None and drop_params
+        limits: Final = _media_limits(model)
+        task_type: Final = accepted.get("reference_task_type")
+        media_problem: Final = (
+            _media_problem(
+                request_input.get("media"),
+                task_type if isinstance(task_type, str) else None,
+                limits,
+            )
+            if limits is not None
+            else None
+        )
+        if media_problem is not None:
+            raise _invalid_request(model, media_problem)
+        extend_ratio_problem: Final = _extend_ratio_problem(task_type, ratio, ratio_dropped)
+        if extend_ratio_problem is not None:
+            raise _invalid_request(model, extend_ratio_problem)
+        dropped_fields: Final = dropped | (frozenset({"ratio"}) if ratio_dropped else frozenset[str]())
         parameters: Final[dict[str, object]] = {  # mutable-ok: request body dict, JSON-serialized by the handler
-            key: value for key, value in requested_parameters.items() if key not in dropped
+            key: value for key, value in requested_parameters.items() if key not in dropped_fields
         }
 
         request_data: Final[dict[str, object]] = {  # mutable-ok: request body dict, JSON-serialized by the handler
@@ -747,7 +1087,7 @@ class DashScopeVideoConfig(BaseVideoConfig):
         request_data: dict[str, object] | None = None,  # mutable-ok: BaseVideoConfig contract
     ) -> VideoObject:
         task: Final = _parse_task_response(raw_response)
-        requested: Final = self._requested_parameters(request_data)
+        requested: Final = self._requested_parameters(request_data, model)
         video_obj: Final = _video_object_from_task(task, raw_response, model=model, requested=requested)
         if custom_llm_provider and video_obj.id:
             requested_model, served_model = routed_video_models(logging_obj) or (model, None)
@@ -757,7 +1097,7 @@ class DashScopeVideoConfig(BaseVideoConfig):
         return video_obj
 
     @staticmethod
-    def _requested_parameters(request_data: Mapping[str, object] | None) -> Mapping[str, object]:
+    def _requested_parameters(request_data: Mapping[str, object] | None, model: str) -> Mapping[str, object]:
         """
         The create call is the only billed one, so an omitted duration or tier bills DashScope's defaults, not zero.
         """
@@ -767,7 +1107,7 @@ class DashScopeVideoConfig(BaseVideoConfig):
         )
         return MappingProxyType(
             {
-                "duration": DASHSCOPE_DEFAULT_DURATION_SECONDS,
+                "duration": _default_duration_seconds(model),
                 "resolution": DASHSCOPE_DEFAULT_RESOLUTION,
                 **requested,
             }

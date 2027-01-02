@@ -194,13 +194,16 @@ fn input_unit(unit: &str) -> Option<InputUnit> {
     if let Some(kind) = token_kind(unit) {
         return Some(InputUnit::Token(kind));
     }
+    if let Some(("second", label)) = unit.split_once('_') {
+        return Resolution::new(label).map(|resolution| InputUnit::Second(Some(resolution)));
+    }
     match unit {
         "character" => Some(InputUnit::Character),
         "image" => Some(InputUnit::Image),
         "pixel" => Some(InputUnit::Pixel),
         "query" => Some(InputUnit::Query { over_results: None }),
         "request" => Some(InputUnit::Request),
-        "second" => Some(InputUnit::Second),
+        "second" => Some(InputUnit::Second(None)),
         "text_message" => Some(InputUnit::TextMessage),
         "audio_per_second" => Some(InputUnit::AudioSecond),
         "video_per_second" => Some(InputUnit::VideoSecond { over_seconds: None }),
@@ -345,6 +348,34 @@ mod tests {
             None
         )
     )]
+    #[case::hdr_resolution(
+        "output_cost_per_second_4k_hdr",
+        key(
+            Meter::Output(OutputUnit::Second(Resolution::new("4k_hdr"))),
+            Band::Base,
+            None
+        )
+    )]
+    #[case::input_resolution(
+        "input_cost_per_second_480p",
+        key(
+            Meter::Input(InputUnit::Second(Resolution::new("480p"))),
+            Band::Base,
+            None
+        )
+    )]
+    #[case::input_hdr_resolution(
+        "input_cost_per_second_4k_hdr",
+        key(
+            Meter::Input(InputUnit::Second(Resolution::new("4k_hdr"))),
+            Band::Base,
+            None
+        )
+    )]
+    #[case::input_second(
+        "input_cost_per_second",
+        key(Meter::Input(InputUnit::Second(None)), Band::Base, None)
+    )]
     #[case::video_interval(
         "input_cost_per_video_per_second_above_8s_interval",
         key(Meter::Input(InputUnit::VideoSecond { over_seconds: NonZeroU64::new(8) }), Band::Base, None)
@@ -385,6 +416,7 @@ mod tests {
     #[case::cache_unit_must_be_token("cache_read_input_character_cost")]
     #[case::bad_image_size("output_cost_per_image_big")]
     #[case::bad_resolution("output_cost_per_second_hd")]
+    #[case::bad_input_resolution("input_cost_per_second_hd")]
     #[case::unknown_feature("telepathy_cost_per_page")]
     #[case::empty("")]
     #[case::half_of_the_latency_tier("input_cost_per_token_optimized")]
