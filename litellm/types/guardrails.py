@@ -167,6 +167,7 @@ class SupportedGuardrailIntegrations(Enum):
     REALMLABS = "realmlabs"
     TRENDAI = "trendai"
 
+    TAMARILLO = "tamarillo"
 
 class Role(Enum):
     SYSTEM = "system"
