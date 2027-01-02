@@ -108,20 +108,35 @@ def classify_upstream_token_rejection(
     response: httpx.Response,
     credential_source: CredentialSource,
     log_context: str,
+    grant_type: str | None = None,
 ) -> UpstreamOAuthFault:
     """Classify a token-endpoint rejection into exactly one fault: a body with an RFC 6749 §5.2
     ``error`` field goes through blame assignment (:func:`_classify_oauth_error_code`); anything
-    without a usable ``error`` field is an upstream protocol fault."""
+    without a usable ``error`` field is an upstream protocol fault. ``unauthorized_client`` on a
+    refresh grant is the one exception to blame assignment: some authorization servers (Atlassian)
+    send it for a dead refresh token, and they send the same body for a bad client, so it relays as
+    ``invalid_grant`` because re-authorizing is the only step that resolves either case."""
     parsed: Final = _safe_json(response)
     fields: Final = _dict_fields(parsed)
     code: Final = _bounded_field(fields.get("error"))
     if code is None:
         _log_out_of_contract("token", response, log_context)
         return UpstreamProtocolFault(note=f"upstream token endpoint returned HTTP {response.status_code}")
+    description: Final = _bounded_field(fields.get("error_description"))
+    error_uri: Final = _bounded_field(fields.get("error_uri"))
+    if grant_type == "refresh_token" and code == "unauthorized_client" and credential_source == "gateway_stored":
+        verbose_logger.warning(
+            "MCP server %s: upstream authorization server rejected a refresh with unauthorized_client (%s); "
+            "returning invalid_grant so the client signs in again. If new sign-ins fail too, verify the MCP "
+            "server's client_id and client_secret and that the client is allowed the refresh_token grant",
+            log_context,
+            description or "<no description>",
+        )
+        return CallerRejected(code="invalid_grant", description=description, error_uri=error_uri)
     return _classify_oauth_error_code(
         code,
-        description=_bounded_field(fields.get("error_description")),
-        error_uri=_bounded_field(fields.get("error_uri")),
+        description=description,
+        error_uri=error_uri,
         credential_source=credential_source,
         log_context=log_context,
     )
