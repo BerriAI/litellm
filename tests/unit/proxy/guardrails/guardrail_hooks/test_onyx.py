@@ -265,6 +265,92 @@ class TestOnyxGuardrail:
             assert timeout_param.read == 15.0
             assert timeout_param.connect == 5.0
 
+    def test_initialization_uses_float_env_var_when_timeout_omitted(self, monkeypatch: pytest.MonkeyPatch):
+        """Test that ONYX_TIMEOUT is honored as a float when timeout is omitted."""
+        monkeypatch.setenv("ONYX_API_KEY", "test-api-key")
+        monkeypatch.setenv("ONYX_TIMEOUT", "12.5")
+
+        with patch(
+            "litellm.proxy.guardrails.guardrail_hooks.onyx.onyx.get_async_httpx_client"
+        ) as mock_get_client:
+            mock_get_client.return_value = MagicMock()
+            OnyxGuardrail(
+                guardrail_name="test-guard",
+                event_hook="pre_call",
+                default_on=True,
+            )
+
+            mock_get_client.assert_called_once()
+            call_kwargs = mock_get_client.call_args.kwargs
+            timeout_param = call_kwargs["params"]["timeout"]
+            assert timeout_param.read == 12.5
+            assert timeout_param.connect == 5.0
+
+    def test_initialization_empty_env_var_falls_back_to_default(self, monkeypatch: pytest.MonkeyPatch):
+        """Test that empty ONYX_TIMEOUT falls back to 10.0 without crashing."""
+        monkeypatch.setenv("ONYX_API_KEY", "test-api-key")
+        monkeypatch.setenv("ONYX_TIMEOUT", "")
+
+        with patch(
+            "litellm.proxy.guardrails.guardrail_hooks.onyx.onyx.get_async_httpx_client"
+        ) as mock_get_client:
+            mock_get_client.return_value = MagicMock()
+            OnyxGuardrail(
+                guardrail_name="test-guard",
+                event_hook="pre_call",
+                default_on=True,
+            )
+
+            mock_get_client.assert_called_once()
+            call_kwargs = mock_get_client.call_args.kwargs
+            timeout_param = call_kwargs["params"]["timeout"]
+            assert timeout_param.read == 10.0
+            assert timeout_param.connect == 5.0
+
+    def test_initialization_explicit_float_timeout_overrides_env_var(self, monkeypatch: pytest.MonkeyPatch):
+        """Test that explicit float timeout=5.5 overrides ONYX_TIMEOUT."""
+        monkeypatch.setenv("ONYX_API_KEY", "test-api-key")
+        monkeypatch.setenv("ONYX_TIMEOUT", "12.5")
+
+        with patch(
+            "litellm.proxy.guardrails.guardrail_hooks.onyx.onyx.get_async_httpx_client"
+        ) as mock_get_client:
+            mock_get_client.return_value = MagicMock()
+            OnyxGuardrail(
+                guardrail_name="test-guard",
+                event_hook="pre_call",
+                default_on=True,
+                timeout=5.5,
+            )
+
+            mock_get_client.assert_called_once()
+            call_kwargs = mock_get_client.call_args.kwargs
+            timeout_param = call_kwargs["params"]["timeout"]
+            assert timeout_param.read == 5.5
+            assert timeout_param.connect == 5.0
+
+    def test_initialization_explicit_zero_timeout_is_preserved(self, monkeypatch: pytest.MonkeyPatch):
+        """Test that explicit timeout=0.0 is preserved instead of falling back."""
+        monkeypatch.setenv("ONYX_API_KEY", "test-api-key")
+        monkeypatch.setenv("ONYX_TIMEOUT", "12.5")
+
+        with patch(
+            "litellm.proxy.guardrails.guardrail_hooks.onyx.onyx.get_async_httpx_client"
+        ) as mock_get_client:
+            mock_get_client.return_value = MagicMock()
+            OnyxGuardrail(
+                guardrail_name="test-guard",
+                event_hook="pre_call",
+                default_on=True,
+                timeout=0.0,
+            )
+
+            mock_get_client.assert_called_once()
+            call_kwargs = mock_get_client.call_args.kwargs
+            timeout_param = call_kwargs["params"]["timeout"]
+            assert timeout_param.read == 0.0
+            assert timeout_param.connect == 5.0
+
     @pytest.mark.asyncio
     async def test_apply_guardrail_request_no_violations(self, monkeypatch: pytest.MonkeyPatch):
         """Test apply_guardrail for request with no violations detected."""
