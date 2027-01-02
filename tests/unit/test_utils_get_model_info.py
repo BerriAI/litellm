@@ -16,7 +16,7 @@ from litellm import get_model_info
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.llms.bedrock.common_utils import BedrockModelInfo
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
-from litellm.types.utils import ModelInfoBase
+from litellm.types.utils import LlmProvidersSet, ModelInfoBase
 from litellm.utils import (
     _invalidate_model_cost_lowercase_map,
     bedrock_native_output_default,
@@ -762,3 +762,74 @@ def test_get_model_info_returns_every_capability_key_the_cost_map_sets(monkeypat
     dropped: Final = {field: row for field, row in returned_per_capability.items() if row[1] != row[2]}
 
     assert dropped == {}, f"get_model_info drops or changes these cost-map keys (model, cost map, returned): {dropped}"
+
+
+_GLOBAL_AZURE_OPENAI_BASE: Final = "https://qa-resource.openai.azure.com"
+
+
+def _answered_key(model: str) -> str:
+    try:
+        return get_model_info(model=model)["key"]
+    except Exception as e:  # noqa: BLE001  # a name the lookup misses is the failure these tests report
+        return f"raised {type(e).__name__}"
+
+
+@pytest.mark.parametrize(
+    "azure_ai_api_base",
+    [pytest.param(None, id="no-global-base"), pytest.param(_GLOBAL_AZURE_OPENAI_BASE, id="global-azure-openai-base")],
+)
+def test_an_azure_row_named_with_its_provider_answers_with_itself(
+    monkeypatch: pytest.MonkeyPatch, azure_ai_api_base: str | None
+) -> None:
+    if azure_ai_api_base is None:
+        monkeypatch.delenv("AZURE_AI_API_BASE", raising=False)
+    else:
+        monkeypatch.setenv("AZURE_AI_API_BASE", azure_ai_api_base)
+    own_rows: Final = tuple(
+        key
+        for key, row in litellm.model_cost.items()
+        if isinstance(row, dict) and key.startswith(f"{row.get('litellm_provider')}/") and key.startswith("azure")
+    )
+    answered: Final = {key: _answered_key(key) for key in own_rows}
+
+    assert own_rows
+    assert {key: got for key, got in answered.items() if got != key} == {}
+
+
+@pytest.mark.parametrize(
+    "azure_ai_api_base",
+    [pytest.param(None, id="no-global-base"), pytest.param(_GLOBAL_AZURE_OPENAI_BASE, id="global-azure-openai-base")],
+)
+def test_a_bare_row_named_with_its_provider_prefix_is_found(
+    monkeypatch: pytest.MonkeyPatch, azure_ai_api_base: str | None
+) -> None:
+    if azure_ai_api_base is None:
+        monkeypatch.delenv("AZURE_AI_API_BASE", raising=False)
+    else:
+        monkeypatch.setenv("AZURE_AI_API_BASE", azure_ai_api_base)
+    prefixed_names: Final = tuple(
+        f"{row['litellm_provider']}/{key}"
+        for key, row in litellm.model_cost.items()
+        if isinstance(row, dict)
+        and "/" not in key
+        and row.get("litellm_provider") in LlmProvidersSet
+        and f"{row['litellm_provider']}/{key}" not in litellm.model_cost
+    )
+    missed: Final = tuple(name for name in prefixed_names if _answered_key(name).startswith("raised"))
+
+    assert prefixed_names
+    assert missed == ()
+
+
+def test_an_azure_ai_name_for_an_openai_model_answers_the_same_beside_a_global_azure_openai_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    names: Final = tuple(f"azure_ai/{model}" for model in sorted(litellm.open_ai_chat_completion_models))
+    monkeypatch.delenv("AZURE_AI_API_BASE", raising=False)
+    without_base: Final = {name: _answered_key(name) for name in names}
+    publish(litellm.model_cost)
+    monkeypatch.setenv("AZURE_AI_API_BASE", _GLOBAL_AZURE_OPENAI_BASE)
+    with_base: Final = {name: _answered_key(name) for name in names}
+
+    assert any(not got.startswith("raised") for got in without_base.values())
+    assert {name: got for name, got in with_base.items() if got != without_base[name]} == {}

@@ -3429,3 +3429,58 @@ def test_a_router_deployment_registers_a_datetime_in_its_model_info(monkeypatch:
     assert litellm.model_cost["lit-datetime-deployment"]["created_at"] == created_at
     assert litellm.model_cost["lit-datetime-deployment"]["input_cost_per_token"] == 1e-06
     del router
+
+
+def _cost_map_output_rate(azure_ai_model: str) -> float | None:
+    row: Final = litellm.model_cost.get(azure_ai_model) or litellm.model_cost.get(
+        azure_ai_model.removeprefix("azure_ai/")
+    )
+    return row.get("output_cost_per_token") if isinstance(row, dict) else None
+
+
+def _azure_ai_openai_model(own_row: bool) -> str:
+    return next(
+        f"azure_ai/{model}"
+        for model in sorted(litellm.open_ai_chat_completion_models)
+        if (f"azure_ai/{model}" in litellm.model_cost) is own_row and _cost_map_output_rate(f"azure_ai/{model}")
+    )
+
+
+@pytest.mark.parametrize("own_row", [pytest.param(True, id="own-azure-ai-row"), pytest.param(False, id="openai-row")])
+def test_an_input_priced_azure_ai_deployment_bills_output_at_its_cost_map_rate_beside_a_global_azure_openai_base(
+    monkeypatch: pytest.MonkeyPatch, own_row: bool
+) -> None:
+    from litellm import Router
+
+    backend_model: Final = _azure_ai_openai_model(own_row)
+    output_rate: Final = _cost_map_output_rate(backend_model)
+    monkeypatch.setenv("AZURE_AI_API_BASE", "https://qa-resource.openai.azure.com")
+    deployment_id: Final = "input-priced-azure-ai-deployment"
+    input_rate: Final = 1e-07
+    original_entries: Final = _snapshot_model_cost_entries([backend_model, deployment_id])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "input-priced",
+                "litellm_params": {"model": backend_model, "api_key": "unused", "input_cost_per_token": input_rate},
+                "model_info": {"id": deployment_id},
+            }
+        ]
+    )
+    try:
+        cost: Final = litellm.completion_cost(
+            completion_response=ModelResponse(
+                model=backend_model.removeprefix("azure_ai/"),
+                usage=Usage(prompt_tokens=1000, completion_tokens=1000, total_tokens=2000),
+            ),
+            model=backend_model,
+            custom_llm_provider="azure_ai",
+            custom_pricing=True,
+            router_model_id=deployment_id,
+        )
+
+        assert output_rate
+        assert cost == pytest.approx(1000 * input_rate + 1000 * output_rate)
+    finally:
+        _restore_model_cost_entries(original_entries)
+        del router

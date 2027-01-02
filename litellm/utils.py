@@ -8216,7 +8216,7 @@ def _plain_model_lookup_order_and_provider(
     plain_model: Final = _strip_api_routing_prefix(model, potential_model_names["custom_llm_provider"] or None)
     if plain_model == model:
         return (), None
-    plain_model_names: Final = get_potential_model_names(plain_model, requested_provider)
+    plain_model_names: Final = get_potential_model_names(plain_model, requested_provider, own_names_only=own_names_only)
     names_of: Final = _own_model_cost_names if own_names_only else _model_cost_lookup_order
     return names_of(plain_model, plain_model_names), plain_model_names["custom_llm_provider"]
 
@@ -8291,12 +8291,44 @@ def _strip_mantle_region_prefix(model: str) -> str:
     return split_mantle_region_prefix(model)[1]
 
 
-def get_potential_model_names(model: str, custom_llm_provider: str | None) -> PotentialModelNamesAndCustomLLMProvider:
+def _metadata_model_and_provider(model: str) -> tuple[str, str]:
+    """The model and provider a cost map read of ``model`` takes. The resolver can move a declared provider for
+    routing alone, as ``azure_ai`` becomes ``azure`` when ``AZURE_AI_API_BASE`` is an Azure OpenAI host, and the
+    moved provider then matches none of the name's rows. The read keeps the declared provider when no row for the
+    name matches the resolved one and a row matches the declared one, so it answers as it does without that setting.
+    A registration keeps the resolver's answer, so a key naming no provider never writes into another provider's row.
+    """
+    from litellm.cost.shared.model_resolution import raw_cost_map_entry
+    from litellm.litellm_core_utils.get_llm_provider_logic import (
+        declared_provider,
+        resolve_model_and_provider_for_metadata,
+    )
+
+    resolved: Final = resolve_model_and_provider_for_metadata(model=model)
+    declared: Final = declared_provider(model)
+    if declared is None or declared == resolved[1]:
+        return resolved
+    bare: Final = model.removeprefix(f"{declared}/")
+    rows: Final = tuple(dict(row) for row in (raw_cost_map_entry(model), raw_cost_map_entry(bare)) if row is not None)
+    if any(_check_provider_match(row, resolved[1]) for row in rows) or not any(
+        _check_provider_match(row, declared) for row in rows
+    ):
+        return resolved
+    return bare, declared
+
+
+def get_potential_model_names(
+    model: str, custom_llm_provider: str | None, *, own_names_only: bool = False
+) -> PotentialModelNamesAndCustomLLMProvider:
     if custom_llm_provider is None:
         from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 
         try:
-            split_model, custom_llm_provider = resolve_model_and_provider_for_metadata(model=model)
+            split_model, custom_llm_provider = (
+                resolve_model_and_provider_for_metadata(model=model)
+                if own_names_only
+                else _metadata_model_and_provider(model)
+            )
         except Exception:
             split_model = model
         combined_model_name = model
@@ -8538,7 +8570,9 @@ def _look_up_model_info(
                 model = model + "@latest"
         ##########################
         requested_provider: Final = custom_llm_provider or declared_authenticating_provider(model)
-        potential_model_names: Final = get_potential_model_names(model=model, custom_llm_provider=requested_provider)
+        potential_model_names: Final = get_potential_model_names(
+            model=model, custom_llm_provider=requested_provider, own_names_only=own_names_only
+        )
 
         custom_llm_provider = potential_model_names["custom_llm_provider"]
         model_cost_custom_llm_provider: Final = custom_llm_provider
