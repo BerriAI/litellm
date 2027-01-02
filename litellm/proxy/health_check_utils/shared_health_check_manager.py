@@ -1,20 +1,23 @@
 import asyncio
+import inspect
 import json
+import logging
 import time
-from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Final
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import ConfigDict, TypeAdapter, with_config
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
-from litellm.caching.redis_cache import RedisCache
+from litellm.caching.redis_cache import RedisCache, log_redis_failure
 from litellm.constants import (
     DEFAULT_SHARED_HEALTH_CHECK_LOCK_TTL,
     DEFAULT_SHARED_HEALTH_CHECK_TTL,
     HEALTH_CHECKS_TARGET,
 )
+from litellm.litellm_core_utils.core_helpers import has_attributes, int_of
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy.health_check import perform_health_check
 
@@ -33,6 +36,10 @@ class _CachedHealthCheckResults(TypedDict):
 _CACHED_HEALTH_CHECK_RESULTS: Final = TypeAdapter(_CachedHealthCheckResults)
 
 
+class _LuaScriptRegistry(Protocol):
+    def async_register_script(self, script: str) -> Callable[..., Awaitable[object]]: ...
+
+
 class SharedHealthCheckManager:
     """
     Manager for coordinating health checks across multiple pods using Redis.
@@ -44,16 +51,25 @@ class SharedHealthCheckManager:
     - Allows other pods to read cached results instead of running redundant checks
     """
 
+    _COMPARE_AND_DELETE_LOCK_SCRIPT: Final = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("del", KEYS[1])
+else
+    return 0
+end
+"""
+
     def __init__(
         self,
         redis_cache: RedisCache | None = None,
         health_check_ttl: int = DEFAULT_SHARED_HEALTH_CHECK_TTL,
         lock_ttl: int = DEFAULT_SHARED_HEALTH_CHECK_LOCK_TTL,
-    ):
+    ) -> None:
         self.redis_cache = redis_cache
         self.health_check_ttl = health_check_ttl
         self.lock_ttl = lock_ttl
         self.pod_id = f"pod_{int(time.time() * 1000)}"
+        self._release_lock_script: Callable[..., Awaitable[object]] | None = None
 
     @staticmethod
     def get_health_check_lock_key() -> str:
@@ -98,19 +114,70 @@ class SharedHealthCheckManager:
 
     @with_service_target(HEALTH_CHECKS_TARGET)
     async def release_health_check_lock(self) -> None:
-        """Release the global health check lock."""
+        """Release the global health check lock if this pod still owns it."""
         if self.redis_cache is None:
             return
 
         try:
             lock_key: Final = self.get_health_check_lock_key()
-            # Only release if we own the lock
-            current_owner: Final = await self.redis_cache.async_get_cache(lock_key)
-            if current_owner == self.pod_id:
-                await self.redis_cache.async_delete_cache(lock_key)
+            deleted: Final = await self._compare_and_delete_lock(lock_key=lock_key)
+            if deleted == 1:
                 verbose_proxy_logger.info("Pod %s released health check lock", self.pod_id)
-        except Exception as e:
-            verbose_proxy_logger.error("Error releasing health check lock: %s", str(e))
+            else:
+                verbose_proxy_logger.debug(
+                    "Pod %s did not release health check lock (lock missing or owned by another pod)",
+                    self.pod_id,
+                )
+        except Exception as e:  # noqa: BLE001  # Redis and custom cache backends raise heterogeneous errors
+            log_redis_failure(verbose_proxy_logger, logging.ERROR, "Error releasing health check lock", e)
+
+    @with_service_target(HEALTH_CHECKS_TARGET)
+    async def _compare_and_delete_lock(self, lock_key: str) -> int:
+        """Atomically delete lock_key only if this pod still owns it.
+
+        Uses a Redis Lua compare-and-delete script whenever the cache exposes
+        synchronous script registration (``RedisCache.async_register_script``).
+        If Lua execution fails on a script-capable cache, resets the cached
+        handle and returns 0 without falling back to non-atomic GET+DEL, so a
+        stale holder can never delete a lock reacquired by another pod.
+        Falls back to GET+DEL only for cache implementations that do not expose
+        script registration.
+        """
+        if self.redis_cache is None:
+            return 0
+
+        script_register: Final = (
+            self.redis_cache.async_register_script
+            if has_attributes(self.redis_cache, _LuaScriptRegistry, "async_register_script")
+            else None
+        )
+        if callable(script_register) and not inspect.iscoroutinefunction(script_register):
+            try:
+                if self._release_lock_script is None:
+                    self._release_lock_script = script_register(self._COMPARE_AND_DELETE_LOCK_SCRIPT)
+                # acquire_health_check_lock stores pod_id via async_set_cache,
+                # which JSON-encodes values; compare against the same encoding.
+                result: Final = await self._release_lock_script(
+                    keys=[lock_key],
+                    args=[json.dumps(self.pod_id)],
+                )
+                return int_of(result or 0)
+            except Exception as e:  # noqa: BLE001  # refuse non-atomic fallback; GET+DEL could delete another pod's reacquired lock
+                self._release_lock_script = None
+                log_redis_failure(
+                    verbose_proxy_logger,
+                    logging.WARNING,
+                    f"Lua compare-and-delete failed for lock_key={lock_key}; refusing non-atomic lock release",
+                    e,
+                )
+                return 0
+
+        raw_owner: Final = await self.redis_cache.async_get_cache(lock_key)
+        current_owner: Final = raw_owner.decode("utf-8") if isinstance(raw_owner, bytes) else raw_owner
+        if current_owner != self.pod_id:
+            return 0
+        deleted: Final = await self.redis_cache.async_delete_cache(lock_key)
+        return 0 if deleted == 0 else int_of(deleted or 1)
 
     @with_service_target(HEALTH_CHECKS_TARGET)
     async def get_cached_health_check_results(self) -> _CachedHealthCheckResults | None:
