@@ -4,6 +4,7 @@ import inspect
 import re
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
@@ -618,6 +619,20 @@ def count_follow_up_provider_time(logging_obj: LiteLLMLoggingObject, follow_up_k
     added: Final = tuple(dict.fromkeys(window for window in follow_up if window not in own))
     if added:
         metadata["llm_api_timing_windows"] = (*own, *added)
+
+
+@contextmanager
+def track_follow_up_provider_time(
+    logging_obj: LiteLLMLoggingObject | None, follow_up_kwargs: Mapping[str, object]
+) -> Iterator[None]:
+    try:
+        yield
+    finally:
+        if logging_obj is not None:
+            try:
+                count_follow_up_provider_time(logging_obj, follow_up_kwargs)
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                verbose_logger.exception("Failed to record follow-up provider time")
 
 
 def _set_duration_in_model_call_details(

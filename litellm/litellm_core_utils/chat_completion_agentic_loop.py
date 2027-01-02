@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.get_litellm_params import AGENTIC_LOOP_TOOL_CHOI
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
 from litellm.litellm_core_utils.litellm_logging import UncachedPrice
+from litellm.litellm_core_utils.logging_utils import track_follow_up_provider_time
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.responses.mcp.parked_stream_dispatch import SERVED_FROM_CACHE
 from litellm.responses.mcp.round_billing import billed_for_every_round, summed_cost_breakdown
@@ -549,7 +550,12 @@ async def _execute_chat_completion_agentic_plan(
     )
 
     try:
-        with _followup_billing_scope(logging_obj, kwargs):
+        with (
+            track_follow_up_provider_time(
+                logging_obj if isinstance(logging_obj, LiteLLMLoggingObject) else None, kwargs_for_followup
+            ),
+            _followup_billing_scope(logging_obj, kwargs),
+        ):
             response_followup = await litellm.acompletion(
                 model=full_model_name,
                 messages=patch.messages,
