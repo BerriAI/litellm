@@ -4330,6 +4330,12 @@ class _Reporting(NamedTuple):
             for sample in _totals(self.prometheus.litellm_mcp_tool_calls_total)
         ]
 
+    def counted_as_failed(self) -> list[tuple[Mapping[str, str], float]]:
+        return [
+            ({name: sample.labels[name] for name in _ON_REPORTS}, sample.value)
+            for sample in _totals(self.prometheus.litellm_mcp_tool_call_failures_total)
+        ]
+
     def tool_spend(self) -> list[float]:
         return [sample.value for sample in _totals(self.prometheus.litellm_mcp_tool_call_spend_metric)]
 
@@ -4453,6 +4459,7 @@ async def test_a_tool_error_answered_to_the_model_is_counted(
     await _model_calls(_tool_caller())
 
     assert reporting.counted() == [(_ON_REPORTS, 1.0)]
+    assert reporting.counted_as_failed() == [(_ON_REPORTS, 1.0)]
     assert reporting.tool_spend() == []
 
 
@@ -4583,7 +4590,9 @@ async def test_an_llm_failure_inside_a_tool_calls_logging_still_alerts(
     alerted, incident = ("judge is down", "InternalServerError") if failing == "llm" else ("boom", "callback-key")
     assert sum(alerted in sent.request.content.decode() for sent in reporting.slack.calls) == 1
     assert sum(incident in sent.request.content.decode() for sent in reporting.pagerduty.calls) == 1
-    assert [labels for labels, _ in reporting.counted() if labels["api_key_alias"] == "callback-key"] == []
+    callback_calls: Final = [] if failing == "llm" else [1.0]
+    for counted in (reporting.counted(), reporting.counted_as_failed()):
+        assert [value for labels, value in counted if labels["api_key_alias"] == "callback-key"] == callback_calls
     assert "callback-key" not in str(reporting.metrics.get_metrics_data())
 
 
@@ -4629,7 +4638,7 @@ async def _calls_directly(caller: UserAPIKeyAuth, arguments: dict[str, object]) 
 
 
 @pytest.mark.asyncio
-async def test_a_direct_tool_error_is_reported_as_before(
+async def test_a_direct_tool_error_still_alerts_and_is_counted(
     reporting: _Reporting, mcp_upstream: Callable[[str], None]
 ) -> None:
     mcp_upstream("fails")
@@ -4640,26 +4649,35 @@ async def test_a_direct_tool_error_is_reported_as_before(
 
     assert result.is_error
     assert await reporting.alerts() == 1
-    assert reporting.counted() == []
+    on_the_direct_call: Final = {**_ON_REPORTS, "mcp_server_name": "None"}  # this server is registered without mcp_info
+    assert reporting.counted() == [(on_the_direct_call, 1.0)]
+    assert reporting.counted_as_failed() == [(on_the_direct_call, 1.0)]
     assert reporting.measured() == {}
     assert reporting.pagerduty.call_count == 1
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "call, servers, alerts, incidents",
-    [("hangs", ("srv-reports",), 1, 1), ("fails", (), 0, 1)],
+    "call, servers, alerts, incidents, counted",
+    [("hangs", ("srv-reports",), 1, 1, [(_ON_REPORTS, 1.0)]), ("fails", (), 0, 1, [])],
     ids=["504", "403"],
 )
 async def test_a_tool_call_that_raises_still_alerts(
-    reporting: _Reporting, mcp_upstream: Callable[[str], None], call: str, servers: Sequence[str], alerts: int, incidents: int
+    reporting: _Reporting,
+    mcp_upstream: Callable[[str], None],
+    call: str,
+    servers: Sequence[str],
+    alerts: int,
+    incidents: int,
+    counted: list[tuple[Mapping[str, str], float]],
 ) -> None:
     mcp_upstream(call)
 
     await _model_calls(_tool_caller(servers))
 
     assert await reporting.alerts() == alerts
-    assert reporting.counted() == []
+    assert reporting.counted() == counted
+    assert reporting.counted_as_failed() == counted
     assert reporting.measured() == {}
     assert reporting.pagerduty.call_count == incidents
 
