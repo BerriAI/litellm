@@ -851,6 +851,7 @@ from litellm.proxy.discovery_endpoints import (
     agent_skills_discovery_router,
     ui_discovery_endpoints_router,
 )
+from litellm.proxy.dynamic_lanes import LanePool, lane_routes, lane_scope
 from litellm.proxy.fine_tuning_endpoints.endpoints import router as fine_tuning_router
 from litellm.proxy.fine_tuning_endpoints.endpoints import set_fine_tuning_config
 from litellm.proxy.google_endpoints.endpoints import google_token_count_request
@@ -6655,6 +6656,7 @@ class ProxyConfig:
     """
 
     def __init__(self, *, read_bucket_config: BucketConfigReader = get_config_from_bucket) -> None:
+        self.dynamic_lane_routes: Mapping[str, LanePool] = MappingProxyType({})
         self._read_bucket_config: Final = read_bucket_config
         self._config_models_on_router: Mapping[str, Mapping[str, object]] = MappingProxyType({})
         self._config_models_file_path: str | None = None
@@ -8029,6 +8031,9 @@ class ProxyConfig:
             initialize_sentry()
 
         typed_general_settings: Final = _GENERAL_SETTINGS_VIEW.validate_python(general_settings)
+        self.dynamic_lane_routes = lane_routes(
+            typed_general_settings.get("dynamic_lane_allocation"), self.dynamic_lane_routes
+        )
         validated_general_settings: Final = ConfigGeneralSettings.model_validate(
             MappingProxyType(
                 {
@@ -15087,22 +15092,22 @@ async def _stream_text_completion_passthrough_block(
 
 @router.post(
     "/v1/chat/completions",
-    dependencies=[Depends(user_api_key_auth)],
+    dependencies=[Depends(user_api_key_auth), Depends(lane_scope)],
     tags=["chat/completions"],
 )
 @router.post(
     "/chat/completions",
-    dependencies=[Depends(user_api_key_auth)],
+    dependencies=[Depends(user_api_key_auth), Depends(lane_scope)],
     tags=["chat/completions"],
 )
 @router.post(
     "/engines/{model:path}/chat/completions",
-    dependencies=[Depends(user_api_key_auth)],
+    dependencies=[Depends(user_api_key_auth), Depends(lane_scope)],
     tags=["chat/completions"],
 )
 @router.post(
     "/openai/deployments/{model:path}/chat/completions",
-    dependencies=[Depends(user_api_key_auth)],
+    dependencies=[Depends(user_api_key_auth), Depends(lane_scope)],
     tags=["chat/completions"],
     responses={200: {"description": "Successful response"}, **ERROR_RESPONSES},
 )  # azure compatible endpoint
