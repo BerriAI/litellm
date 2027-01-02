@@ -4052,6 +4052,7 @@ class ProxyLogging:
                 prompt_version=data.pop("prompt_version", None) or {},
                 request_kwargs=data,
                 injected_for_every_deployment=True,
+                cache_points_placed_later=True,
             )
 
             data.update(optional_params)

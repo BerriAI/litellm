@@ -109,6 +109,7 @@ async def prompt_management_acompletion(
         prompt_label=prompt_label,  # pyright: ignore[reportArgumentType]  # a request value, passed as the Python router passes it
         request_kwargs=guarded,
         injected_for_every_deployment=True,
+        cache_points_placed_later=True,
     )
     cache_params, cache_kwargs, ignored = with_model_cache_controls(data, guarded)
     filtered_data: Final = without(cache_params, *_PROMPT_MANAGEMENT_PARAMS)

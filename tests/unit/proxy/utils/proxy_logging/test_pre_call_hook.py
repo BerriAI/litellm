@@ -1211,3 +1211,63 @@ async def test_body_aws_fields_are_judged_against_the_model_a_prompt_template_sw
         )
     assert int(rejection.value.code) == 401
     assert next(iter(body_fields)) in str(rejection.value)
+
+
+@pytest.mark.asyncio
+async def test_a_stored_prompt_leaves_the_cache_points_for_the_deployment_the_router_picks(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.proxy.prompts.prompt_registry import IN_MEMORY_PROMPT_REGISTRY
+    from litellm.types.prompts.init_prompts import PromptLiteLLMParams, PromptSpec
+
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    litellm.register_model(
+        model_cost={
+            "house-gpt": {"litellm_provider": "openai", "mode": "chat", "supports_prompt_cache_breakpoint": True}
+        },
+        persist_across_reloads=False,
+    )
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "IN_MEMORY_PROMPTS", {})
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "prompt_id_to_custom_prompt", {})
+    IN_MEMORY_PROMPT_REGISTRY.initialize_prompt(
+        PromptSpec(
+            prompt_id="house_style",
+            litellm_params=PromptLiteLLMParams(
+                prompt_id="house_style",
+                prompt_integration="dotprompt",
+                dotprompt_content="---\nmodel: house-gpt\n---\nSystem: Answer in one word",
+            ),
+        )
+    )
+    cache_points: Final = [{"location": "message", "role": "system"}]
+    data: Final = {
+        "model": "house-gpt",
+        "messages": [{"role": "user", "content": "What color is the sky?"}],
+        "cache_control_injection_points": cache_points,
+    }
+
+    await proxy_logging._process_prompt_template(
+        data=data,
+        litellm_logging_obj=Logging(
+            model="house-gpt",
+            messages=list(data["messages"]),
+            stream=False,
+            call_type="acompletion",
+            start_time=datetime(2026, 1, 1),
+            litellm_call_id="call-id",
+            function_id="function-id",
+        ),
+        prompt_id="house_style",
+        prompt_version=None,
+        call_type="acompletion",
+    )
+
+    assert data["messages"] == [
+        {"role": "system", "content": "Answer in one word"},
+        {"role": "user", "content": "What color is the sky?"},
+    ]
+    assert data["cache_control_injection_points"] == cache_points
+    assert "prompt_cache_options" not in data
