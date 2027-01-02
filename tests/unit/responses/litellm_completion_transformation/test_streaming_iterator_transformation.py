@@ -3596,3 +3596,81 @@ async def test_bedrock_thinking_that_opens_with_an_empty_piece_after_text_keeps_
         [{"type": "thinking", "thinking": "Linz or Graz? Linz.", "signature": "sig-over-the-plan", "text_offset": 0}],
         "Checking Linz now.",
     ], "a resend puts each thinking block back after the text it was signed over"
+
+
+_BRIDGED_MODEL: Final = "bridged-cut-margin-model"
+_BRIDGED_INPUT_COST_PER_TOKEN: Final = 1e-6
+_BRIDGED_OUTPUT_COST_PER_TOKEN: Final = 2e-6
+_BRIDGED_MARGIN_PERCENT: Final = 0.2
+_BRIDGED_MARGIN_FIXED: Final = 0.001
+
+
+@pytest.mark.parametrize("upstream_cost", [None, 0.25], ids=["upstream_reported_nothing", "upstream_reported_a_cost"])
+def test_a_cut_bridged_stream_bills_the_margin_once(monkeypatch: pytest.MonkeyPatch, upstream_cost: float | None) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    litellm.register_model(
+        model_cost={
+            _BRIDGED_MODEL: {
+                "input_cost_per_token": _BRIDGED_INPUT_COST_PER_TOKEN,
+                "output_cost_per_token": _BRIDGED_OUTPUT_COST_PER_TOKEN,
+                "litellm_provider": "openai",
+                "mode": "chat",
+            }
+        }
+    )
+    monkeypatch.setattr(
+        litellm,
+        "cost_margin_config",
+        {"openai": {"percentage": _BRIDGED_MARGIN_PERCENT, "fixed_amount": _BRIDGED_MARGIN_FIXED}},
+    )
+    logging_obj: Final = Logging(
+        model=_BRIDGED_MODEL,
+        messages=[{"role": "user", "content": "What is the weather in San Francisco?"}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="cut-bridged-stream",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model=_BRIDGED_MODEL, custom_llm_provider="openai"
+    )
+    usage_first: Final = ModelResponseStream(
+        id=CHAT_COMPLETION_ID,
+        created=1748575031,
+        model=_BRIDGED_MODEL,
+        choices=[],
+        usage=Usage(prompt_tokens=100, completion_tokens=1, total_tokens=101, cost=upstream_cost),
+    )
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model=_BRIDGED_MODEL,
+        litellm_custom_stream_wrapper=CustomStreamWrapper(
+            completion_stream=ModelResponseListIterator(
+                model_responses=[usage_first, _chunk("It is"), _chunk(" foggy"), _chunk(" and cool", "stop")]
+            ),
+            model=_BRIDGED_MODEL,
+            logging_obj=logging_obj,
+            custom_llm_provider="openai",
+            stream_options={"include_usage": True},
+        ),
+        request_input="What is the weather in San Francisco?",
+        responses_api_request={},
+        custom_llm_provider="openai",
+    )
+    next(event for event in iterator if isinstance(event, OutputTextDeltaEvent))
+
+    incomplete: Final = iterator.partial_response_on_disconnect()
+
+    assert incomplete is not None
+    usage: Final = incomplete.response.usage
+    assert usage is not None
+    charge: Final = (
+        upstream_cost
+        if upstream_cost is not None
+        else usage.input_tokens * _BRIDGED_INPUT_COST_PER_TOKEN + usage.output_tokens * _BRIDGED_OUTPUT_COST_PER_TOKEN
+    )
+    assert usage.cost == pytest.approx(charge * (1 + _BRIDGED_MARGIN_PERCENT) + _BRIDGED_MARGIN_FIXED)
+    assert litellm.completion_cost(
+        completion_response=incomplete.response, model=_BRIDGED_MODEL, custom_llm_provider="openai"
+    ) == pytest.approx(usage.cost)

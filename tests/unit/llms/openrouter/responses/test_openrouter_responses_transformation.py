@@ -10,6 +10,7 @@ Related issue: https://github.com/BerriAI/litellm/issues/22189
 """
 
 import json
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -18,9 +19,8 @@ import pytest
 from fastapi.encoders import jsonable_encoder
 
 import litellm
-from litellm.cost.entry import get_response_cost_from_hidden_params
-from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.openrouter.responses.transformation import (
     OpenRouterResponsesAPIConfig,
 )
@@ -28,6 +28,7 @@ from litellm.types.llms.openai import (
     ResponseCompletedEvent,
     ResponseFailedEvent,
     ResponseIncompleteEvent,
+    ResponsesAPIResponse,
 )
 from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager
@@ -132,8 +133,52 @@ class TestOpenRouterResponsesAPIRegistration:
         assert "/responses" in url
 
 
+_PRICED_OPENROUTER_MODEL: Final = "openrouter/test-org/reported-cost-responses"
+_PRICED_BASE_MODEL: Final = "openrouter-test-responses-base-model"
+_INPUT_COST_PER_TOKEN: Final = 1e-6
+_OUTPUT_COST_PER_TOKEN: Final = 2e-6
+_OPENROUTER_DISCOUNT: Final = 0.2
+_OPENROUTER_MARGIN_PERCENT: Final = 0.5
+_OPENROUTER_MARGIN_FIXED: Final = 0.01
+
+
+@pytest.fixture
+def priced_openrouter_model(monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    litellm.register_model(
+        model_cost={
+            _PRICED_OPENROUTER_MODEL: {
+                "input_cost_per_token": _INPUT_COST_PER_TOKEN,
+                "output_cost_per_token": _OUTPUT_COST_PER_TOKEN,
+                "litellm_provider": "openrouter",
+                "mode": "responses",
+            },
+            _PRICED_BASE_MODEL: {
+                "input_cost_per_token": 1.0,
+                "output_cost_per_token": 1.0,
+                "litellm_provider": "openai",
+                "mode": "responses",
+            },
+        }
+    )
+    return _PRICED_OPENROUTER_MODEL
+
+
+def _discounted_and_margined(reported_cost: float) -> float:
+    return reported_cost * (1 - _OPENROUTER_DISCOUNT) * (1 + _OPENROUTER_MARGIN_PERCENT) + _OPENROUTER_MARGIN_FIXED
+
+
+def _token_priced(input_tokens: int, output_tokens: int) -> float:
+    return input_tokens * _INPUT_COST_PER_TOKEN + output_tokens * _OUTPUT_COST_PER_TOKEN
+
+
+def _openrouter_bill(response: object, model: str) -> float:
+    return litellm.completion_cost(completion_response=response, model=model, custom_llm_provider="openrouter")
+
+
 @pytest.mark.parametrize("cost", [1.23e-5, None])
-def test_openrouter_responses_returns_provider_reported_cost(cost):
+def test_openrouter_responses_returns_provider_reported_cost(priced_openrouter_model: str, cost: float | None) -> None:
     usage: dict[str, object] = {
         "input_tokens": 2,
         "output_tokens": 3,
@@ -142,7 +187,7 @@ def test_openrouter_responses_returns_provider_reported_cost(cost):
     if cost is not None:
         usage["cost"] = cost
     response = OpenRouterResponsesAPIConfig().transform_response_api_response(
-        model="openrouter/unmapped-model",
+        model=priced_openrouter_model,
         raw_response=httpx.Response(
             200,
             json={
@@ -158,10 +203,14 @@ def test_openrouter_responses_returns_provider_reported_cost(cost):
         logging_obj=MagicMock(),
     )
 
-    assert get_response_cost_from_hidden_params(response.hidden_params) == cost
+    assert _openrouter_bill(response, priced_openrouter_model) == pytest.approx(
+        _token_priced(2, 3) if cost is None else cost
+    )
 
 
-def test_openrouter_reply_failing_validation_reaches_the_client_as_sent_and_keeps_its_reported_cost() -> None:
+def test_openrouter_reply_failing_validation_reaches_the_client_as_sent_and_keeps_its_reported_cost(
+    priced_openrouter_model: str,
+) -> None:
     sent: Final = {
         "id": "resp_test",
         "created_at": 1,
@@ -174,10 +223,10 @@ def test_openrouter_reply_failing_validation_reaches_the_client_as_sent_and_keep
     }
 
     response: Final = OpenRouterResponsesAPIConfig().transform_response_api_response(
-        model="openrouter/unmapped-model",
+        model=priced_openrouter_model,
         raw_response=httpx.Response(200, json=sent),
         logging_obj=Logging(
-            model="openrouter/unmapped-model",
+            model=priced_openrouter_model,
             messages=[],
             stream=False,
             call_type="responses",
@@ -187,12 +236,12 @@ def test_openrouter_reply_failing_validation_reaches_the_client_as_sent_and_keep
         ),
     )
 
-    assert get_response_cost_from_hidden_params(response.hidden_params) == 1.23e-5
+    assert _openrouter_bill(response, priced_openrouter_model) == pytest.approx(1.23e-5)
     assert {key: value for key, value in jsonable_encoder(response).items() if key in sent} == sent
 
 
 @pytest.mark.parametrize("cost", [float("nan"), float("inf")])
-def test_openrouter_responses_drops_a_non_finite_provider_cost(cost: float) -> None:
+def test_openrouter_responses_drops_a_non_finite_provider_cost(priced_openrouter_model: str, cost: float) -> None:
     body: Final = {
         "id": "resp_test",
         "created_at": 1,
@@ -203,14 +252,14 @@ def test_openrouter_responses_drops_a_non_finite_provider_cost(cost: float) -> N
         "usage": {"input_tokens": 2, "output_tokens": 3, "total_tokens": 5, "cost": cost},
     }
     response: Final = OpenRouterResponsesAPIConfig().transform_response_api_response(
-        model="openrouter/unmapped-model",
+        model=priced_openrouter_model,
         raw_response=httpx.Response(
             200, content=json.dumps(body).encode(), headers={"content-type": "application/json"}
         ),
         logging_obj=MagicMock(),
     )
 
-    assert get_response_cost_from_hidden_params(response.hidden_params) is None
+    assert _openrouter_bill(response, priced_openrouter_model) == pytest.approx(_token_priced(2, 3))
     assert json.loads(json.dumps(response.model_dump(), allow_nan=False, default=str))["usage"]["cost"] is None
 
 
@@ -218,9 +267,11 @@ def test_openrouter_responses_drops_a_non_finite_provider_cost(cost: float) -> N
     "event_type",
     ["response.completed", "response.incomplete", "response.failed"],
 )
-def test_openrouter_terminal_stream_events_return_provider_reported_cost(event_type):
+def test_openrouter_terminal_stream_events_return_provider_reported_cost(
+    priced_openrouter_model: str, event_type: str
+) -> None:
     event = OpenRouterResponsesAPIConfig().transform_streaming_response(
-        model="openrouter/unmapped-model",
+        model=priced_openrouter_model,
         parsed_chunk={
             "type": event_type,
             "response": {
@@ -245,4 +296,66 @@ def test_openrouter_terminal_stream_events_return_provider_reported_cost(event_t
         (ResponseCompletedEvent, ResponseIncompleteEvent, ResponseFailedEvent),
     )
 
-    assert event.response.hidden_params["additional_headers"][RESPONSE_COST_HEADER] == 1.23e-5
+    assert _openrouter_bill(event.response, priced_openrouter_model) == pytest.approx(1.23e-5)
+
+
+def _responses_through_openrouter(
+    model: str, usage: Mapping[str, object], metadata: Mapping[str, object] | None = None
+) -> ResponsesAPIResponse:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp_billed",
+                "created_at": 1,
+                "model": model.removeprefix("openrouter/"),
+                "object": "response",
+                "output": [],
+                "status": "completed",
+                "usage": dict(usage),
+            },
+        )
+
+    response: Final = litellm.responses(
+        model=model,
+        input="hi",
+        api_key="sk-test",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+        **({"metadata": dict(metadata)} if metadata is not None else {}),
+    )
+    assert isinstance(response, ResponsesAPIResponse)
+    return response
+
+
+@pytest.mark.parametrize("base_model", [None, _PRICED_BASE_MODEL])
+def test_openrouter_responses_bill_the_reported_cost_with_the_configured_discount_and_margin(
+    monkeypatch: pytest.MonkeyPatch, priced_openrouter_model: str, base_model: str | None
+) -> None:
+    monkeypatch.setattr(litellm, "cost_discount_config", {"openrouter": _OPENROUTER_DISCOUNT})
+    monkeypatch.setattr(
+        litellm,
+        "cost_margin_config",
+        {"openrouter": {"percentage": _OPENROUTER_MARGIN_PERCENT, "fixed_amount": _OPENROUTER_MARGIN_FIXED}},
+    )
+
+    response: Final = _responses_through_openrouter(
+        priced_openrouter_model,
+        {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30, "cost": 0.25},
+        metadata=None if base_model is None else {"model_info": {"base_model": base_model}},
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(_discounted_and_margined(0.25))
+    assert response.usage is not None
+    assert response.usage.cost == pytest.approx(_discounted_and_margined(0.25))
+    assert _openrouter_bill(response, priced_openrouter_model) == pytest.approx(_discounted_and_margined(0.25))
+
+
+@pytest.mark.parametrize("cost", [0.25, 0])
+def test_openrouter_responses_without_adjustments_bill_the_reported_cost_exactly(
+    priced_openrouter_model: str, cost: float
+) -> None:
+    response: Final = _responses_through_openrouter(
+        priced_openrouter_model, {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30, "cost": cost}
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(cost)

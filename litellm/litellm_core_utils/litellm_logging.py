@@ -165,6 +165,7 @@ from litellm.litellm_core_utils.classifier_logging import (
     is_classifier_call,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    PROVIDER_DECLARED_USAGE_COST,
     as_object_list,
     as_str_mapping,
     attribute_or_none,
@@ -4131,12 +4132,15 @@ class Logging(LiteLLMLoggingBaseClass):
             **kwargs,
         )
 
-    def _response_price_is_known(self, result: object, cost: float, payload: StandardLoggingPayload) -> bool:
-        if (
-            cost != 0
-            or self._provider_reported_cost == 0
+    def _provider_stated_zero_cost(self, result: object, custom_llm_provider: str | None) -> bool:
+        return (
+            self._provider_reported_cost == 0
             or get_response_cost_from_hidden_params(get_hidden_params_dict(result)) == 0
-        ):
+            or finite_cost(get_hidden_params_dict(result).get(PROVIDER_DECLARED_USAGE_COST)) == 0
+        )
+
+    def _response_price_is_known(self, result: object, cost: float, payload: StandardLoggingPayload) -> bool:
+        if cost != 0 or self._provider_stated_zero_cost(result, payload["custom_llm_provider"]):
             return True
         if self.model_call_details.get("cache_hit") is True or _served_from_cache_at_no_charge(result):
             return True

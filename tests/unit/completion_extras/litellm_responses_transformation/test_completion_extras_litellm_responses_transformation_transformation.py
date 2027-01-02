@@ -9975,3 +9975,137 @@ def test_bedrock_reasoning_stored_with_a_tool_search_replays_only_to_the_model_t
         item["encrypted_content"] for item in input_items if isinstance(item, dict) and item.get("type") == "reasoning"
     ] == replayed
     assert search_call in input_items
+
+
+_OPENROUTER_CHARGE: Final = 1.666e-05
+
+
+class _LoggedChatCosts(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.costs: tuple[object, ...] = ()
+        self.logged = asyncio.Event()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.costs = (*self.costs, kwargs.get("response_cost"))
+        self.logged.set()
+
+
+def _openrouter_stream_reporting_its_charge(request: httpx.Request) -> httpx.Response:
+    if request.url.path.endswith("/responses"):
+        created: Final = {
+            "id": "resp_charge",
+            "created_at": 1,
+            "model": "test-org/streamed-chat-model",
+            "object": "response",
+            "output": [],
+            "status": "in_progress",
+        }
+        message: Final = {
+            "id": "msg_charge",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+        }
+        completed: Final = {
+            **created,
+            "status": "completed",
+            "output": [message],
+            "usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30, "cost": _OPENROUTER_CHARGE},
+        }
+        if not json.loads(request.content).get("stream"):
+            return httpx.Response(200, json=completed)
+        events: Final = (
+            {"type": "response.created", "sequence_number": 0, "response": created},
+            {
+                "type": "response.output_item.added",
+                "sequence_number": 1,
+                "output_index": 0,
+                "item": {**message, "status": "in_progress", "content": []},
+            },
+            {
+                "type": "response.output_text.delta",
+                "sequence_number": 2,
+                "item_id": "msg_charge",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "hi",
+            },
+            {"type": "response.output_item.done", "sequence_number": 3, "output_index": 0, "item": message},
+            {"type": "response.completed", "sequence_number": 4, "response": completed},
+        )
+        return httpx.Response(
+            200,
+            text="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+            headers={"content-type": "text/event-stream"},
+        )
+    chunks: Final = (
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {
+            "choices": [],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30, "cost": _OPENROUTER_CHARGE},
+        },
+    )
+    return httpx.Response(
+        200,
+        text="".join(
+            f"data: {json.dumps({'id': 'c', 'object': 'chat.completion.chunk', 'created': 1, 'model': 'x', **chunk})}\n\n"
+            for chunk in chunks
+        )
+        + "data: [DONE]\n\n",
+        headers={"content-type": "text/event-stream"},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "streams_natively"),
+    [
+        ("openrouter/responses/test-org/streamed-chat-model", True),
+        ("openrouter/responses/test-org/streamed-chat-model", False),
+        ("openrouter/test-org/streamed-chat-model", True),
+    ],
+    ids=["bridged_to_a_native_responses_stream", "bridged_to_a_faked_responses_stream", "native_chat"],
+)
+async def test_a_streamed_openrouter_chat_shows_the_client_the_discount_and_margin_once(
+    monkeypatch: pytest.MonkeyPatch, model: str, streams_natively: bool
+) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    if streams_natively:
+        litellm.register_model(
+            model_cost={
+                "openrouter/test-org/streamed-chat-model": {
+                    "input_cost_per_token": 1e-6,
+                    "output_cost_per_token": 2e-6,
+                    "litellm_provider": "openrouter",
+                    "mode": "chat",
+                }
+            }
+        )
+    monkeypatch.setattr(litellm, "cost_discount_config", {"openrouter": 0.1})
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openrouter": {"percentage": 0.2, "fixed_amount": 0.0001}})
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    recorder: Final = _LoggedChatCosts()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.route(host="upstream.test").mock(side_effect=_openrouter_stream_reporting_its_charge)
+        stream: Final = await litellm.acompletion(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            stream_options={"include_usage": True},
+            api_key="sk-test",
+            api_base="https://upstream.test/v1",
+        )
+        usage_chunks: Final = [chunk.usage async for chunk in stream if getattr(chunk, "usage", None) is not None]
+    await asyncio.wait_for(recorder.logged.wait(), timeout=30)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    bill: Final = _OPENROUTER_CHARGE * 0.9 * 1.2 + 0.0001
+    assert usage_chunks[-1].cost == pytest.approx(bill)
+    assert recorder.costs == (pytest.approx(bill),)

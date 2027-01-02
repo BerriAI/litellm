@@ -9,7 +9,6 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm.constants import LITELLM_DETAILED_TIMING
 from litellm.litellm_core_utils.core_helpers import (
-    UPSTREAM_USAGE_COST,
     get_litellm_metadata_from_kwargs,
     process_response_headers,
     stamp_litellm_bill_on_usage,
@@ -356,8 +355,8 @@ _RESPONSES_CALL_TYPES: Final = frozenset(
 
 def _stamp_responses_usage_cost(result: object, custom_llm_provider: str | None) -> None:
     """A non-streaming Responses body carries in ``usage.cost`` the bill its response-cost header reports, the way
-    the streamed terminal event does."""
-    if not isinstance(result, ResponsesAPIResponse) or UPSTREAM_USAGE_COST in result.hidden_params:
+    the streamed terminal event does. A provider's declared ``upstream_usage_cost`` stays its own figure."""
+    if not isinstance(result, ResponsesAPIResponse):
         return
     usage: Final = result.usage
     bill: Final[object] = result.hidden_params.get("response_cost")

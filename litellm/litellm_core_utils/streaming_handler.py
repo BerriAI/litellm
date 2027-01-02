@@ -57,6 +57,7 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     chunk_usage,
     concatenated,
+    declare_upstream_usage_cost,
     decoded_json_object,
     has_attributes,
     json_contains,
@@ -64,6 +65,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
     stamp_litellm_bill_on_usage,
     subscript,
+    upstream_usage_cost,
     without,
 )
 from litellm.litellm_core_utils.hidden_params import (
@@ -174,8 +176,9 @@ _GCHUNK_VALUE_FIELDS: Final[tuple[str, ...]] = (
 _ABSENT_FIELD: Final = object()
 _CompleteStreamingResponse = ModelResponse | TextCompletionResponse | ModelResponseStream | None
 _USAGE_COST_HEADER_PROVIDERS: Final[frozenset[str]] = frozenset(
-    {LlmProviders.OPENROUTER.value, LlmProviders.OPENCODE.value, LlmProviders.OPENCODE_GO.value}
+    {LlmProviders.OPENCODE.value, LlmProviders.OPENCODE_GO.value}
 )
+_USAGE_COST_DECLARING_PROVIDERS: Final[frozenset[str]] = frozenset({LlmProviders.OPENROUTER.value})
 
 
 def _next_sync_or_exhausted(it: Iterator[object]) -> object:
@@ -3182,6 +3185,11 @@ class CustomStreamWrapper:
         chunks: Sequence[object] = (),
     ) -> None:
         """The builder's usage only keeps declared fields, so provider blocks like usage.opencode are read off the chunks."""
+        if custom_llm_provider in _USAGE_COST_DECLARING_PROVIDERS:
+            declare_upstream_usage_cost(
+                response, upstream_usage_cost(response, getattr(response, "usage", None), custom_llm_provider)
+            )
+            return
         if custom_llm_provider not in _USAGE_COST_HEADER_PROVIDERS:
             return
         usages: Final = (

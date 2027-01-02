@@ -48,9 +48,11 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     responses_allowed_tools_tool_choice,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    UPSTREAM_USAGE_COST,
     as_object_list,
     as_str_mapping,
     attribute_or_none,
+    carried_upstream_usage_cost,
     drops_unsupported_params,
     has_attributes,
     iter_items,
@@ -2870,6 +2872,18 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         return result if result else None
 
 
+def _dumped_with_the_upstream_usage_cost(event: BaseModel) -> Mapping[str, object]:
+    """A relayed Responses event whose usage.cost already holds litellm's bill hands the chat stream the upstream's own
+    figure, so the chat side bills the discount and margin once."""
+    dumped: Final = event.model_dump()
+    upstream: Final = carried_upstream_usage_cost(getattr(event, "response", None))
+    response: Final = as_str_mapping(dumped.get("response"))
+    usage: Final = as_str_mapping(response.get("usage")) if response is not None else None
+    if not upstream or response is None or usage is None:
+        return dumped
+    return {**dumped, "response": {**response, "usage": {**usage, "cost": upstream[UPSTREAM_USAGE_COST]}}}
+
+
 class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
     def __init__(
         self,
@@ -2919,7 +2933,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         from pydantic import BaseModel
 
         if isinstance(str_line, BaseModel):
-            return self.chunk_parser(str_line.model_dump())
+            return self.chunk_parser(_dumped_with_the_upstream_usage_cost(str_line))
 
         index: Final = str_line.find("data:")
         if index != -1:

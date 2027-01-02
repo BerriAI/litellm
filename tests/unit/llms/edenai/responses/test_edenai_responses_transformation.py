@@ -242,6 +242,26 @@ class TestStreaming:
         assert stream.logging_obj.model_call_details["response_cost"] == EDEN_REPORTED_COST
 
 
+def test_a_margin_bills_streamed_and_non_streamed_eden_responses_the_same(eden_key, respx_mock, monkeypatch):
+    monkeypatch.setattr(litellm, "cost_margin_config", {"edenai": {"percentage": 0.5, "fixed_amount": 0.01}})
+    respx_mock.post(EDEN_RESPONSES_URL).mock(
+        side_effect=[httpx.Response(200, json=_eden_response()), _sse(_eden_stream_events())]
+    )
+
+    non_streamed = litellm.responses(model=MODEL, input="Say OK", max_output_tokens=16)
+    stream = litellm.responses(model=MODEL, input="Say OK", stream=True)
+    events = list(stream)
+
+    assert (non_streamed.usage.cost, non_streamed._hidden_params["response_cost"]) == (
+        pytest.approx(EDEN_REPORTED_COST),
+        pytest.approx(EDEN_REPORTED_COST),
+    )
+    assert (events[-1].response.usage.cost, stream.logging_obj.model_call_details["response_cost"]) == (
+        pytest.approx(EDEN_REPORTED_COST),
+        pytest.approx(EDEN_REPORTED_COST),
+    )
+
+
 class TestErrors:
     def test_401_detail_body_is_an_authentication_error(self, eden_key, respx_mock):
         respx_mock.post(EDEN_RESPONSES_URL).mock(return_value=httpx.Response(401, json={"detail": "Invalid token"}))

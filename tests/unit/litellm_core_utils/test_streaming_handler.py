@@ -4246,74 +4246,46 @@ async def test_openrouter_streaming_usage_only_chunk_without_stream_options():
     assert logged_kwargs["standard_logging_object"]["response_cost"] == 0.00025
 
 
-def test_openrouter_streaming_cost_propagates_to_hidden_params():
-    """
-    Verify that provider-reported cost from usage.cost flows into
-    _hidden_params["additional_headers"]["llm_provider-x-litellm-response-cost"]
-    on the complete streaming response, so litellm's cost calculator uses it.
-    """
-    import litellm
-
-    chunk1 = ModelResponseStream(
-        id="chatcmpl-or",
-        created=1742056047,
-        model="openrouter/claude",
-        choices=[
-            StreamingChoices(
-                finish_reason=None, index=0, delta=Delta(content="Hi", role="assistant")
-            )
-        ],
-        usage=None,
-    )
-    chunk2 = ModelResponseStream(
-        id="chatcmpl-or",
-        created=1742056048,
-        model="openrouter/claude",
-        choices=[
-            StreamingChoices(finish_reason="stop", index=0, delta=Delta(content=""))
-        ],
-        usage=None,
-    )
-    chunk3 = ModelResponseStream(
-        id="chatcmpl-or",
-        created=1742056049,
-        model="openrouter/claude",
-        choices=[
-            StreamingChoices(finish_reason=None, index=0, delta=Delta(content=""))
-        ],
-        usage=Usage(
-            completion_tokens=5, prompt_tokens=10, total_tokens=15, cost=0.00025
+@pytest.mark.parametrize("adjusted", [True, False], ids=["discount_and_margin", "no_adjustments"])
+def test_openrouter_built_stream_response_priced_again_bills_the_reported_cost_with_adjustments(
+    monkeypatch: pytest.MonkeyPatch, adjusted: bool
+) -> None:
+    if adjusted:
+        monkeypatch.setattr(litellm, "cost_discount_config", {"openrouter": 0.2})
+        monkeypatch.setattr(litellm, "cost_margin_config", {"openrouter": {"percentage": 0.5, "fixed_amount": 0.01}})
+    chunks: Final = [
+        ModelResponseStream(
+            id="chatcmpl-or",
+            created=1742056047,
+            model="openrouter/claude",
+            choices=[StreamingChoices(finish_reason=None, index=0, delta=Delta(content="Hi", role="assistant"))],
+            usage=None,
         ),
+        ModelResponseStream(
+            id="chatcmpl-or",
+            created=1742056048,
+            model="openrouter/claude",
+            choices=[StreamingChoices(finish_reason="stop", index=0, delta=Delta(content=""))],
+            usage=None,
+        ),
+        ModelResponseStream(
+            id="chatcmpl-or",
+            created=1742056049,
+            model="openrouter/claude",
+            choices=[StreamingChoices(finish_reason=None, index=0, delta=Delta(content=""))],
+            usage=Usage(completion_tokens=5, prompt_tokens=10, total_tokens=15, cost=0.25),
+        ),
+    ]
+    complete_response: Final = litellm.stream_chunk_builder(
+        chunks=chunks, messages=[{"role": "user", "content": "test"}]
     )
+    assert isinstance(complete_response, ModelResponse)
 
-    # Build the complete response as stream_chunk_builder does
-    complete_response = litellm.stream_chunk_builder(
-        chunks=[chunk1, chunk2, chunk3],
-        messages=[{"role": "user", "content": "test"}],
-    )
+    CustomStreamWrapper._propagate_usage_cost_to_hidden_params(complete_response, "openrouter", chunks)
 
-    assert complete_response is not None
-    assert hasattr(complete_response.usage, "cost")
-    assert complete_response.usage.cost == 0.00025
-
-    # Use the real propagation method from CustomStreamWrapper
-    CustomStreamWrapper._propagate_usage_cost_to_hidden_params(complete_response, "openrouter")
-
-    assert "additional_headers" in complete_response._hidden_params
-    assert (
-        complete_response._hidden_params["additional_headers"][
-            "llm_provider-x-litellm-response-cost"
-        ]
-        == 0.00025
-    )
-
-    # Verify the cost calculator would pick this up
-    from litellm.cost.entry import get_response_cost_from_hidden_params
-
-    provider_cost = get_response_cost_from_hidden_params(
-        complete_response._hidden_params
-    )
-    assert provider_cost == 0.00025
+    assert litellm.completion_cost(
+        completion_response=complete_response, model="openrouter/claude", custom_llm_provider="openrouter"
+    ) == pytest.approx(0.25 * 0.8 * 1.5 + 0.01 if adjusted else 0.25)
 
 
 def test_perplexity_streaming_dict_cost_bills_through_its_own_calculator():

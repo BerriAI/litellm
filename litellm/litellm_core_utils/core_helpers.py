@@ -28,7 +28,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import AGENT_ATTRIBUTION_METADATA_KEYS, KUBERNETES_POD_ROUTING_KEY
 from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_attributes
-from litellm.litellm_core_utils.hidden_params import set_extra_attribute
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extra_attribute, set_hidden_params
 from litellm.litellm_core_utils.llm_response_utils.get_headers import get_provider_request_id
 from litellm.types.litellm_params import MCP_HANDLER_KWARG_NAMES
 from litellm.types.llms.openai import AllMessageValues, OpenAIChatCompletionFinishReason
@@ -1391,6 +1391,7 @@ PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS: Final = frozenset({"xai", "perplex
 
 
 UPSTREAM_USAGE_COST: Final = "upstream_usage_cost"
+PROVIDER_DECLARED_USAGE_COST: Final = "provider_declared_usage_cost"
 
 
 def _numeric(value: object) -> float | None:
@@ -1417,19 +1418,45 @@ def stamp_litellm_bill_on_usage(
     setattr(usage, "cost", bill)
 
 
+def upstream_usage_cost(response: object, usage: object, custom_llm_provider: str | None) -> float | None:
+    """The charge the upstream itself reported. Once litellm wrote its own bill into ``usage.cost`` (the stream builder
+    and the Responses terminal event do), that charge is the ``upstream_usage_cost`` hidden param, None when the
+    upstream reported nothing, so litellm's bill is never read back as the upstream's."""
+    hidden: Final = as_str_mapping(getattr(response, "_hidden_params", None))
+    if hidden is not None and UPSTREAM_USAGE_COST in hidden:
+        return finite_cost(hidden[UPSTREAM_USAGE_COST])
+    return provider_reported_usage_cost(usage, custom_llm_provider)
+
+
+def declare_upstream_usage_cost(response: object, cost: object) -> None:
+    """A provider that reports its own charge records it as ``upstream_usage_cost``, so every pricing pass, streamed or
+    not, bills that figure with the configured discount and margin. ``provider_declared_usage_cost`` keeps the figure
+    apart from the ones litellm records when it stamps its bill, so only a provider's own zero is a known free price."""
+    declared: Final = finite_cost(cost)
+    if declared is not None:
+        set_hidden_params(
+            response,
+            {
+                **(get_hidden_params(response) or {}),
+                UPSTREAM_USAGE_COST: declared,
+                PROVIDER_DECLARED_USAGE_COST: declared,
+            },
+        )
+
+
+def carried_upstream_usage_cost(source: object) -> Mapping[str, object]:
+    """The ``upstream_usage_cost`` hidden param a response must carry when it copies ``source``'s billed usage."""
+    hidden: Final = as_str_mapping(getattr(source, "_hidden_params", None)) or MappingProxyType({})
+    return MappingProxyType({UPSTREAM_USAGE_COST: hidden[UPSTREAM_USAGE_COST]} if UPSTREAM_USAGE_COST in hidden else {})
+
+
 def billed_usage_cost(response: object, custom_llm_provider: str | None) -> float | None:
     """The charge an OpenAI-compatible upstream reports in ``usage.cost``, skipped for providers billed from their own
-    usage fields. Once litellm wrote its own bill into ``usage.cost`` (the stream builder and the Responses terminal
-    event do), the upstream's figure is read from ``upstream_usage_cost`` instead."""
+    usage fields."""
     if custom_llm_provider in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS:
         return None
-    hidden: Final = as_str_mapping(getattr(response, "_hidden_params", None))
-    cost: Final = (
-        _numeric(hidden[UPSTREAM_USAGE_COST])
-        if hidden is not None and UPSTREAM_USAGE_COST in hidden
-        else provider_reported_usage_cost(_billed_usage_block(response), custom_llm_provider)
-    )
-    return cost if cost is not None and math.isfinite(cost) and cost >= 0 else None
+    cost: Final = upstream_usage_cost(response, _billed_usage_block(response), custom_llm_provider)
+    return cost if cost is not None and cost >= 0 else None
 
 
 def _billed_usage_block(response: object) -> object:

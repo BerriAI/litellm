@@ -10,7 +10,13 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_items, require_attributes
+from litellm.litellm_core_utils.core_helpers import (
+    UPSTREAM_USAGE_COST,
+    as_str_mapping,
+    attribute_items,
+    carried_upstream_usage_cost,
+    require_attributes,
+)
 from litellm.litellm_core_utils.hidden_params import (
     get_hidden_params,
     get_or_create_hidden_params,
@@ -2003,8 +2009,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         set_hidden_params(
             billed,
             {
-                **(get_hidden_params(built) or {}),
+                **{key: value for key, value in (get_hidden_params(built) or {}).items() if key != UPSTREAM_USAGE_COST},
                 "response_cost": (get_hidden_params(every_chunk) or {}).get("response_cost"),
+                **carried_upstream_usage_cost(every_chunk),
             },
         )
         return billed

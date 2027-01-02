@@ -56,6 +56,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
     callable_of,
+    carried_upstream_usage_cost,
     error_status_code,
     get_provider_response_headers_from_hidden_params,
     int_of,
@@ -2474,7 +2475,8 @@ def stamp_responses_usage_cost(
 ) -> None:
     """The terminal response's ``usage.cost`` is the bill litellm writes to the spend row. It is priced on a copy
     shaped the way the success handler shapes the spend row's result (the reported ``usage.cost`` in the
-    response-cost header, the usage in chat shape), so the client and the row read the same number."""
+    response-cost header, the usage in chat shape), so the client and the row read the same number. A response that
+    carries the upstream's own figure under ``upstream_usage_cost`` is billed from it with discounts and margins."""
     if response_obj is None:
         return
     usage_obj: Final[ResponseAPIUsage | None] = _usage_as_model(getattr(response_obj, "usage", None))
@@ -2488,10 +2490,14 @@ def stamp_responses_usage_cost(
     )
     custom_llm_provider: Final = logging_obj.model_call_details.get("custom_llm_provider")
     reported: Final = provider_reported_usage_cost(usage_obj, custom_llm_provider)
-    if custom_llm_provider == LlmProviders.EMPIRIOLABS.value and reported is not None:
+    upstream_figure: Final = carried_upstream_usage_cost(response_obj)
+    headers: Final[Mapping[str, object]] = {"headers": {**provider_headers}} if provider_headers else {}
+    if upstream_figure:
+        priced.hidden_params = {**headers, **upstream_figure}
+    elif custom_llm_provider == LlmProviders.EMPIRIOLABS.value and reported is not None:
         priced.hidden_params = {UPSTREAM_USAGE_COST: reported}
     else:
-        priced.hidden_params = {"headers": {**provider_headers}} if provider_headers else {}
+        priced.hidden_params = {**headers}
         set_response_cost_in_hidden_params(priced, reported)
     try:
         bill: Final = logging_obj.response_cost_calculator(result=priced)

@@ -21991,3 +21991,164 @@ def test_error_information_tolerates_non_string_keys_and_non_dict_mapping_body()
         original_exception=_MappingProxyBodyError()
     )
     assert fallback_info.get("provider_specific_fields") == {"innererror": {"code": "ContentFiltered"}}
+
+
+def _openrouter_free_reply(call_type: str, model: str, logging_obj: LitellmLogging) -> object:
+    if call_type == "responses":
+        from litellm.llms.openrouter.responses.transformation import OpenRouterResponsesAPIConfig
+
+        return OpenRouterResponsesAPIConfig().transform_response_api_response(
+            model=model,
+            raw_response=httpx.Response(
+                200,
+                json={
+                    "id": "resp_free",
+                    "created_at": 1,
+                    "model": model.removeprefix("openrouter/"),
+                    "object": "response",
+                    "output": [],
+                    "status": "completed",
+                    "usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30, "cost": 0},
+                },
+            ),
+            logging_obj=logging_obj,
+        )
+    from litellm.llms.openrouter.chat.transformation import OpenrouterConfig
+
+    return OpenrouterConfig().transform_response(
+        model=model,
+        raw_response=httpx.Response(
+            200,
+            json={
+                "id": "gen-free",
+                "object": "chat.completion",
+                "created": 1,
+                "model": model.removeprefix("openrouter/"),
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30, "cost": 0},
+            },
+        ),
+        model_response=ModelResponse(),
+        logging_obj=logging_obj,
+        request_data={},
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={},
+        litellm_params={},
+        encoding=None,
+    )
+
+
+@pytest.mark.parametrize("call_type", ["completion", "responses"])
+def test_an_openrouter_reply_reporting_zero_cost_is_a_known_free_price(
+    monkeypatch: pytest.MonkeyPatch, call_type: str
+) -> None:
+    model: Final = "openrouter/test-org/unmapped-free-model:free"
+    monkeypatch.delitem(litellm.model_cost, model, raising=False)
+    logging_obj: Final = LitellmLogging(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type=call_type,
+        start_time=time.time(),
+        litellm_call_id=f"openrouter-free-{call_type}",
+        function_id=f"openrouter-free-{call_type}",
+    )
+    logging_obj.update_environment_variables(
+        model=model, optional_params={}, litellm_params={}, custom_llm_provider="openrouter"
+    )
+    reply: Final = _openrouter_free_reply(call_type, model, logging_obj)
+
+    prepared: Final = logging_obj.prepare_response_cost(reply, datetime.datetime.now())
+
+    assert prepared is not None
+    assert prepared.amount == 0
+    assert prepared.price_known is True
+
+
+class _PriceKnownRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.price_known: tuple[object, ...] = ()
+        self.logged = asyncio.Event()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.price_known = (*self.price_known, kwargs.get("response_price_is_known"))
+        self.logged.set()
+
+
+def _upstream_reporting_zero_cost(request: httpx.Request) -> httpx.Response:
+    usage: Final = {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30, "cost": 0}
+    if request.url.path.endswith("/responses"):
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp_zero_cost",
+                "created_at": 1,
+                "model": "zero-cost-model",
+                "object": "response",
+                "output": [],
+                "status": "completed",
+                "usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30, "cost": 0},
+            },
+        )
+    if json.loads(request.content).get("stream"):
+        chunks: Final = (
+            {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            {"choices": [], "usage": usage},
+        )
+        return httpx.Response(
+            200,
+            text="".join(
+                f"data: {json.dumps({'id': 'c', 'object': 'chat.completion.chunk', 'created': 1, 'model': 'x', **chunk})}\n\n"
+                for chunk in chunks
+            )
+            + "data: [DONE]\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+    return httpx.Response(
+        200,
+        json={
+            "id": "c",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "x",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+            "usage": usage,
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["chat", "streamed_chat", "responses"])
+@pytest.mark.parametrize(
+    ("model", "price_known"),
+    [("openrouter/test-org/unmapped-free-model:free", True), ("openai/test-unpriced-zero-cost-model", False)],
+    ids=["openrouter_declares_a_free_call", "openai_compatible_server_zero"],
+)
+async def test_only_a_provider_declared_zero_cost_is_a_known_free_price(
+    monkeypatch: pytest.MonkeyPatch, call: str, model: str, price_known: bool
+) -> None:
+    monkeypatch.delitem(litellm.model_cost, model, raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    recorder: Final = _PriceKnownRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    upstream: Final = {"model": model, "api_key": "sk-test", "api_base": "https://upstream.test/v1"}
+
+    with respx.mock(assert_all_called=False) as router:
+        router.route(host="upstream.test").mock(side_effect=_upstream_reporting_zero_cost)
+        if call == "responses":
+            await litellm.aresponses(**upstream, input="hi")
+        else:
+            reply: Final = await litellm.acompletion(
+                **upstream,
+                messages=[{"role": "user", "content": "hi"}],
+                **({"stream": True, "stream_options": {"include_usage": True}} if call == "streamed_chat" else {}),
+            )
+            if call == "streamed_chat":
+                _ = [chunk async for chunk in reply]
+    await asyncio.wait_for(recorder.logged.wait(), timeout=30)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    assert recorder.price_known == (price_known,)

@@ -15,8 +15,8 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import finite_cost
-from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
+from litellm.litellm_core_utils.core_helpers import declare_upstream_usage_cost
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_params
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_class_defaults
 from litellm.secret_managers.main import get_secret_str
@@ -214,15 +214,6 @@ class OpenrouterConfig(OpenAIGPTConfig):
         api_key: str | None = None,
         json_mode: bool | None = None,
     ) -> ModelResponse:
-        """
-        Transform the response from OpenRouter API.
-
-        Extracts cost information from response headers if available.
-
-        Returns:
-            ModelResponse: The transformed response with cost information.
-        """
-        # Call parent transform_response to get the standard ModelResponse
         model_response = super().transform_response(
             model=model,
             raw_response=raw_response,
@@ -237,40 +228,14 @@ class OpenrouterConfig(OpenAIGPTConfig):
             json_mode=json_mode,
         )
 
-        # Extract cost from OpenRouter response body
-        # OpenRouter returns cost information in the usage object when usage.include=true
+        declare_upstream_usage_cost(model_response, getattr(getattr(model_response, "usage", None), "cost", None))
         response_json: Final = _JSON_OBJECT.validate_python(raw_response.json())
-        try:
-            response_provider: Final = response_json.get("provider")
-            if isinstance(response_provider, str) and response_provider:
-                set_hidden_params(
-                    model_response,
-                    {**(get_hidden_params(model_response) or {}), "upstream_provider": response_provider},
-                )
-            if "usage" in response_json and response_json["usage"]:
-                response_cost: Final = _JSON_OBJECT.validate_python(response_json["usage"]).get("cost")
-                if response_cost is not None:
-                    # Store cost in hidden params for the cost calculator to use
-                    if not hasattr(model_response, HIDDEN_PARAMS_ATTR):
-                        set_hidden_params(model_response, {})
-                    cost_hidden_params: Final = (
-                        cast(  # cast-ok: preserve mapping operations on dynamic response metadata
-                            dict[str, object], getattr(model_response, HIDDEN_PARAMS_ATTR)
-                        )
-                    )
-                    if "additional_headers" not in cost_hidden_params:
-                        cost_hidden_params["additional_headers"] = {}
-                    additional_headers: Final = cast(  # cast-ok: preserve mapping operations on response metadata
-                        dict[str, object], cost_hidden_params["additional_headers"]
-                    )
-                    reported_cost: Final = (
-                        finite_cost(float(response_cost)) if isinstance(response_cost, str | int | float) else None
-                    )
-                    if reported_cost is not None:
-                        additional_headers["llm_provider-x-litellm-response-cost"] = reported_cost
-        except Exception:
-            # If we can't extract cost, continue without it - don't fail the response
-            pass
+        response_provider: Final = response_json.get("provider")
+        if isinstance(response_provider, str) and response_provider:
+            set_hidden_params(
+                model_response,
+                {**(get_hidden_params(model_response) or {}), "upstream_provider": response_provider},
+            )
 
         response_error: Final = _non_streaming_error(response_json, raw_response.headers)
         if response_error is not None:
