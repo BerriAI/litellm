@@ -1076,10 +1076,14 @@ def _key_or_team_allows_client_mock_response(
     )
 
 
+def is_user_api_key_field(key: str) -> bool:
+    return key.startswith("user_api_key_")
+
+
 def drop_client_set_user_api_key_fields(
     fields: MutableMapping[str, object],  # mutable-ok: strips the request dict later hooks and logging share
 ) -> None:
-    user_api_key_fields: Final = tuple(key for key in fields if key.startswith("user_api_key_"))
+    user_api_key_fields: Final = tuple(key for key in fields if is_user_api_key_field(key))
     for key in user_api_key_fields:
         fields.pop(key)
 
@@ -1107,6 +1111,30 @@ def _key_or_team_allows_client_pricing_override(
     return _key_or_team_metadata_flag_is_true(
         user_api_key_dict=user_api_key_dict,
         metadata_key=_ALLOW_CLIENT_PRICING_OVERRIDE_METADATA_KEY,
+    )
+
+
+def untrusted_root_fields_stripped_for(user_api_key_dict: UserAPIKeyAuth) -> frozenset[str]:
+    untrusted: Final = frozenset(_UNTRUSTED_ROOT_CONTROL_FIELDS)
+    return (
+        untrusted - _CLIENT_MOCK_CONTROL_FIELDS
+        if _key_or_team_allows_client_mock_response(user_api_key_dict)
+        else untrusted
+    )
+
+
+def client_timeout_markers(request_data: Mapping[str, object]) -> Mapping[str, bool]:
+    from litellm.router_rust.invoke.shaping import is_requested_stream_ttft_timeout
+
+    sets_timeout: Final = any(
+        request_data.get(field) is not None for field in ("timeout", "request_timeout", "stream_timeout")
+    )
+    sets_stream_ttft_timeout: Final = is_requested_stream_ttft_timeout(request_data.get("stream_ttft_timeout"))
+    return MappingProxyType(
+        {
+            **({"client_side_timeout": True} if sets_timeout else {}),
+            **({"client_side_stream_ttft_timeout": True} if sets_stream_ttft_timeout else {}),
+        }
     )
 
 
@@ -2987,18 +3015,11 @@ class LiteLLMProxyRequestSetup:
         # so this marker (never trusted verbatim from the client; stripped above) must cover
         # every source router_rust.surface.health.RustHealthCallbacks.blocked_failure_exempt needs to
         # distinguish from a real deployment health signal.
-        if (
-            header_timeout is not None
-            or header_stream_timeout is not None
-            or request_data.get("timeout") is not None
-            or request_data.get("request_timeout") is not None
-            or request_data.get("stream_timeout") is not None
-        ):
+        body_markers: Final = client_timeout_markers(request_data)
+        if header_timeout is not None or header_stream_timeout is not None or "client_side_timeout" in body_markers:
             data["client_side_timeout"] = True
         # This marker records that the caller chose the value. Cooldown exemption also requires the router's TTFT expiry.
-        from litellm.router_rust.invoke.shaping import is_requested_stream_ttft_timeout
-
-        if is_requested_stream_ttft_timeout(request_data.get("stream_ttft_timeout")):
+        if "client_side_stream_ttft_timeout" in body_markers:
             data["client_side_stream_ttft_timeout"] = True
 
         num_retries: Final = LiteLLMProxyRequestSetup._get_num_retries_from_request(headers)
@@ -4151,15 +4172,12 @@ async def add_litellm_data_to_request(
     # Strip internal-only keys from user input before the proxy sets its own.
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
-    _allow_client_mock_response: Final = _key_or_team_allows_client_mock_response(user_api_key_dict)
     _redacts_no_log: Final = redacts_no_log_request(as_str_mapping(_DECODED_JSON.validate_python(data)))
     _allow_client_message_redaction_opt_out = (
         not _redacts_no_log and _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
     )
     drop_client_set_user_api_key_fields(_body)
-    for _internal_key in _UNTRUSTED_ROOT_CONTROL_FIELDS:
-        if _allow_client_mock_response and _internal_key in _CLIENT_MOCK_CONTROL_FIELDS:
-            continue
+    for _internal_key in untrusted_root_fields_stripped_for(user_api_key_dict):
         data.pop(_internal_key, None)
     _reject_url_valued_destinations(data)
     _raw_metadata_by_field: Final = {

@@ -42,8 +42,11 @@ from litellm.proxy.litellm_pre_call_utils import (
     client_message_redaction_fields,
     client_pricing_fields_stripped_for,
     client_pricing_metadata_fields_stripped_for,
+    client_timeout_markers,
+    is_user_api_key_field,
     metadata_variable_name_for_route,
     normalized_metadata_object,
+    untrusted_root_fields_stripped_for,
     without_client_callback_credentials,
 )
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
@@ -154,6 +157,14 @@ def _without_internal_keys(fields: Mapping[str, object]) -> Mapping[str, object]
 
 def _without_fields(fields: Mapping[str, object], dropped: frozenset[str]) -> Mapping[str, object]:
     return {key: value for key, value in fields.items() if key not in dropped}
+
+
+_DIRECT_ROUTING_ONLY_FIELDS: Final = frozenset(("enable_tag_filtering", "router_settings_override"))
+
+
+def _without_untrusted_root_fields(body: Mapping[str, object], user: UserAPIKeyAuth) -> Mapping[str, object]:
+    stripped: Final = untrusted_root_fields_stripped_for(user) | _DIRECT_ROUTING_ONLY_FIELDS
+    return {key: value for key, value in body.items() if key not in stripped and not is_user_api_key_field(key)}
 
 
 def _without_client_pricing(body: Mapping[str, object], user: UserAPIKeyAuth) -> Mapping[str, object]:
@@ -746,12 +757,16 @@ class LiteLLMExecutedBatchRunner:
         return RowOutcome(custom_id=line.custom_id, status_code=200, body=body, succeeded=True)
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
+        user: Final = run.user_api_key_dict
         body: Final = without_client_callback_credentials(
-            _with_object_provider_metadata(_without_client_pricing(line.body, run.user_api_key_dict), run.endpoint)
+            _with_object_provider_metadata(
+                _without_client_pricing(_without_untrusted_root_fields(line.body, user), user), run.endpoint
+            )
         )
         params: Final = MappingProxyType(
             {
                 **_without_proxy_owned_metadata(body),
+                **client_timeout_markers(body),
                 "model": run.model,
                 **self._proxy_metadata(run, body),
                 "disable_fallbacks": True,
