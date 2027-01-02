@@ -15922,6 +15922,7 @@
         "cacheKeyTooltip": "LiteLLM 为此请求计算的响应缓存键。相同缓存键的请求共用缓存响应；缓存键不同表示请求内容未匹配已有缓存。",
         "promptCacheReadTokens": "提示词缓存读取 Token 数",
         "promptCacheCreationTokens": "提示词缓存写入 Token 数",
+        "cachedTokenSplit": "{{total}} [{{miss}} 个缓存未命中提示 Token + {{hit}} 个缓存命中提示 Token + {{completion}} 个补全 Token]",
         "overhead": "LiteLLM 处理耗时",
         "overheadValue": "{{value}} ms",
         "retries": "重试次数",
@@ -16238,7 +16239,11 @@
         "discountAmount": "折扣金额：",
         "marginPercent": "利润率（{{percent}}）：",
         "margin": "加价：",
-        "finalCost": "最终计算成本："
+        "finalCost": "最终计算成本：",
+        "cacheMissFormula": "= {{tokens}} 个缓存未命中 Token * {{rate}}",
+        "cacheHitFormula": "+ {{tokens}} 个缓存命中 Token * {{rate}}",
+        "outputFormula": "= {{tokens}} 个补全 Token * {{rate}}",
+        "originalCostFormula": "= 输入成本 {{inputCost}} + 输出成本 {{outputCost}}"
       },
       "vectorStore": {
         "title": "向量存储请求",

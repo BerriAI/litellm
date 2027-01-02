@@ -25,6 +25,7 @@ import {
   isBatchCallType,
 } from "../batchLogUtils";
 import { CostBreakdownViewer } from "./sections/CostBreakdownViewer";
+import { getProviderCacheReadTokens, splitPromptTokens } from "./sections/cacheCostBreakdown";
 import { ConfigInfoMessage } from "./sections/ConfigInfoMessage";
 import { VectorStoreViewer } from "./sections/VectorStoreViewer";
 import { CREDENTIAL_LABELS, KUBERNETES_POD_ROUTING_LABELS } from "../constants";
@@ -214,6 +215,7 @@ export function LogDetailContent({
         rawInputTokens={metadata?.additional_usage_values?.prompt_tokens_details?.text_tokens}
         cacheReadTokens={metadata?.additional_usage_values?.cache_read_input_tokens}
         cacheCreationTokens={metadata?.additional_usage_values?.cache_creation_input_tokens}
+        providerCacheReadTokens={getProviderCacheReadTokens(metadata)}
       />
 
       {/* Tools */}
@@ -515,10 +517,48 @@ function MetricsSection({ logEntry, metadata }: { logEntry: LogEntry; metadata: 
   const promptCacheReadTokens = Number(metadata?.additional_usage_values?.cache_read_input_tokens) || 0;
   const promptCacheCreationTokens = Number(metadata?.additional_usage_values?.cache_creation_input_tokens) || 0;
 
+  const providerCacheReadTokens = getProviderCacheReadTokens(metadata);
+  const tokenSplit = splitPromptTokens(logEntry.prompt_tokens ?? 0, providerCacheReadTokens);
   const uncachedInputTokens = getUncachedInputTextTokens(metadata);
   const showAnthropicMessagesInputOutput =
     logEntry.call_type === "anthropic_messages" && uncachedInputTokens !== undefined;
   const reasoningTokens = getReasoningTokens(metadata);
+
+  const renderTokensSummary = () => {
+    if (showAnthropicMessagesInputOutput) {
+      return (
+        <>
+          <DescriptionItem label={t("logs.detail.metrics.inputTokens")}>
+            {formatNumberWithCommas(uncachedInputTokens)}
+          </DescriptionItem>
+          <DescriptionItem label={t("logs.detail.metrics.outputTokens")}>
+            {formatNumberWithCommas(logEntry.completion_tokens)}
+          </DescriptionItem>
+        </>
+      );
+    }
+    if (providerCacheReadTokens > 0) {
+      return (
+        <DescriptionItem label={t("logs.detail.metrics.tokens")}>
+          {t("logs.detail.metrics.cachedTokenSplit", {
+            total: formatNumberWithCommas(logEntry.total_tokens),
+            miss: formatNumberWithCommas(tokenSplit.cacheMissTokens),
+            hit: formatNumberWithCommas(tokenSplit.cacheHitTokens),
+            completion: formatNumberWithCommas(logEntry.completion_tokens),
+          })}
+        </DescriptionItem>
+      );
+    }
+    return (
+      <DescriptionItem label={t("logs.detail.metrics.tokens")}>
+        <TokenFlow
+          prompt={logEntry.prompt_tokens}
+          completion={logEntry.completion_tokens}
+          total={logEntry.total_tokens}
+        />
+      </DescriptionItem>
+    );
+  };
 
   return (
     <div className="bg-card rounded-lg shadow-sm w-full max-w-full overflow-hidden mb-6">
@@ -528,24 +568,7 @@ function MetricsSection({ logEntry, metadata }: { logEntry: LogEntry; metadata: 
         </CardHeader>
         <CardContent>
           <DescriptionList>
-            {showAnthropicMessagesInputOutput ? (
-              <>
-                <DescriptionItem label={t("logs.detail.metrics.inputTokens")}>
-                  {formatNumberWithCommas(uncachedInputTokens)}
-                </DescriptionItem>
-                <DescriptionItem label={t("logs.detail.metrics.outputTokens")}>
-                  {formatNumberWithCommas(logEntry.completion_tokens)}
-                </DescriptionItem>
-              </>
-            ) : (
-              <DescriptionItem label={t("logs.detail.metrics.tokens")}>
-                <TokenFlow
-                  prompt={logEntry.prompt_tokens}
-                  completion={logEntry.completion_tokens}
-                  total={logEntry.total_tokens}
-                />
-              </DescriptionItem>
-            )}
+            {renderTokensSummary()}
             {reasoningTokens !== undefined && reasoningTokens > 0 && (
               <DescriptionItem label={t("logs.detail.metrics.reasoningTokens")}>
                 {formatNumberWithCommas(reasoningTokens)}

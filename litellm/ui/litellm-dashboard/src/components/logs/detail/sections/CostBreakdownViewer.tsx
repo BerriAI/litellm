@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { formatNumberWithCommas } from "@/utils/dataUtils";
+import { deriveRate, splitPromptTokens } from "./cacheCostBreakdown";
 
 export interface CostBreakdown {
   input_cost?: number;
@@ -29,11 +30,22 @@ interface CostBreakdownViewerProps {
   rawInputTokens?: number;
   cacheReadTokens?: number;
   cacheCreationTokens?: number;
+  providerCacheReadTokens?: number;
 }
 
 const formatCost = (cost: number | undefined): string => {
   if (cost === undefined || cost === null) return "-";
   return `$${formatNumberWithCommas(cost, 8)}`;
+};
+
+const formatRate = (rate: number | undefined): string => {
+  if (rate === undefined || rate === null || !Number.isFinite(rate)) return "-";
+  // Per-token rates are tiny (e.g. 5.9e-7). Show up to 12 significant digits and
+  // trim trailing zeros so 0.00000059 renders as "$0.00000059", not "$0.00000059000".
+  return `$${Number(rate.toPrecision(12)).toLocaleString("en-US", {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 20,
+  })}`;
 };
 
 const formatPercent = (percent: number | undefined): string => {
@@ -50,6 +62,7 @@ export const CostBreakdownViewer: React.FC<CostBreakdownViewerProps> = ({
   rawInputTokens,
   cacheReadTokens,
   cacheCreationTokens,
+  providerCacheReadTokens,
 }) => {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
@@ -92,6 +105,46 @@ export const CostBreakdownViewer: React.FC<CostBreakdownViewerProps> = ({
   const originalCost = isCached ? 0 : costBreakdown?.original_cost;
   const totalCost = isCached ? 0 : costBreakdown?.total_cost ?? totalSpend;
 
+  // Provider prompt-cache formula breakdown (issue #32045). Never shown when the
+  // LiteLLM response cache served the request (isCached) since costs are $0 there.
+  const tokenSplit = splitPromptTokens(promptTokens ?? 0, providerCacheReadTokens ?? 0);
+  const hasItemizedCacheCost =
+    costBreakdown?.cache_read_cost !== undefined || costBreakdown?.cache_creation_cost !== undefined;
+  const cacheReadCost = costBreakdown?.cache_read_cost;
+  // Full-rate (cache-miss) input cost is the input cost minus the discounted
+  // cache-read and premium cache-write portions. deriveRate rejects a negative
+  // result, so inconsistent backend costs hide the row instead of showing a
+  // negative rate.
+  const cacheMissInputCost =
+    inputCost !== undefined ? inputCost - (cacheReadCost ?? 0) - (costBreakdown?.cache_creation_cost ?? 0) : undefined;
+  const cacheMissRate = deriveRate(cacheMissInputCost, tokenSplit.cacheMissTokens);
+  const cacheReadRate = deriveRate(cacheReadCost, tokenSplit.cacheHitTokens);
+  const outputRate = deriveRate(outputCost, completionTokens);
+  // The per-token input formula is only accurate when cache_read_cost is known,
+  // since otherwise input_cost blends the miss and hit rates and cannot be split.
+  // Render it directly under the Input Cost line (inside the itemized branch) so
+  // it attaches to the right row rather than floating below the whole section.
+  const showInputCacheFormula =
+    !isCached && tokenSplit.cacheHitTokens > 0 && cacheMissRate !== undefined && cacheReadRate !== undefined;
+  const showProviderCacheFormula = !isCached && tokenSplit.cacheHitTokens > 0;
+
+  const inputCacheFormula = showInputCacheFormula ? (
+    <div className="pl-1 text-xs text-muted-foreground font-mono space-y-0.5">
+      <div>
+        {t("logs.detail.costBreakdown.cacheMissFormula", {
+          tokens: formatNumberWithCommas(tokenSplit.cacheMissTokens),
+          rate: formatRate(cacheMissRate),
+        })}
+      </div>
+      <div>
+        {t("logs.detail.costBreakdown.cacheHitFormula", {
+          tokens: formatNumberWithCommas(tokenSplit.cacheHitTokens),
+          rate: formatRate(cacheReadRate),
+        })}
+      </div>
+    </div>
+  ) : null;
+
   return (
     <div className="bg-card rounded-lg shadow-sm w-full max-w-full overflow-hidden mb-6">
       <Collapsible open={open} onOpenChange={setOpen}>
@@ -117,9 +170,7 @@ export const CostBreakdownViewer: React.FC<CostBreakdownViewerProps> = ({
             {/* Step 1: Base Token Costs */}
             <div className="space-y-2 max-w-2xl">
               {(() => {
-                const hasCacheBreakdown =
-                  costBreakdown?.cache_read_cost !== undefined || costBreakdown?.cache_creation_cost !== undefined;
-                if (hasCacheBreakdown) {
+                if (hasItemizedCacheCost) {
                   // Separate line items: Input / Cache Read / Cache Write
                   const rawCost = isCached
                     ? 0
@@ -144,6 +195,7 @@ export const CostBreakdownViewer: React.FC<CostBreakdownViewerProps> = ({
                           )}
                         </span>
                       </div>
+                      {inputCacheFormula}
                       {(costBreakdown?.cache_read_cost ?? 0) > 0 && (
                         <div className="flex text-sm">
                           <span className="text-muted-foreground font-medium w-1/3">
@@ -184,22 +236,25 @@ export const CostBreakdownViewer: React.FC<CostBreakdownViewerProps> = ({
                   );
                 }
                 return (
-                  <div className="flex text-sm">
-                    <span className="text-muted-foreground font-medium w-1/3">
-                      {t("logs.detail.costBreakdown.inputCost")}
-                    </span>
-                    <span className="text-foreground">
-                      {formatCost(inputCost)}
-                      {promptTokens !== undefined && (
-                        <span className="text-muted-foreground font-normal ml-1">
-                          {t("logs.detail.costBreakdown.promptTokens", {
-                            count: promptTokens,
-                            value: promptTokens.toLocaleString(),
-                          })}
-                        </span>
-                      )}
-                    </span>
-                  </div>
+                  <>
+                    <div className="flex text-sm">
+                      <span className="text-muted-foreground font-medium w-1/3">
+                        {t("logs.detail.costBreakdown.inputCost")}
+                      </span>
+                      <span className="text-foreground">
+                        {formatCost(inputCost)}
+                        {promptTokens !== undefined && (
+                          <span className="text-muted-foreground font-normal ml-1">
+                            {t("logs.detail.costBreakdown.promptTokens", {
+                              count: promptTokens,
+                              value: promptTokens.toLocaleString(),
+                            })}
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                    {inputCacheFormula}
+                  </>
                 );
               })()}
               <div className="flex text-sm">
@@ -218,6 +273,14 @@ export const CostBreakdownViewer: React.FC<CostBreakdownViewerProps> = ({
                   )}
                 </span>
               </div>
+              {showProviderCacheFormula && outputRate !== undefined && (
+                <div className="pl-1 text-xs text-muted-foreground font-mono">
+                  {t("logs.detail.costBreakdown.outputFormula", {
+                    tokens: formatNumberWithCommas(completionTokens ?? 0),
+                    rate: formatRate(outputRate),
+                  })}
+                </div>
+              )}
               {costBreakdown?.tool_usage_cost !== undefined && costBreakdown.tool_usage_cost > 0 && (
                 <div className="flex text-sm">
                   <span className="text-muted-foreground font-medium w-1/3">
@@ -244,6 +307,14 @@ export const CostBreakdownViewer: React.FC<CostBreakdownViewerProps> = ({
                   <span className="text-foreground w-1/3">{t("logs.detail.costBreakdown.originalCost")}</span>
                   <span className="text-foreground">{formatCost(originalCost)}</span>
                 </div>
+                {showProviderCacheFormula && inputCost !== undefined && outputCost !== undefined && (
+                  <div className="pl-1 mt-0.5 text-xs text-muted-foreground font-mono">
+                    {t("logs.detail.costBreakdown.originalCostFormula", {
+                      inputCost: formatCost(inputCost),
+                      outputCost: formatCost(outputCost),
+                    })}
+                  </div>
+                )}
               </div>
             )}
 

@@ -16229,6 +16229,7 @@
         "cacheKeyTooltip": "The key LiteLLM computed for this request in the response cache. Requests with the same cache key share a cached response; a different key means the request content did not match any cached entry.",
         "promptCacheReadTokens": "Prompt Cache Read Tokens",
         "promptCacheCreationTokens": "Prompt Cache Creation Tokens",
+        "cachedTokenSplit": "{{total}} [{{miss}} cache miss prompt tokens + {{hit}} cache hit prompt tokens + {{completion}} completion tokens]",
         "overhead": "LiteLLM Overhead",
         "overheadValue": "{{value}} ms",
         "retries": "Retries",
@@ -16545,7 +16546,11 @@
         "discountAmount": "Discount Amount:",
         "marginPercent": "Margin ({{percent}}):",
         "margin": "Margin:",
-        "finalCost": "Final Calculated Cost:"
+        "finalCost": "Final Calculated Cost:",
+        "cacheMissFormula": "= {{tokens}} cache miss tokens * {{rate}}",
+        "cacheHitFormula": "+ {{tokens}} cache hit tokens * {{rate}}",
+        "outputFormula": "= {{tokens}} completion tokens * {{rate}}",
+        "originalCostFormula": "= {{inputCost}} input cost + {{outputCost}} output cost"
       },
       "vectorStore": {
         "title": "Vector Store Requests",
