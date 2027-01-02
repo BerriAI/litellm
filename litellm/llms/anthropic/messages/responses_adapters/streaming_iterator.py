@@ -19,6 +19,7 @@ from litellm._uuid import uuid
 from litellm.exceptions import APIError, MidStreamFallbackError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, iter_items
 from litellm.litellm_core_utils.hidden_params import PricedAtStreamEnd, fireworks_provider_headers_hidden_params
+from litellm.litellm_core_utils.prompt_templates.reasoning_utils import REASONING_SUMMARY_SEPARATOR
 from litellm.litellm_core_utils.reasoning_effort_utils import persistent_reasoning_item
 from litellm.llms.anthropic.messages.native.utils import (
     INCOMPLETE_STREAM_ERROR_MESSAGE,
@@ -39,11 +40,7 @@ from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUs
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import ResponseAPIUsage
 
-from .transformation import (
-    REASONING_SUMMARY_PART_SEPARATOR,
-    LiteLLMAnthropicToResponsesAPIAdapter,
-    with_searches_run,
-)
+from .transformation import LiteLLMAnthropicToResponsesAPIAdapter, with_searches_run
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
@@ -499,7 +496,7 @@ class AnthropicResponsesStreamWrapper:
                     "index": part_block_idx,
                     "delta": {
                         "type": "thinking_delta",
-                        "thinking": REASONING_SUMMARY_PART_SEPARATOR,
+                        "thinking": REASONING_SUMMARY_SEPARATOR,
                     },
                 }
             )
