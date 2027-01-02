@@ -1,6 +1,6 @@
 import json
 import traceback
-from typing import Callable, Optional
+from typing import Callable, Final, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
@@ -11,6 +11,7 @@ import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.llms.azure.azure import AzureChatCompletion
 from litellm.llms.azure.common_utils import (
+    BaseAzureLLM,
     _cached_azure_ad_token_refresh_provider,
     _cached_entra_id_token_provider,
     get_azure_request_auth_headers,
@@ -783,3 +784,38 @@ def test_redact_azure_auth_headers_masks_only_credential_values():
     }
     assert headers["api-key"] == "sk-secret"
     assert headers["authorization"] == "Bearer secret"
+
+
+@pytest.mark.parametrize(
+    ("api_version", "expected_url"),
+    [
+        pytest.param(
+            "2024-10-21",
+            "https://apim.example.com/openai/deployments/gpt-image-1/images/generations"
+            "?api-version=2024-10-21&tier=1&region=eastus",
+            id="dated-deployment-route",
+        ),
+        pytest.param(
+            "preview",
+            "https://apim.example.com/openai/v1/images/generations?api-version=preview&tier=1&region=eastus",
+            id="v1-route",
+        ),
+    ],
+)
+def test_azure_image_generation_keeps_extra_query_params_from_deployment_api_base(
+    api_version: str, expected_url: str
+) -> None:
+    client_params: Final = BaseAzureLLM().initialize_azure_sdk_client(
+        litellm_params={},
+        api_key="test-key",
+        api_base="https://apim.example.com/openai/deployments/gpt-image-1/images/generations?tier=1&region=eastus",
+        model_name="gpt-image-1",
+        api_version=api_version,
+        is_async=False,
+    )
+
+    url: Final = AzureChatCompletion().create_azure_base_url(
+        azure_client_params=client_params, model="gpt-image-1", base_model=None
+    )
+
+    assert url == expected_url
