@@ -1,10 +1,11 @@
 import types
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import httpx
 from httpx import Headers
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -209,3 +210,48 @@ class BaseBatchesConfig(ABC):
         Returns:
             Provider-specific exception class
         """
+
+
+class BatchHttpRequest(TypedDict):
+    """A fully-formed request the shared HTTP handler sends as-is: the provider config
+    resolves the base URL, path, query, and auth headers itself."""
+
+    method: ReadOnly[Literal["GET", "POST"]]
+    url: ReadOnly[str]
+    headers: ReadOnly[Mapping[str, str]]
+
+
+UNCANCELLABLE_BATCH_STATUSES: Final[frozenset[str]] = frozenset({"finalizing", "completed", "failed", "expired"})
+
+
+class BatchCancelRequest(TypedDict):
+    """The cancel to send. A provider whose cancel answers no batch, and cancels a finished batch
+    too (Gemini drops its results), also names ``read``: the shared HTTP handler sends it before the
+    cancel, refusing a batch in ``UNCANCELLABLE_BATCH_STATUSES`` with no cancel sent, and again after."""
+
+    cancel: ReadOnly[BatchHttpRequest]
+    read: NotRequired[ReadOnly[BatchHttpRequest]]
+
+
+class BaseBatchesCancelConfig(BaseBatchesConfig):
+    """Opt-in cancel capability: ``litellm.cancel_batch`` routes a provider here when its
+    batches config implements it, so a provider without a cancel endpoint carries no stub."""
+
+    @abstractmethod
+    def transform_cancel_batch_request(
+        self,
+        batch_id: str,
+        litellm_params: Mapping[str, object],
+        headers: Mapping[str, str],
+    ) -> BatchCancelRequest:
+        """Build the provider's cancel-job request for ``batch_id``, sending ``headers`` beside its auth."""
+
+    @abstractmethod
+    def transform_cancel_batch_response(
+        self,
+        model: str | None,
+        raw_response: httpx.Response,
+        logging_obj: LiteLLMLoggingObj,
+        litellm_params: Mapping[str, object],
+    ) -> LiteLLMBatch:
+        """Map the answer to the cancel, or to its ``read``, onto a LiteLLM batch."""
