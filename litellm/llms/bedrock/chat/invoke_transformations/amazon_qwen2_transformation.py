@@ -19,6 +19,7 @@ from litellm.llms.bedrock.chat.invoke_transformations.amazon_qwen3_transformatio
 from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation import (
     LiteLLMLoggingObj,
 )
+from litellm.llms.bedrock.common_utils import bedrock_error_in_success_body
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse, Usage
 
@@ -58,6 +59,9 @@ class AmazonQwen2Config(AmazonQwen3Config):
 
         Qwen2 uses "text" field, but we also support "generation" field for compatibility.
         """
+        success_body_error: Final = bedrock_error_in_success_body(raw_response)
+        if success_body_error is not None:
+            raise success_body_error
         try:
             response_data: Final = _JSON_OBJECT.validate_python(raw_response.json())
 

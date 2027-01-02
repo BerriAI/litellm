@@ -30,10 +30,12 @@ CONVERSE_ANSWER: Final = json.dumps(
 _TIMEOUT_EXTENSION: Final = TypeAdapter(dict[str, float | None])
 
 
-def slow_upstream_answer(body: bytes = b"") -> Callable[[httpx.Request], httpx.Response]:
+def slow_upstream_answer(
+    body: bytes = b"", first_byte_seconds: float = UPSTREAM_FIRST_BYTE_SECONDS
+) -> Callable[[httpx.Request], httpx.Response]:
     def answer(request: httpx.Request) -> httpx.Response:
         read_timeout: Final = _TIMEOUT_EXTENSION.validate_python(request.extensions["timeout"])["read"]
-        if read_timeout is not None and read_timeout < UPSTREAM_FIRST_BYTE_SECONDS:
+        if read_timeout is not None and read_timeout < first_byte_seconds:
             raise httpx.ReadTimeout(f"no byte arrived within {read_timeout}s", request=request)
         return httpx.Response(200, content=body, request=request)
 

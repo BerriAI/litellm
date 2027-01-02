@@ -105,6 +105,7 @@ BEDROCK_SESSION_POLICY: Final = _policy(
             "bedrock:ApplyGuardrail",
             "bedrock:GetGuardrail",
             "bedrock:ListGuardrails",
+            "bedrock:GetInferenceProfile",
         ),
     ),
     _allow(

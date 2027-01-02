@@ -3,6 +3,7 @@ mod host;
 mod model_catalog;
 mod modify_params;
 mod plan;
+mod profile_lookup;
 mod requests_reason;
 mod safeguards;
 mod transport;
@@ -39,7 +40,11 @@ fn run_messages(py: Python<'_>, call: RustCall<'_>, asynchronous: bool) -> PyRes
             asynchronous,
             std::sync::Arc::clone(&hooked_request),
         ))
-        .with(hooks);
+        .with(hooks)
+        .with(profile_lookup::ProfileLookup::new(
+            &call.base,
+            std::sync::Arc::clone(&hooked_request),
+        ));
     let modify_params = ModifyParams::new(&call.args, &call.kwargs)?;
     crate::routes::run_public_call_after_policy(
         py,

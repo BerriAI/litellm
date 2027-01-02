@@ -1,11 +1,78 @@
+use litellm_llms_types::providers::bedrock::{
+    bedrock_arn_names_no_model, split_bedrock_region_path, strip_bedrock_routing_prefix,
+};
 use serde_json::{Map, Value, json};
 
+use crate::anthropic::messages::transformation::is_claude_model;
+use crate::bedrock::chat::invoke_handler::bedrock_error;
 use crate::{Error, ErrorDetail};
 
 pub mod structured_output;
 
 pub fn is_bedrock_application_inference_profile_arn(model: &str) -> bool {
     model.contains(":application-inference-profile/")
+}
+
+fn names_the_invoke_route(model: &str) -> bool {
+    model
+        .strip_prefix("bedrock/")
+        .unwrap_or(model)
+        .starts_with("invoke/")
+}
+
+/// Whether Python's `bedrock_capability_model` reads `model`'s capabilities off its `base_model`
+pub fn bedrock_arn_reads_base_model(model: &str) -> bool {
+    is_bedrock_application_inference_profile_arn(model)
+        || (bedrock_arn_names_no_model(model) && names_the_invoke_route(model))
+}
+
+/// Port of Python's `bedrock_capability_model`
+pub fn bedrock_capability_model<'a>(model: &'a str, base_model: Option<&'a str>) -> &'a str {
+    match base_model {
+        Some(base) if !base.is_empty() && bedrock_arn_reads_base_model(model) => {
+            strip_bedrock_routing_prefix(base)
+        }
+        _ => model,
+    }
+}
+
+/// Port of Python's `invoke_arn_runs_claude`
+pub fn invoke_arn_runs_claude(model: &str, base_model: Option<&str>) -> bool {
+    if !names_the_invoke_route(model) {
+        return false;
+    }
+    let (_, model_id) = split_bedrock_region_path(model);
+    match model_id.split_once('/') {
+        Some((provider, arn)) if arn.starts_with("arn:") => {
+            provider == "anthropic" && bedrock_arn_names_no_model(arn)
+        }
+        _ => {
+            model_id.starts_with("arn:")
+                && bedrock_arn_names_no_model(model_id)
+                && base_model.is_some_and(is_claude_model)
+        }
+    }
+}
+
+const UNKNOWN_OPERATION_HINT: &str = ", which usually means the model id in the model string does not name a Bedrock model or profile this route can call";
+
+/// Port of Python's `bedrock_service_error`
+pub(crate) fn bedrock_service_error(error_type: &str, headers: &[(String, String)]) -> Error {
+    let hint = if error_type.ends_with("#UnknownOperationException") {
+        UNKNOWN_OPERATION_HINT
+    } else {
+        ""
+    };
+    bedrock_error(
+        502,
+        format!("Bedrock answered HTTP 200 with the error {error_type}{hint}."),
+        headers,
+    )
+}
+
+/// Port of Python's `bedrock_service_error_type`
+pub(crate) fn bedrock_service_error_type(body: &Map<String, Value>) -> Option<&str> {
+    body.get("Output")?.get("__type")?.as_str()
 }
 
 const UNNAMED_TOOL_PREFIX: &str = "litellm_unnamed_tool_";

@@ -34,6 +34,7 @@ from litellm.proxy.common_request_processing import (
     log_llm_api_exception,
     proxy_exception_from_http_exception,
     proxy_exception_from_route_error,
+    relayed_failure_headers,
     resolve_counted_tool_fields,
     resolve_litellm_call_id,
 )
@@ -51,6 +52,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_param,
     openai_error_type,
     relayed_provider_specific_fields,
+    under_caller_headers,
     with_litellm_call_id,
 )
 from litellm.proxy.common_utils.token_count_log import answered_with_litellm_call_id, rejected_token_count
@@ -297,7 +299,7 @@ async def anthropic_response(
                 type=openai_error_type(answered, error_status_code(answered, 500)),
                 param=openai_error_param(answered),
                 code=error_status_code(answered, 500),
-                headers=headers,
+                headers=under_caller_headers(relayed_failure_headers(answered), headers),
                 provider_specific_fields=relayed_provider_specific_fields(answered),
             ),
             request,

@@ -203,7 +203,9 @@ def input_without_unanswered_anthropic_tool_search_calls(
     return input if len(kept) == len(input) else kept
 
 
-def provider_chat_config(model: str, custom_llm_provider: str | None) -> "BaseConfig | None":
+def provider_chat_config(
+    model: str, custom_llm_provider: str | None, *, base_model: str | None = None
+) -> "BaseConfig | None":
     from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
     from litellm.utils import ProviderConfigManager
 
@@ -212,25 +214,30 @@ def provider_chat_config(model: str, custom_llm_provider: str | None) -> "BaseCo
         llm_provider: Final = LlmProviders(provider)
     except ValueError:
         return None
-    return ProviderConfigManager.get_provider_chat_config(model=model, provider=llm_provider)
+    return ProviderConfigManager.get_provider_chat_config(model=model, provider=llm_provider, base_model=base_model)
 
 
-def provider_builds_anthropic_request(model: str, custom_llm_provider: str | None) -> bool:
-    return chat_config_builds_anthropic_request(provider_chat_config(model, custom_llm_provider))
+def provider_builds_anthropic_request(
+    model: str, custom_llm_provider: str | None, *, base_model: str | None = None
+) -> bool:
+    return chat_config_builds_anthropic_request(provider_chat_config(model, custom_llm_provider, base_model=base_model))
 
 
-def route_runs_tool_search(model: str, custom_llm_provider: str | None) -> bool:
+def route_runs_tool_search(model: str, custom_llm_provider: str | None, *, base_model: str | None = None) -> bool:
+    from litellm.llms.bedrock.common_utils import bedrock_capability_model
     from litellm.utils import supports_tool_search
 
     return supports_tool_search(
-        model=model, custom_llm_provider=custom_llm_provider
-    ) and provider_builds_anthropic_request(model, custom_llm_provider)
+        model=bedrock_capability_model(model, base_model), custom_llm_provider=custom_llm_provider
+    ) and provider_builds_anthropic_request(model, custom_llm_provider, base_model=base_model)
 
 
-def request_runs_tool_search(tools: Sequence[object], model: str, custom_llm_provider: str | None) -> bool:
+def request_runs_tool_search(
+    tools: Sequence[object], model: str, custom_llm_provider: str | None, *, base_model: str | None = None
+) -> bool:
     if any(is_anthropic_tool_search_chat_tool(tool) for tool in tools):
-        return provider_builds_anthropic_request(model, custom_llm_provider)
-    return has_server_tool_search(tools) and route_runs_tool_search(model, custom_llm_provider)
+        return provider_builds_anthropic_request(model, custom_llm_provider, base_model=base_model)
+    return has_server_tool_search(tools) and route_runs_tool_search(model, custom_llm_provider, base_model=base_model)
 
 
 def chat_config_builds_anthropic_request(chat_config: object) -> bool:
@@ -256,6 +263,7 @@ class CompletionRoute(LiteLLMBaseModel):
 
     model: str
     custom_llm_provider: str | None = None
+    base_model: str | None = None
 
 
 class _ToolCallFunctionFields(LiteLLMBaseModel):

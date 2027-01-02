@@ -20,10 +20,10 @@ use litellm_auth_aws::{
     resolve_bedrock_region,
 };
 use litellm_llms_types::formats::messages::{MessagesOptionalParams, MessagesRequest};
-use litellm_llms_types::providers::bedrock::split_bedrock_region_path;
 use litellm_llms_types::providers::bedrock::{INVOKE_PATH, INVOKE_STREAM_PATH};
+use litellm_llms_types::providers::bedrock::{split_bedrock_region_path, without_provider_spec};
 use litellm_router_types::LitellmParams;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::{
     Error,
@@ -44,6 +44,7 @@ use crate::bedrock::{
         GUARDRAIL_CONFIG_PARAM, bedrock_invoke_guardrail_headers,
     },
     common_utils::{
+        bedrock_service_error, bedrock_service_error_type,
         structured_output::{
             bedrock_native_output_format, bedrock_native_output_retry_requested,
             is_bedrock_native_output_rejection, is_native_output_unsupported,
@@ -102,7 +103,7 @@ fn get_bedrock_model_id(model: &str, model_id: Option<&str>) -> String {
     if let Some(model_id) = model_id {
         return encode_model_id(model_id).replacen(INVOKE_MODEL_PREFIX, "", 1);
     }
-    let (_, stripped) = split_bedrock_region_path(model);
+    let stripped = without_provider_spec(split_bedrock_region_path(model).1);
     if stripped.starts_with("arn:") {
         return encode_model_id(stripped);
     }
@@ -404,6 +405,18 @@ impl MessagesDialect for BedrockInvokeMessagesConfig {
 }
 
 impl MessagesReply for BedrockInvokeMessagesConfig {
+    /// Port of Python's `bedrock_error_in_success_body`.
+    fn transform_unchecked_response(
+        &self,
+        body: Map<String, Value>,
+        headers: &[(String, String)],
+    ) -> Result<Map<String, Value>, Error> {
+        match bedrock_service_error_type(&body) {
+            Some(error_type) => Err(bedrock_service_error(error_type, headers)),
+            None => Ok(body),
+        }
+    }
+
     /// Port of Python's `get_async_streaming_response_iterator`.
     fn stream_decoder(&self) -> Option<StreamDecoder> {
         Some(stream::get_async_streaming_response_iterator)
@@ -721,7 +734,13 @@ mod tests {
     #[case::arn_after_any_segment_picks_the_region(
         "invoke/foo/arn:aws:bedrock:eu-west-1:1:x",
         None,
-        "https://bedrock-runtime.eu-west-1.amazonaws.com/model/foo/arn:aws:bedrock:eu-west-1:1:x/invoke",
+        "https://bedrock-runtime.eu-west-1.amazonaws.com/model/arn%3Aaws%3Abedrock%3Aeu-west-1%3A1%3Ax/invoke",
+        "eu-west-1"
+    )]
+    #[case::anthropic_spec_leaves_the_arn_path(
+        "invoke/anthropic/arn:aws:bedrock:eu-west-1:123456789012:application-inference-profile/abc123",
+        None,
+        "https://bedrock-runtime.eu-west-1.amazonaws.com/model/arn%3Aaws%3Abedrock%3Aeu-west-1%3A123456789012%3Aapplication-inference-profile%2Fabc123/invoke",
         "eu-west-1"
     )]
     #[case::partitioned_arn(

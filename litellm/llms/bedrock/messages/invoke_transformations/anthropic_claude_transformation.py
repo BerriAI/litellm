@@ -41,11 +41,13 @@ from litellm.llms.bedrock.common_utils import (
     BEDROCK_INVOKE_CONTEXT_MANAGEMENT_EDIT_BETAS,
     BedrockError,
     apply_bedrock_invoke_structured_output,
+    bedrock_arn_reads_base_model,
     bedrock_capability_model,
     bedrock_supports_per_turn_control,
     bedrock_supports_per_turn_effort,
     bedrock_supports_thinking_token_count,
     bedrock_supports_tool_search,
+    declared_bedrock_prompt_cache_ttl,
     ensure_bedrock_anthropic_messages_tool_names,
     get_anthropic_beta_from_headers,
     normalize_bedrock_opus_output_config_effort,
@@ -419,7 +421,10 @@ class AmazonAnthropicClaudeMessagesConfig(
 
     def _supports_prompt_cache_ttl(self, model: str, model_info: Mapping[str, object] | None = None) -> bool:
         """Whether Bedrock accepts a ``ttl`` on prompt ``cache_control`` for ``model``."""
-        return supports_bedrock_prompt_cache_ttl(model, model_info)
+        declared: Final = declared_bedrock_prompt_cache_ttl(model_info)
+        if declared is not None:
+            return declared
+        return bedrock_arn_reads_base_model(model) or supports_bedrock_prompt_cache_ttl(model, model_info)
 
     def _supports_tool_search_on_bedrock(self, model: str) -> bool:
         """
@@ -827,7 +832,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         anthropic_messages_request.update(
             self._remove_ttl_from_cache_control(
                 anthropic_messages_request=anthropic_messages_request,
-                model=model,
+                model=bedrock_capability_model(model, getattr(litellm_params, "base_model", None)),
                 model_info=_MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None)),
             )
         )

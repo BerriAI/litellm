@@ -410,6 +410,7 @@ _BEDROCK_ROUTE_ACTIONS: Final = MappingProxyType(
         "rerank": "bedrock:Rerank",
         "knowledgebases/{knowledge_base_id}/retrieve": "bedrock:Retrieve",
         "knowledgebases": "bedrock:ListKnowledgeBases",
+        "inference-profiles/{inference_profile_arn}": "bedrock:GetInferenceProfile",
         "agents/{agent_id}/agentAliases/{alias_id}/sessions/{session_id}/text": "bedrock:InvokeAgent",
         "runtimes/{agent_runtime_arn}/invocations": "bedrock-agentcore:InvokeAgentRuntime",
         "runtimes/{agent_runtime_arn}/invocations with X-Amzn-Bedrock-AgentCore-Runtime-User-Id": (

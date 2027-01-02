@@ -1794,6 +1794,47 @@ async def test_messages_error_relays_the_provider_code(status_code: int) -> None
     assert error["provider_specific_fields"] == {"code": "provider_code"}
 
 
+def test_messages_error_relays_the_provider_request_id_without_its_credential_headers(
+    monkeypatch: pytest.MonkeyPatch, httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    respx_mock.post("https://relay.test/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            400,
+            json={"error": {"message": "rejected", "type": "invalid_request_error"}},
+            headers={
+                "x-request-id": "upstream-request-1",
+                "Set-Cookie": "gateway-session=1",
+                "Authorization": "Bearer upstream",
+                "x-api-key": "upstream-key",
+            },
+        )
+    )
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "relay-model",
+                    "litellm_params": {"model": "hosted_vllm/relay-model", "api_base": "https://relay.test/v1"},
+                }
+            ]
+        ),
+    )
+    app: Final = FastAPI()
+    app.include_router(messages_router)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth()
+
+    response: Final = TestClient(app).post(
+        "/v1/messages",
+        json={"model": "relay-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8},
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.headers.get("llm_provider-x-request-id") == "upstream-request-1"
+    assert not {"llm_provider-set-cookie", "llm_provider-authorization", "llm_provider-x-api-key"} & set(response.headers)
+
+
 _UPSTREAM_MESSAGE: Final = MappingProxyType(
     {
         "id": "msg_upstream",

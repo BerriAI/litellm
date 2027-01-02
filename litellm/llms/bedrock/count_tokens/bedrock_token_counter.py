@@ -106,8 +106,13 @@ def _claude_messages_translator(litellm_params: Mapping[str, object]) -> "Anthro
     )
 
     route: Final = _deployment_route(litellm_params)
+    base_model: Final = litellm_params.get("base_model")
     messages_config: Final = (
-        None if route is None else litellm.ProviderConfigManager.get_provider_anthropic_messages_config(*route)
+        None
+        if route is None
+        else litellm.ProviderConfigManager.get_provider_anthropic_messages_config(
+            *route, base_model=base_model if isinstance(base_model, str) else None
+        )
     )
     return (
         messages_config

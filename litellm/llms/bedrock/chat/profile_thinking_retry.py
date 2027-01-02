@@ -43,7 +43,9 @@ def complete_with_profile_thinking_retry(
     profile: Final = _converse_profile_without_base_model(ctx)
     if profile is None:
         return attempt(ctx)
-    lookup_params: Final = _lookup_params(ctx)
+    lookup_params: Final = profile_lookup_params(
+        ctx.litellm_params, ctx.optional_params, api_key=ctx.api_key, api_base=ctx.api_base
+    )
     unsent: Final = replace(ctx, litellm_params=dict(ctx.litellm_params))
     if rejects_budget_thinking(profile) and _sends_budget_thinking(ctx.optional_params):
         return _retry_for(unsent, attempt, profile, lookup_params)
@@ -68,10 +70,6 @@ def _converse_profile_without_base_model(ctx: CompletionDispatchContext) -> str 
     ):
         return None
     return profile
-
-
-def _lookup_params(ctx: CompletionDispatchContext) -> Mapping[str, object]:
-    return profile_lookup_params(ctx.litellm_params, ctx.optional_params, api_key=ctx.api_key, api_base=ctx.api_base)
 
 
 def _sends_budget_thinking(params: Mapping[str, object]) -> bool:

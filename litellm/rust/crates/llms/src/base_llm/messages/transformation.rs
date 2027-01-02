@@ -223,6 +223,7 @@ pub trait MessagesReply {
     fn transform_unchecked_response(
         &self,
         body: Map<String, Value>,
+        _headers: &[(String, String)],
     ) -> Result<Map<String, Value>, Error> {
         Ok(body)
     }

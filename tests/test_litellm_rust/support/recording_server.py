@@ -11,6 +11,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Final
 
 
+@dataclass(frozen=True)
+class Hold:
+    released: threading.Event
+    at_most: float
+
+    def __deepcopy__(self, memo: dict[int, object]) -> "Hold":
+        return self
+
+
 @dataclass
 class RecordedRequest:
     method: str
@@ -26,6 +35,7 @@ class ResponseSpec:
     status: int = 200
     headers: dict[str, str] = field(default_factory=dict)
     delay: float = 0
+    hold: Hold | None = None
     chunk_delay: float = 0
     events: tuple[tuple[str, object], ...] = ()
     # Splits a non-stream body into this many writes, `chunk_delay` apart, so it trickles in.
@@ -101,6 +111,9 @@ def recording_service() -> Iterator[RecordingServer]:
                 )
             )
             response: Final = responses.pop(0) if responses else copy.deepcopy(recording_server.default_response)
+            if response.hold is not None and not response.hold.released.wait(response.hold.at_most):
+                self.close_connection = True
+                return
             if response.delay:
                 time.sleep(response.delay)
             payloads: Final = response.writes()

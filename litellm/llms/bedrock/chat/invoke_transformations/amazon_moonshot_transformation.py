@@ -15,7 +15,7 @@ import httpx
 from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation import (
     AmazonInvokeConfig,
 )
-from litellm.llms.bedrock.common_utils import BedrockError
+from litellm.llms.bedrock.common_utils import BedrockError, bedrock_error_in_success_body
 from litellm.llms.moonshot.chat.transformation import MoonshotChatConfig
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import Choices
@@ -213,6 +213,9 @@ class AmazonMoonshotConfig(AmazonInvokeConfig, MoonshotChatConfig):
         2. Extracts reasoning content from <reasoning> tags
         3. Sets reasoning_content on the message object
         """
+        success_body_error: Final = bedrock_error_in_success_body(raw_response)
+        if success_body_error is not None:
+            raise success_body_error
         # First, get the standard transformation
         model_response = MoonshotChatConfig.transform_response(
             self,

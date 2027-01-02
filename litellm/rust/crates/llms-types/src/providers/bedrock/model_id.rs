@@ -70,6 +70,28 @@ pub fn split_bedrock_region_path(model: &str) -> (Option<&str>, &str) {
     }
 }
 
+/// Port of Python's `BaseAWSLLM.without_provider_spec`: the ARN of an `<provider>/<arn>` model id
+pub fn without_provider_spec(model_id: &str) -> &str {
+    match model_id.split_once('/') {
+        Some((_, arn)) if arn.starts_with("arn:") => arn,
+        _ => model_id,
+    }
+}
+
+const ARN_RESOURCES_NAMING_NO_MODEL: [&str; 4] = [
+    ":application-inference-profile/",
+    ":provisioned-model/",
+    ":imported-model/",
+    ":custom-model-deployment/",
+];
+
+/// Port of Python's `bedrock_arn_names_no_model`
+pub fn bedrock_arn_names_no_model(model: &str) -> bool {
+    ARN_RESOURCES_NAMING_NO_MODEL
+        .iter()
+        .any(|resource| model.contains(resource))
+}
+
 /// Port of Python's `extract_model_name_from_bedrock_arn`
 pub fn bedrock_model_name_from_arn(model: &str) -> &str {
     if !model.to_lowercase().contains("arn") {
