@@ -1850,6 +1850,16 @@ def _pending_claude_server_tool_call(search: ResponseFunctionWebSearch) -> ChatC
     return claude_web_search_call_tool_call(search) if search.status == "in_progress" else None
 
 
+def _with_reasoning_summary(item: GenericResponseOutputItem) -> GenericResponseOutputItem:
+    """Put reasoning text in ``summary`` too, where the streamed reasoning item already carries it."""
+    if item.type != "reasoning":
+        return item
+    summary: Final = [
+        {"type": "summary_text", "text": part.text} for part in item.content if isinstance(part, OutputText)
+    ]
+    return item.model_copy(update={"summary": summary})
+
+
 class LiteLLMCompletionResponsesConfig:
     @staticmethod
     def get_supported_openai_params(model: str) -> list[str]:
@@ -4883,12 +4893,18 @@ class LiteLLMCompletionResponsesConfig:
             choices, reasoning_items, message_items
         )
         leading_reasoning: Final = sum(1 for item in (written_order or ())[:1] if item.type == "reasoning")
-        responses_output.extend(reasoning_items if written_order is None else written_order[:leading_reasoning])
+        responses_output.extend(
+            map(
+                _with_reasoning_summary, reasoning_items if written_order is None else written_order[:leading_reasoning]
+            )
+        )
         responses_output.extend(
             with_requested_web_search_action(call, request_input, earlier_searches)
             for call in LiteLLMCompletionResponsesConfig._unclaimed_web_search_calls(chat_completion_response, choices)
         )
-        responses_output.extend(message_items if written_order is None else written_order[leading_reasoning:])
+        responses_output.extend(
+            message_items if written_order is None else map(_with_reasoning_summary, written_order[leading_reasoning:])
+        )
         responses_output.extend(
             LiteLLMCompletionResponsesConfig.transform_chat_completion_tools_to_responses_tools(
                 chat_completion_response=chat_completion_response,
