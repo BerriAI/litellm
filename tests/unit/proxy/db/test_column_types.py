@@ -1,5 +1,6 @@
 import importlib.util
 import shutil
+from collections import UserDict, UserList
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -282,3 +283,128 @@ def test_boolean_columns_keep_boolean_values(
         "flag": False if expected is None else expected,
         "optional_flag": expected,
     }
+
+
+def test_conform_spend_log_columns_returns_same_mapping_when_already_valid() -> None:
+    valid_row: Final[dict[str, object]] = {
+        "request_id": "req-123",
+        "call_type": "acompletion",
+        "api_key": "hashed-key",
+        "spend": 0.0125,
+        "total_tokens": 150,
+        "prompt_tokens": 100,
+        "completion_tokens": 50,
+        "startTime": datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc),
+        "endTime": "2026-01-15T12:00:05.250Z",
+        "completionStartTime": "2026-01-15T12:00:01+05:30",
+        "model": "gpt-4o-mini",
+        "agent_id": None,
+        "request_duration_ms": 5250,
+    }
+
+    assert conform_spend_log_columns(valid_row) is valid_row
+    assert conform_spend_log_columns(valid_row, containers_only=True) is valid_row
+
+
+@pytest.mark.parametrize(
+    ("raw_ts", "accepted"),
+    [
+        ("2026-01-15T12:00:00Z", True),
+        ("2026-01-15T12:00:60Z", True),
+        ("2026-01-15t23:59:59.123456-07:00", True),
+        ("2026-02-30T12:00:00Z", False),
+        ("2026-01-15T12:00:00", False),
+        ("not-a-timestamp", False),
+        (1700000000, False),
+    ],
+)
+def test_conform_spend_log_columns_datetime_validation_edge_cases(raw_ts: object, accepted: bool) -> None:
+    row: Final[dict[str, object]] = {"startTime": raw_ts}
+    conformed: Final = conform_spend_log_columns(row)
+    if accepted:
+        assert conformed is row
+    else:
+        assert conformed["startTime"] == EPOCH_UTC
+
+
+def test_conform_spend_log_columns_int_float_bounds_and_subclasses() -> None:
+    class _IntSub(int):
+        pass
+
+    class _FloatSub(float):
+        pass
+
+    valid: Final[dict[str, object]] = {
+        "prompt_tokens": _IntSub(42),
+        "completion_tokens": -(1 << 31),
+        "total_tokens": (1 << 31) - 1,
+        "spend": _FloatSub(0.5),
+    }
+    assert conform_spend_log_columns(valid) is valid
+
+    invalid: Final[dict[str, object]] = {
+        "prompt_tokens": 1 << 31,
+        "completion_tokens": True,
+        "total_tokens": float("nan"),
+        "spend": float("inf"),
+        "request_duration_ms": False,
+    }
+    conformed: Final = conform_spend_log_columns(invalid)
+    assert conformed["prompt_tokens"] == 0
+    assert conformed["completion_tokens"] == 0
+    assert conformed["total_tokens"] == 0
+    assert conformed["spend"] == 0
+    assert conformed["request_duration_ms"] is None
+
+
+def test_conform_spend_log_columns_containers_only_vs_full_request_id_recovery() -> None:
+    row: Final[dict[str, object]] = {
+        "request_id": {"nested": "bad"},
+        "model": b"bytes-are-scalar",
+        "agent_id": frozenset({"a"}),
+    }
+
+    containers_only: Final = conform_spend_log_columns(row, containers_only=True)
+    assert containers_only["request_id"] == ""
+    assert containers_only["model"] == b"bytes-are-scalar"
+    assert containers_only["agent_id"] is None
+
+    full: Final = conform_spend_log_columns(row, containers_only=False)
+    assert isinstance(full["request_id"], str)
+    assert full["request_id"].startswith("recovered-")
+    assert full["model"] == ""
+    assert full["agent_id"] is None
+
+
+def test_conform_spend_log_columns_non_builtin_containers_and_float_int64_bounds() -> None:
+    class _DateTimeSub(datetime):
+        pass
+
+    valid_upper: Final[dict[str, object]] = {
+        "startTime": _DateTimeSub(2026, 1, 15, 12, 0, tzinfo=timezone.utc),
+        "spend": (2**63) - 1,
+        "request_duration_ms": -(1 << 31),
+    }
+    valid_lower: Final[dict[str, object]] = {
+        "spend": -(2**63),
+    }
+    assert conform_spend_log_columns(valid_upper) is valid_upper
+    assert conform_spend_log_columns(valid_lower) is valid_lower
+
+    bad_row: Final[dict[str, object]] = {
+        "model": UserDict({"nested": 1}),
+        "api_key": UserList(["a", "b"]),
+        "spend": 2**63,
+        "request_duration_ms": float("-inf"),
+    }
+    containers_only: Final = conform_spend_log_columns(bad_row, containers_only=True)
+    assert containers_only["model"] == ""
+    assert containers_only["api_key"] == ""
+    assert containers_only["spend"] == 2**63
+
+    full: Final = conform_spend_log_columns(bad_row, containers_only=False)
+    assert full["model"] == ""
+    assert full["api_key"] == ""
+    assert full["spend"] == 0
+    assert full["request_duration_ms"] is None
+    assert conform_spend_log_columns({"spend": -(2**63) - 1})["spend"] == 0
