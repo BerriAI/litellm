@@ -32789,6 +32789,20 @@
             "/v1/audio/speech"
         ]
     },
+    "elevenlabs/eleven_text_to_sound_v3": {
+        "elevenlabs_supports_sound_generation": true,
+        "litellm_provider": "elevenlabs",
+        "metadata": {
+            "calculation": "$0.12/minute = $0.002 per requested second. Without duration_seconds an effect costs the same as 5 seconds",
+            "notes": "ElevenLabs Text to Sound v3 - sound effects from a text description"
+        },
+        "mode": "audio_speech",
+        "output_cost_per_second": 0.002,
+        "source": "https://elevenlabs.io/pricing/api",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
     "embed-english-light-v3.0": {
         "input_cost_per_token": 1e-07,
         "litellm_provider": "cohere",

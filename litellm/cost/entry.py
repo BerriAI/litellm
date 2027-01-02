@@ -78,6 +78,7 @@ from litellm.cost.shared.response_usage import (
     served_service_tier,
 )
 from litellm.cost.shared.rust_pricing import rust_priced_request_cost
+from litellm.cost.speech.calculator import speech_billed_seconds
 from litellm.cost.speech.route import speech_cost
 from litellm.cost.tools.a2a import A2ACostCalculator
 from litellm.cost.tools.mcp import MCPCostCalculator
@@ -309,11 +310,17 @@ def _cost_request(
         if requested_model_info_override is None and call_type in SPEECH_CALL_TYPES
         else (frozenset[str](), frozenset[str]())
     )
-    # Speech is never billed per second, so a deployment whose own prices are all ones speech cannot use is billed
-    # from the catalog: its declared base model first, then the model it called, then the model its id names.
-    deployment_cannot_price_speech: Final = bool(registered_rates) and registered_rates.isdisjoint(_SPEECH_PRICE_FIELDS)
-    id_names_a_speech_priced_model: Final = deployment_cannot_price_speech and not catalog_rates.isdisjoint(
+    # Speech is billed per second only when the provider reports billed seconds, so a deployment whose own prices are
+    # all ones the call cannot use is billed from the catalog: its declared base model first, then the model it called,
+    # then the model its id names.
+    speech_price_fields: Final = (
         _SPEECH_PRICE_FIELDS
+        if speech_billed_seconds(completion_response) is None
+        else _SPEECH_PRICE_FIELDS | {"output_cost_per_second"}
+    )
+    deployment_cannot_price_speech: Final = bool(registered_rates) and registered_rates.isdisjoint(speech_price_fields)
+    id_names_a_speech_priced_model: Final = deployment_cannot_price_speech and not catalog_rates.isdisjoint(
+        speech_price_fields
     )
     selected_model: Final = select_model_name_for_cost_calc(
         model=model,

@@ -9101,23 +9101,20 @@ def speech(
                 stream=stream_audio,
             )
     elif custom_llm_provider == "elevenlabs":
+        from litellm.llms.elevenlabs.sound_generation.transformation import ElevenLabsSoundGenerationConfig
         from litellm.llms.elevenlabs.text_to_speech.transformation import (
             ElevenLabsTextToSpeechConfig,
         )
 
-        if text_to_speech_provider_config is None:
-            text_to_speech_provider_config = ElevenLabsTextToSpeechConfig()
+        elevenlabs_config: Final = text_to_speech_provider_config or ElevenLabsTextToSpeechConfig()
 
-        elevenlabs_config: Final = cast(ElevenLabsTextToSpeechConfig, text_to_speech_provider_config)
-
-        voice_id = voice if isinstance(voice, str) else None
-        if voice_id is None or not voice_id.strip():
+        voice_id: Final = voice.strip() if isinstance(voice, str) else ""
+        if not voice_id and not isinstance(elevenlabs_config, ElevenLabsSoundGenerationConfig):
             raise litellm.BadRequestError(
                 message="'voice' must resolve to an ElevenLabs voice id for ElevenLabs TTS",
                 model=model,
                 llm_provider=custom_llm_provider,
             )
-        voice_id = voice_id.strip()
 
         query_params: Final = kwargs.pop(ElevenLabsTextToSpeechConfig.ELEVENLABS_QUERY_PARAMS_KEY, None)
         if isinstance(query_params, dict):
