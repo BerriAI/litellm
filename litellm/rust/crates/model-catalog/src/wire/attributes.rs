@@ -90,6 +90,7 @@ attributes! {
     /// Date the provider deprecates the model, YYYY-MM-DD.
     deprecation_date: IsoDate,
     elevenlabs_supports_realtime_dialogue: bool,
+    elevenlabs_supports_sound_generation: bool,
     /// What depends on Fireworks AI serving the model.
     fireworks_ai_provider_config: FireworksAiProviderCostMapConfig,
     gemini_audio_only_live: bool,
@@ -768,6 +769,8 @@ mod tests {
     #[case::gemini_global_media_resolution("gemini_supports_global_media_resolution", json!(true), true)]
     #[case::elevenlabs_realtime_dialogue("elevenlabs_supports_realtime_dialogue", json!(true), true)]
     #[case::elevenlabs_realtime_dialogue_not_a_flag("elevenlabs_supports_realtime_dialogue", json!("yes"), false)]
+    #[case::elevenlabs_sound_generation("elevenlabs_supports_sound_generation", json!(true), true)]
+    #[case::elevenlabs_sound_generation_not_a_flag("elevenlabs_supports_sound_generation", json!("yes"), false)]
     #[case::opencode_thinking_content_parts("opencode_supports_thinking_content_parts", json!(true), true)]
     #[case::opencode_thinking_content_parts_not_a_flag("opencode_supports_thinking_content_parts", json!("yes"), false)]
     #[case::xai_none_reasoning_effort("xai_supports_none_reasoning_effort", json!(false), true)]
