@@ -16,6 +16,7 @@ from litellm.constants import (
     RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
     RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS,
     RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS,
+    SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS,
 )
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, require_attributes
 from litellm.litellm_core_utils.model_cost_table import (
@@ -81,6 +82,7 @@ def _unknown_model_info(cost_map_key: str, provider: str) -> Mapping[str, object
 _MODEL_INFO_ANSWERS: Final = AnsweredLate[Mapping[str, object] | FailedLookup[Mapping[str, object]]](
     RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS
 )
+_TOOL_SUPPORT_ANSWERS: Final = AnsweredLate[bool | FailedLookup[bool]](RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS)
 _STATIC_ROW_PROVIDERS: Final = frozenset({None, *OLLAMA_PROVIDERS})
 _ROW_IDENTITY_FIELDS: Final = frozenset({"key", "litellm_provider"})
 
@@ -221,6 +223,51 @@ def _keys_naming(model: str) -> tuple[str, ...]:
 
 
 _KEYS_NAMING: Final = VersionCached(_keys_naming, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE)
+
+
+def _show_model(model: str, server: str, api_key: str | None) -> httpx.Response | None:
+    from litellm import module_level_client
+
+    try:
+        response: Final = module_level_client.post(
+            url=join_api_base(server, "api/show"),
+            json={"name": model},
+            headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
+            timeout=_MODEL_INFO_LOOKUP_TIMEOUT,
+        )
+        response.raise_for_status()
+    except Exception:
+        verbose_logger.debug("OllamaError: Could not get model info.")
+        return None
+    return response
+
+
+def _ask_server_for_tool_support(model: str, server: str, api_key: str | None) -> bool | FailedLookup[bool]:
+    response: Final = _show_model(model, server, api_key)
+    try:
+        shown: Final = None if response is None else as_str_mapping(_DECODED_JSON.validate_python(response.json()))
+    except ValueError:
+        return FailedLookup(False)
+    if shown is None:
+        return FailedLookup(False)
+    return "tools" in (as_object_list(shown.get("capabilities")) or ())
+
+
+def _look_up_tool_support(model: str, server: str, api_key: str | None) -> bool | FailedLookup[bool]:
+    try:
+        return _TOOL_SUPPORT_ANSWERS.result(
+            (model, server, api_key), lambda: _ask_server_for_tool_support(model, server, api_key)
+        )
+    except LookupUnanswered:
+        verbose_logger.debug("OllamaError: Tool support is still being looked up.")
+        return FailedLookup(False)
+
+
+server_lists_tools_for_model: Final = VersionCached(
+    _look_up_tool_support,
+    maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
+    refreshed_every=SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS,
+)
 
 
 class OllamaModelInfo(BaseLLMModelInfo):
@@ -414,20 +461,8 @@ class OllamaModelInfo(BaseLLMModelInfo):
     def _ask_server_for_model_info(
         self, model: str, api_base: str, api_key: str | None, cost_map_key: str, provider: str
     ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
-        from litellm import module_level_client
-
-        headers: Final = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-
-        try:
-            response: Final = module_level_client.post(
-                url=join_api_base(api_base, "api/show"),
-                json={"name": model},
-                headers=headers,
-                timeout=_MODEL_INFO_LOOKUP_TIMEOUT,
-            )
-            response.raise_for_status()
-        except Exception:
-            verbose_logger.debug("OllamaError: Could not get model info.")
+        response: Final = _show_model(model, api_base, api_key)
+        if response is None:
             return FailedLookup(_unknown_model_info(cost_map_key, provider))
 
         model_info: Final = _DECODED_JSON.validate_python(response.json())

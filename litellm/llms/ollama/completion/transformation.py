@@ -119,6 +119,10 @@ _JSON_OBJECT_START: Final = re.compile(r"(?:```(?:json)?\s*)?\{")
 _JSON_OBJECT_PARTIAL_START: Final = re.compile(r"`{0,3}|```(?:j|js|jso|json)?\s*")
 
 
+def generate_api_base(api_base: str | None) -> str:
+    return litellm.api_base or api_base or get_secret_str("OLLAMA_API_BASE") or "http://localhost:11434"
+
+
 def _strip_json_code_fence(text: str) -> str:
     fenced: Final = _JSON_CODE_FENCE.match(text.strip())
     return fenced.group(1) if fenced else text
@@ -534,10 +538,7 @@ class OllamaConfig(BaseConfig):
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
         return replace(
             target,
-            api_base=litellm.api_base
-            or target.api_base
-            or get_secret_str("OLLAMA_API_BASE")
-            or "http://localhost:11434",
+            api_base=generate_api_base(target.api_base),
             headers=with_bearer_authorization(target.headers, target.api_key),
         )
 

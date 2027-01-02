@@ -293,6 +293,7 @@ from litellm.utils import (
     mock_stream_tool_calls_chunk,
     pre_process_non_default_params,
     read_config_args,
+    sent_bearer_credential,
     should_run_mock_completion,
     supported_chat_params,
     supports_httpx_timeout,
@@ -392,6 +393,7 @@ from .llms.nvidia_riva.audio_transcription.transformation import (
     NvidiaRivaAudioTranscriptionConfig,
 )
 from .llms.ollama.completion import handler as ollama
+from .llms.ollama.native_tools import native_tools_config
 from .llms.oobabooga.chat import oobabooga
 from .llms.openai.completion.handler import OpenAITextCompletion
 from .llms.openai.completion.utils import is_tokens_or_list_of_tokens
@@ -5696,8 +5698,29 @@ def completion(
             ),
         )
 
-        provider_config: BaseConfig | None = None
-        if custom_llm_provider in [provider.value for provider in LlmProviders]:
+        ollama_native_tools: Final = (
+            native_tools_config(
+                model=model,
+                messages=cast("Sequence[object]", messages),  # cast-ok: completion types messages as a bare List
+                tools=cast(object, tools),  # cast-ok: widening untyped tools to object is always sound
+                tool_choice=None if drops_tool_choice else tool_choice,
+                response_format=response_format,
+                provider_params=provider_params,
+                custom_prompts=custom_prompt_dict,
+                api_base=api_base,
+                bearer=sent_bearer_credential(headers, api_key if dynamic_api_key is None else dynamic_api_key),
+            )
+            if custom_llm_provider == "ollama"
+            and functions is None
+            and "tools" not in drop_policy(kwargs).additional_drop_params
+            and kwargs.get("text_completion") is not True
+            and mock_response is None
+            and not mock_tool_calls
+            and not mock_timeout
+            else None
+        )
+        provider_config: BaseConfig | None = ollama_native_tools
+        if provider_config is None and custom_llm_provider in [provider.value for provider in LlmProviders]:
             provider_config = ProviderConfigManager.get_provider_chat_config(
                 model=model,
                 provider=LlmProviders(custom_llm_provider),
@@ -5784,7 +5807,7 @@ def completion(
             "user": user,
             # params to identify the model
             "model": model,
-            "custom_llm_provider": custom_llm_provider,
+            "custom_llm_provider": custom_llm_provider if ollama_native_tools is None else "ollama_chat",
             "response_format": response_format,
             "seed": seed,
             "tools": tools,
