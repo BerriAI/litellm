@@ -65,16 +65,29 @@ def _index_validity(schema: str) -> Mapping[str, bool]:
     return MappingProxyType(dict(rows))
 
 
+def _cancel_once_it_waits_for_an_older_snapshot(pid: int) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        for _ in range(800):
+            if conn.execute(
+                "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = %s AND wait_event = 'virtualxid'",
+                (pid,),
+            ).fetchone():
+                return
+            time.sleep(0.025)
+    pytest.fail("the concurrent build never waited for the older snapshot")
+
+
 def _interrupt_concurrent_build(schema: str, table: str, statement: str) -> None:
     """Abort a CONCURRENTLY build while it waits on an older snapshot, the same
     spot the deadlock loser dies at, so it leaves its index INVALID."""
     with psycopg.connect(_base_url()) as pin:
         pin.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
         pin.execute(f'SELECT count(*) FROM "{schema}"."{table}"')
-        with psycopg.connect(_base_url(), autocommit=True) as builder:
-            builder.execute("SET statement_timeout = '1s'")
+        with psycopg.connect(_base_url(), autocommit=True) as builder, ThreadPoolExecutor(max_workers=1) as pool:
+            cancelled: Final = pool.submit(_cancel_once_it_waits_for_an_older_snapshot, builder.info.backend_pid)
             with pytest.raises(psycopg.errors.QueryCanceled):
                 builder.execute(statement)
+            cancelled.result()
 
 
 def _leave_invalid_index(schema: str, table: str, index: str, columns: str) -> None:
