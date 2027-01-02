@@ -165,6 +165,22 @@ def test_entry_that_declares_no_rate_stays_silent(entry: Mapping[str, object]) -
     )
 
 
+@pytest.mark.parametrize(
+    ("value", "declared"),
+    [
+        ([None, False, True, 0, -1, "1", {"range": [1, 2]}], False),
+        ([None, {"cost": [0, 0.25]}], True),
+        ([{"cost": [[0.25]]}], False),
+    ],
+)
+def test_nested_rates_respect_numeric_values_and_depth_limit(value: object, declared: bool) -> None:
+    diagnostic = diagnose_zero_cost(
+        usage=TEXT_USAGE, pricing_model="dep-1", pricing_entry={"pricing": value}, calculation_failed=False
+    )
+
+    assert (diagnostic is not None) is declared
+
+
 def test_tiered_rate_counts_as_a_declared_rate() -> None:
     entry = {"tiered_pricing": [{"range": [0, 128000], "input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06}]}
 
