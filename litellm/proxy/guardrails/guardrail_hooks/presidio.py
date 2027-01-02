@@ -21,17 +21,18 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Iterable,
     Iterator,
     Mapping,
     Sequence,
 )
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import lru_cache, reduce
 from itertools import accumulate, chain, count, groupby, pairwise
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, TypeVar, cast
 
 import aiohttp
 from pydantic import ConfigDict, JsonValue, TypeAdapter, with_config
@@ -150,6 +151,8 @@ def _write_attribute(target: object, name: str, value: object) -> None:
 
 
 _LoopSemaphores = dict[asyncio.AbstractEventLoop, asyncio.Semaphore]
+_ScanT = TypeVar("_ScanT")
+_NumberedScanTails: TypeAlias = dict[tuple[asyncio.AbstractEventLoop, int], asyncio.Future[None]]
 
 
 def _json_escaped_len(text: str) -> int:
@@ -556,6 +559,74 @@ def _detections_in_parts(
 _Detections: TypeAlias = Sequence[PresidioAnalyzeResponseItem] | _PresidioAnonymizeResponse
 
 
+def _error_retrieved(scan: asyncio.Future[_ScanT]) -> None:
+    if not scan.cancelled():
+        scan.exception()
+
+
+async def _scanned_together(scans: Iterable[Awaitable[_ScanT]]) -> Sequence[_ScanT]:
+    """Every scan's result in the order given, all running at once.
+
+    Raises the error of the earliest failed scan as soon as the scans before it have finished, so the error does
+    not depend on which Presidio call answers first.
+    """
+    running: Final = tuple(map(asyncio.ensure_future, scans))
+    try:
+        return tuple([await scan for scan in running])
+    except asyncio.CancelledError:
+        for scan in running:
+            scan.cancel()
+        raise
+    finally:
+        for scan in running:
+            scan.add_done_callback(_error_retrieved)
+
+
+_ACCEPT_JSON: Final = MappingProxyType({"Accept": "application/json"})
+
+
+async def _pooled_response(
+    stack: AsyncExitStack, request: AbstractAsyncContextManager[aiohttp.ClientResponse]
+) -> aiohttp.ClientResponse | None:
+    """The response to the request on a pooled connection, or None when Presidio dropped that connection."""
+    try:
+        return await stack.enter_async_context(request)
+    except aiohttp.ClientConnectorError:
+        raise
+    except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError):
+        return None
+
+
+def _new_connection_session() -> aiohttp.ClientSession:
+    """A session that opens a new connection for every request and closes it afterwards, with the shared session's TLS defaults."""
+    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(force_close=True))
+
+
+@asynccontextmanager
+async def _posted_to_presidio(
+    session: aiohttp.ClientSession,
+    url: str,
+    payload: Mapping[str, object],
+    timeout: aiohttp.ClientTimeout,
+) -> AsyncGenerator[aiohttp.ClientResponse, None]:
+    """The response to the POST, sent once more on a new connection when Presidio drops the pooled one it went out on.
+
+    Every connection pooled after a burst of concurrent calls has idled as long as the dropped one, so the retry
+    never reuses one.
+    """
+
+    def post(through: aiohttp.ClientSession) -> AbstractAsyncContextManager[aiohttp.ClientResponse]:
+        return through.post(url, json=payload, headers=_ACCEPT_JSON, timeout=timeout)
+
+    async with AsyncExitStack() as stack:
+        pooled: Final = await _pooled_response(stack, post(session))
+        if pooled is not None:
+            yield pooled
+            return
+        fresh: Final = await stack.enter_async_context(_new_connection_session())
+        yield await stack.enter_async_context(post(fresh))
+
+
 async def _with_cut_keys_detected(
     parts: Sequence[_TextPart], analyze_results: _Detections, detect: Callable[[str], Awaitable[_Detections]]
 ) -> _Detections:
@@ -568,7 +639,7 @@ async def _with_cut_keys_detected(
     keys: Final = _cut_keys(parts, analyze_results)
     if not keys:
         return analyze_results
-    found: Final = zip(keys, await asyncio.gather(*map(detect, keys)), strict=True)
+    found: Final = zip(keys, await _scanned_together(map(detect, keys)), strict=True)
     in_keys: Final = MappingProxyType({key: results for key, results in found if not isinstance(results, dict)})
     return [*analyze_results, *_detections_in_keys(parts, in_keys)]
 
@@ -804,6 +875,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         # concurrent oversized blocks/requests on this instance, not per call
         self._loop_chunk_semaphores: _LoopSemaphores = {}
 
+        self._numbered_scan_tails: _NumberedScanTails = {}
+
         if mock_testing is True:  # for testing purposes only
             return
 
@@ -866,7 +939,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
 
         Logic:
         1. If running in the main thread (where the object was initialized/destined to live normally),
-           use the shared `self._http_session` (protected by a lock).
+           use the shared `self._http_session`. Its lock only guards creating the session, so calls from different
+           requests reach Presidio at the same time.
         2. If running in a background thread (e.g. logging hook), use a cached session for that loop.
         """
         current_loop: Final = asyncio.get_running_loop()
@@ -877,7 +951,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             async with self._session_lock:
                 if self._http_session is None or self._http_session.closed:
                     self._http_session = aiohttp.ClientSession()
-                yield self._http_session
+                session: Final = self._http_session
+            yield session
         else:
             # Background thread/loop -> use loop-bound session cache
             # This avoids "attached to a different loop" or "no running event loop" errors
@@ -885,6 +960,41 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             if current_loop not in self._loop_sessions or self._loop_sessions[current_loop].closed:
                 self._loop_sessions[current_loop] = aiohttp.ClientSession()
             yield self._loop_sessions[current_loop]
+
+    @asynccontextmanager
+    async def _numbered_scan_turn(
+        self,
+        request_data: dict[str, object],  # mutable-ok: the per-request dict the numbered tokens are stored on
+        numbered: bool,
+    ) -> AsyncGenerator[None, None]:
+        """Runs the scans of one request that number their tokens one at a time, in the order they started.
+
+        A numbered token takes the next free number of its request, so the same messages get the same tokens
+        whichever Presidio call answers first.
+        """
+        if not numbered:
+            yield
+            return
+        loop: Final = asyncio.get_running_loop()
+        key: Final = (loop, id(request_data))
+        previous: Final = self._numbered_scan_tails.get(key)
+        finished: Final[asyncio.Future[None]] = loop.create_future()
+        self._numbered_scan_tails[key] = finished
+
+        def release() -> None:
+            finished.set_result(None)
+            if self._numbered_scan_tails.get(key) is finished:
+                del self._numbered_scan_tails[key]
+
+        try:
+            if previous is not None:
+                await asyncio.shield(previous)
+            yield
+        finally:
+            if previous is None or previous.done():
+                release()
+            else:
+                previous.add_done_callback(lambda _: release())
 
     async def _close_http_session(self) -> None:
         """Close all cached HTTP sessions."""
@@ -1007,11 +1117,11 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     verbose_proxy_logger.warning("Presidio analyzer %s, returning empty list", reason)
                     return []
 
-                async with session.post(
+                async with _posted_to_presidio(
+                    session,
                     analyze_url,
-                    json=analyze_payload,
-                    headers={"Accept": "application/json"},
-                    timeout=(
+                    analyze_payload,
+                    (
                         aiohttp.ClientTimeout(total=self.timeout)
                         if isinstance(self.timeout, (int, float))
                         else aiohttp.client.DEFAULT_TIMEOUT
@@ -1121,9 +1231,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         # The semaphore is shared per event loop across every chunked call on
         # this instance, so many oversized blocks in one request (or many
         # concurrent requests) still hold at most this many analyzer calls in
-        # flight. On the proxy's main thread the shared-session lock in
-        # _get_session_iterator additionally serializes the HTTP calls; the
-        # bound matters for loop-bound sessions (background threads).
+        # flight.
         analyze_semaphore: Final = self._get_chunk_semaphore()
 
         async def _analyze_chunk_bounded(
@@ -1297,11 +1405,11 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 "text": text,
                 "analyzer_results": analyze_results,
             }
-            async with session.post(
+            async with _posted_to_presidio(
+                session,
                 anonymize_url,
-                json=anonymize_payload,
-                headers={"Accept": "application/json"},
-                timeout=(
+                anonymize_payload,
+                (
                     aiohttp.ClientTimeout(total=self.timeout)
                     if isinstance(self.timeout, (int, float))
                     else aiohttp.client.DEFAULT_TIMEOUT
@@ -1522,6 +1630,16 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         presidio_config: PresidioPerRequestConfig | None,
         request_data: dict[str, object],  # mutable-ok: the guardrail trace is recorded on the request dict
     ) -> tuple[str, ...]:
+        async with self._numbered_scan_turn(request_data, output_parse_pii):
+            return await self._scan_pii_parts(parts, output_parse_pii, presidio_config, request_data)
+
+    async def _scan_pii_parts(
+        self,
+        parts: Sequence[_TextPart],
+        output_parse_pii: bool,
+        presidio_config: PresidioPerRequestConfig | None,
+        request_data: dict[str, object],  # mutable-ok: the guardrail trace is recorded on the request dict
+    ) -> tuple[str, ...]:
         async def anonymized(text: str, results: _Detections) -> str:
             return await self.anonymize_text(
                 text=text,
@@ -1606,8 +1724,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                         yield (msg_idx, content_idx, "style"), style
 
         slots_and_texts: Final = tuple(indexed_texts())
-        responses: Final = await asyncio.gather(
-            *(
+        responses: Final = await _scanned_together(
+            (
                 self.check_pii(
                     text=text,
                     output_parse_pii=output_parse_pii,
