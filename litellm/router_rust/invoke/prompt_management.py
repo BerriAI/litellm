@@ -13,7 +13,9 @@ from litellm.litellm_core_utils.core_helpers import prompt_management_callback_n
 from litellm.router_rust.invoke.cache_controls import report_ignored_cache_controls, with_model_cache_controls
 from litellm.router_rust.invoke.endpoints import PLANS, EndpointCore
 from litellm.router_rust.invoke.shaping import (
+    PER_DEPLOYMENT_ONLY_KEYS,
     as_dict,
+    configured_databricks_auth_a_caller_overrides,
     update_kwargs_with_deployment,
     without_caller_aws_fields_the_target_does_not_opt_in,
 )
@@ -114,10 +116,9 @@ async def prompt_management_acompletion(
     filtered_data: Final = without(cache_params, *_PROMPT_MANAGEMENT_PARAMS)
     target_list: Final = core.group_deployments(model_name=str(rendered_model))  # pyright: ignore[reportUnknownArgumentType]  # the core's host registry
     calls_directly: Final = target_list is None or len(target_list) == 0
+    target_params: Final = {**params, "model": rendered_model if isinstance(rendered_model, str) else None}
     caller_kwargs: Final = (
-        without_caller_aws_fields_the_target_does_not_opt_in(
-            cache_kwargs, {**params, "model": rendered_model if isinstance(rendered_model, str) else None}
-        )
+        without_caller_aws_fields_the_target_does_not_opt_in(cache_kwargs, target_params)
         if calls_directly
         else cache_kwargs
     )
@@ -131,6 +132,11 @@ async def prompt_management_acompletion(
     final["prompt_label"] = prompt_label
     if calls_directly:
         _ = final.pop("original_function")
+        final.update(
+            configured_databricks_auth_a_caller_overrides(
+                target_params, core.shaping.default_litellm_params, caller_kwargs, core.host
+            )
+        )
         response: Final = await core.host.invoke("acompletion")(**final)  # pyright: ignore[reportUnknownMemberType]  # the core's host
         report_ignored_cache_controls(response, ignored)
         return response
@@ -145,7 +151,8 @@ async def prompt_management_acompletion(
         )
         if value is not None
     }
-    routed: Final = without(final, "timeout", "stream_timeout")
+    prompt_deployment_pair: Final = (PER_DEPLOYMENT_ONLY_KEYS & filtered_data.keys()) - caller_kwargs.keys()
+    routed: Final = without(final, "timeout", "stream_timeout", *prompt_deployment_pair)
     routed_response: Final = await core.drive(PLANS["acompletion"], {**routed, **timeouts}, prepared_already=True)
     report_ignored_cache_controls(routed_response, ignored)
     return routed_response

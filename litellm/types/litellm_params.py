@@ -124,6 +124,8 @@ class ProviderConnection:
     tenant_id: str | None = None
     client_id: str | None = None
     client_secret: str | None = None
+    databricks_client_id: str | None = None
+    databricks_client_secret: str | None = None
     azure_username: str | None = None
     azure_password: str | None = None
     azure_scope: str | None = None

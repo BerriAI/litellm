@@ -34,6 +34,8 @@ _FEDERATION_SURFACE_FIELDS: Final = frozenset(
         *clientside_credential_keys,
         "client_id",
         "client_secret",
+        "databricks_client_id",
+        "databricks_client_secret",
         "configurable_clientside_auth_params",
         "litellm_credential_name",
         *server_owned_wif_litellm_params,

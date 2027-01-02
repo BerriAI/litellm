@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import copy
 import itertools
 import json
@@ -16,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import responses
 import respx
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.testclient import TestClient
@@ -23,6 +25,7 @@ from prisma.errors import ClientNotConnectedError, HTTPClientClosedError, Prisma
 
 import litellm
 import litellm.proxy.health_endpoints._health_endpoints as _health_endpoints_module
+from litellm.integrations.dotprompt.dotprompt_manager import DotpromptManager
 from litellm.litellm_core_utils.health_check_helpers import INTERACTIONS_HEALTH_CHECK_PROMPT, TEST_IMAGE_BASE64
 from litellm.models.credentials import CredentialItem
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
@@ -453,6 +456,359 @@ async def test_test_model_connection_loads_config_from_router():
         # Verify result
         assert result["status"] == "success"
         assert "result" in result
+
+
+_DBX_BASE: Final = "https://workspace.example/serving-endpoints"
+_PROBE_BASE: Final = "https://probe.example/serving-endpoints"
+_DBX_CHAT_REPLY: Final = MappingProxyType(
+    {
+        "id": "probe",
+        "object": "chat.completion",
+        "created": 1,
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+)
+_DBX_PAIR: Final = MappingProxyType(
+    {"databricks_client_id": "configured-id", "databricks_client_secret": "configured-secret"}
+)
+
+
+def _minted_token(request: object) -> tuple[int, dict[str, str], str]:
+    pair: Final = base64.b64decode(getattr(request, "headers")["Authorization"].split(" ", 1)[1]).decode()
+    return 200, {}, json.dumps({"access_token": f"token-for-{pair}", "expires_in": 3600})
+
+
+async def _databricks_probe_traffic(
+    configured: Mapping[str, str],
+    stored: Mapping[str, str] | None,
+    sent: Mapping[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+    general_settings: Mapping[str, object] | None = None,
+) -> tuple[tuple[str, str], ...]:
+    """Runs a real /health/test_connection probe and returns each Databricks request it sent, as host and the
+    credential it carried: the client id and secret on a token request, the bearer token on a model call."""
+    for name in ("DATABRICKS_CLIENT_ID", "DATABRICKS_CLIENT_SECRET", "DATABRICKS_API_KEY", "DATABRICKS_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="dbx-stored", credential_values=dict(stored), credential_info={})]
+        if stored
+        else [],
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "dbx",
+                "litellm_params": {"model": "databricks/dbrx-instruct", "api_base": _DBX_BASE, **configured},
+            }
+        ]
+    )
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user")
+    with (
+        responses.RequestsMock(assert_all_requests_are_fired=False) as token_endpoints,
+        respx.mock(assert_all_called=False) as model_endpoints,
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.llm_router", router),
+        patch("litellm.proxy.proxy_server.premium_user", False),
+        patch("litellm.proxy.proxy_server.general_settings", dict(general_settings or {})),
+    ):
+        for base in (_DBX_BASE, _PROBE_BASE):
+            token_endpoints.add_callback(
+                responses.POST, base.replace("/serving-endpoints", "/oidc/v1/token"), callback=_minted_token
+            )
+            model_endpoints.post(f"{base}/chat/completions").respond(json=dict(_DBX_CHAT_REPLY))
+        await health_test_model_connection(
+            request=MagicMock(),
+            mode="chat",
+            litellm_params={"model": "databricks/dbrx-instruct", **sent},
+            model_info={},
+            user_api_key_dict=admin,
+        )
+        tokens: Final = tuple(
+            (
+                httpx.URL(call.request.url).host,
+                base64.b64decode(call.request.headers["Authorization"].split(" ", 1)[1]).decode(),
+            )
+            for call in token_endpoints.calls
+        )
+        model_calls: Final = tuple(
+            (call.request.url.host, call.request.headers.get("Authorization", "")) for call in model_endpoints.calls
+        )
+    return (*tokens, *model_calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "stored"),
+    [
+        ({"api_key": "configured-pat"}, None),
+        (dict(_DBX_PAIR), None),
+        ({"litellm_credential_name": "dbx-stored"}, dict(_DBX_PAIR)),
+        ({"litellm_credential_name": "dbx-stored"}, {"api_key": "configured-pat"}),
+    ],
+    ids=["pat", "pair", "stored-pair", "stored-pat"],
+)
+@pytest.mark.parametrize(
+    ("sent", "traffic"),
+    [
+        (
+            {"databricks_client_id": "probe-id", "databricks_client_secret": "probe-secret"},
+            (
+                ("workspace.example", "probe-id:probe-secret"),
+                ("workspace.example", "Bearer token-for-probe-id:probe-secret"),
+            ),
+        ),
+        ({"databricks_client_id": "probe-id"}, ()),
+    ],
+    ids=["probe-pair", "probe-half-pair"],
+)
+async def test_test_model_connection_probes_with_only_the_databricks_pair_it_sends(
+    configured: dict[str, str],
+    stored: dict[str, str] | None,
+    sent: dict[str, str],
+    traffic: tuple[tuple[str, str], ...],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert await _databricks_probe_traffic(configured, stored, sent, monkeypatch) == traffic
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "stored"),
+    [(dict(_DBX_PAIR), None), ({"litellm_credential_name": "dbx-stored"}, dict(_DBX_PAIR))],
+    ids=["inline", "stored"],
+)
+async def test_test_model_connection_never_sends_a_configured_pair_to_a_probe_endpoint(
+    configured: dict[str, str], stored: dict[str, str] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    traffic: Final = await _databricks_probe_traffic(
+        configured,
+        stored,
+        {"api_base": _PROBE_BASE},
+        monkeypatch,
+        general_settings={"allow_client_side_credentials": True},
+    )
+
+    assert not [credential for _, credential in traffic if "configured" in credential]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow_client_side_credentials", [False, True])
+@pytest.mark.parametrize("model", ["databricks/dbrx-instruct", "databricks/databricks-claude-sonnet-5-5"])
+async def test_test_model_connection_never_loads_a_named_stored_pair_at_a_probe_endpoint(
+    allow_client_side_credentials: bool, model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    traffic: Final = await _databricks_probe_traffic(
+        {},
+        dict(_DBX_PAIR),
+        {"model": model, "litellm_credential_name": "dbx-stored", "api_base": _PROBE_BASE},
+        monkeypatch,
+        general_settings={"allow_client_side_credentials": allow_client_side_credentials},
+    )
+
+    assert not [credential for _, credential in traffic if "configured" in credential]
+
+
+@pytest.mark.asyncio
+async def test_test_model_connection_never_sends_a_stored_pair_from_a_prompt_model_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ = (tmp_path / "brief.prompt").write_text("---\n---\nUser: ping\n")
+    monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
+    traffic: Final = await _databricks_probe_traffic(
+        {},
+        dict(_DBX_PAIR),
+        {
+            "model": "dotprompt/databricks/dbrx-instruct",
+            "prompt_id": "brief",
+            "litellm_credential_name": "dbx-stored",
+            "api_base": _PROBE_BASE,
+        },
+        monkeypatch,
+    )
+
+    assert not [credential for _, credential in traffic if "configured" in credential]
+
+
+@pytest.mark.asyncio
+async def test_test_model_connection_never_completes_a_probe_half_pair_from_a_named_stored_pair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    traffic: Final = await _databricks_probe_traffic(
+        {},
+        {**_DBX_PAIR, "api_base": _DBX_BASE},
+        {"litellm_credential_name": "dbx-stored", "databricks_client_id": "probe-id"},
+        monkeypatch,
+    )
+
+    assert traffic == ()
+
+
+@pytest.mark.asyncio
+async def test_test_model_connection_never_sends_a_stored_pair_from_a_prompt_id_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ = (tmp_path / "brief.prompt").write_text("---\nmodel: databricks/dbrx-instruct\n---\nUser: ping\n")
+    monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
+    monkeypatch.setattr(litellm, "callbacks", [DotpromptManager(prompt_directory=str(tmp_path))])
+    traffic: Final = await _databricks_probe_traffic(
+        {},
+        dict(_DBX_PAIR),
+        {
+            "model": "openai/gpt-4o-mini",
+            "prompt_id": "brief",
+            "litellm_credential_name": "dbx-stored",
+            "api_base": _PROBE_BASE,
+        },
+        monkeypatch,
+    )
+
+    assert not [credential for _, credential in traffic if "configured" in credential]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("named_model", "template_model"),
+    [("dotprompt/openai/gpt-4o-mini", None), ("dotprompt/databricks/dbrx-instruct", "openai/gpt-4o-mini")],
+    ids=["openai_prompt", "databricks_named_prompt_rendering_openai"],
+)
+async def test_test_model_connection_keeps_the_key_of_a_prompt_that_renders_to_another_provider(
+    named_model: str, template_model: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model_line: Final = f"model: {template_model}\n" if template_model else ""
+    _ = (tmp_path / "brief.prompt").write_text(f"---\n{model_line}---\nUser: ping\n")
+    monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "proxy-env-openai-key")
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "prompt-model",
+                "litellm_params": {"model": named_model, "prompt_id": "brief", "api_key": "deployment-openai-key"},
+            }
+        ]
+    )
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user")
+    with (
+        respx.mock(assert_all_called=False) as upstream,
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.llm_router", router),
+        patch("litellm.proxy.proxy_server.premium_user", False),
+        patch("litellm.proxy.proxy_server.general_settings", {}),
+    ):
+        openai: Final = upstream.post("https://api.openai.com/v1/chat/completions").respond(
+            json={**_DBX_CHAT_REPLY, "model": "gpt-4o-mini"}
+        )
+        await health_test_model_connection(
+            request=MagicMock(),
+            mode="chat",
+            litellm_params={"model": named_model, "databricks_client_id": "probe-id"},
+            model_info={},
+            user_api_key_dict=admin,
+        )
+        sent: Final = [call.request.headers["Authorization"] for call in openai.calls]
+
+    assert sent == ["Bearer deployment-openai-key"]
+
+
+@pytest.mark.asyncio
+async def test_test_model_connection_probe_pair_replaces_a_named_stored_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    traffic: Final = await _databricks_probe_traffic(
+        {},
+        {"api_key": "configured-pat", "api_base": _DBX_BASE},
+        {
+            "litellm_credential_name": "dbx-stored",
+            "databricks_client_id": "probe-id",
+            "databricks_client_secret": "probe-secret",
+        },
+        monkeypatch,
+    )
+
+    assert traffic == (
+        ("workspace.example", "probe-id:probe-secret"),
+        ("workspace.example", "Bearer token-for-probe-id:probe-secret"),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sent_pair",
+    [
+        {"databricks_client_id": "probe-id", "databricks_client_secret": "probe-secret"},
+        {"databricks_client_id": "probe-id"},
+    ],
+    ids=["full_pair", "client_id_alone"],
+)
+@pytest.mark.parametrize(
+    ("probe_model", "health_check"),
+    [
+        ("openai/gpt-4o-mini", {}),
+        ("databricks/dbrx-instruct", {"health_check_model": "openai/gpt-4o-mini"}),
+        ("databricks/dbrx-instruct", {"health_check_params": {"custom_llm_provider": "openai"}}),
+    ],
+    ids=["probe_model", "health_check_model", "health_check_params_provider"],
+)
+async def test_test_model_connection_keeps_the_configured_key_when_the_probe_switches_to_another_provider(
+    sent_pair: Mapping[str, str],
+    probe_model: str,
+    health_check: Mapping[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "proxy-env-openai-key")
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "dbx",
+                "litellm_params": {
+                    "model": "databricks/dbrx-instruct",
+                    "api_base": _DBX_BASE,
+                    "api_key": "configured-pat",
+                },
+                "model_info": {"id": "dbx-pat", **health_check},
+            }
+        ]
+    )
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user")
+    with (
+        respx.mock(assert_all_called=False) as upstream,
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.llm_router", router),
+        patch("litellm.proxy.proxy_server.premium_user", False),
+        patch("litellm.proxy.proxy_server.general_settings", {}),
+    ):
+        chat: Final = upstream.post(f"{_DBX_BASE}/chat/completions").respond(
+            json={**_DBX_CHAT_REPLY, "model": "gpt-4o-mini"}
+        )
+        await health_test_model_connection(
+            request=MagicMock(),
+            mode="chat",
+            litellm_params={"model": probe_model, **sent_pair},
+            model_info={"id": "dbx-pat"},
+            user_api_key_dict=admin,
+        )
+        sent: Final = [call.request.headers["Authorization"] for call in chat.calls]
+
+    assert sent == ["Bearer configured-pat"]
+
+
+@pytest.mark.asyncio
+async def test_test_model_connection_keeps_the_configured_pair_under_a_blank_probe_pair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    traffic: Final = await _databricks_probe_traffic(
+        dict(_DBX_PAIR), None, {"databricks_client_id": "", "databricks_client_secret": None}, monkeypatch
+    )
+
+    assert traffic == (
+        ("workspace.example", "configured-id:configured-secret"),
+        ("workspace.example", "Bearer token-for-configured-id:configured-secret"),
+    )
 
 
 @pytest.mark.asyncio

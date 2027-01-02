@@ -23,6 +23,7 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
                     "model": "openai/gpt-4",
                     "api_key": "sk-sensitive-key-123",
                     "client_secret": "~v8Q4W:Zp9gJ-3sTqX5aB@LkR2mNfYdC",
+                    "databricks_client_secret": "dbx-deployment-secret-value",
                     "vertex_credentials": {"type": "service_account"},
                     "aws_access_key_id": "AKIA123456789",
                     "aws_secret_access_key": "secret-access-key",

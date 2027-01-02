@@ -92,6 +92,7 @@ from litellm.litellm_core_utils.service_tier_utils import (
     normalize_requested_service_tier,
 )
 from litellm.llms.azure.common_utils import caused_by_entra_rejection
+from litellm.llms.databricks.common_utils import caused_by_databricks_oauth_rejection
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.llms.github_copilot.per_user_auth import is_github_copilot_per_user_request
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
@@ -660,6 +661,13 @@ _CALLER_CREDENTIAL_FIELDS: Final = frozenset(
 )
 
 
+_DATABRICKS_CALLER_CREDENTIAL_FIELDS: Final = frozenset({"databricks_client_id", "databricks_client_secret"})
+_NO_PROVIDER_CALLER_CREDENTIAL_FIELDS: Final[frozenset[str]] = frozenset()
+_PROVIDER_CALLER_CREDENTIAL_FIELDS: Final = MappingProxyType(
+    {"databricks": _DATABRICKS_CALLER_CREDENTIAL_FIELDS, "databricks_agent": _DATABRICKS_CALLER_CREDENTIAL_FIELDS}
+)
+
+
 _CALLER_ENDPOINT_FIELDS: Final = frozenset(
     {"aws_bedrock_runtime_endpoint", "aws_sts_endpoint", "deployment_url", "s3_endpoint_url", "sagemaker_base_url"}
 )
@@ -674,12 +682,22 @@ def _sent_a_provider_credential_or_endpoint(
     caller_body: Mapping[str, object], called_with: Mapping[str, object]
 ) -> bool:
     """True when the caller's request body, or its ``extra_body``, carries a provider credential field or a
-    provider endpoint field."""
+    provider endpoint field, counting a provider's own credential fields only on a call to that provider."""
     sent: Final = {
         *_set_fields(caller_body, called_with),
         *_set_fields(_logged_fields(caller_body.get("extra_body")), called_with),
     }
-    return not (_CALLER_CREDENTIAL_FIELDS.isdisjoint(sent) and _CALLER_ENDPOINT_FIELDS.isdisjoint(sent))
+    provider: Final = called_with.get("custom_llm_provider")
+    provider_fields: Final = (
+        _PROVIDER_CALLER_CREDENTIAL_FIELDS.get(provider, _NO_PROVIDER_CALLER_CREDENTIAL_FIELDS)
+        if isinstance(provider, str)
+        else _NO_PROVIDER_CALLER_CREDENTIAL_FIELDS
+    )
+    return not (
+        _CALLER_CREDENTIAL_FIELDS.isdisjoint(sent)
+        and _CALLER_ENDPOINT_FIELDS.isdisjoint(sent)
+        and provider_fields.isdisjoint(sent)
+    )
 
 
 def _set_fields(fields: Mapping[str, object], called_with: Mapping[str, object]) -> frozenset[str]:
@@ -724,6 +742,7 @@ def _is_deployment_failure(exception: openai.APIError, logged_call: Mapping[str,
             logged_call.get("api_call_start_time") is None
             and not isinstance(exception, DeploymentCredentialAuthenticationError)
             and not caused_by_entra_rejection(exception)
+            and not caused_by_databricks_oauth_rejection(exception)
         )
         or _used_a_caller_credential(logged_call)
     )

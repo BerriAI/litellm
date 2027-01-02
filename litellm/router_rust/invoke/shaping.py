@@ -32,6 +32,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     blank_request_credentials_over_configured,
     configures_credential,
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    is_blank_credential,
     is_clientside_credential,
     is_whitespace_only,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     uses_claude_subscription,
@@ -39,8 +40,15 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     without_fallback_entry_holdings,
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
-from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
-from litellm.litellm_core_utils.get_litellm_params import SUPPLEMENTAL_KWARGS_KEYS
+from litellm.litellm_core_utils.core_helpers import (
+    allowed_openai_param_names,
+    as_str_mapping,
+    only,
+    prompt_management_callback_names,
+    without,
+)
+from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+from litellm.litellm_core_utils.get_litellm_params import DATABRICKS_OAUTH_KWARGS_KEYS, SUPPLEMENTAL_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider, inferred_provider
 from litellm.litellm_core_utils.per_call_pricing import model_info_with_request_prices
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
@@ -51,6 +59,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     request_user_api_key_auth,
 )
 from litellm.litellm_core_utils.tool_fields import TOOL_FIELDS, drop_policy
+from litellm.llms.databricks.common_utils import carries_prompt, may_call_databricks, surely_calls_databricks
 from litellm.responses.retrieve_stream_query import requests_streamed_retrieval, without_retrieve_stream_defaults
 from litellm.router_api import deployment_id as generate_deployment_id
 from litellm.router_strategy.tag_based_routing import (
@@ -514,7 +523,9 @@ def update_kwargs_with_default_litellm_params(
     """``_update_kwargs_with_default_litellm_params``: unset non-None defaults fill the request;
     the default metadata fills the keys the request leaves unset, the router's caching groups excepted."""
     defaults: Final = without(
-        without_retrieve_stream_defaults(shaping.default_litellm_params, kwargs), *caller_only_keys
+        without_retrieve_stream_defaults(shaping.default_litellm_params, kwargs),
+        *caller_only_keys,
+        *PER_DEPLOYMENT_ONLY_KEYS,
     )
     metadata_defaults: Final = defaults.pop("metadata", {}) or {}  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     for key, value in defaults.items():
@@ -549,6 +560,87 @@ def _clientside_deployment(
         model_info=model_info,  # pyright: ignore[reportArgumentType]  # model_info as configured
     )
     return built.model_info.model_dump(), built.litellm_params.model, built.litellm_params.api_base
+
+
+_DATABRICKS_PROVIDERS: Final = frozenset({LlmProviders.DATABRICKS.value, LlmProviders.DATABRICKS_AGENT.value})
+_NO_OVERRIDES: Final[Mapping[str, object]] = MappingProxyType({})
+_CONFIGURED_DATABRICKS_AUTH_KEYS: Final = frozenset({*DATABRICKS_OAUTH_KWARGS_KEYS, "api_key"})
+PER_DEPLOYMENT_ONLY_KEYS: Final = DATABRICKS_OAUTH_KWARGS_KEYS
+
+
+def configured_databricks_auth_a_caller_overrides(
+    deployment_params: Mapping[str, object],
+    defaults: Mapping[str, object],
+    kwargs: Mapping[str, object],
+    host: "PythonHost",
+) -> Mapping[str, object]:
+    """The request values that keep configured Databricks credentials off this call: the configured pair is blanked
+    when the caller chose the endpoint, and the pair's missing half and the configured ``api_key`` are blanked when
+    the caller sent a pair of its own. A stored credential holding any of them is not loaded for the call, keeping its
+    other values only when the caller kept the configured endpoint."""
+    if not carries_prompt(kwargs) and not may_call_databricks(
+        deployment_provider(deployment_params), deployment_params, _prompt_integrations(host)
+    ):
+        return _NO_OVERRIDES
+    caller_base: Final = any(_caller_set(key, defaults, kwargs) for key in ("api_base", "base_url"))
+    caller_pair: Final = any(kwargs.get(key) for key in DATABRICKS_OAUTH_KWARGS_KEYS)
+    if not (caller_base or caller_pair):
+        return _NO_OVERRIDES
+    applied_defaults: Final = without(defaults, *PER_DEPLOYMENT_ONLY_KEYS)
+    pair: Final = tuple(
+        key
+        for key in sorted(DATABRICKS_OAUTH_KWARGS_KEYS)
+        if key not in kwargs and configures_credential(key, kwargs, deployment_params, applied_defaults)
+    )
+    called_provider: Final = deployment_provider(
+        {**deployment_params, **only(defaults, "custom_llm_provider"), **only(kwargs, "custom_llm_provider")}
+    )
+    replaces_key: Final = (
+        caller_pair
+        and surely_calls_databricks(called_provider, deployment_params, kwargs)
+        and not _caller_set("api_key", defaults, kwargs)
+        and configures_credential("api_key", kwargs, deployment_params, defaults)
+    )
+    blanked: Final = (*pair, "api_key") if replaces_key else pair
+    stored: Final = _named_credential_values(deployment_params, defaults, kwargs)
+    if stored.keys().isdisjoint(blanked):
+        return MappingProxyType(dict.fromkeys(blanked, ""))
+    kept: Final = (
+        {}
+        if caller_base
+        else {key: value for key, value in stored.items() if key not in _CONFIGURED_DATABRICKS_AUTH_KEYS}
+    )
+    return MappingProxyType({**kept, **dict.fromkeys(blanked, ""), "litellm_credential_name": ""})
+
+
+def _blank_databricks_pair_over_configured(
+    deployment_params: Mapping[str, object], defaults: Mapping[str, object], kwargs: Mapping[str, object]
+) -> tuple[str, ...]:
+    return tuple(
+        key
+        for key in sorted(DATABRICKS_OAUTH_KWARGS_KEYS)
+        if key in kwargs
+        and is_blank_credential(kwargs[key])
+        and configures_credential(key, kwargs, deployment_params, defaults)
+    )
+
+
+def _named_credential_values(
+    deployment_params: Mapping[str, object], defaults: Mapping[str, object], kwargs: Mapping[str, object]
+) -> Mapping[str, object]:
+    names: Final = tuple(source.get("litellm_credential_name") for source in (kwargs, deployment_params, defaults))
+    name: Final = next((name for name in names if isinstance(name, str) and name.strip()), None)
+    return CredentialAccessor.get_credential_values(name) if name is not None else _NO_OVERRIDES
+
+
+def _caller_set(key: str, defaults: Mapping[str, object], kwargs: Mapping[str, object]) -> bool:
+    """Prompt deployments and ``Router.chat.completions`` carry the router defaults into the request, so a value
+    equal to its router default is the admin's, not the caller's."""
+    return bool(kwargs.get(key)) and kwargs.get(key) != defaults.get(key)
+
+
+def _prompt_integrations(host: "PythonHost") -> frozenset[str]:
+    return frozenset(prompt_management_callback_names(host.dynamic().known_custom_logger_compatible_callbacks))
 
 
 # --- the deployment --------------------------------------------------------------------------
@@ -889,6 +981,9 @@ def update_kwargs_with_deployment(
         )
     for key in blank_request_credentials_over_configured(kwargs, deployment_params, defaults):
         kwargs.pop(key)
+    for key in _blank_databricks_pair_over_configured(deployment_params, defaults, kwargs):
+        kwargs.pop(key)
+    kwargs.update(configured_databricks_auth_a_caller_overrides(deployment_params, defaults, kwargs, shaping.host))
     forwarded_authorization: Final = forwarded_caller_authorization(kwargs, deployment_params)
     if is_clientside_credential(request_kwargs=dict(kwargs)) or forwarded_authorization is not None:
         model_info, deployment_model, deployment_api_base = (  # rebind-ok: rebound as the Python router rebinds it

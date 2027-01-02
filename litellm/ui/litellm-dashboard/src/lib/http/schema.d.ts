@@ -42010,6 +42010,10 @@ export interface components {
             custom_llm_provider?: string | null;
             /** Daily Reset Time */
             daily_reset_time?: string | null;
+            /** Databricks Client Id */
+            databricks_client_id?: string | null;
+            /** Databricks Client Secret */
+            databricks_client_secret?: string | null;
             /** Default Api Key Rpm Limit */
             default_api_key_rpm_limit?: number | null;
             /** Default Api Key Tpm Limit */
@@ -60705,6 +60709,10 @@ export interface components {
             custom_llm_provider?: string | null;
             /** Daily Reset Time */
             daily_reset_time?: string | null;
+            /** Databricks Client Id */
+            databricks_client_id?: string | null;
+            /** Databricks Client Secret */
+            databricks_client_secret?: string | null;
             /** Default Api Key Rpm Limit */
             default_api_key_rpm_limit?: number | null;
             /** Default Api Key Tpm Limit */

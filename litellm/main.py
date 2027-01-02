@@ -121,6 +121,7 @@ from litellm.litellm_core_utils.get_litellm_params import (
     AGENTIC_LOOP_CONTROL_KWARGS_KEYS,
     AGENTIC_LOOP_TOOL_CHOICE_KEY,
     AWS_CREDENTIAL_KWARGS_KEYS,
+    DATABRICKS_OAUTH_KWARGS_KEYS,
     OAUTH_TOKEN_EXCHANGE_KWARGS_KEYS,
     PROVIDER_AFFINITY_HEADER_KWARG_KEY,
     SUPPLEMENTAL_KWARGS_KEYS,
@@ -375,7 +376,6 @@ from .llms.cohere.embed import handler as cohere_embed
 from .llms.custom_httpx.aiohttp_handler import BaseLLMAIOHTTPHandler
 from .llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from .llms.custom_llm import custom_chat_llm_router
-from .llms.databricks.common_utils import DatabricksBase
 from .llms.databricks.embed.handler import DatabricksEmbeddingHandler
 from .llms.deprecated_providers import aleph_alpha
 from .llms.gdc.chat.transformation import GDCGeminiConfig
@@ -6016,6 +6016,7 @@ def completion(
                     key: kwargs[key]
                     for key in (
                         *AWS_CREDENTIAL_KWARGS_KEYS,
+                        *DATABRICKS_OAUTH_KWARGS_KEYS,
                         *ANTHROPIC_WIF_KWARGS_KEYS,
                         *OPENAI_WIF_KWARGS_KEYS,
                         *OAUTH_TOKEN_EXCHANGE_KWARGS_KEYS,
@@ -6866,9 +6867,6 @@ def embedding(
         elif custom_llm_provider == "databricks":
             api_base = api_base or litellm.api_base or get_secret("DATABRICKS_API_BASE")
 
-            # set API KEY
-            api_key = DatabricksBase.resolve_api_key(api_key)
-
             ## EMBEDDING CALL
             response = databricks_embedding.embedding(
                 model=model,
@@ -6881,6 +6879,7 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
+                litellm_params=litellm_params_dict,
             )
         elif custom_llm_provider == "hosted_vllm":
             api_base = api_base or litellm.api_base or get_secret_str("HOSTED_VLLM_API_BASE")

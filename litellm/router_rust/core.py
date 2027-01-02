@@ -154,6 +154,7 @@ from litellm.router_rust.invoke.endpoints import (
     with_generic_mirror_state,
 )
 from litellm.router_rust.invoke.shaping import (
+    PER_DEPLOYMENT_ONLY_KEYS,
     Shaping,
     attempt_base_request,
     attempt_inherited_request,
@@ -1860,7 +1861,10 @@ class RustCore(
         if name == "chat":
             from litellm.main import Chat
 
-            self._legacy["chat"] = Chat(params=default_litellm_params(self._config), router_obj=self)  # pyright: ignore[reportArgumentType]  # Chat calls the router's endpoints, which this core serves
+            self._legacy["chat"] = Chat(
+                params=without(default_litellm_params(self._config), *PER_DEPLOYMENT_ONLY_KEYS),
+                router_obj=self,  # pyright: ignore[reportArgumentType]  # Chat calls the router's endpoints, which this core serves
+            )
             return self._legacy["chat"]
         return argument_attribute(self._config, name)
 
