@@ -53,6 +53,7 @@ from collections.abc import (
 )
 from collections.abc import Set as AbstractSet
 from datetime import datetime, timezone
+from io import StringIO
 from typing import (
     TYPE_CHECKING,
     Final,
@@ -3199,7 +3200,8 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
         )
         self._failure_handled = False
         self._yielded_first_chunk = False
-        self._generated_content = ""
+        self._content_buffer = StringIO()
+        self._tool_arguments_buffer = StringIO()
         self._completed_response_cached = False
         self._completed_response_logged = False
         self._completed_response_cache_hit = None

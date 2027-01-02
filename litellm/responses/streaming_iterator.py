@@ -13,6 +13,7 @@ from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Itera
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache
+from io import StringIO
 from itertools import chain
 from types import MappingProxyType
 from typing import (
@@ -534,8 +535,8 @@ class BaseResponsesAPIStreamingIterator:
         self._failure_handled = False  # Track if failure handler has been called
         self._yielded_first_chunk = False
         self._output_started = False
-        self._generated_content = ""
-        self._generated_tool_arguments = ""
+        self._content_buffer = StringIO()
+        self._tool_arguments_buffer = StringIO()
         self._generated_reasoning_parts: Final[list[str]] = []  # mutable-ok: append-only reasoning buffer
         self._generated_reasoning_chars = 0
         self._created_response: ResponsesAPIResponse | None = None
@@ -1347,7 +1348,17 @@ class BaseResponsesAPIStreamingIterator:
 
     @property
     def _relayed_billable_output(self) -> bool:
-        return bool(self._generated_content or self._generated_tool_arguments or self._generated_reasoning_chars)
+        return bool(
+            self._content_buffer.tell() or self._tool_arguments_buffer.tell() or self._generated_reasoning_chars
+        )
+
+    @property
+    def _generated_content(self) -> str:
+        return self._content_buffer.getvalue()
+
+    @property
+    def _generated_tool_arguments(self) -> str:
+        return self._tool_arguments_buffer.getvalue()
 
     @property
     def _generated_reasoning(self) -> str:
@@ -1361,7 +1372,7 @@ class BaseResponsesAPIStreamingIterator:
         self._generated_reasoning_chars += len(kept)
 
     def record_relayed_tool_arguments(self, arguments: str) -> None:
-        self._generated_tool_arguments += arguments
+        self._tool_arguments_buffer.write(arguments)
 
     def record_relayed_web_search_call(self, call: ResponseFunctionWebSearch) -> None:
         self._relayed_web_search_calls = (*self._relayed_web_search_calls, call)
@@ -1372,9 +1383,9 @@ class BaseResponsesAPIStreamingIterator:
         if not isinstance(delta, str):
             return
         if event_type == ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA:
-            self._generated_content += delta
+            self._content_buffer.write(delta)
         elif event_type in _TOOL_ARGUMENTS_DELTA_EVENTS:
-            self._generated_tool_arguments += delta
+            self.record_relayed_tool_arguments(delta)
         elif event_type in _REASONING_DELTA_EVENTS:
             self.record_relayed_reasoning(delta)
 
@@ -1405,7 +1416,7 @@ class BaseResponsesAPIStreamingIterator:
             self.request_data,
             self._generated_content + self._generated_tool_arguments,
             generated_reasoning=self._generated_reasoning,
-            use_default_image_token_count=not (self._generated_content or self._generated_tool_arguments),
+            use_default_image_token_count=not (self._content_buffer.tell() or self._tool_arguments_buffer.tell()),
         )
         if usage is None:
             return None
