@@ -3,6 +3,7 @@ import json
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Final
+from unittest.mock import Mock, patch
 
 import httpx
 import jwt
@@ -468,6 +469,36 @@ class TestResolutionMatrix:
 
         assert token == "sk-ant-oat01-minted"
         assert [request.json_body()["assertion"] for request in poster.requests] == ["google-id-token"]
+
+    def test_aws_oidc_reference_fetches_sts_web_identity_token_and_exchanges(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setenv("AWS_REGION", "eu-west-1")
+        mock_sts = Mock()
+        mock_sts.get_web_identity_token.return_value = {"WebIdentityToken": "aws-sts-jwt"}
+        mock_boto3 = Mock()
+        mock_boto3.client.return_value = mock_sts
+        poster = ScriptedPoster([token_response()])
+        engine = JwtBearerTokenExchangeEngine(
+            poster=poster,
+            clock=FakeClock(),
+            refresh_executor=ManualExecutor(),
+        )
+        params = {
+            "anthropic_federation_rule_id": "fdrl_aws",
+            "anthropic_organization_id": "org-aws",
+            "anthropic_identity_token": "oidc/aws/https://api.anthropic.com",
+        }
+
+        with patch.dict("sys.modules", {"boto3": mock_boto3}):
+            token = get_anthropic_wif_token(params, None, "claude-haiku-4-5", engine)
+
+        assert token == "sk-ant-oat01-minted"
+        assert [request.json_body()["assertion"] for request in poster.requests] == ["aws-sts-jwt"]
+        mock_boto3.client.assert_called_once_with("sts", region_name="eu-west-1")
+        mock_sts.get_web_identity_token.assert_called_once_with(
+            Audience=["https://api.anthropic.com"],
+            SigningAlgorithm="RS256",
+            DurationSeconds=300,
+        )
 
     def test_env_inline_env_path_reference_is_rejected(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setenv("ANTHROPIC_FEDERATION_RULE_ID", "fdrl_env")

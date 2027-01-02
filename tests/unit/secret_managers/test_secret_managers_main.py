@@ -24,6 +24,7 @@ from litellm.secret_managers.main import (
     get_secret,
     get_secret_str_with_env_fallback,
     normalize_nonempty_secret_str,
+    oidc_reference_kind,
     read_secret_from_manager,
     resolve_local_oidc_reference,
     secret_manager_would_be_consulted,
@@ -960,3 +961,99 @@ async def test_env_fallback_skips_class_dispatched_google_kms_unless_opted_in(
     )
     assert get_secret_str_with_env_fallback(name) == "decrypted value"
     assert await async_get_secret_str_with_env_fallback(name) == "decrypted value"
+
+
+def test_oidc_aws_fetches_fresh_token_per_call_without_caching(monkeypatch: pytest.MonkeyPatch) -> None:
+    """oidc/aws/<audience> calls regional STS GetWebIdentityToken with RS256 and never caches the JWT."""
+    monkeypatch.setenv("AWS_REGION", "eu-west-1")
+    monkeypatch.delenv("LITELLM_AWS_OIDC_SIGNING_ALGORITHM", raising=False)
+
+    tokens = iter(["aws-jwt-jti-1", "aws-jwt-jti-2"])
+    mock_sts = Mock()
+    mock_sts.get_web_identity_token.side_effect = lambda **kwargs: {"WebIdentityToken": next(tokens)}
+    mock_boto3 = Mock()
+    mock_boto3.client.return_value = mock_sts
+    mock_cache = Mock()
+    mock_cache.get_cache.return_value = "should-not-be-used"
+
+    with (
+        patch.dict("sys.modules", {"boto3": mock_boto3}),
+        patch("litellm.secret_managers.main.oidc_cache", mock_cache),
+    ):
+        first = get_secret("oidc/aws/https://api.anthropic.com")
+        second = get_secret("oidc/aws/https://api.anthropic.com")
+
+    assert first == "aws-jwt-jti-1"
+    assert second == "aws-jwt-jti-2"
+    assert mock_boto3.client.call_count == 2
+    mock_boto3.client.assert_called_with("sts", region_name="eu-west-1")
+    mock_sts.get_web_identity_token.assert_called_with(
+        Audience=["https://api.anthropic.com"],
+        SigningAlgorithm="RS256",
+        DurationSeconds=300,
+    )
+    mock_cache.get_cache.assert_not_called()
+    mock_cache.set_cache.assert_not_called()
+    assert oidc_reference_kind("oidc/aws/https://api.anthropic.com") == "oidc/aws"
+
+
+def test_oidc_aws_supports_signing_algorithm_override_and_session_region(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+    monkeypatch.setenv("LITELLM_AWS_OIDC_SIGNING_ALGORITHM", "ES384")
+
+    mock_sts = Mock()
+    mock_sts.get_web_identity_token.return_value = {"WebIdentityToken": "aws-es384-jwt"}
+    mock_session = Mock()
+    mock_session.region_name = "us-west-2"
+    mock_boto3 = Mock()
+    mock_boto3.Session.return_value = mock_session
+    mock_boto3.client.return_value = mock_sts
+
+    with patch.dict("sys.modules", {"boto3": mock_boto3}):
+        token = get_secret("oidc/aws/https://api.anthropic.com")
+
+    assert token == "aws-es384-jwt"
+    mock_boto3.client.assert_called_once_with("sts", region_name="us-west-2")
+    mock_sts.get_web_identity_token.assert_called_once_with(
+        Audience=["https://api.anthropic.com"],
+        SigningAlgorithm="ES384",
+        DurationSeconds=300,
+    )
+
+
+def test_oidc_aws_fails_closed_when_region_or_audience_missing_or_sts_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+
+    mock_session = Mock()
+    mock_session.region_name = None
+    mock_boto3 = Mock()
+    mock_boto3.Session.return_value = mock_session
+
+    with patch.dict("sys.modules", {"boto3": mock_boto3}):
+        with pytest.raises(ValueError, match="non-empty audience"):
+            get_secret("oidc/aws/")
+        with pytest.raises(ValueError, match="requires an AWS region"):
+            get_secret("oidc/aws/https://api.anthropic.com")
+
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    mock_sts = Mock()
+    mock_sts.get_web_identity_token.side_effect = RuntimeError("AccessDenied: sts:GetWebIdentityToken")
+    mock_boto3.client.return_value = mock_sts
+
+    with (
+        patch.dict("sys.modules", {"boto3": mock_boto3}),
+        pytest.raises(ValueError, match="AccessDenied: sts:GetWebIdentityToken"),
+    ):
+        get_secret("oidc/aws/https://api.anthropic.com")
+
+    mock_sts.get_web_identity_token.side_effect = None
+    mock_sts.get_web_identity_token.return_value = {}
+    with (
+        patch.dict("sys.modules", {"boto3": mock_boto3}),
+        pytest.raises(ValueError, match="empty WebIdentityToken"),
+    ):
+        get_secret("oidc/aws/https://api.anthropic.com")

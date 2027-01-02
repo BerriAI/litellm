@@ -295,7 +295,10 @@ async def async_get_secret_str_with_env_fallback(
 
 LOCAL_OIDC_SECRET_PREFIXES: Final = ("oidc/file/", "oidc/env/")
 GOOGLE_OIDC_SECRET_PREFIX: Final = "oidc/google/"
+AWS_OIDC_SECRET_PREFIX: Final = "oidc/aws/"
 API_KEY_OIDC_SECRET_PREFIXES: Final = (*LOCAL_OIDC_SECRET_PREFIXES, GOOGLE_OIDC_SECRET_PREFIX)
+_AWS_OIDC_DEFAULT_SIGNING_ALGORITHM: Final = "RS256"
+_AWS_OIDC_DEFAULT_DURATION_SECONDS: Final = 300
 _GOOGLE_METADATA_DEFAULT_HOST: Final = "metadata.google.internal"
 _GOOGLE_METADATA_DEFAULT_TIMEOUT_SECONDS: Final = 3.0
 _GOOGLE_TOKEN_UNAVAILABLE: Final = "the metadata server did not return an ID token"
@@ -327,7 +330,9 @@ class UnresolvableSecretReference:
 OidcResolver: TypeAlias = Callable[[str], "str | UnresolvableSecretReference"]
 
 
-_OIDC_PROVIDERS: Final = frozenset({"google", "circleci", "circleci_v2", "github", "azure", "file", "env", "env_path"})
+_OIDC_PROVIDERS: Final = frozenset(
+    {"google", "aws", "circleci", "circleci_v2", "github", "azure", "file", "env", "env_path"}
+)
 
 
 def oidc_reference_kind(reference: str) -> str:
@@ -409,6 +414,45 @@ def _google_id_token(reference: str, audience: str, timeout: float | None) -> st
             _single_line(reference),
             _OIDC_TOKEN_EXPIRY_MARGIN_SECONDS,
         )
+    return token
+
+
+def _aws_web_identity_token(audience: str) -> str:
+    """Fetch a fresh outbound OIDC JWT from AWS STS ``GetWebIdentityToken``.
+
+    Tokens are intentionally never cached in ``oidc_cache``: AWS includes a unique
+    ``jti`` claim and relying parties such as Anthropic reject replayed ``jti``s.
+    ``GetWebIdentityToken`` also requires a regional STS endpoint.
+    """
+    if not audience:
+        raise ValueError("AWS OIDC provider requires a non-empty audience")
+    try:
+        import boto3
+    except ImportError as exc:
+        raise ValueError("AWS OIDC provider failed: boto3 is required for oidc/aws/") from exc
+
+    region: Final = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or boto3.Session().region_name
+    if not region:
+        raise ValueError(
+            "AWS OIDC provider requires an AWS region (set AWS_REGION or AWS_DEFAULT_REGION); "
+            "sts:GetWebIdentityToken is not available on the global STS endpoint"
+        )
+    signing_algorithm: Final = (
+        os.getenv("LITELLM_AWS_OIDC_SIGNING_ALGORITHM") or _AWS_OIDC_DEFAULT_SIGNING_ALGORITHM
+    ).strip()
+    try:
+        sts_client: Final = boto3.client("sts", region_name=region)
+        response: Final = sts_client.get_web_identity_token(
+            Audience=[audience],
+            SigningAlgorithm=signing_algorithm,
+            DurationSeconds=_AWS_OIDC_DEFAULT_DURATION_SECONDS,
+        )
+    except Exception as exc:  # noqa: BLE001  # surface AWS/botocore errors to caller
+        raise ValueError(f"AWS OIDC provider failed: {exc}") from exc
+
+    token: Final = response.get("WebIdentityToken") if isinstance(response, Mapping) else None
+    if not isinstance(token, str) or not token:
+        raise ValueError("AWS OIDC provider returned an empty WebIdentityToken")
     return token
 
 
@@ -534,6 +578,8 @@ def get_secret(
         # TODO: Add caching for HTTP requests
         if oidc_provider == "google":
             return _google_id_token(secret_name, oidc_aud, timeout=None)
+        elif oidc_provider == "aws":
+            return _aws_web_identity_token(oidc_aud)
         elif oidc_provider == "circleci":
             # https://circleci.com/docs/openid-connect-tokens/
             env_secret = os.getenv("CIRCLE_OIDC_TOKEN")

@@ -135,6 +135,36 @@ def test_a_google_metadata_assertion_is_exchanged_again_inside_the_mandatory_win
     assert stored_files(tmp_path) == [], "a re-exchangeable assertion has no token to share across workers"
 
 
+def test_an_aws_oidc_assertion_is_exchanged_fresh_without_writing_to_shared_store(tmp_path: Path):
+    """An ``oidc/aws/<audience>`` reference mints a fresh JWT with a new ``jti`` on every read, so
+    mandatory refreshes bypass the shared token store just like ``oidc/google/`` and dynamic sources."""
+    poster = ScriptedPoster(
+        [token_response("sk-ant-oat01-first", expires_in=600), token_response("sk-ant-oat01-second")]
+    )
+    clock = FakeClock()
+    aws_ref = "oidc/aws/https://api.anthropic.com"
+    tokens = iter(["aws-jti-1", "aws-jti-2"])
+    engine = JwtBearerTokenExchangeEngine(
+        poster=poster,
+        assertion_reader=lambda ref: next(tokens) if ref == aws_ref else None,
+        clock=clock,
+        refresh_executor=ManualExecutor(),
+        metrics_sink=RecordingMetricsSink(),
+        shared_store=FileTokenStore(tmp_path),
+        wall_clock=clock,
+    )
+    spec = make_spec(assertion_ref=aws_ref)
+
+    first = minted(engine.get_token(spec))
+    clock.advance(580.0)
+    refreshed = minted(engine.get_token(spec))
+
+    assert refreshed.access_token.get_secret_value() == "sk-ant-oat01-second"
+    assert refreshed.expires_at - clock.now == pytest.approx(3600.0), (first.expires_at, refreshed.expires_at)
+    assert [request.json_body()["assertion"] for request in poster.requests] == ["aws-jti-1", "aws-jti-2"]
+    assert stored_files(tmp_path) == []
+
+
 def test_a_token_file_assertion_still_serves_the_stored_token_inside_the_mandatory_window(tmp_path: Path):
     """The projected token file is the case the store was built for: with the file unrotated, a second
     exchange would only be refused as ``jti_reused``, so the stored token keeps serving until it dies."""
