@@ -490,5 +490,14 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "aneyai": {
+    "base_url": "https://api.aneyai.com/api/v1",
+    "api_key_env": "ANEYAI_API_KEY",
+    "api_base_env": "ANEYAI_API_BASE",
+    "supported_endpoints": [
+      "/v1/chat/completions",
+      "/v1/embeddings"
+    ]
   }
 }
