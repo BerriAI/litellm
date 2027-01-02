@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from typing import Final, cast  # noqa: TID251  # the fake exposes only the Prisma lookup methods exercised here
 from unittest.mock import AsyncMock
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from fastapi import FastAPI, HTTPException, Request

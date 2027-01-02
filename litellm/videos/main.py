@@ -5,8 +5,8 @@ from collections.abc import Coroutine, Mapping
 from functools import partial
 from typing import Final, Literal, overload
 
-import httpx
-from httpx._types import FileContent
+import httpx2 as httpx
+from httpx2._types import FileContent
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 

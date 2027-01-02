@@ -14,7 +14,7 @@ from itertools import chain
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
-import httpx
+import httpx2 as httpx
 from pydantic import ConfigDict, Field, FiniteFloat, ValidationError
 
 from litellm.constants import (

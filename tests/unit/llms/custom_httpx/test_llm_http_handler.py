@@ -15,8 +15,8 @@ from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 from unittest.mock import AsyncMock, Mock, patch
 
-import httpcore
-import httpx
+import httpcore2 as httpcore
+import httpx2 as httpx
 import pytest
 import respx
 import websockets.exceptions

@@ -2,7 +2,7 @@ from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
-from httpx._types import RequestFiles
+from httpx2._types import RequestFiles
 
 import litellm
 from litellm.images.utils import image_to_data_url

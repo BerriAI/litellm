@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Final, Literal
 
-import httpx
+import httpx2 as httpx
 from fastapi import FastAPI
 
 from litellm.litellm_core_utils.ecb_reference_rates import EcbFetchFailed, EcbReferenceRates

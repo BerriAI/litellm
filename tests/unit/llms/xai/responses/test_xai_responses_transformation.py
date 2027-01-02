@@ -9,7 +9,7 @@ Source: litellm/llms/xai/responses/transformation.py
 
 from unittest.mock import MagicMock, Mock
 
-import httpx
+import httpx2 as httpx
 
 from litellm.cost.chat.providers.xai import cost_per_token
 from litellm.llms.xai.responses.transformation import XAIResponsesAPIConfig

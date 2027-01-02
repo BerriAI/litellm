@@ -9,7 +9,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Final, TypeAlias
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
+import httpx2 as httpx
 import pytest
 from mcp.types import ListToolsRequest
 from starlette.requests import Request

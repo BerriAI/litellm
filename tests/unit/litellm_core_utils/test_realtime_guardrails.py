@@ -2,7 +2,7 @@ import json
 import sys
 from typing import Final, Literal
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastapi import HTTPException
 

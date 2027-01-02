@@ -8,7 +8,7 @@ from threading import Lock
 from typing import Final, Protocol, TypeAlias
 from weakref import WeakValueDictionary
 
-import httpx
+import httpx2 as httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm

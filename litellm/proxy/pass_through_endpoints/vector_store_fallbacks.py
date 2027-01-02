@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Final, Literal, TypeAlias
 
-import httpx
+import httpx2 as httpx
 from fastapi import HTTPException, Request
 
 from litellm.exceptions import ServiceUnavailableError

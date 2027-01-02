@@ -34,8 +34,7 @@ from dataclasses import dataclass, field
 from typing import Annotated, Final, Literal
 from weakref import WeakValueDictionary
 
-import httpx
-import httpx2
+import httpx2 as httpx
 from pydantic import ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
@@ -386,7 +385,7 @@ def _identity_key(config: ClientCredentialsConfig) -> str:
     return "profile-" + hashlib.sha256(named_identity.encode("utf-8")).hexdigest()
 
 
-class ClientCredentialsBearerAuth(httpx2.Auth):
+class ClientCredentialsBearerAuth(httpx.Auth):
     """Bearer auth that retries an upstream 401 exactly once with a freshly minted token.
 
     The initial token was already resolved (so config/IdP failures surfaced as typed errors
@@ -414,7 +413,7 @@ class ClientCredentialsBearerAuth(httpx2.Auth):
             else None
         )
 
-    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+    async def async_auth_flow(self, request: httpx.Request) -> AsyncGenerator[httpx.Request, httpx.Response]:
         token: Final = self._access_token.get_secret_value()
         name, value = self._carrier.header(token)
         request.headers[name] = value
@@ -429,5 +428,5 @@ class ClientCredentialsBearerAuth(httpx2.Auth):
         request.headers[fresh_name] = fresh_value
         yield request
 
-    def sync_auth_flow(self, request: httpx2.Request) -> Generator[httpx2.Request, httpx2.Response, None]:
-        raise RuntimeError("ClientCredentialsBearerAuth only supports async httpx2 clients")
+    def sync_auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        raise RuntimeError("ClientCredentialsBearerAuth only supports async httpx clients")

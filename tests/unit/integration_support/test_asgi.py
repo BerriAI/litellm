@@ -4,7 +4,7 @@ import socket
 import time
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse

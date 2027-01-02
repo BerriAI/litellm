@@ -11,7 +11,7 @@ from typing import Any, Dict, Final, List, Optional, TypeVar, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
-import httpx
+import httpx2 as httpx
 import prisma
 import pytest
 from pydantic import TypeAdapter

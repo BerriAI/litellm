@@ -10,7 +10,7 @@ from itertools import chain
 from typing import Final, Literal, cast
 from unittest.mock import Mock
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 

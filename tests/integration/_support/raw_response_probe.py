@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from litellm.integrations.custom_logger import CustomLogger

@@ -9,8 +9,7 @@ from pathlib import Path
 from threading import Event
 from typing import Final, cast
 
-import httpx
-import httpx2
+import httpx2 as httpx
 import pytest
 import yaml
 from hypothesis import settings
@@ -504,7 +503,7 @@ def test_key_grant_added_by_key_update_is_visible_to_mcp_tool_listing_before_the
 
 
 async def _select_then_create(url: str, key: str) -> tuple[CallToolResult, CallToolResult]:
-    async with httpx2.AsyncClient(headers={"x-litellm-api-key": key}, timeout=30, trust_env=False) as http:
+    async with httpx.AsyncClient(headers={"x-litellm-api-key": key}, timeout=30, trust_env=False) as http:
         async with streamable_http_client(url, http_client=http) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()

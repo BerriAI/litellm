@@ -1,6 +1,6 @@
 from urllib.parse import parse_qs
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 import litellm

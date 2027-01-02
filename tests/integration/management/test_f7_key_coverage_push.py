@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Final, Optional
 
-import httpx
+import httpx2 as httpx
 import pytest
 from prisma import Json
 

@@ -9,7 +9,7 @@ from typing import Final
 from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import parse_qsl, quote
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 import litellm

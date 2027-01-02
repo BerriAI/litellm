@@ -17,7 +17,7 @@ dependencies = [
     # Python with: `uv pip install --resolution=lowest-direct .`
     "fastuuid>=0.14.0,<1.0; python_version < '3.15'",
     "filelock>=3.16.1,<5",
-    "httpx[http2]>=0.28.0,<1.0",
+    "httpx2[http2]>=2.13.0,<3",
     "openai>=2.20.0,<4.0.0",
     "python-dotenv>=1.0.0,<2.0",
     "pyyaml>=6.0.3,<7.0",
@@ -96,7 +96,6 @@ proxy = [
     "azure-identity>=1.25.2,<2.0",
     "azure-storage-blob>=12.28.0,<13.0",
     "mcp>=2.3.0,<3",
-    "httpx2>=2.10.0,<3",
     "pydantic>=2.12.0,<3",
     "litellm-proxy-extras==0.4.131",
     "litellm-enterprise==0.1.98",
@@ -194,7 +193,7 @@ proxy-runtime = [
     "google-cloud-aiplatform>=1.133.0,<2.0",
     "google-cloud-speech>=2.40.0,<3.0",
     "google-genai>=1.37.0,<2.0",
-    "anthropic[vertex]>=0.84.0,<1.0",
+    "anthropic[vertex]>=2.0.0,<3.0",
     "grpcio==1.84.1",
     "prometheus-client>=0.20.0,<1.0",
     "langfuse>=4.7,<5.0",
@@ -256,7 +255,7 @@ dev = [
     "parameterized==0.9.0",
     "openapi-core==0.22.0",
     "pytest-timeout==2.4.0",
-    "vcrpy==8.2.1",
+    "vcrpy==8.5.0",
     "pytest-recording==0.13.4",
     "nvidia-riva-client==2.16.0",
     "time-machine==2.19.0",
@@ -265,7 +264,7 @@ e2e-dev = [
     "playwright==1.61.0",
     "websockets>=15.0.1,<16.0",
     "locust==2.45.0",
-    "anthropic==0.84.0",
+    "anthropic==2.25.0",
     "psutil==7.2.2",
     "mcp>=2.3.0,<3",
 ]
@@ -325,7 +324,7 @@ ci = [
     "argon2-cffi==25.1.0",
     "assemblyai==0.52.4",
     "jsonlines==4.0.0",
-    "anthropic==0.84.0",
+    "anthropic==2.25.0",
     "blockbuster==1.5.26",
     "pylint==4.0.9",
     "langchain-openai==1.1.14",
@@ -335,7 +334,7 @@ ci = [
     "google-cloud-speech==2.40.0",
 ]
 healthcheck = [
-    "httpx==0.28.1",
+    "httpx2==2.13.0",
     "pyyaml==6.0.3",
 ]
 benchmarks = [
@@ -425,6 +424,8 @@ override-dependencies = [
     "packaging>=24.0",
     "cryptography>=50.0.0,<51.0",
     "mcp>=2.3.0,<3",
+    # semantic-router still caps openai<3; openai 3 is needed for httpx2 clients.
+    "openai>=3.0.0,<4.0.0",
 ]
 default-groups = ["dev"]
 required-version = ">=0.10.9"
@@ -463,6 +464,7 @@ version_files = [
 [tool.pytest.ini_options]
 norecursedirs = ["*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}", "**/litellm/ui", "**/litellm/vscode-extension", "**/litellm/enterprise", "**/litellm/proxy-extras", "**/litellm/packaging", "**/litellm/rust", "**/litellm/scripts", "**/litellm/runtime"]
 pythonpath = ["litellm/scripts", "litellm/runtime"]
+addopts = "-p pytest_httpx2_alias"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 markers = [

@@ -7,7 +7,7 @@ import json
 import uuid
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from integration._support.client import JSON_OBJECT, Gateway, object_value
 from integration._support.wire import Reply, wire_server

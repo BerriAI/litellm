@@ -4,7 +4,7 @@ OpenAI-like chat completion transformation
 
 from typing import TYPE_CHECKING, Any, Final
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 

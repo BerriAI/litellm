@@ -14,8 +14,8 @@ from types import MappingProxyType
 from typing import IO, Final, TypeAlias, TypedDict, TypeVar
 from urllib.parse import quote, unquote
 
-import httpx
-from httpx import Headers, Response
+import httpx2 as httpx
+from httpx2 import Headers, Response
 from openai.types.file_deleted import FileDeleted
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, Required, assert_never

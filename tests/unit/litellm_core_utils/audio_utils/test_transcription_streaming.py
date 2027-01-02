@@ -7,7 +7,7 @@ from typing import Final
 
 import anyio
 import anyio.lowlevel
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from openai import AsyncOpenAI, OpenAI

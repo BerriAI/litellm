@@ -6,7 +6,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlparse
 
-import httpx
+import httpx2 as httpx
 from openai import DEFAULT_MAX_RETRIES as OPENAI_SDK_DEFAULT_MAX_RETRIES
 from openai import NOT_GIVEN, AsyncOpenAI, NotGiven, OpenAI
 
@@ -17,10 +17,10 @@ from litellm.types.workload_identity import OPENAI_WIF_KWARGS_KEYS
 
 from .common_utils import (
     BaseOpenAILLM,
-    OpenAIAsyncHTTPClient,
     OpenAIError,
-    OpenAIHTTPClient,
     is_openai_backed_api_base,
+    openai_default_async_http_client,
+    openai_default_sync_http_client,
 )
 
 if TYPE_CHECKING:
@@ -190,7 +190,7 @@ def build_openai_client(
             timeout=timeout,
             max_retries=retries,
             organization=organization,
-            http_client=static_key_http_client or OpenAIHTTPClient(),
+            http_client=openai_default_sync_http_client(static_key_http_client),
         )
     cache_params: Final = _client_cache_params(
         is_async=False,
@@ -246,7 +246,7 @@ def build_async_openai_client(
             timeout=timeout,
             max_retries=retries,
             organization=organization,
-            http_client=static_key_http_client or OpenAIAsyncHTTPClient(),
+            http_client=openai_default_async_http_client(static_key_http_client),
         )
     cache_params: Final = _client_cache_params(
         is_async=True,

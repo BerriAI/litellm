@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import respx
-from httpx import Response
+from httpx2 import Response
 from openai.types.chat import ChatCompletionMessage
 from pydantic import BaseModel, ConfigDict
 
@@ -2673,7 +2673,7 @@ class TestEnableAnthropicPromptCaching:
     async def test_public_completion_cache_ownership(
         self, monkeypatch, local_model_cost_map, asynchronous, model, target, client_control, expected
     ):
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.custom_httpx.http_handler import HTTPHandler
 

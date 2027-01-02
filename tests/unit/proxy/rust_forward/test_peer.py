@@ -2,7 +2,7 @@ import asyncio
 import gc
 from typing import TYPE_CHECKING, Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastapi import Request
 from fastapi.routing import APIRoute

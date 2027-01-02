@@ -2,7 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 import time_machine

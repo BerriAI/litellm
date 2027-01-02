@@ -12,7 +12,7 @@ import json
 from collections.abc import AsyncIterable, Callable, Iterable, Mapping
 from typing import Final, cast
 
-import httpx
+import httpx2 as httpx
 import openai
 import pytest
 import respx

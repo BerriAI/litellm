@@ -6,7 +6,7 @@ import struct
 import zlib
 from typing import Callable, Final, Iterable, Literal, Mapping, cast
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter

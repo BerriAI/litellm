@@ -11,7 +11,7 @@ guardrail block, a provider error) carries no flag and keeps its deployment labe
 
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastapi import HTTPException
 from prometheus_client import REGISTRY

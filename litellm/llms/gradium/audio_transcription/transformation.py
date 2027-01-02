@@ -7,8 +7,8 @@ from types import MappingProxyType
 from typing import Annotated, ClassVar, Final, Literal, TypeAlias
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-import httpx
-from httpx import Headers
+import httpx2 as httpx
+from httpx2 import Headers
 from pydantic import BaseModel, ConfigDict, Discriminator, Tag, TypeAdapter, ValidationError
 
 import litellm

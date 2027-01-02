@@ -603,7 +603,7 @@ AZURE_STREAM_CUT_ERROR: Final = "Response payload is not completed"
 
 @pytest.fixture
 def azure_stream_cut(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter) -> None:
-    import httpx
+    import httpx2 as httpx
 
     import litellm
     from litellm import Router
@@ -683,7 +683,7 @@ def mistral_and_azure_streams(monkeypatch: pytest.MonkeyPatch, respx_mock: respx
     bodies the proxy sent."""
     import json
 
-    import httpx
+    import httpx2 as httpx
 
     import litellm
     from litellm import Router

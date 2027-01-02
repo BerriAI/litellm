@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 from litellm.proxy.antigravity import CodeAssistHost

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Final
 from urllib.parse import unquote
 
-import httpx
+import httpx2 as httpx
 import pytest
 import redis
 import respx

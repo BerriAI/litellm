@@ -3,7 +3,7 @@ from collections.abc import Iterator
 from itertools import product
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 import yaml
 from integration._support.client import Gateway, gateway_from_environment

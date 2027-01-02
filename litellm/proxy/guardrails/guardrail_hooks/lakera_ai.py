@@ -14,7 +14,7 @@ import sys
 from collections.abc import Mapping
 from typing import Final, Literal
 
-import httpx
+import httpx2 as httpx
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict, Unpack

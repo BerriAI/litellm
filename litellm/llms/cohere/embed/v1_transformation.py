@@ -5,7 +5,7 @@ Legacy /v1/embedding transformation logic for Bedrock Cohere.
 from collections.abc import Mapping, Sized
 from typing import Final, Protocol
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, subscript

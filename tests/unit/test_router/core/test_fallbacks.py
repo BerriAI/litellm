@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 import litellm

@@ -2,7 +2,7 @@
 
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 
 from litellm.exceptions import Timeout
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, get_async_httpx_client

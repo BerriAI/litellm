@@ -9,17 +9,7 @@ import pytest
 """
 Unit tests for OllamaModelInfo.get_models functionality.
 """
-# Ensure a dummy httpx module is available for import in tests
-import types
-
-# Provide a dummy httpx module for import in get_models
-if "httpx" not in sys.modules:
-    # Create a minimal module with HTTPStatusError
-    httpx_mod = types.ModuleType("httpx")
-    httpx_mod.HTTPStatusError = Exception
-    sys.modules["httpx"] = httpx_mod
-
-import httpx
+import httpx2 as httpx
 import respx
 import time_machine
 import litellm

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Literal, Protocol, cast
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
@@ -243,7 +243,7 @@ def _get_response_headers(original_exception: Exception) -> httpx.Headers | None
 
     Used for accurate retry logic.
     """
-    _response_headers: httpx.Headers | None = None
+    _response_headers: httpx.Headers | None = None  # rebind-ok: filled from the exception or its response
     try:
         _response_headers = getattr(original_exception, "headers", None)
         error_response: Final[object] = getattr(original_exception, "response", None)

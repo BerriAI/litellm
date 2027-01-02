@@ -10,8 +10,7 @@ from dataclasses import dataclass, field
 from typing import Final
 from urllib.parse import parse_qs, urlsplit
 
-import httpx
-import httpx2
+import httpx2 as httpx
 from integration._support.asgi import asgi_server
 from integration._support.client import JSON_OBJECT, Gateway, Scenario, string_value
 from integration._support.mcp import McpPeer, register_mcp
@@ -200,7 +199,7 @@ def desktop(base: str) -> Generator[Desktop]:
 
 @asynccontextmanager
 async def sdk(base: str, session_token: str) -> AsyncGenerator[ClientSession]:
-    client: Final = httpx2.AsyncClient(headers={"Authorization": f"Bearer {session_token}"}, trust_env=False)
+    client: Final = httpx.AsyncClient(headers={"Authorization": f"Bearer {session_token}"}, trust_env=False)
     async with asyncio.timeout(15), client, streamable_http_client(base + "/mcp", http_client=client) as streams:
         async with ClientSession(streams[0], streams[1]) as session:
             await session.initialize()

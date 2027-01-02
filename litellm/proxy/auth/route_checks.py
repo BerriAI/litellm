@@ -4,7 +4,7 @@ from collections.abc import Collection, Iterable, Mapping
 from itertools import accumulate, chain
 from typing import Final, cast
 
-import httpx
+import httpx2 as httpx
 from fastapi import HTTPException, Request, status
 from pydantic import TypeAdapter
 

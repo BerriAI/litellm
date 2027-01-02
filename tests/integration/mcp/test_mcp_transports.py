@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 import yaml
 from integration._support.client import Gateway
@@ -665,8 +665,6 @@ def test_sdk_progress_and_cancellation_reach_upstream_without_losing_session(
     from pathlib import Path
     from threading import Event
 
-    import httpx
-    import httpx2
     import yaml
     from integration._support.asgi import asgi_server
     from integration._support.mcp import _acknowledge_notifications_after_dispatch, _drain_sse_streams
@@ -710,7 +708,7 @@ def test_sdk_progress_and_cancellation_reach_upstream_without_losing_session(
         async def receive_progress(value: float, total: float | None, message: str | None) -> None:
             observed.append((value, total, message))
 
-        async with httpx2.AsyncClient(headers={"Authorization": "Bearer " + gateway.key}) as client:
+        async with httpx.AsyncClient(headers={"Authorization": "Bearer " + gateway.key}) as client:
             async with streamable_http_client(
                 str(gateway.client.base_url).rstrip("/") + "/mcp/", http_client=client
             ) as streams:

@@ -1214,7 +1214,7 @@ def _lifted_failure(logging_obj: "Logging") -> dict[str, object]:
 async def _responses_stream_that_ended_in_response_failed() -> tuple[dict[str, object], Exception]:
     import json
 
-    import httpx
+    import httpx2 as httpx
 
     from litellm.exceptions import MidStreamFallbackError
     from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator, drain_logging_tasks
@@ -1257,7 +1257,7 @@ async def _responses_stream_a_guardrail_blocked_after_it_completed() -> tuple[di
     import json
     from unittest.mock import MagicMock
 
-    import httpx
+    import httpx2 as httpx
 
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
     from litellm.proxy.utils import ProxyLogging
@@ -1405,7 +1405,7 @@ async def test_failure_spend_count_does_not_depend_on_the_failure_writer_running
 
 
 def _image_refusal() -> Exception:
-    import httpx
+    import httpx2 as httpx
 
     from litellm.llms.gemini.empty_image_response import ImageRefusalError
 
@@ -1568,7 +1568,7 @@ async def test_an_image_served_after_a_refusal_then_rejected_counts_its_spend_on
     from datetime import datetime
     from unittest.mock import AsyncMock
 
-    import httpx
+    import httpx2 as httpx
     import respx
     from fastapi import HTTPException
 
@@ -1689,7 +1689,7 @@ async def test_a_fallback_refusal_after_a_provider_failure_counts_on_the_fallbac
     import asyncio
     from datetime import datetime
 
-    import httpx
+    import httpx2 as httpx
     import respx
 
     from litellm import Router

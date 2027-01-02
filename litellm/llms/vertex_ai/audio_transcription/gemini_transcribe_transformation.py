@@ -3,7 +3,7 @@ import itertools
 from collections.abc import Mapping, Sequence
 from typing import Final
 
-from httpx import Headers, Response
+from httpx2 import Headers, Response
 from pydantic import TypeAdapter
 
 import litellm

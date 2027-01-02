@@ -1,7 +1,7 @@
 import json
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import numpy as np
 from fastapi import FastAPI
 from fastapi.testclient import TestClient

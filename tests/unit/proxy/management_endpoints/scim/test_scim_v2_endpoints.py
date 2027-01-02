@@ -12,7 +12,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, call
 
 import pytest
 from fastapi import FastAPI, HTTPException
-from httpx import ASGITransport, AsyncClient, ConnectError
+from httpx2 import ASGITransport, AsyncClient, ConnectError
 from pytest_mock import MockerFixture
 
 from litellm.redis.stores.auth_cache import AuthObject

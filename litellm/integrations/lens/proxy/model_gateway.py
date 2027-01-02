@@ -11,7 +11,7 @@ from typing import (
     cast,  # noqa: TID251  # generated Prisma inputs need the typed repository interface
 )
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.exceptions import HTTPException
 

@@ -8,7 +8,7 @@ from typing import Final
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs
 
-import httpx
+import httpx2 as httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
@@ -46,7 +46,7 @@ def test_foundry_preserves_first_identity_throttle_without_listing():
         provider="azure_foundry", account="finance", project="Core", name="test", credential_name="qa"
     )
     response: Final = httpx.Response(429, headers={"Retry-After": "900"})
-    with patch("httpx.stream", return_value=nullcontext(response)) as stream, pytest.raises(Throttled) as error:
+    with patch("httpx2.stream", return_value=nullcontext(response)) as stream, pytest.raises(Throttled) as error:
         Reader(source).read_page(None)
     assert error.value.retry_after == 900
     assert stream.call_count == 1
@@ -81,7 +81,7 @@ def test_named_foundry_walk_uses_last_id_and_preserves_exact_project():
         for i, name in enumerate(("Billing", "Legal", "Support"), 1)
     ]
     token: Final = nullcontext(httpx.Response(200, json={"access_token": "stub"}))
-    with patch("httpx.stream", side_effect=chain.from_iterable((token, page) for page in responses)) as stream:
+    with patch("httpx2.stream", side_effect=chain.from_iterable((token, page) for page in responses)) as stream:
         reader: Final = Reader(source)
         first: Final = reader.read_page(None)
         second: Final = reader.read_page(first.cursor)
@@ -115,7 +115,7 @@ def test_foundry_cannot_repeat_an_object_under_a_new_name_on_the_final_page():
         for name, more in (("Billing", True), ("Legal", False))
     ]
     token: Final = nullcontext(httpx.Response(200, json={"access_token": "stub"}))
-    with patch("httpx.stream", side_effect=chain.from_iterable((token, page) for page in responses)):
+    with patch("httpx2.stream", side_effect=chain.from_iterable((token, page) for page in responses)):
         reader: Final = Reader(source)
         first: Final = reader.read_page(None)
         with pytest.raises(ValueError, match="duplicate agent"):
@@ -126,10 +126,10 @@ def test_vertex_refresh_retries_only_confirmed_connection_failures():
     from litellm.proxy.agent_discovery.cloud import refresh_vertex_token
 
     url: Final = "https://oauth2.googleapis.com/token"
-    with patch("httpx.stream", side_effect=httpx.ConnectError("dns")), pytest.raises(Retryable) as retry:
+    with patch("httpx2.stream", side_effect=httpx.ConnectError("dns")), pytest.raises(Retryable) as retry:
         refresh_vertex_token(url, "POST", {}, b"")
     assert retry.value.retry_after == 0
-    with patch("httpx.stream", side_effect=httpx.ReadTimeout("lost")), pytest.raises(TimeoutError):
+    with patch("httpx2.stream", side_effect=httpx.ReadTimeout("lost")), pytest.raises(TimeoutError):
         refresh_vertex_token(url, "POST", {}, b"")
 
 
@@ -174,7 +174,7 @@ def test_vertex_checks_project_before_listing_even_on_empty_page(
         nullcontext(httpx.Response(200, json=metadata)),
         nullcontext(httpx.Response(200, json={})),
     ]
-    with patch("httpx.stream", side_effect=responses) as stream:
+    with patch("httpx2.stream", side_effect=responses) as stream:
         if not matches:
             with pytest.raises(ScopeMismatch):
                 Reader(source).read_page(None)
@@ -342,7 +342,7 @@ def reply(status: int = 200, content: bytes | None = None, body: object = None):
 def test_foundry_reads_one_agent_at_a_time_after_an_oversized_page():
     listing: Final = {"data": [{"id": "1", "name": "Billing"}], "has_more": False, "last_id": "1"}
     responses: Final = [reply(body=TOKEN), reply(content=OVERSIZED), reply(body=listing)]
-    with patch("httpx.stream", side_effect=responses) as stream:
+    with patch("httpx2.stream", side_effect=responses) as stream:
         page: Final = Reader(FOUNDRY).read_page("after-me")
     assert [agent.name for agent in page.agents] == ["Billing"]
     assert [call.kwargs["params"] for call in stream.call_args_list[1:]] == [
@@ -356,7 +356,7 @@ def test_foundry_reads_one_agent_at_a_time_after_an_oversized_page():
 
 def test_vertex_reads_one_agent_at_a_time_after_an_oversized_page(vertex_identity: Mapping[str, str]):
     responses: Final = [reply(body=TOKEN), reply(body=PROJECT), reply(content=OVERSIZED), reply(body={})]
-    with patch("httpx.stream", side_effect=responses) as stream:
+    with patch("httpx2.stream", side_effect=responses) as stream:
         assert Reader(VERTEX).read_page("next") == Page(agents=())
     assert [call.kwargs["params"] for call in stream.call_args_list[2:]] == [
         {"pageSize": "100", "pageToken": "next"},
@@ -371,7 +371,7 @@ def test_foundry_sends_nothing_for_a_tenant_that_would_change_the_sign_in_url(
     monkeypatch: pytest.MonkeyPatch, tenant: str
 ):
     monkeypatch.setenv("AZURE_TENANT_ID", tenant)
-    with patch("httpx.stream") as stream, pytest.raises(PermissionError):
+    with patch("httpx2.stream") as stream, pytest.raises(PermissionError):
         Reader(FOUNDRY).read_page(None)
     stream.assert_not_called()
 
@@ -381,7 +381,7 @@ def test_vertex_sends_nothing_when_the_key_names_another_sign_in_address(
 ):
     other: Final = {**vertex_identity, "token_uri": "https://tokens.example.invalid/token"}
     monkeypatch.setenv("GOOGLE_SERVICE_ACCOUNT_JSON", json.dumps(other))
-    with patch("httpx.stream") as stream, pytest.raises(PermissionError):
+    with patch("httpx2.stream") as stream, pytest.raises(PermissionError):
         Reader(VERTEX).read_page(None)
     stream.assert_not_called()
 
@@ -389,7 +389,7 @@ def test_vertex_sends_nothing_when_the_key_names_another_sign_in_address(
 @pytest.mark.usefixtures("foundry_identity")
 @pytest.mark.parametrize("status, body", [(400, {}), (200, {}), (200, {"access_token": " "})])
 def test_foundry_sign_in_without_a_usable_token_is_denied_before_listing(status: int, body: Mapping[str, object]):
-    with patch("httpx.stream", return_value=reply(status, body=body)) as stream:
+    with patch("httpx2.stream", return_value=reply(status, body=body)) as stream:
         with pytest.raises(PermissionError):
             Reader(FOUNDRY).read_page(None)
     assert stream.call_count == 1
@@ -399,7 +399,7 @@ def test_foundry_sign_in_without_a_usable_token_is_denied_before_listing(status:
 def test_vertex_sign_in_without_a_usable_token_is_denied_before_listing(
     vertex_identity: Mapping[str, str], status: int, body: Mapping[str, object]
 ):
-    with patch("httpx.stream", return_value=reply(status, body=body)) as stream:
+    with patch("httpx2.stream", return_value=reply(status, body=body)) as stream:
         with pytest.raises(PermissionError):
             Reader(VERTEX).read_page(None)
     assert stream.call_count == 1
@@ -417,7 +417,7 @@ def test_vertex_sign_in_without_a_usable_token_is_denied_before_listing(
 def test_foundry_lost_listing_reply_keeps_what_it_says_about_the_provider(
     lost: httpx.HTTPError, expected: type[Exception]
 ):
-    with patch("httpx.stream", side_effect=[reply(body=TOKEN), lost]), pytest.raises(expected) as error:
+    with patch("httpx2.stream", side_effect=[reply(body=TOKEN), lost]), pytest.raises(expected) as error:
         Reader(FOUNDRY).read_page(None)
     assert type(error.value) is expected
 
@@ -425,7 +425,7 @@ def test_foundry_lost_listing_reply_keeps_what_it_says_about_the_provider(
 @pytest.mark.usefixtures("foundry_identity")
 def test_foundry_rejects_a_listing_with_a_repeated_field():
     listing: Final = b'{"data": [], "data": [], "has_more": false}'
-    with patch("httpx.stream", side_effect=[reply(body=TOKEN), reply(content=listing)]):
+    with patch("httpx2.stream", side_effect=[reply(body=TOKEN), reply(content=listing)]):
         with pytest.raises(ValueError, match="duplicate field"):
             Reader(FOUNDRY).read_page(None)
 
@@ -433,7 +433,7 @@ def test_foundry_rejects_a_listing_with_a_repeated_field():
 def test_vertex_refresh_sends_the_key_signature_only_as_a_post():
     from litellm.proxy.agent_discovery.cloud import refresh_vertex_token
 
-    with patch("httpx.stream") as stream, pytest.raises(PermissionError):
+    with patch("httpx2.stream") as stream, pytest.raises(PermissionError):
         refresh_vertex_token("https://oauth2.googleapis.com/token", "GET", {}, b"")
     stream.assert_not_called()
 
@@ -460,5 +460,5 @@ def test_foundry_account_whose_host_does_not_exist_is_a_wrong_scope(
             return nullcontext(httpx.Response(200, json={"access_token": "issued"}))
         return listing(method, url, **kwargs)
 
-    with patch("httpx.stream", side_effect=stream), pytest.raises(raised):
+    with patch("httpx2.stream", side_effect=stream), pytest.raises(raised):
         Reader(FOUNDRY).read_page(None)

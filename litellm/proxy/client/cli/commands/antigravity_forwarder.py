@@ -10,7 +10,7 @@ from threading import BoundedSemaphore, Thread, Timer
 from typing import Final
 
 import click
-import httpx
+import httpx2 as httpx
 
 from litellm.proxy.antigravity import CODE_ASSIST_UPSTREAM_HEADER, CodeAssistHost
 

@@ -57,7 +57,7 @@ from litellm._logging import verbose_logger
 from litellm.proxy.utils import model_dump_with_preserved_fields
 import logging
 import json
-import httpx
+import httpx2 as httpx
 import respx
 from fastapi.testclient import TestClient
 from contextlib import nullcontext

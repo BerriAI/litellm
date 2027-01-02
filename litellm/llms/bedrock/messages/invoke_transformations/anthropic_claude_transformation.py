@@ -2,7 +2,7 @@ import functools
 from collections.abc import Mapping, MutableMapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, cast, overload
 
-import httpx
+import httpx2 as httpx
 from pydantic import JsonValue, TypeAdapter
 
 import litellm

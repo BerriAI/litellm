@@ -6,7 +6,7 @@ from datetime import datetime
 from io import BytesIO
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import openai
 import pytest
 import respx

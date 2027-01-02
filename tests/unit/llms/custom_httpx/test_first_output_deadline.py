@@ -17,8 +17,8 @@ import h2.connection
 import h2.errors
 import h2.events
 import h2.settings
-import httpcore
-import httpx
+import httpcore2 as httpcore
+import httpx2 as httpx
 import pytest
 from pydantic import TypeAdapter
 

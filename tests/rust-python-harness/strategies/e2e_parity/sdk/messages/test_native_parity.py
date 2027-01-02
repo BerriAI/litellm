@@ -54,7 +54,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar, Final, cast
 
-import httpx
+import httpx2 as httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa

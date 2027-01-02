@@ -7,7 +7,7 @@ cycle with the upstream scripted at the provider's own URL.
 import json
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 

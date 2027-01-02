@@ -9,7 +9,7 @@ from itertools import chain
 from types import MappingProxyType
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import jwt
 import psycopg
 import pytest

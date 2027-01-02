@@ -19,7 +19,7 @@ from typing import Final
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlencode, urlparse
 
-import httpx
+import httpx2 as httpx
 import pytest
 import time_machine
 from fastapi import FastAPI, HTTPException, Request

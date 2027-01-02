@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
@@ -84,7 +84,7 @@ class LicenseCheck:
         )
         url: Final = f"{self.base_url}/verify_license/{license_str}"
 
-        response: httpx.Response | None = None
+        response: httpx.Response | None = None  # rebind-ok: response from each retry
         try:  # don't impact user, if call fails
             num_retries: Final = 3
             for i in range(num_retries):

@@ -2,7 +2,7 @@ import json
 from itertools import chain
 from typing import Final, Mapping, cast
 
-import httpx
+import httpx2 as httpx
 import pytest
 from pydantic import BaseModel, ConfigDict, JsonValue
 from respx import MockRouter

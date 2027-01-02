@@ -19,8 +19,7 @@ from typing import Any, Dict, Final, Literal, Optional, TypeVar, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
-import httpx
-import httpx2
+import httpx2 as httpx
 import pytest
 from fastapi import HTTPException
 from mcp import ClientSession, MCPError, ReadResourceResult, Resource
@@ -4288,14 +4287,14 @@ class TestMCPServerManager:
         from litellm.proxy import proxy_server
 
         monkeypatch.setattr(proxy_server, "master_key", "test-master-key")
-        tool_call_headers: Final[dict[str, httpx2.Headers]] = {}
+        tool_call_headers: Final[dict[str, httpx.Headers]] = {}
 
-        async def respond(request: httpx2.Request) -> httpx2.Response:
+        async def respond(request: httpx.Request) -> httpx.Response:
             if request.method == "DELETE":
-                return httpx2.Response(200)
+                return httpx.Response(200)
             payload: Final = _JSONRPC_ADAPTER.validate_json(request.content)
             if not isinstance(payload, JSONRPCRequest):
-                return httpx2.Response(202)
+                return httpx.Response(202)
             if payload.method == "tools/call":
                 tool_call_headers[request.url.host] = request.headers
                 result: Final[dict[str, object]] = {"content": [], "isError": False}
@@ -4305,9 +4304,9 @@ class TestMCPServerManager:
                     "serverInfo": {"name": "upstream", "version": "1"},
                     "capabilities": {"tools": {}},
                 }
-            return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload.id, "result": result})
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload.id, "result": result})
 
-        manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+        manager: Final = MCPServerManager(upstream_transport=httpx.MockTransport(respond))
         listing_server: Final = MCPServer(
             server_id="lists-key",
             name="lists-key",
@@ -12785,22 +12784,22 @@ def _upstream_status_error(status_code: int, challenge: str) -> httpx.HTTPStatus
 
 def _upstream_refusing(
     refused_method: str, challenge: str, authorizations: list[str | None]
-) -> Callable[[httpx2.Request], httpx2.Response]:
-    def respond(request: httpx2.Request) -> httpx2.Response:
+) -> Callable[[httpx.Request], httpx.Response]:
+    def respond(request: httpx.Request) -> httpx.Response:
         if request.method != "POST":
-            return httpx2.Response(200)
+            return httpx.Response(200)
         payload: Final = json.loads(request.content)
         if "id" not in payload:
-            return httpx2.Response(202)
+            return httpx.Response(202)
         if payload["method"] == refused_method:
             authorizations.append(request.headers.get("authorization"))
-            return httpx2.Response(403, headers={"www-authenticate": challenge})
+            return httpx.Response(403, headers={"www-authenticate": challenge})
         initialized: Final = {
             "protocolVersion": (payload.get("params") or {}).get("protocolVersion"),
             "capabilities": {"prompts": {}, "resources": {}},
             "serverInfo": {"name": "upstream", "version": "1"},
         }
-        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": initialized})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": initialized})
 
     return respond
 
@@ -12839,17 +12838,17 @@ async def test_a_tool_call_401_asks_for_sign_in_only_when_the_upstream_no_longer
 ) -> None:
     seen: Final[list[str]] = []
 
-    def respond(request: httpx2.Request) -> httpx2.Response:
+    def respond(request: httpx.Request) -> httpx.Response:
         if request.method != "POST":
-            return httpx2.Response(200)
+            return httpx.Response(200)
         payload: Final = json.loads(request.content)
         if "id" not in payload:
-            return httpx2.Response(202)
+            return httpx.Response(202)
         method: Final = payload["method"]
         if method in ("tools/call", "tools/list"):
             seen.append(method)
         if method == "tools/call" or (method == "tools/list" and listing_status == 401):
-            return httpx2.Response(401, headers={"www-authenticate": "Bearer"})
+            return httpx.Response(401, headers={"www-authenticate": "Bearer"})
         result: Final = (
             {"tools": []}
             if method == "tools/list"
@@ -12859,7 +12858,7 @@ async def test_a_tool_call_401_asks_for_sign_in_only_when_the_upstream_no_longer
                 "serverInfo": {"name": "upstream", "version": "1"},
             }
         )
-        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
 
     server: Final = MCPServer(
         server_id="pt-call",
@@ -12869,7 +12868,7 @@ async def test_a_tool_call_401_asks_for_sign_in_only_when_the_upstream_no_longer
         auth_type=auth_type,
         timeout=timeout,
     )
-    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    manager: Final = MCPServerManager(upstream_transport=httpx.MockTransport(respond))
 
     with pytest.raises(MCPUpstreamAuthError) as refusal:
         await manager._call_regular_mcp_tool(
@@ -13094,7 +13093,7 @@ class TestMCPToolsListAuthSurfacing:
         )
         authorizations: Final[list[str | None]] = []
         manager: Final = MCPServerManager(
-            upstream_transport=httpx2.MockTransport(_upstream_refusing(refused_method, challenge, authorizations))
+            upstream_transport=httpx.MockTransport(_upstream_refusing(refused_method, challenge, authorizations))
         )
         manager.registry[server.server_id] = server
 
@@ -13138,7 +13137,6 @@ class TestMCPToolsListAuthSurfacing:
         one raised during the fetch: MCPUpstreamAuthError with the upstream's own challenge. Before
         the shared choice-point it classified into a challenge-less fault, so single-server routes
         answered 401 without the WWW-Authenticate the client needs to start the OAuth flow."""
-        import httpx
 
         from litellm.proxy.mcp_server.exceptions import (
             MCPUpstreamAuthError,
@@ -13170,7 +13168,6 @@ class TestMCPToolsListAuthSurfacing:
         """The dcr_bridge challenge suppression must hold on the generic arm too, not only when the
         fetch itself raised MCPUpstreamAuthError: a bridge client following the upstream challenge
         would fail the RFC 9728 resource match against the gateway URL it dialed."""
-        import httpx
 
         from litellm.proxy.mcp_server.exceptions import (
             MCPUpstreamAuthError,
@@ -17719,12 +17716,12 @@ _JSONRPC_ADAPTER = TypeAdapter(JSONRPCMessage)
 
 @contextlib.contextmanager
 def _mcp_upstream(respond):
-    """Drive the SDK's streamable-HTTP transport off an httpx2 MockTransport; respx only sees httpx."""
+    """Drive the SDK's streamable-HTTP transport off an httpx MockTransport; respx only sees httpx."""
     from litellm.mcp_client.client import MCPClient
 
     def make_client(self, *args, **kwargs):
-        return httpx2.AsyncClient(
-            transport=httpx2.MockTransport(respond),
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(respond),
             headers=kwargs.get("headers"),
             auth=kwargs.get("auth") or self._resolved_auth or self._aws_auth,
         )
@@ -17742,7 +17739,7 @@ def _mcp_upstream(respond):
     ("responder", "expects_exchange", "expected_fragments"),
     (
         pytest.param(
-            AsyncMock(return_value=httpx2.Response(500, json={"error": "health-check-boom"})),
+            AsyncMock(return_value=httpx.Response(500, json={"error": "health-check-boom"})),
             True,
             (
                 "MCP health check failed for",
@@ -17754,7 +17751,7 @@ def _mcp_upstream(respond):
             id="upstream-http-500",
         ),
         pytest.param(
-            AsyncMock(side_effect=httpx2.ConnectError("connection failed")),
+            AsyncMock(side_effect=httpx.ConnectError("connection failed")),
             False,
             ("MCP health check failed for",),
             id="connect-error",
@@ -17767,7 +17764,7 @@ async def test_health_check_logs_upstream_exchange_only_for_http_failures(
     expects_exchange: bool,
     expected_fragments: tuple[str, ...],
 ) -> None:
-    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(responder))
+    manager: Final = MCPServerManager(upstream_transport=httpx.MockTransport(responder))
     token: Final = "health-check-secret-0123456789"
     server: Final = MCPServer(
         server_id="health-check-upstream",
@@ -17817,17 +17814,17 @@ class _DiscoveryUpstream:
         self.release = asyncio.Event()
         self.release.set()
 
-    async def respond(self, request: httpx2.Request) -> httpx2.Response:
+    async def respond(self, request: httpx.Request) -> httpx.Response:
         from mcp.types import JSONRPCRequest
 
         if request.method == "DELETE":
-            return httpx2.Response(200)
+            return httpx.Response(200)
         payload: Final = _JSONRPC_ADAPTER.validate_json(request.content)
         if not isinstance(payload, JSONRPCRequest):
-            return httpx2.Response(202)
+            return httpx.Response(202)
         self.requests = (*self.requests, (payload.method, request.headers.get("authorization", "")))
         if payload.method == "server/discover":
-            return httpx2.Response(
+            return httpx.Response(
                 200,
                 json={
                     "jsonrpc": "2.0",
@@ -17842,7 +17839,7 @@ class _DiscoveryUpstream:
                 },
             )
         if payload.method == "initialize":
-            return httpx2.Response(
+            return httpx.Response(
                 200,
                 json={
                     "jsonrpc": "2.0",
@@ -17857,13 +17854,13 @@ class _DiscoveryUpstream:
         self.entered.set()
         await self.release.wait()
         if self.outcome == "failure":
-            return httpx2.Response(503)
+            return httpx.Response(503)
         if self.outcome == "paged_failure" and (payload.params or {}).get("cursor"):
-            return httpx2.Response(503)
+            return httpx.Response(503)
         if self.outcome == "cancelled":
             raise asyncio.CancelledError()
         if self.outcome == "rejected":
-            return httpx2.Response(
+            return httpx.Response(
                 200, json={"jsonrpc": "2.0", "id": payload.id, "error": {"code": -32601, "message": "Unsupported"}}
             )
         result: Final = {
@@ -17880,7 +17877,7 @@ class _DiscoveryUpstream:
             else {}
         )
         ttl: Final = self.last_page_ttl_ms if (payload.params or {}).get("cursor") else self.ttl_ms
-        return httpx2.Response(
+        return httpx.Response(
             200,
             json={
                 "jsonrpc": "2.0",
@@ -18315,15 +18312,15 @@ async def test_tools_list_page_of_a_longer_listing_is_fetched_every_time_under_a
 
 
 def _declaring_instructions(
-    upstream: _DiscoveryUpstream, instructions_for: Callable[[httpx2.Request], str]
-) -> Callable[[httpx2.Request], Awaitable[httpx2.Response]]:
-    async def respond(request: httpx2.Request) -> httpx2.Response:
+    upstream: _DiscoveryUpstream, instructions_for: Callable[[httpx.Request], str]
+) -> Callable[[httpx.Request], Awaitable[httpx.Response]]:
+    async def respond(request: httpx.Request) -> httpx.Response:
         response: Final = await upstream.respond(request)
         body: Final = json.loads(response.content or b"null")
         if not isinstance(body, dict) or "supportedVersions" not in body.get("result", {}):
             return response
         declared: Final = {**body["result"], "instructions": instructions_for(request)}
-        return httpx2.Response(200, json={**body, "result": declared})
+        return httpx.Response(200, json={**body, "result": declared})
 
     return respond
 
@@ -18340,7 +18337,7 @@ async def test_tools_list_cache_outlives_an_instructions_clear_and_a_hit_puts_th
     monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
     served: Final = functools.partial(operations._merge_gateway_initialize_instructions, [server])
 
-    def declared_to(request: httpx2.Request) -> str:
+    def declared_to(request: httpx.Request) -> str:
         return "newer text" if request.headers.get("authorization") == "later-caller" else "use with care"
 
     with _mcp_upstream(_declaring_instructions(upstream, declared_to)):
@@ -18404,7 +18401,7 @@ async def test_tools_list_cache_serves_the_instructions_of_its_own_session_only_
     monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
     served: Final = functools.partial(operations._merge_gateway_initialize_instructions, [server])
 
-    def declared_in_this_session(request: httpx2.Request) -> str:
+    def declared_in_this_session(request: httpx.Request) -> str:
         return "first text" if upstream.initializes == 1 else "second text"
 
     with _mcp_upstream(_declaring_instructions(upstream, declared_in_this_session)):
@@ -18430,13 +18427,13 @@ async def test_tools_list_that_is_not_cached_comes_back_with_only_the_fields_the
 
 def _declaring_no_listing_freshness(
     upstream: _DiscoveryUpstream,
-) -> Callable[[httpx2.Request], Awaitable[httpx2.Response]]:
-    async def respond(request: httpx2.Request) -> httpx2.Response:
+) -> Callable[[httpx.Request], Awaitable[httpx.Response]]:
+    async def respond(request: httpx.Request) -> httpx.Response:
         response: Final = await upstream.respond(request)
         body: Final = json.loads(response.content or b"null")
         if not isinstance(body, dict) or "tools" not in body.get("result", {}):
             return response
-        return httpx2.Response(200, json={**body, "result": {"tools": body["result"]["tools"]}})
+        return httpx.Response(200, json={**body, "result": {"tools": body["result"]["tools"]}})
 
     return respond
 
@@ -18648,20 +18645,20 @@ async def _tools_call_authorizations(
 
     tool_call_authorizations: list[str] = []  # mutable-ok: the mock upstream appends what each tools/call carried
 
-    async def respond(request: httpx2.Request) -> httpx2.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         if request.method == "DELETE":
-            return httpx2.Response(200)
+            return httpx.Response(200)
         payload: Final = _JSONRPC_ADAPTER.validate_json(request.content)
         if not isinstance(payload, JSONRPCRequest):
-            return httpx2.Response(202)
+            return httpx.Response(202)
         if payload.method == "tools/call":
             tool_call_authorizations.append(request.headers.get("authorization", ""))
-            return httpx2.Response(
+            return httpx.Response(
                 200, json={"jsonrpc": "2.0", "id": payload.id, "result": {"content": [], "isError": False}}
             )
         if payload.method == "tools/list":
-            return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload.id, "result": {"tools": []}})
-        return httpx2.Response(
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload.id, "result": {"tools": []}})
+        return httpx.Response(
             200,
             json={
                 "jsonrpc": "2.0",
@@ -18674,7 +18671,7 @@ async def _tools_call_authorizations(
             },
         )
 
-    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    manager: Final = MCPServerManager(upstream_transport=httpx.MockTransport(respond))
     await manager._call_regular_mcp_tool(
         mcp_server=server,
         original_tool_name="example",
@@ -19313,7 +19310,7 @@ async def test_discovery_cache_tracks_resolved_credentials_across_workers() -> N
     user: Final = UserAPIKeyAuth(user_id="same-user", api_key="same-key")
     upstream: Final = _DiscoveryUpstream()
 
-    async def respond(request: httpx2.Request) -> httpx2.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         response: Final = await upstream.respond(request)
         if '"prompts/list"' not in request.content.decode():
             return response
@@ -19322,7 +19319,7 @@ async def test_discovery_cache_tracks_resolved_credentials_across_workers() -> N
         payload: Final = _JSONRPC_ADAPTER.validate_json(request.content)
         assert isinstance(payload, JSONRPCRequest)
         name: Final = {"Bearer token-a": "account-a", "Bearer token-b": "account-b"}[request.headers["authorization"]]
-        return httpx2.Response(
+        return httpx.Response(
             200,
             json={
                 "jsonrpc": "2.0",
@@ -23593,12 +23590,12 @@ async def test_aggregate_bounds_each_paginated_server_by_its_own_listing_deadlin
     monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
     context: Final = operations.prepare_context(UserAPIKeyAuth(api_key="owned-caller", user_id="alice"))
 
-    async def respond(request: httpx2.Request) -> httpx2.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         if request.method == "DELETE":
-            return httpx2.Response(200)
+            return httpx.Response(200)
         payload: Final = _JSONRPC_ADAPTER.validate_json(request.content)
         if not isinstance(payload, JSONRPCRequest):
-            return httpx2.Response(202)
+            return httpx.Response(202)
         result: Final = {
             "initialize": {
                 "protocolVersion": "2025-03-26",
@@ -23619,7 +23616,7 @@ async def test_aggregate_bounds_each_paginated_server_by_its_own_listing_deadlin
                 "resultType": "complete",
             },
         }[payload.method]
-        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload.id, "result": result})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload.id, "result": result})
 
     with _mcp_upstream(respond):
         listing: Final = await catalog.aggregate_gateway_tools(
@@ -23744,7 +23741,7 @@ async def test_resource_owner_discovery_distinguishes_omitted_ttl_from_opt_out(
     upstream.outcome = "paged"
     upstream.ttl_ms = first_ttl
     upstream.last_page_ttl_ms = last_ttl
-    manager: Final = MCPServerManager(discovery_clock=clock, upstream_transport=httpx2.MockTransport(upstream.respond))
+    manager: Final = MCPServerManager(discovery_clock=clock, upstream_transport=httpx.MockTransport(upstream.respond))
     server: Final = _discovery_server().model_copy(update={"protocol_version": "2025-03-26"})
 
     def list_count() -> int:
@@ -24217,13 +24214,13 @@ async def test_cold_guarded_call_uses_the_callers_stored_legacy_oauth_token(
         await mcp_per_user_token_cache.set(user, server.server_id, f"{user}-token", 300)
         assert await mcp_per_user_token_cache.get(user, server.server_id) == f"{user}-token"
 
-    async def respond(request: httpx2.Request) -> httpx2.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         upstream: Final = upstreams.get(request.headers.get("authorization", ""))
         if upstream is None:
-            return httpx2.Response(401, headers={"WWW-Authenticate": "Bearer"})
+            return httpx.Response(401, headers={"WWW-Authenticate": "Bearer"})
         return await upstream.respond(request)
 
-    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    manager: Final = MCPServerManager(upstream_transport=httpx.MockTransport(respond))
     pending: Final = manager.pre_call_tool_check(
         "list_notes",
         {},
@@ -24277,7 +24274,7 @@ async def test_cold_guarded_id_jag_call_exchanges_the_incoming_identity_token(
     upstream.tools = (LIST_NOTES.model_dump(by_alias=True),)
     manager: Final = MCPServerManager(
         cred_provider=UpstreamCredentialProvider(sso_assertion_store=EmptyAssertionStore()),
-        upstream_transport=httpx2.MockTransport(upstream.respond),
+        upstream_transport=httpx.MockTransport(upstream.respond),
     )
     server: Final = TestLitellmAdmissionKeyIsNeverTheSubjectToken._id_jag_server("guarded-jag")
     try:

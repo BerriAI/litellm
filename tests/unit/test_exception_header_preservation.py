@@ -10,7 +10,7 @@ x-ms-region, rate limit headers, etc. should be available even when errors occur
 
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 import litellm
@@ -29,11 +29,10 @@ from litellm.exceptions import (
 class TestExceptionHeaderPreservation:
     """Test that exception classes preserve headers from provider responses."""
 
-    @pytest.fixture(params=("httpx", "httpx2"))
-    def mock_response_with_headers(self, request: pytest.FixtureRequest) -> httpx.Response:
+    @pytest.fixture
+    def mock_response_with_headers(self) -> httpx.Response:
         """Create a mock response with typical provider headers."""
-        transport: Final = pytest.importorskip(request.param)
-        return transport.Response(
+        return httpx.Response(
             status_code=400,
             headers={
                 "x-request-id": "req-abc123",
@@ -41,7 +40,7 @@ class TestExceptionHeaderPreservation:
                 "x-ratelimit-remaining-requests": "99",
                 "x-ratelimit-remaining-tokens": "9999",
             },
-            request=transport.Request("POST", "https://api.openai.com/v1/chat/completions"),
+            request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"),
         )
 
     def test_bad_request_error_preserves_headers(

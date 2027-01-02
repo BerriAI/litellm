@@ -25,7 +25,7 @@ from typing import (
 )
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import httpx
+import httpx2 as _httpx
 from openai import Timeout as SDKTimeout
 from pydantic import (
     BaseModel,
@@ -676,7 +676,7 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     rpd: int | None = None
     daily_reset_time: str | None = None
     tpm_counts_cached_tokens: bool | None = None
-    timeout: float | str | httpx.Timeout | SDKTimeout | None = None  # if str, pass in as os.environ/
+    timeout: float | str | _httpx.Timeout | SDKTimeout | None = None  # if str, pass in as os.environ/
     # read timeout of a live stream, a faked stream takes the longer of this and timeout. If str, pass in as os.environ/
     stream_timeout: float | str | None = None
     # time to first model output, not counting lifecycle or keepalive frames. Router streams from completion,
@@ -794,9 +794,9 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     @field_validator("timeout")
     @classmethod
     def normalize_timeout(
-        cls, value: float | str | httpx.Timeout | SDKTimeout | None
-    ) -> float | str | httpx.Timeout | None:
-        return CompletionTimeout.normalize(value) if isinstance(value, (httpx.Timeout, SDKTimeout)) else value
+        cls, value: float | str | _httpx.Timeout | SDKTimeout | None
+    ) -> float | str | _httpx.Timeout | None:
+        return CompletionTimeout.normalize(value) if isinstance(value, (_httpx.Timeout, SDKTimeout)) else value
 
     @field_validator("provider_affinity_header")
     @classmethod
@@ -917,7 +917,7 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     api_base: str | None
     api_version: str | None
     responses_api_version: ReadOnly[str | None]
-    timeout: float | str | httpx.Timeout | SDKTimeout | None  # writable-ok: preserve timeout updates
+    timeout: float | str | _httpx.Timeout | SDKTimeout | None  # writable-ok: preserve timeout updates
     stream_timeout: float | str | None
     timeout_by_service_tier: ReadOnly[Mapping[str, float] | None]
     stream_timeout_by_service_tier: ReadOnly[Mapping[str, float] | None]
@@ -1204,7 +1204,7 @@ class SearchToolLiteLLMParams(TypedDict, total=False):
     search_provider: Required[SearchProvider]
     api_key: str | None
     api_base: str | None
-    timeout: float | str | httpx.Timeout | None
+    timeout: float | str | _httpx.Timeout | None
     max_retries: int | None
     input_cost_per_query: ReadOnly[float | None]
     search_tool_name: ReadOnly[str | None]

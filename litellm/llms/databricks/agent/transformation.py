@@ -10,7 +10,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 from urllib.parse import quote, urlsplit
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, ConfigDict, StrictStr, TypeAdapter, ValidationError
 
 import litellm

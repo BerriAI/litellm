@@ -11,7 +11,7 @@ from operator import getitem
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from pydantic import JsonValue, TypeAdapter
@@ -2742,7 +2742,7 @@ async def test_vertex_ai_token_counter_returns_partner_provider_error_as_value(
     from typing import Final
     from unittest.mock import AsyncMock, patch
 
-    import httpx
+    import httpx2 as httpx
 
     from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError
     from litellm.llms.vertex_ai.common_utils import VertexAITokenCounter

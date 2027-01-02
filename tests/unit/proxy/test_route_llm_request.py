@@ -12,7 +12,7 @@ from typing import Final, cast
 from unittest.mock import MagicMock
 from uuid import uuid4
 
-import httpx
+import httpx2 as httpx
 import pytest
 import redis
 import respx
@@ -781,7 +781,7 @@ async def test_route_request_realtime_wildcard_model_resolves_credentials(
     """
     from unittest.mock import AsyncMock, patch
 
-    import httpx
+    import httpx2 as httpx
 
     import litellm
 
@@ -821,7 +821,7 @@ async def test_route_request_realtime_team_scoped_model_resolves_credentials(
     """
     from unittest.mock import AsyncMock, patch
 
-    import httpx
+    import httpx2 as httpx
 
     import litellm
 
@@ -869,7 +869,7 @@ async def test_route_request_realtime_litellm_credential_name_resolves_api_key(
     """
     from unittest.mock import AsyncMock, patch
 
-    import httpx
+    import httpx2 as httpx
 
     import litellm
 
@@ -938,7 +938,7 @@ async def test_route_request_realtime_calls_resolves_api_base(monkeypatch):
     """
     from unittest.mock import AsyncMock, patch
 
-    import httpx
+    import httpx2 as httpx
 
     import litellm
 
@@ -983,7 +983,7 @@ async def test_route_request_realtime_transcription_session_resolves_credentials
     """
     from unittest.mock import AsyncMock, patch
 
-    import httpx
+    import httpx2 as httpx
 
     import litellm
 

@@ -6,7 +6,7 @@ import json
 from collections.abc import Iterator
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.proxy.common_utils.ui_theme_asset_store import StoredThemeAsset, ThemeAssetStore, theme_asset_store

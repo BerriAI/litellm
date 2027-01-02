@@ -12,8 +12,8 @@ from functools import partial
 from types import TracebackType
 from typing import Final, cast
 
-import httpx
-from httpx._types import CookieTypes, QueryParamTypes, RequestContent, RequestFiles
+import httpx2 as httpx
+from httpx2._types import CookieTypes, QueryParamTypes, RequestContent, RequestFiles
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
@@ -555,7 +555,7 @@ def llm_passthrough_route(
     # [TODO: Refactor to bedrockpassthroughconfig] need to encode the id of an ARN model for bedrock
     if custom_llm_provider == "bedrock":
         encoded_url_str: Final = CommonUtils.encode_bedrock_runtime_modelid_arn(str(updated_url))
-        updated_url = httpx.URL(encoded_url_str)
+        updated_url = httpx.URL(encoded_url_str)  # rebind-ok: Bedrock ARN model id rewrites the URL
 
     # Add or update query parameters
     provider_api_key: Final = provider_config.get_api_key(api_key)
@@ -650,7 +650,7 @@ def llm_passthrough_route(
             )
         else:
             # Sync path - client.client.send returns Response directly
-            response: httpx.Response = client.client.send(request=request, stream=is_streaming_request)
+            response: Final[httpx.Response] = client.client.send(request=request, stream=is_streaming_request)
             try:
                 response.raise_for_status()
             except Exception:  # noqa: BLE001 # Safe catch-all for cleanup logic

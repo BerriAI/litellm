@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final
 
-import httpx
+import httpx2 as httpx
 from pydantic import AfterValidator, BaseModel, ConfigDict, JsonValue, StrictInt, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params

@@ -4,7 +4,7 @@ import logging
 from datetime import datetime
 from typing import Final, NoReturn
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from fastapi import HTTPException, Request

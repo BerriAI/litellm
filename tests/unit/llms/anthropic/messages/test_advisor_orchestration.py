@@ -15,7 +15,7 @@ from collections.abc import Iterator
 from typing import Dict, Final
 from unittest.mock import AsyncMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 

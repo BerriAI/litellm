@@ -9,7 +9,7 @@ from enum import Enum, IntEnum
 from collections.abc import Mapping, Sequence
 from typing import Final, List, Optional, Tuple
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastapi import HTTPException
 

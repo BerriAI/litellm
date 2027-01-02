@@ -19,7 +19,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, TypeVar
 from urllib.parse import urlsplit
 
-import httpx
+import httpx2 as httpx
 import openai
 from openai import AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, DefaultAsyncHttpxClient, DefaultHttpxClient, OpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionChunk, ChatCompletionMessage
@@ -341,6 +341,25 @@ def model_dump_provider_response(response: _ModelDumpable) -> dict[str, object]:
     return response.model_dump()
 
 
+_OPENAI_USES_HTTPX2: Final = any(cls.__module__ == "httpx2" for cls in openai.DefaultHttpxClient.__mro__)
+
+
+def openai_default_sync_http_client(
+    client: httpx.Client | DefaultHttpxClient | None = None,
+) -> httpx.Client | DefaultHttpxClient | None:
+    if _OPENAI_USES_HTTPX2:
+        return client or OpenAIHTTPClient()
+    return client if client is not None and not isinstance(client, httpx.Client) else None
+
+
+def openai_default_async_http_client(
+    client: httpx.AsyncClient | DefaultAsyncHttpxClient | None = None,
+) -> httpx.AsyncClient | DefaultAsyncHttpxClient | None:
+    if _OPENAI_USES_HTTPX2:
+        return client or OpenAIAsyncHTTPClient()
+    return client if client is not None and not isinstance(client, httpx.AsyncClient) else None
+
+
 _OPENAI_HTTPX_DEFAULT_TIMEOUT: Final = CompletionTimeout.normalize(openai.DEFAULT_TIMEOUT)
 _OPENAI_HTTPX_CONNECTION_LIMITS: Final = httpx.Limits(
     max_connections=openai.DEFAULT_CONNECTION_LIMITS.max_connections,
@@ -349,7 +368,60 @@ _OPENAI_HTTPX_CONNECTION_LIMITS: Final = httpx.Limits(
 )
 
 
-class OpenAIHTTPClient(httpx.Client):
+class _ElapsedPreservingSyncStream(httpx.SyncByteStream):
+    __slots__ = ("_inner", "_response")
+
+    def __init__(self, inner: httpx.SyncByteStream, response: httpx.Response) -> None:
+        self._inner = inner
+        self._response = response
+
+    def __iter__(self) -> Iterator[bytes]:
+        return iter(self._inner)
+
+    def close(self) -> None:
+        self._inner.close()
+        elapsed: Final = getattr(self._inner, "elapsed", None)
+        if elapsed is not None:
+            self._response.elapsed = elapsed
+
+
+class _ElapsedPreservingAsyncStream(httpx.AsyncByteStream):
+    __slots__ = ("_inner", "_response")
+
+    def __init__(self, inner: httpx.AsyncByteStream, response: httpx.Response) -> None:
+        self._inner = inner
+        self._response = response
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        async for chunk in self._inner:
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+        elapsed: Final = getattr(self._inner, "elapsed", None)
+        if elapsed is not None:
+            self._response.elapsed = elapsed
+
+
+class _ElapsedPreservingClient(httpx.Client):
+    def _send_single_request(self, request: httpx.Request) -> httpx.Response:  # pyright: ignore[reportPrivateUsage]  # preserve elapsed before openai copies the response
+        response: Final = super()._send_single_request(request)
+        stream: Final = response.stream
+        if isinstance(stream, httpx.SyncByteStream):
+            response.stream = _ElapsedPreservingSyncStream(stream, response)
+        return response
+
+
+class _ElapsedPreservingAsyncClient(httpx.AsyncClient):
+    async def _send_single_request(self, request: httpx.Request) -> httpx.Response:  # pyright: ignore[reportPrivateUsage]  # preserve elapsed before openai copies the response
+        response: Final = await super()._send_single_request(request)
+        stream: Final = response.stream
+        if isinstance(stream, httpx.AsyncByteStream):
+            response.stream = _ElapsedPreservingAsyncStream(stream, response)
+        return response
+
+
+class OpenAIHTTPClient(_ElapsedPreservingClient):
     def __init__(self) -> None:
         super().__init__(
             timeout=_OPENAI_HTTPX_DEFAULT_TIMEOUT,
@@ -365,7 +437,7 @@ class OpenAIHTTPClient(httpx.Client):
                 self.close()
 
 
-class OpenAIAsyncHTTPClient(httpx.AsyncClient):
+class OpenAIAsyncHTTPClient(_ElapsedPreservingAsyncClient):
     def __init__(self) -> None:
         super().__init__(
             timeout=_OPENAI_HTTPX_DEFAULT_TIMEOUT,
@@ -435,6 +507,16 @@ class RelayOnlyBodyOpenAIError(OpenAIError, RelayOnlyBodyLLMException):
 
 class OpenAIRejectedResendError(OpenAIError):
     """The provider answered 422 again after the drop_params resend, so the request itself is invalid."""
+
+
+def openai_error_message(error: Exception) -> str:
+    message: Final = str(getattr(error, "message", error))
+    body: Final = getattr(error, "body", None)
+    if isinstance(error, openai.APIStatusError) and body is not None and not isinstance(body, Mapping):
+        text: Final = (body if isinstance(body, str) else json.dumps(body)).strip()
+        if text and text not in message:
+            return f"{message} - {text}"
+    return message
 
 
 def upstream_error_response(error: Exception) -> httpx.Response | None:
@@ -699,13 +781,16 @@ class BaseOpenAILLM:
         shared_session: Optional["ClientSession"] = None,
         keepalive_timeout: float | None = None,
     ) -> httpx.AsyncClient | DefaultAsyncHttpxClient | None:
+        if not _OPENAI_USES_HTTPX2:
+            session: Final = litellm.aclient_session
+            return session if session is not None and not isinstance(session, httpx.AsyncClient) else None
         if litellm.aclient_session is not None:
             return litellm.aclient_session
 
         if getattr(litellm, "network_mock", False):
             from litellm.llms.custom_httpx.mock_transport import MockOpenAITransport
 
-            return httpx.AsyncClient(transport=MockOpenAITransport())
+            return _ElapsedPreservingAsyncClient(transport=MockOpenAITransport())
 
         # Get unified SSL configuration
         ssl_config: Final = get_ssl_configuration()
@@ -722,7 +807,7 @@ class BaseOpenAILLM:
             keepalive_timeout=normalized_keepalive,
         )
 
-        return httpx.AsyncClient(
+        return _ElapsedPreservingAsyncClient(
             verify=ssl_config,
             transport=transport,
             mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(
@@ -744,13 +829,16 @@ class BaseOpenAILLM:
 
     @staticmethod
     def _get_sync_http_client() -> httpx.Client | DefaultHttpxClient | None:
+        if not _OPENAI_USES_HTTPX2:
+            session: Final = litellm.client_session
+            return session if session is not None and not isinstance(session, httpx.Client) else None
         if litellm.client_session is not None:
             return litellm.client_session
 
         if getattr(litellm, "network_mock", False):
             from litellm.llms.custom_httpx.mock_transport import MockOpenAITransport
 
-            return httpx.Client(transport=MockOpenAITransport())
+            return _ElapsedPreservingClient(transport=MockOpenAITransport())
 
         # Get unified SSL configuration
         ssl_config: Final = get_ssl_configuration()
@@ -758,7 +846,7 @@ class BaseOpenAILLM:
         if use_http2:
             drain_http2_connections_on_graceful_goaway()
 
-        return httpx.Client(
+        return _ElapsedPreservingClient(
             verify=ssl_config,
             follow_redirects=True,
             http2=use_http2,

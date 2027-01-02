@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Final, Protocol
 from unittest.mock import MagicMock
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from fastapi.testclient import TestClient

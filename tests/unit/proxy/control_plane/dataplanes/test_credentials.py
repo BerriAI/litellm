@@ -1,6 +1,6 @@
 from typing import Final, cast
 
-import httpx
+import httpx2 as httpx
 import pytest
 from starlette.datastructures import Headers
 

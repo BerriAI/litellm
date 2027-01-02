@@ -2,7 +2,7 @@ import copy
 from collections.abc import Callable, Mapping
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastapi import HTTPException
 from pydantic import TypeAdapter

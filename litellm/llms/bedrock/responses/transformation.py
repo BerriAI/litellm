@@ -45,7 +45,7 @@ from itertools import accumulate
 from types import MappingProxyType
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 
 import litellm
 from litellm._logging import verbose_logger

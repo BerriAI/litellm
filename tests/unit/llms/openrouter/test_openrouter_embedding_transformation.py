@@ -5,7 +5,7 @@ Unit tests for OpenRouter embedding transformation logic.
 import json
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 

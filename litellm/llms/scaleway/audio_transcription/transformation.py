@@ -7,7 +7,7 @@ API reference: https://www.scaleway.com/en/developers/api/generative-apis/#path-
 from collections.abc import Mapping
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.audio_utils.utils import process_audio_file

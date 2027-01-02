@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import respx
-from httpx import Request, Response
+from httpx2 import Request, Response
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly
 

@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import respx
-from httpx import Response
+from httpx2 import Response
 
 import litellm
 from litellm.llms.azure_ai.anthropic.handler import AzureAnthropicChatCompletion

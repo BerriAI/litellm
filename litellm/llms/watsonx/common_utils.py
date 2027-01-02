@@ -1,7 +1,7 @@
 from collections.abc import Awaitable, Callable
 from typing import Final, cast
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 
 import litellm

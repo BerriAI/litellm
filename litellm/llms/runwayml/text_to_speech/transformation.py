@@ -9,7 +9,7 @@ import time
 from collections.abc import Coroutine, Mapping
 from typing import TYPE_CHECKING, Any, Final, Protocol, Union
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 
 import litellm

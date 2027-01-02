@@ -9,7 +9,7 @@ when lower order deployments fail.
 import json
 from typing import Callable, Final, Optional
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 import time_machine

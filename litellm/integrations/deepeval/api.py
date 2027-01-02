@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from enum import Enum
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 
 from litellm._logging import verbose_logger
 

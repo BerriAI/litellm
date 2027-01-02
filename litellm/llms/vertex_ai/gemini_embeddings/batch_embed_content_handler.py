@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, S
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 
-import httpx
+import httpx2 as httpx
 from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 

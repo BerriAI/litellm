@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import jwt
 import pytest
 import respx

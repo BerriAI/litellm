@@ -19,12 +19,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from tests._support.rust_parallel_request_limiter import RustParallelRequestLimiter
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from httpx import Response
+from httpx2 import Response
 from starlette.datastructures import URL
 from starlette.testclient import WebSocketTestSession
 

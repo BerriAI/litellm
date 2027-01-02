@@ -19,8 +19,7 @@ from typing import Final, Literal, NamedTuple, NoReturn, TypeAlias, TypeVar
 from urllib.request import parse_http_list, parse_keqv_list
 
 import anyio
-import httpx
-import httpx2
+import httpx2 as httpx
 from fastapi import HTTPException
 from mcp import MCPError
 from mcp.types import CONNECTION_CLOSED
@@ -96,8 +95,8 @@ class AggregateToolListing(NamedTuple):
     ttl_ms: int = 0
 
 
-def _iter_upstream_responses(exc: BaseException) -> Iterator[httpx.Response | httpx2.Response]:
-    """Yield every upstream ``httpx``/``httpx2`` ``Response`` in the exception tree, in the shared traversal's deliberate
+def _iter_upstream_responses(exc: BaseException) -> Iterator[httpx.Response]:
+    """Yield every upstream ``httpx2`` ``Response`` in the exception tree, in the shared traversal's deliberate
     order (explicit causes first, ExceptionGroup members in raise order, the incidental
     ``__context__`` chain last), so a response raised while handling the real failure can never
     shadow one on the explicit causal chain. Consumers apply their own predicate over the stream:
@@ -105,18 +104,18 @@ def _iter_upstream_responses(exc: BaseException) -> Iterator[httpx.Response | ht
     behind an unrelated earlier one."""
     for current in iter_exception_tree(exc):
         response = getattr(current, "response", None)
-        if isinstance(response, (httpx.Response, httpx2.Response)):
+        if isinstance(response, httpx.Response):
             yield response
 
 
-def _find_upstream_response(exc: BaseException) -> httpx.Response | httpx2.Response | None:
+def _find_upstream_response(exc: BaseException) -> httpx.Response | None:
     return next(_iter_upstream_responses(exc), None)
 
 
 def per_user_oauth_recovery_error(exc: BaseException) -> CredError | None:
     for current in iter_exception_tree(exc):
         response = getattr(current, "response", None)
-        if isinstance(response, (httpx.Response, httpx2.Response)):
+        if isinstance(response, httpx.Response):
             recovery_error = response.extensions.get(PER_USER_OAUTH_RECOVERY_EXTENSION)
             if isinstance(recovery_error, CredError):
                 return recovery_error
@@ -188,7 +187,7 @@ def raise_classified_list_failure(
 
 def _sse_event_limit(exc: BaseException) -> int | None:
     """The SDK replaces decoder exceptions with CONNECTION_CLOSED and a fixed diagnostic."""
-    if not isinstance(exc, (httpx2.SSEError, MCPError)):
+    if not isinstance(exc, (httpx.SSEError, MCPError)):
         return None
     if isinstance(exc, MCPError) and exc.error.code != CONNECTION_CLOSED:
         return None
@@ -229,9 +228,9 @@ def classify_list_exception(exc: BaseException) -> ServerListFault:
     )
     if sse_event_limit is not None:
         return ServerListFault(tag="upstream_error", sse_event_limit_bytes=sse_event_limit)
-    if isinstance(exc, (httpx.TimeoutException, httpx2.TimeoutException)):
+    if isinstance(exc, httpx.TimeoutException):
         return ServerListFault(tag="timeout")
-    if isinstance(exc, (httpx.TransportError, httpx2.TransportError)):
+    if isinstance(exc, httpx.TransportError):
         return ServerListFault(tag="unreachable")
     return ServerListFault(tag="internal")
 

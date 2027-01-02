@@ -9,7 +9,7 @@ from string import Formatter
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
-import httpx
+import httpx2 as httpx
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 

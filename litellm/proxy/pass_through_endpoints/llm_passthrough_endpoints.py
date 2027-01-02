@@ -24,7 +24,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, TypeAlias, cast, runtime_checkable
 from urllib.parse import quote, unquote, urlsplit
 
-import httpx
+import httpx2 as httpx
 import openai
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, Security, WebSocket, status
 from fastapi.responses import StreamingResponse
@@ -572,7 +572,7 @@ async def llm_passthrough_factory_proxy_route(
     if base_target_url is None:
         raise HTTPException(status_code=404, detail=f"Provider {custom_llm_provider} api base not found")
 
-    encoded_endpoint = httpx.URL(endpoint).path
+    encoded_endpoint = httpx.URL(endpoint).path  # rebind-ok: prepend leading slash when missing
 
     # Ensure endpoint starts with '/' for proper URL construction
     if not encoded_endpoint.startswith("/"):

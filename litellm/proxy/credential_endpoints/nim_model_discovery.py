@@ -3,7 +3,7 @@ from collections.abc import Mapping
 from typing import Annotated, Final, Literal, Protocol
 from urllib.parse import urlsplit
 
-import httpx
+import httpx2 as httpx
 from fastapi import APIRouter, Depends, HTTPException
 from openai import AsyncOpenAI, OpenAIError
 from pydantic import BaseModel, ConfigDict, SecretStr, TypeAdapter, ValidationError
@@ -13,6 +13,7 @@ from litellm.exceptions import AuthenticationError, ServiceUnavailableError
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # shared factory leaves params untyped
 )
+from litellm.llms.openai.common_utils import openai_default_async_http_client
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.credential_hydration import (
@@ -89,8 +90,11 @@ def _text(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-async def nim_http_client() -> httpx.AsyncClient:
-    return get_async_httpx_client(llm_provider="nvidia_nim", params={"follow_redirects": False, "timeout": 10}).client
+async def nim_http_client() -> httpx.AsyncClient | None:
+    handler: Final = get_async_httpx_client(
+        llm_provider="nvidia_nim", params={"follow_redirects": False, "timeout": 10}
+    )
+    return openai_default_async_http_client(handler.client)
 
 
 @router.post(
@@ -101,7 +105,7 @@ async def nim_http_client() -> httpx.AsyncClient:
 async def discover_nim_models(
     body: NimModelDiscoveryRequest,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
-    http_client: Annotated[httpx.AsyncClient, Depends(nim_http_client)],
+    http_client: Annotated[httpx.AsyncClient | None, Depends(nim_http_client)],
 ) -> NimModelDiscoveryResponse:
     """List upstream NIM models using a saved credential or submitted connection settings.
 

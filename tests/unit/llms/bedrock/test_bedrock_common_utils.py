@@ -1,6 +1,6 @@
 import asyncio, importlib, json, litellm, pytest, re
 import respx
-from httpx import Response
+from httpx2 import Response
 from pathlib import Path
 from typing import Final
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
@@ -1364,7 +1364,7 @@ def test_bedrock_chat_get_error_class_keeps_provider_headers(config):
 
 
 def test_error_response_text_reads_a_read_response():
-    import httpx
+    import httpx2 as httpx
 
     from litellm.llms.bedrock.common_utils import error_response_text
 
@@ -1376,7 +1376,7 @@ def test_error_response_text_reads_a_read_response():
 def test_error_response_text_falls_back_when_a_streamed_response_was_never_read():
     """A retried streamed request raises HTTPStatusError over an unread body; reading it
     throws ResponseNotRead and would lose the status and headers this fix preserves."""
-    import httpx
+    import httpx2 as httpx
 
     from litellm.llms.bedrock.common_utils import error_response_text
 
@@ -1397,7 +1397,7 @@ def test_error_response_text_falls_back_when_a_streamed_response_was_never_read(
 def test_bedrock_error_skips_header_values_httpx_cannot_carry():
     """The shared HTTP handler copies an arbitrary exception's header values in verbatim,
     so a non-str value must not take down the whole error (LIT-5428)."""
-    import httpx
+    import httpx2 as httpx
 
     from litellm.llms.bedrock.common_utils import BedrockError
 
@@ -1413,7 +1413,7 @@ def test_bedrock_error_skips_header_values_httpx_cannot_carry():
 
 
 def test_bedrock_error_keeps_duplicate_httpx_header_values():
-    import httpx
+    import httpx2 as httpx
 
     from litellm.llms.bedrock.common_utils import BedrockError
 
@@ -1441,7 +1441,7 @@ _SIGNATURE_MISMATCH: Final = json.dumps(
 
 
 def test_bedrock_error_keeps_the_signing_credential_out_of_its_message_and_response() -> None:
-    import httpx
+    import httpx2 as httpx
 
     from litellm.llms.bedrock.common_utils import BedrockError
 
@@ -1508,7 +1508,7 @@ def test_every_bedrock_httpx_status_error_site_keeps_provider_headers():
 @pytest.mark.asyncio
 async def test_bedrock_embedding_call_keeps_provider_headers(is_async):
     """The embeddings surface raises from the same shape as chat and lost the same header."""
-    import httpx
+    import httpx2 as httpx
 
     from litellm.llms.bedrock.common_utils import BedrockError
     from litellm.llms.bedrock.embed.embedding import BedrockEmbedding
@@ -1722,7 +1722,7 @@ def test_unmapped_model_of_family_with_invoke_handler_still_routes_to_invoke():
 def test_completion_on_unmapped_model_posts_converse_unless_its_id_names_an_invoke_provider(
     model: str, model_path: bytes, response_json: dict[str, object]
 ):
-    import httpx
+    import httpx2 as httpx
 
     from litellm.llms.custom_httpx.http_handler import HTTPHandler
 

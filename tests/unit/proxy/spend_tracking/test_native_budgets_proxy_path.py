@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Final, TypeAlias
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient

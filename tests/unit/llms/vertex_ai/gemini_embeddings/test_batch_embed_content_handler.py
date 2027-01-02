@@ -3,7 +3,7 @@ import itertools
 import json
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from google.oauth2.credentials import Credentials

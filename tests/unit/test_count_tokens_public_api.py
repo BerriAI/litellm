@@ -7,7 +7,7 @@ import json
 from typing import Final
 from unittest.mock import AsyncMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 

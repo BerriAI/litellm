@@ -16,7 +16,7 @@ from fractions import Fraction
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, Literal
 
-import httpx
+import httpx2 as httpx
 import pytest
 import redis
 from fastapi import HTTPException

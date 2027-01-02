@@ -12,7 +12,7 @@ from typing import Final
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
-import httpx
+import httpx2 as httpx
 import pytest
 import litellm
 from litellm.litellm_core_utils.get_model_cost_map import get_model_cost_map

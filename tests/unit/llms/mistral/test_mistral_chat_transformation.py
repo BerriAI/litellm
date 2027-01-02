@@ -6,7 +6,7 @@ from typing import Final, List, cast
 from unittest.mock import MagicMock, patch
 from urllib.parse import urlparse
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from openai import AsyncOpenAI

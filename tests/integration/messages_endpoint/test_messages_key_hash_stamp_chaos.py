@@ -13,7 +13,7 @@ from types import MappingProxyType
 from typing import Final
 from urllib.parse import urlsplit
 
-import httpx
+import httpx2 as httpx
 import psutil
 import pytest
 from integration._support.anthropic_sse import message_json, message_stream

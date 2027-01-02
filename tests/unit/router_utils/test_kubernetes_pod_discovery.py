@@ -17,7 +17,7 @@ from itertools import chain, count, repeat
 from typing import Final, TypeAlias, cast
 from unittest.mock import Mock
 
-import httpx
+import httpx2 as httpx
 import openai
 import pytest
 import respx

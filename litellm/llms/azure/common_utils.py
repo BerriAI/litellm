@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import inspect
 import itertools
 import json
 import os
@@ -9,7 +10,7 @@ from contextlib import closing
 from types import MappingProxyType
 from typing import Final, Literal, NamedTuple, NoReturn, TypeVar, cast, overload
 
-import httpx
+import httpx2 as httpx
 from aiohttp import ClientSession
 from openai import DEFAULT_TIMEOUT, APIError, AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
 from pydantic import ConfigDict, TypeAdapter, with_config
@@ -23,7 +24,11 @@ from litellm.litellm_core_utils.core_helpers import SupportsGet, as_str_mapping,
 from litellm.litellm_core_utils.single_flight import SingleFlight, single_flight_lru_cache
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.http_handler import HTTPHandler, MaskedHTTPStatusError, normalize_keepalive_timeout
-from litellm.llms.openai.common_utils import BaseOpenAILLM, OpenAIAsyncHTTPClient, OpenAIHTTPClient
+from litellm.llms.openai.common_utils import (
+    BaseOpenAILLM,
+    openai_default_async_http_client,
+    openai_default_sync_http_client,
+)
 from litellm.secret_managers.get_azure_ad_token_provider import (
     get_azure_ad_token_provider,
     single_flight_bearer_token_provider,
@@ -34,6 +39,19 @@ from litellm.types.secret_managers.get_azure_ad_token_provider import AzureCrede
 from litellm.utils import add_path_to_api_base
 
 azure_ad_cache: Final = DualCache()
+_OPENAI_CLIENT_ENFORCES_CREDENTIALS: Final = "_enforce_credentials" in inspect.signature(OpenAI.__init__).parameters
+
+
+class _CredentiallessOpenAI(OpenAI):
+    def _validate_headers(self, headers: httpx.Headers, custom_headers: httpx.Headers) -> None:
+        pass
+
+
+class _CredentiallessAsyncOpenAI(AsyncOpenAI):
+    def _validate_headers(self, headers: httpx.Headers, custom_headers: httpx.Headers) -> None:
+        pass
+
+
 _LAST_OPENAI_PATH_SEGMENT: Final = re.compile(r"^(.*/openai)(?=/|$)")
 _FOUNDRY_PROJECT_V1_BASE_PATH: Final = re.compile(r"/api/projects/[^/]+/openai/v1/?$")
 
@@ -930,6 +948,8 @@ class BaseAzureLLM(BaseOpenAILLM):
                 "base_url": f"{v1_root}/",
                 "default_query": dict(v1_query),
             }
+            if not v1_api_key and _OPENAI_CLIENT_ENFORCES_CREDENTIALS:
+                v1_params["_enforce_credentials"] = False
             if "timeout" in azure_client_params:
                 v1_params["timeout"] = azure_client_params["timeout"]
             if "max_retries" in azure_client_params:
@@ -940,9 +960,17 @@ class BaseAzureLLM(BaseOpenAILLM):
             verbose_logger.debug("Using Azure v1 API with base_url: %s", v1_params["base_url"])
 
             if _is_async is True:
-                openai_client = AsyncOpenAI(**v1_params)
+                openai_client = (  # rebind-ok: v1 client selected by branch
+                    _CredentiallessAsyncOpenAI(**v1_params)
+                    if not v1_api_key and _OPENAI_CLIENT_ENFORCES_CREDENTIALS
+                    else AsyncOpenAI(**v1_params)
+                )
             else:
-                openai_client = OpenAI(**v1_params)
+                openai_client = (  # rebind-ok: v1 client selected by branch
+                    _CredentiallessOpenAI(**v1_params)
+                    if not v1_api_key and _OPENAI_CLIENT_ENFORCES_CREDENTIALS
+                    else OpenAI(**v1_params)
+                )
         else:
             # Traditional Azure API uses AzureOpenAI client
             if _is_async is True:
@@ -1102,9 +1130,9 @@ class BaseAzureLLM(BaseOpenAILLM):
                 "api_version": api_version,
                 "base_url": f"{api_base}",
                 "http_client": (
-                    litellm.aclient_session or OpenAIAsyncHTTPClient()
+                    openai_default_async_http_client(litellm.aclient_session)
                     if acompletion
-                    else litellm.client_session or OpenAIHTTPClient()
+                    else openai_default_sync_http_client(litellm.client_session)
                 ),
                 "max_retries": max_retries,
                 "timeout": timeout,

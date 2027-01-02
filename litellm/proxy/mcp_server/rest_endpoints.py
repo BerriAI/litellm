@@ -12,8 +12,7 @@ from typing import TYPE_CHECKING, Any, Final, TypedDict
 from uuid import uuid4
 
 import anyio
-import httpx
-import httpx2
+import httpx2 as httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import TypeAdapter, ValidationError
 from starlette.datastructures import Headers
@@ -29,6 +28,7 @@ from litellm.exceptions import (
 )
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.litellm_core_utils.core_helpers import unpackable_mapping
+from litellm.litellm_core_utils.url_utils import validated_url_host
 from litellm.proxy._types import (
     LitellmUserRoles,
     UserAPIKeyAuth,
@@ -183,26 +183,24 @@ def _known_connection_error_message(exc: BaseException, url: str | None, timeout
             f"within {timeout_seconds:.0f}s. Check that the LiteLLM proxy can reach this URL "
             "from its network (DNS, egress rules, firewalls) and that the server answers MCP requests."
         )
-    if isinstance(exc, (httpx.LocalProtocolError, httpx2.LocalProtocolError)):
+    if isinstance(exc, httpx.LocalProtocolError):
         return (
             "Failed to connect to MCP server: a request header is malformed. "
             "Check static headers for leading/trailing spaces or illegal characters."
         )
-    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx2.ConnectError, httpx2.ConnectTimeout)):
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
         return (
             "Failed to connect to MCP server: the server is unreachable. Check the URL and that the server is running."
         )
-    if isinstance(exc, (httpx.TimeoutException, httpx2.TimeoutException)):
+    if isinstance(exc, httpx.TimeoutException):
         return "Failed to connect to MCP server: the connection timed out."
-    if isinstance(exc, (httpx.HTTPStatusError, httpx2.HTTPStatusError)):
+    if isinstance(exc, httpx.HTTPStatusError):
         return f"Failed to connect to MCP server: it returned HTTP {exc.response.status_code}."
     if isinstance(
         exc,
         (
             httpx.NetworkError,
             httpx.RemoteProtocolError,
-            httpx2.NetworkError,
-            httpx2.RemoteProtocolError,
             ConnectionError,
         ),
     ):
@@ -1752,11 +1750,12 @@ if MCP_AVAILABLE:
             return None
         try:
             parsed: Final = httpx.URL(url)
-        except httpx.InvalidURL:
+            host: Final = validated_url_host(parsed)
+        except (httpx.InvalidURL, ValueError):
             return None
-        if parsed.scheme not in ("http", "https") or not parsed.host:
+        if parsed.scheme not in ("http", "https") or not host:
             return None
-        return parsed.scheme, parsed.host, parsed.port
+        return parsed.scheme, host, parsed.port
 
     def _stage_server_test(new_mcp_server_request: NewMCPServerRequest, headers: Headers) -> _StagedServerTest:
         """

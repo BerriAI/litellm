@@ -25,8 +25,8 @@ import base64
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast, runtime_checkable
 
-import httpx
-from httpx._types import RequestFiles
+import httpx2 as httpx
+from httpx2._types import RequestFiles
 from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, has_attributes, iter_items, json_contains

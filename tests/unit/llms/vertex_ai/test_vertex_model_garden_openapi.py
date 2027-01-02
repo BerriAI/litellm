@@ -6,7 +6,7 @@ import sys
 from collections.abc import Callable
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 import litellm

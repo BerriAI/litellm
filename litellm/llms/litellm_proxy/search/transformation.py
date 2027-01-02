@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Annotated, Final
 from urllib.parse import urlsplit, urlunsplit
 
-import httpx
+import httpx2 as httpx
 from pydantic import Field, TypeAdapter, ValidationError
 
 from litellm.exceptions import BadRequestError

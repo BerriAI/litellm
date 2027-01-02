@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from email.utils import mktime_tz, parsedate_tz
 from typing import Final, TypeVar
 
-import httpx
+import httpx2 as httpx
 
 import litellm
 from litellm._internal_context import resent_on

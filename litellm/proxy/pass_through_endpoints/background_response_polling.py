@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Final, TypeAlias
 from urllib.parse import quote
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger

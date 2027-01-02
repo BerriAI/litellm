@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 
 from litellm.secret_managers.native_config import NativeSecretManagerConfig, captured_config
 from litellm.types.secret_managers.main import KeyManagementSettings

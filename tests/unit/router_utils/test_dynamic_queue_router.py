@@ -3,7 +3,7 @@ import dataclasses
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from typing import Final, TypeVar
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from pydantic import ValidationError

@@ -7,7 +7,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, TypeAlias
 from urllib.parse import urlsplit
 
-import httpx
+import httpx2 as httpx
 from pydantic import ConfigDict, Field, StringConstraints
 from typing_extensions import ReadOnly, TypedDict
 
@@ -15,7 +15,6 @@ from litellm.litellm_core_utils.url_utils import redirect_keeps_credentials
 from litellm.types.llms.base import HiddenParams, LiteLLMBaseModel
 
 if TYPE_CHECKING:
-    import httpx2
     from mcp.types import EmbeddedResource as MCPEmbeddedResource
     from mcp.types import ImageContent as MCPImageContent
     from mcp.types import TextContent as MCPTextContent
@@ -395,7 +394,7 @@ def custom_credential_slot(headers: Mapping[str, str] | None) -> str | None:
 
 def credential_redirect_hook(
     configured_url: str, slot: str | None
-) -> Callable[[httpx.Request | httpx2.Request], Awaitable[None]] | None:
+) -> Callable[[httpx.Request], Awaitable[None]] | None:
     """An httpx request hook dropping ``slot`` once a redirect leaves ``configured_url``'s origin.
 
     None when no guard is needed, so callers do not each repeat the exemption: HTTP clients already
@@ -405,7 +404,7 @@ def credential_redirect_hook(
     if not configured_url or not slot or same_header(slot, DEFAULT_CREDENTIAL_HEADER):
         return None
 
-    async def guard(request: httpx.Request | httpx2.Request) -> None:
+    async def guard(request: httpx.Request) -> None:
         if slot in request.headers and crosses_origin(configured_url, str(request.url)):
             del request.headers[slot]
 

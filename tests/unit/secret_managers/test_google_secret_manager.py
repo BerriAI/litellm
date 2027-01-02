@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Final
 
 import google.auth
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from google.auth.credentials import Credentials

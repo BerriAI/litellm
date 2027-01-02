@@ -12,7 +12,7 @@ import hashlib
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
+import httpx2 as httpx
 import jwt
 import pytest
 import respx

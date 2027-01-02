@@ -10,7 +10,7 @@ from typing import Final
 import pytest
 from fastapi import Depends, FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse
-from httpx import ASGITransport, AsyncClient
+from httpx2 import ASGITransport, AsyncClient
 from opentelemetry.sdk.trace import TracerProvider
 from starlette.requests import ClientDisconnect
 from starlette.responses import StreamingResponse

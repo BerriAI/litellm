@@ -6,7 +6,7 @@ from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
-from httpx._models import Headers, Response
+from httpx2._models import Headers, Response
 from pydantic import BaseModel, TypeAdapter
 from typing_extensions import TypedDict
 

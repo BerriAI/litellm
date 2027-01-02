@@ -1,6 +1,6 @@
 from typing import TYPE_CHECKING, Final
 
-import httpx
+import httpx2 as httpx
 
 import litellm
 from litellm.types.guardrails import GuardrailEventHooks, Mode, SupportedGuardrailIntegrations

@@ -4,7 +4,7 @@ from email import policy
 from email.parser import BytesParser
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from respx import MockRouter
 

@@ -5,7 +5,7 @@ import sys
 from types import SimpleNamespace
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import respx
 from dotenv import load_dotenv
 from google.oauth2.credentials import Credentials

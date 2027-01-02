@@ -5,7 +5,7 @@ from datetime import datetime
 from itertools import chain
 from typing import Final, Protocol, TypeAlias, TypeVar
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 

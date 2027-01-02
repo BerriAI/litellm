@@ -24,7 +24,7 @@ from itertools import accumulate, chain, groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, cast
 
-import httpx
+import httpx2 as httpx
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
 

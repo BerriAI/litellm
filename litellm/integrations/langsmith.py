@@ -17,7 +17,7 @@ from itertools import chain
 from typing import Final
 from uuid import UUID
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 

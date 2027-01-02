@@ -1430,7 +1430,7 @@ async def test_auth_failure_on_a_responses_body_with_a_json_string_metadata_is_l
 
 
 def _gemini_image_refusal() -> Exception:
-    import httpx
+    import httpx2 as httpx
 
     from litellm.llms.gemini.empty_image_response import ImageRefusalError
 

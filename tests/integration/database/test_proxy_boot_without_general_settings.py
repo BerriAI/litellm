@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Final
 from urllib.parse import urlsplit, urlunsplit
 
-import httpx
+import httpx2 as httpx
 import pytest
 from pydantic import JsonValue
 from integration._support.client import JSON_OBJECT, Gateway, list_value, object_value, string_value

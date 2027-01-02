@@ -3,7 +3,7 @@ from collections.abc import AsyncIterator, Iterator, Sequence
 from itertools import chain
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from openai.types.completion import Completion
 

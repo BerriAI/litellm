@@ -4,7 +4,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 
 from tests.integration._support.client import Gateway
 from tests.integration._support.wire import Reply, Request, wire_server

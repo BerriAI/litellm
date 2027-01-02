@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from typing import Final, NoReturn
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from fastapi import Response

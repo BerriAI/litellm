@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 from typing import Final, cast
 
-import httpx
+import httpx2 as httpx
 
 import litellm
 from litellm.llms.azure.common_utils import BaseAzureLLM

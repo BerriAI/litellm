@@ -10,7 +10,7 @@ Everything runs for real against canned httpx responses; only the API key env va
 
 import json
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 from litellm.llms.gemini.batches.transformation import (

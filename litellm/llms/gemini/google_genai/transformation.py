@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
-import httpx
+import httpx2 as httpx
 from pydantic import JsonValue
 
 import litellm

@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
@@ -41,7 +41,7 @@ class LangGraphSSEStreamIterator:
     Common event types: "messages", "metadata"
     """
 
-    def __init__(self, response: httpx.Response, model: str):
+    def __init__(self, response: httpx.Response, model: str) -> None:
         self.response = response
         self.model = model
         self.finished = False

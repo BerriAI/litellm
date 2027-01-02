@@ -3,7 +3,7 @@ from itertools import chain
 from collections.abc import AsyncIterable, Iterable, Mapping, Sequence
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from openai.types.responses import ResponseInputText

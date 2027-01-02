@@ -21,7 +21,7 @@ from litellm.integrations.mock_client_factory import (
 )
 
 if TYPE_CHECKING:
-    import httpx
+    import httpx2 as httpx
 
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 

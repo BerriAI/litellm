@@ -6,7 +6,7 @@ from os import PathLike
 from types import MappingProxyType
 from typing import IO, TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, Optional, Protocol, TypeAlias, Union
 
-import httpx
+import httpx2 as _httpx
 from openai import Omit
 from openai._legacy_response import (
     HttpxBinaryResponseContent as _HttpxBinaryResponseContent,
@@ -108,7 +108,7 @@ class BinaryResponseSummary(TypedDict):
     usage: NotRequired[ReadOnly[Mapping[str, builtins.object]]]
 
 
-_ResponseT = TypeVar("_ResponseT", bound=httpx.Response | SDKResponse, default=httpx.Response)
+_ResponseT = TypeVar("_ResponseT", bound=_httpx.Response | SDKResponse, default=_httpx.Response)
 
 
 class BatchInputFormat(str, Enum):
@@ -168,11 +168,11 @@ class HttpxBinaryResponseContent(_HttpxBinaryResponseContent, Generic[_ResponseT
             return self.response.num_bytes_downloaded
         return len(content)
 
-    def unread_response(self) -> httpx.Response | None:
+    def unread_response(self) -> _httpx.Response | None:
         return None if self.response.is_stream_consumed else self.response
 
     def close(self) -> None:
-        if isinstance(self.response.stream, httpx.AsyncByteStream):
+        if isinstance(self.response.stream, _httpx.AsyncByteStream):
             from litellm.llms.custom_httpx.stream_close import close_async_stream
 
             close_async_stream(self.aclose)

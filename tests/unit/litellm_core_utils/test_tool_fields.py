@@ -4,7 +4,7 @@ import logging
 from collections.abc import Callable, Iterator, Mapping
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from openai import AsyncOpenAI
 from pydantic import TypeAdapter

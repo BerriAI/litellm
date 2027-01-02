@@ -6,7 +6,7 @@ from itertools import accumulate, chain as chain_iterables
 from typing import Final
 from urllib.parse import parse_qs
 
-import httpx
+import httpx2 as httpx
 import pytest
 from pydantic import SecretStr
 

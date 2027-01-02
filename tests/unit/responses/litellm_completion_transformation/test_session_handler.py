@@ -9,7 +9,7 @@ from typing import Final, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
-import httpx
+import httpx2 as httpx
 import respx
 from fastapi import HTTPException
 from fastapi.testclient import TestClient

@@ -14,8 +14,8 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol, TypeAlias, TypedDict
 from urllib.parse import ParseResult, parse_qsl, urlencode, urlparse, urlsplit, urlunparse, urlunsplit
 
-import httpcore
-import httpx
+import httpcore2 as httpcore
+import httpx2 as httpx
 from fastapi import HTTPException, Request
 from starlette.types import Scope
 

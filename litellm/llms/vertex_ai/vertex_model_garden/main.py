@@ -19,7 +19,7 @@ Vertex Documentation for using the OpenAI /chat/completions endpoint: https://gi
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Final
 
-import httpx
+import httpx2 as httpx
 
 from litellm.exceptions import Timeout
 from litellm.llms.openai_like.common_utils import OpenAILikeError

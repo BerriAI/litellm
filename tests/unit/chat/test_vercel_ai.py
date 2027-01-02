@@ -8,7 +8,7 @@ import pytest
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
-from httpx import ASGITransport, AsyncClient, Response
+from httpx2 import ASGITransport, AsyncClient, Response
 
 import litellm
 from litellm.chat import A2AChat, Chat

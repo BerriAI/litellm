@@ -11,7 +11,7 @@ import copy
 import logging
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest

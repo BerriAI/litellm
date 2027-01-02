@@ -7,7 +7,7 @@ from queue import Queue
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, Dict, Final, cast
 
-import httpx
+import httpx2 as httpx
 import meteorjson
 import pytest
 import respx

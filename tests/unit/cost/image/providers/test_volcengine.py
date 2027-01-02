@@ -1,6 +1,6 @@
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap

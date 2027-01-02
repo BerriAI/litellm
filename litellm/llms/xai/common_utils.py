@@ -2,7 +2,7 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm

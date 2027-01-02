@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from typing import Final, cast
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler

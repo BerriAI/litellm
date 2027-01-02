@@ -8,7 +8,7 @@ OpenAPI spec:          https://you.com/specs/openapi_search_v1.yaml
 from collections.abc import Mapping, Sequence
 from typing import Final, TypedDict
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, iter_items, subscript

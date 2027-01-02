@@ -12,7 +12,7 @@ from types import MappingProxyType
 from typing import Final
 
 import anyio
-import httpx
+import httpx2 as httpx
 import openai
 import pytest
 from pydantic import BaseModel, JsonValue

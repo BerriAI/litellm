@@ -8,7 +8,7 @@ import os
 from typing import Final
 from unittest.mock import MagicMock, Mock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 from litellm.cost.video.pricing import video_generation_cost

@@ -23,7 +23,7 @@ from typing import Final, NoReturn
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 import tiktoken

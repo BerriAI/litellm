@@ -10,7 +10,7 @@ from types import MappingProxyType, ModuleType
 from typing import Dict, Final, List, Literal, NamedTuple, Optional, cast
 from unittest.mock import AsyncMock, Mock, create_autospec
 
-import httpx
+import httpx2 as httpx
 import pytest
 import yaml
 from fastapi import FastAPI, HTTPException, Request

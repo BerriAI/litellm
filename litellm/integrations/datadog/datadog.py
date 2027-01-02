@@ -22,8 +22,8 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import datetime as datetimeObj
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 
-import httpx
-from httpx import Response
+import httpx2 as _httpx
+from httpx2 import Response
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -858,7 +858,7 @@ class DataDogLogger(
                 status="healthy",
                 error_message=None,
             )
-        except httpx.HTTPStatusError as e:
+        except _httpx.HTTPStatusError as e:
             return IntegrationHealthCheckStatus(
                 status="unhealthy",
                 error_message=e.response.text,

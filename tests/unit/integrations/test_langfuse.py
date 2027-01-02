@@ -7,7 +7,7 @@ import unittest
 from typing import Final
 from unittest.mock import MagicMock, Mock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter

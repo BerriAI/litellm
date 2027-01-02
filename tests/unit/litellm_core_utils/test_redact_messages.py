@@ -23,7 +23,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Final, NoReturn, Optional, Protocol, Union, runtime_checkable
 from unittest.mock import patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import pytest_asyncio
 from fastapi.encoders import jsonable_encoder

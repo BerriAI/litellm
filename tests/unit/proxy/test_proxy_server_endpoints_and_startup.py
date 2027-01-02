@@ -24,7 +24,7 @@ from unittest.mock import AsyncMock, MagicMock, call, create_autospec, mock_open
 from zoneinfo import ZoneInfo
 
 import fastapi.routing
-import httpx
+import httpx2 as httpx
 import pytest
 import redis
 import redis.asyncio

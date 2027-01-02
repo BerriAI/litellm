@@ -21,7 +21,7 @@ from types import CodeType, FrameType, MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
-import httpx
+import httpx2 as httpx
 import openai
 import pytest
 import responses
@@ -847,7 +847,7 @@ async def test_async_router_acreate_file_litellm_proxy_sends_target_model_names_
     import json
     from io import BytesIO
 
-    import httpx
+    import httpx2 as httpx
 
     jsonl_file = BytesIO(
         json.dumps({"body": {"model": "chained-batch", "messages": [{"role": "user", "content": "hi"}]}}).encode(
@@ -9532,7 +9532,7 @@ async def test_acreate_batch_on_an_openai_group_falls_back_to_chat_while_its_bat
 
 @pytest.mark.asyncio
 async def test_acreate_batch_request_bedrock_tags_override_deployment_tags():
-    import httpx
+    import httpx2 as httpx
 
     from litellm.llms.bedrock.common_utils import CommonBatchFilesUtils
 
@@ -19192,7 +19192,7 @@ async def test_aaarouter_dynamic_cooldown_message_retry_time(sync_mode):
     2. Cooled-down deployments appear in get_cooldown_deployments
     3. RouterRateLimitError is raised with the correct cooldown_time when all deployments are cooled down
     """
-    from httpx import Headers, Request, Response
+    from httpx2 import Headers, Request, Response
 
     cooldown_time = 30.0
     router = Router(

@@ -11,10 +11,10 @@ import threading
 from collections.abc import Iterator
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
-from httpx import Response
+from httpx2 import Response
 
 
 import litellm

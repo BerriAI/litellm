@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 import litellm

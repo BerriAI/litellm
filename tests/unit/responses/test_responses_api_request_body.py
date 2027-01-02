@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Final, cast
 from unittest.mock import AsyncMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from openai.types.responses import ResponseFunctionToolCall

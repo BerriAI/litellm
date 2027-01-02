@@ -6,7 +6,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Final
-import httpx
+import httpx2 as httpx
 import pytest
 
 import litellm

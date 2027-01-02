@@ -2,7 +2,7 @@ from collections.abc import Iterator, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import jwt
 import pytest
 import time_machine

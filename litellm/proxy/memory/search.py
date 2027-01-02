@@ -7,7 +7,7 @@ import math
 from collections.abc import Mapping
 from typing import ClassVar, Final, Literal
 
-import httpx
+import httpx2 as httpx
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import HTTPException
 from openai import OpenAIError

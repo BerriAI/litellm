@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, NoReturn, Protocol
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 
-import httpx
+import httpx2 as httpx
 from pydantic import ValidationError
 from typing_extensions import assert_never
 

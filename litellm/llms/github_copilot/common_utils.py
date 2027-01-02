@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import Final
 from uuid import uuid4
 
-import httpx
+import httpx2 as httpx
 from openai import Omit
 
 from litellm._logging import verbose_logger

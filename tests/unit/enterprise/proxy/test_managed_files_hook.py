@@ -1162,7 +1162,7 @@ async def test_should_skip_non_file_unified_id_on_output_file_id():
 async def test_afile_content_reads_from_the_deployment_bucket(monkeypatch: pytest.MonkeyPatch) -> None:
     """Unified-id content retrieval must validate and fetch the s3:// file against the
     deployment's s3_bucket_name, with no AWS_S3_BUCKET_NAME env set."""
-    import httpx
+    import httpx2 as httpx
     import respx
 
     import litellm
@@ -1243,7 +1243,7 @@ def _managed_files_with_deletion_row(unified_file_id, provider_file_id, file_obj
 
 @pytest.mark.asyncio
 async def test_afile_delete_bedrock_uses_deployment_bucket_and_signed_s3_delete(monkeypatch):
-    import httpx
+    import httpx2 as httpx
     import respx
 
     from litellm import Router
@@ -1323,7 +1323,7 @@ async def test_afile_content_bedrock_unified_id_end_to_end(monkeypatch):
     Regression test for "BedrockFilesConfig does not support file content
     retrieval" raised on this path.
     """
-    import httpx
+    import httpx2 as httpx
     import respx
 
     import litellm
@@ -2015,7 +2015,7 @@ async def test_afile_delete_bedrock_unified_id_end_to_end(monkeypatch):
     Regression test for "BedrockFilesConfig does not support file deletion"
     raised on this path.
     """
-    import httpx
+    import httpx2 as httpx
     import respx
 
     import litellm

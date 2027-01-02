@@ -5,10 +5,11 @@ from dataclasses import dataclass
 from typing import Final
 from urllib.parse import urlsplit
 
-import httpx
+import httpx2 as httpx
 from pydantic import SecretStr, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
+from litellm.litellm_core_utils.url_utils import validated_url_host
 from litellm.types.mcp_server.auth_profile import (
     ClientCredentialsAuthProfile,
     MCPAuthProfile,
@@ -74,7 +75,7 @@ def _is_valid_token_url(value: str) -> bool:
         parts: Final = urlsplit(value)
         port: Final = parts.port
         parsed: Final = httpx.URL(value)
-        host: Final = parsed.host
+        host: Final = validated_url_host(parsed)
     except (httpx.InvalidURL, ValueError):
         return False
     return (

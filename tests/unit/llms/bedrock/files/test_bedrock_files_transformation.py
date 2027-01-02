@@ -15,7 +15,7 @@ from typing import Final
 from unittest.mock import MagicMock, patch
 from urllib.parse import unquote, urlparse
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from botocore.auth import S3SigV4Auth, SigV4Auth
@@ -839,7 +839,7 @@ class TestBedrockFilesTransformation:
         S3 answers PutObject with an empty body, so the returned FileObject must report the
         size of the body that was uploaded instead of the response's Content-Length (always 0).
         """
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
 
@@ -2818,7 +2818,7 @@ class TestBedrockFileDeletion:
     URL: Final = "https://s3.us-west-2.amazonaws.com/my-bucket/litellm-bedrock-files-model-abc.jsonl"
 
     def test_interleaved_deletions_keep_their_own_file_ids(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
 
@@ -2845,7 +2845,7 @@ class TestBedrockFileDeletion:
         assert deleted == file_ids
 
     def test_delete_file_sends_signed_delete_and_returns_matching_id(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm
@@ -2881,7 +2881,7 @@ class TestBedrockFileDeletion:
 
     @pytest.mark.asyncio
     async def test_adelete_file_propagates_s3_errors(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm
@@ -3003,7 +3003,7 @@ class TestBedrockFileContentTransformation:
     def test_transform_retrieve_file_response_parses_metadata(
         self, file_id: str, purpose: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
 
@@ -3058,7 +3058,7 @@ class TestBedrockFileContentTransformation:
     def test_transform_retrieve_file_response_uses_the_retrieved_bucket_prefix(
         self, file_id: str, purpose: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
 
@@ -3087,7 +3087,7 @@ class TestBedrockFileContentTransformation:
         assert response.purpose == purpose
 
     def test_transform_retrieve_file_response_accepts_verified_empty_object(self, monkeypatch):
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
 
@@ -3113,7 +3113,7 @@ class TestBedrockFileContentTransformation:
         assert response.purpose == "batch_output"
 
     def test_transform_retrieve_file_response_rejects_unverified_empty_object(self, monkeypatch):
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.bedrock.common_utils import BedrockError
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
@@ -3137,7 +3137,7 @@ class TestBedrockFileContentTransformation:
             )
 
     def test_transform_retrieve_file_response_uses_content_length_when_range_is_ignored(self, monkeypatch):
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
 
@@ -3161,7 +3161,7 @@ class TestBedrockFileContentTransformation:
         assert response.bytes == 4321
 
     def test_transform_retrieve_file_response_raises_on_s3_error(self, monkeypatch):
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.bedrock.common_utils import BedrockError
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
@@ -3439,7 +3439,7 @@ class TestBedrockFileContentTransformation:
         assert S3_SIGNED_REQUEST_HEADERS_PARAM not in litellm_params
 
     def test_transform_file_content_response_wraps_binary_content(self):
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
         from litellm.types.llms.openai import HttpxBinaryResponseContent
@@ -3460,7 +3460,7 @@ class TestBedrockFileContentTransformation:
         assert result.response.content == b'{"recordId": "CALL0000001"}'
 
     def test_transform_file_content_response_raises_on_s3_error(self):
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.bedrock.common_utils import BedrockError
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
@@ -3480,7 +3480,7 @@ class TestBedrockFileContentTransformation:
 
     def test_file_content_end_to_end_sends_signed_get(self, monkeypatch):
         """litellm.file_content must issue a SigV4-signed GET and return the S3 object bytes."""
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm
@@ -3505,7 +3505,7 @@ class TestBedrockFileContentTransformation:
     @pytest.mark.asyncio
     async def test_afile_content_end_to_end_sends_signed_get(self, monkeypatch):
         """Async variant: litellm.afile_content over the same signed GET path."""
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm
@@ -3550,7 +3550,7 @@ class TestBedrockFileContentFromTheStoredBucket:
             )
 
     def test_file_in_the_stored_bucket_is_read_from_that_bucket(self) -> None:
-        import httpx
+        import httpx2 as httpx
         import respx
 
         with respx.mock:
@@ -3575,7 +3575,7 @@ class TestBedrockFileContentFromTheStoredBucket:
         ],
     )
     def test_file_written_under_a_prefixed_request_bucket_is_read_back_from_it(self, stored_file_id: str) -> None:
-        import httpx
+        import httpx2 as httpx
         import respx
 
         from litellm.litellm_core_utils.cloud_storage_security import stored_s3_bucket_kwargs
@@ -3594,7 +3594,7 @@ class TestBedrockFileContentFromTheStoredBucket:
         assert route.call_count == 1
 
     def test_file_under_the_model_bucket_prefix_keeps_its_url_when_a_stored_bucket_is_passed(self) -> None:
-        import httpx
+        import httpx2 as httpx
         import respx
 
         prefixed_url: Final = (
@@ -4057,7 +4057,7 @@ class TestBedrockFileDeletionTransformation:
         assert rejection.value.status_code == 400
 
     def test_transform_delete_file_response_echoes_the_deleted_id(self):
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
 
@@ -4072,7 +4072,7 @@ class TestBedrockFileDeletionTransformation:
         assert deleted.object == "file"
 
     def test_transform_delete_file_response_raises_on_s3_error(self):
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.bedrock.common_utils import BedrockError
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
@@ -4087,7 +4087,7 @@ class TestBedrockFileDeletionTransformation:
         assert excinfo.value.status_code == 403
 
     def test_file_delete_end_to_end_sends_signed_delete(self, monkeypatch):
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm
@@ -4112,7 +4112,7 @@ class TestBedrockFileDeletionTransformation:
 
     @pytest.mark.asyncio
     async def test_afile_delete_end_to_end_sends_signed_delete(self, monkeypatch):
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm
@@ -4169,7 +4169,7 @@ class TestBedrockFileDeletionTransformation:
         assert "managed LiteLLM S3 file id" in rejection.value.message
 
     def test_file_delete_end_to_end_surfaces_the_s3_error_body(self, monkeypatch):
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm
@@ -4334,7 +4334,7 @@ class TestBedrockFileListTransformation:
         assert params == self.MANAGED_QUERY
 
     def _list_response(self, purpose: str | None, listing: bytes | None = None, status_code: int = 200):
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.bedrock.files.transformation import (
             LIST_FILES_PURPOSE_PARAM,
@@ -4400,7 +4400,7 @@ class TestBedrockFileListTransformation:
         assert excinfo.value.status_code == 403
 
     def test_file_list_end_to_end_sends_signed_listing(self, monkeypatch):
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm
@@ -4421,7 +4421,7 @@ class TestBedrockFileListTransformation:
         assert [file.id for file in files] == list(self.BATCH_IDS)
 
     def test_file_list_uses_call_bucket_without_env(self, monkeypatch):
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm
@@ -4443,7 +4443,7 @@ class TestBedrockFileListTransformation:
 
     @pytest.mark.asyncio
     async def test_afile_list_end_to_end_sends_signed_listing(self, monkeypatch):
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm
@@ -4532,7 +4532,7 @@ class TestBedrockFileListTransformation:
     NO_KEYS_QUERY = {"list-type": "2", "max-keys": "0"}
 
     def test_transform_list_files_request_asks_for_no_keys_when_bedrock_never_stores_the_purpose(self, monkeypatch):
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
 
@@ -4553,7 +4553,7 @@ class TestBedrockFileListTransformation:
         assert next_request is None
 
     def test_file_list_never_walks_the_bucket_for_a_purpose_bedrock_never_stores(self, monkeypatch):
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm
@@ -4589,7 +4589,7 @@ class TestBedrockFileListTransformation:
             )
 
     def test_transform_list_files_response_accepts_output_bucket_objects(self, monkeypatch):
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.bedrock.files.transformation import (
             LIST_FILES_PURPOSE_PARAM,
@@ -4611,7 +4611,7 @@ class TestBedrockFileListTransformation:
         assert [(file.id, file.purpose, file.bytes) for file in files] == [(self.OUTPUT_BUCKET_ID, "batch_output", 70)]
 
     def test_file_list_batch_output_end_to_end_lists_output_bucket(self, monkeypatch):
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm
@@ -4636,7 +4636,7 @@ class TestBedrockFileListTransformation:
         assert [file.id for file in files] == [self.OUTPUT_BUCKET_ID]
 
     def test_file_list_without_purpose_also_walks_a_separate_output_bucket(self, monkeypatch):
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm
@@ -4665,7 +4665,7 @@ class TestBedrockFileListTransformation:
         assert [file.id for file in files] == [*self.BATCH_IDS, self.OUTPUT_ID, self.OUTPUT_BUCKET_ID]
 
     def test_file_list_without_purpose_walks_the_output_bucket_after_the_last_input_page(self, monkeypatch):
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm
@@ -4712,7 +4712,7 @@ class TestBedrockFileListTransformation:
     def test_file_list_leaves_the_output_bucket_alone_unless_an_unfiltered_list_needs_it(
         self, monkeypatch, purpose, bucket_params
     ):
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm
@@ -4734,7 +4734,7 @@ class TestBedrockFileListTransformation:
         assert [file.id for file in files] == [*self.BATCH_IDS, *(() if purpose else (self.OUTPUT_ID,))]
 
     def test_transform_list_files_next_request_walks_an_output_prefix_inside_the_input_bucket(self, monkeypatch):
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.bedrock.files.transformation import (
             S3_SIGNED_REQUEST_HEADERS_PARAM,
@@ -4763,7 +4763,7 @@ class TestBedrockFileListTransformation:
         assert after_output_request is None
 
     def test_transform_list_files_next_request_signs_the_continuation_page(self, monkeypatch):
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.bedrock.files.transformation import (
             S3_SIGNED_REQUEST_HEADERS_PARAM,
@@ -4799,7 +4799,7 @@ class TestBedrockFileListTransformation:
         ],
     )
     def test_transform_list_files_next_request_stops_after_the_last_page(self, monkeypatch, status_code, content):
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.bedrock.files.transformation import (
             S3_SIGNED_REQUEST_HEADERS_PARAM,
@@ -4819,7 +4819,7 @@ class TestBedrockFileListTransformation:
         assert S3_SIGNED_REQUEST_HEADERS_PARAM not in litellm_params
 
     def _mock_paged_listing(self, respx_module):
-        import httpx
+        import httpx2 as httpx
 
         last_page = respx_module.get(
             self.BUCKET_URL, params__contains={"continuation-token": self.CONTINUATION_TOKEN}
@@ -4902,7 +4902,7 @@ class TestBedrockFileListTransformation:
         ).encode()
 
     def _mock_oversized_listing(self, respx_module):
-        import httpx
+        import httpx2 as httpx
 
         def page_for(request):
             token = request.url.params.get("continuation-token", "page-0")
@@ -4960,7 +4960,7 @@ class TestBedrockFileListTransformation:
         self._assert_capped_listing(route, files)
 
     def test_file_list_end_to_end_surfaces_the_s3_error_body(self, monkeypatch):
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm

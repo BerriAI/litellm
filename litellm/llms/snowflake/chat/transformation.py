@@ -15,7 +15,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypedDict
 from urllib.parse import urlsplit, urlunsplit
 
-import httpx
+import httpx2 as httpx
 from typing_extensions import ReadOnly
 
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM

@@ -1989,7 +1989,7 @@ def test_provider_specific_header():
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("local_beta_headers_config")
 async def test_client_anthropic_betas_reach_databricks_claude_filtered_to_the_ones_the_workspace_accepts():
-    import httpx
+    import httpx2 as httpx
 
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
     from litellm.proxy.litellm_pre_call_utils import add_provider_specific_headers_to_request
@@ -2084,7 +2084,7 @@ async def _databricks_messages_bridge(provider_specific_header: object, upstream
     ids=["chat_completions", "messages_bridge"],
 )
 async def test_client_anthropic_headers_never_reach_databricks_chat_completions(call_databricks):
-    import httpx
+    import httpx2 as httpx
 
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
     from litellm.proxy.litellm_pre_call_utils import add_provider_specific_headers_to_request
@@ -3717,7 +3717,7 @@ async def test_query_raw_within_statement_timeout_reports_a_cancelled_read_as_50
 
 @pytest.mark.asyncio
 async def test_query_raw_within_statement_timeout_reports_prisma_giving_up_first_as_the_same_503() -> None:
-    import httpx
+    import httpx2 as httpx
 
     from litellm.proxy.utils import query_raw_within_statement_timeout
     from tests.unit.proxy.db.fake_prisma_engine import statement_timeout_reads

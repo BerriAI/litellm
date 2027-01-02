@@ -23,7 +23,7 @@ from typing import (
     get_args,
 )
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, TypeAdapter
 
 from litellm._internal_context import with_service_target

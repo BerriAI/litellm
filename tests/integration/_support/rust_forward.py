@@ -10,7 +10,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 from pydantic import JsonValue
 
 from litellm.proxy.rust_forward.supervisor import SERVING_WITHOUT_RUST

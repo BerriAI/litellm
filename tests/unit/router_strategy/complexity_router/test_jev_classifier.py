@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Final, NoReturn
 from unittest.mock import create_autospec
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 import tiktoken

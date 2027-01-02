@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
@@ -162,7 +162,7 @@ async def _single_server_gateway(
     grant: LiteLLM_ObjectPermissionTable | None = None,
 ) -> AsyncIterator[_GatewayClient]:
     """The proxy app in front of ``servers``, with only their HTTP transport and the database faked."""
-    import httpx2
+    import httpx2 as httpx
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 
     from litellm.proxy import proxy_server
@@ -185,7 +185,7 @@ async def _single_server_gateway(
         {"mcp_advertised_versions": ["2025-11-25", "2026-07-28"], "supported_db_objects": [], **settings},
     )
     manager: Final = mcp_operations.global_mcp_server_manager
-    monkeypatch.setattr(manager, "_upstream_transport", httpx2.ASGITransport(app=upstream))
+    monkeypatch.setattr(manager, "_upstream_transport", httpx.ASGITransport(app=upstream))
     monkeypatch.setattr(manager, "registry", {server.server_id: server for server in servers})
     sessions: Final = StreamableHTTPSessionManager(app=gateway.server, json_response=False, stateless=True)
     monkeypatch.setattr(gateway, "session_manager_stateless", sessions)

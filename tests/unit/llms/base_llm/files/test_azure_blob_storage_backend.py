@@ -330,7 +330,7 @@ async def test_delete_file_with_azure_ad_deletes_the_blob_the_stored_url_names(m
 
 
 async def _delete_outcome(status_code: int) -> str:
-    import httpx
+    import httpx2 as httpx
 
     request = httpx.Request("DELETE", "https://test-account.blob.core.windows.net/test-container/pages/a.html")
     failure = httpx.HTTPStatusError("failed", request=request, response=httpx.Response(status_code, request=request))

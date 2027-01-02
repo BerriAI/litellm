@@ -3,8 +3,8 @@ import time
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
-import httpx
-from httpx import Headers, Response
+import httpx2 as httpx
+from httpx2 import Headers, Response
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 

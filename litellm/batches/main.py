@@ -17,7 +17,7 @@ from collections.abc import Coroutine, Mapping
 from functools import partial
 from typing import Final, Literal, Protocol, cast
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 
 import litellm

@@ -12,7 +12,7 @@ from itertools import chain, pairwise, repeat
 from types import MappingProxyType
 from typing import Final, Protocol, TypeVar
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter, ValidationError
 
 import litellm

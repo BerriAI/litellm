@@ -21,13 +21,13 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn, Optional, Type
 
 import anyio
 import certifi
-import httpx
+import httpx2 as httpx
 from aiohttp import ClientSession, DummyCookieJar, TCPConnector
-from httpx import USE_CLIENT_DEFAULT, AsyncHTTPTransport, HTTPTransport
-from httpx._client import UseClientDefault
-from httpx._config import DEFAULT_LIMITS
-from httpx._types import CertTypes, QueryParamTypes, RequestFiles
-from httpx._utils import get_environment_proxies
+from httpx2 import USE_CLIENT_DEFAULT, AsyncHTTPTransport, HTTPTransport
+from httpx2._client import UseClientDefault
+from httpx2._config import DEFAULT_LIMITS
+from httpx2._types import CertTypes, QueryParamTypes, RequestFiles
+from httpx2._utils import get_environment_proxies
 from pydantic import TypeAdapter
 
 import litellm

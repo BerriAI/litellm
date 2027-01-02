@@ -8,10 +8,10 @@ from collections.abc import Mapping
 from typing import Final
 from unittest.mock import ANY, MagicMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
-from httpx import Client, Headers
+from httpx2 import Client, Headers
 from openai import AsyncAzureOpenAI, AzureOpenAI, RateLimitError
 
 import litellm

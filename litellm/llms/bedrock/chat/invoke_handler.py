@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Final, TypeVar
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, ConfigDict, Field, RootModel, TypeAdapter, ValidationError
 
 import litellm
@@ -546,7 +546,8 @@ def make_sync_call(
     stream_chunk_size: int | None = None,
     timeout: float | httpx.Timeout | None = None,
 ) -> tuple[
-    base_model_iterator.MockResponseIterator | Iterator[GChunk | ModelResponseStream | dict[str, object]], httpx.Headers
+    base_model_iterator.MockResponseIterator | Iterator[GChunk | ModelResponseStream | dict[str, object]],
+    httpx.Headers,
 ]:
     try:
         if client is None:

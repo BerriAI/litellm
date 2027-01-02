@@ -2,7 +2,7 @@ import json
 from collections.abc import Mapping
 from datetime import date
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 import litellm

@@ -17,7 +17,7 @@ from litellm.types.router import DeploymentTypedDict
 from litellm.types.utils import LlmProviders
 
 if TYPE_CHECKING:
-    from httpx import URL
+    from httpx2 import URL
 
     from litellm.router import Router
 

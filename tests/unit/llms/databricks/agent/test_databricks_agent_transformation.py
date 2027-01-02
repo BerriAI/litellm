@@ -4,7 +4,7 @@ from typing import Final
 from unittest.mock import MagicMock
 from uuid import uuid4
 
-import httpx
+import httpx2 as httpx
 import pytest
 import responses
 import respx

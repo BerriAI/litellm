@@ -27,7 +27,7 @@ import json
 import asyncio
 import logging
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 
@@ -143,7 +143,7 @@ async def test_admin_mcp_failure_still_closes_proxy_resources(
 async def test_proxy_shutdown_drains_active_admin_tool_before_closing_connector(
     admin_mcp_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import httpx2
+    import httpx2 as httpx
 
     from litellm.proxy.middleware.in_flight_requests_middleware import InFlightRequestsMiddleware
     from litellm.proxy.route_metadata import RouteCategory, route_category
@@ -175,8 +175,8 @@ async def test_proxy_shutdown_drains_active_admin_tool_before_closing_connector(
                 await asyncio.sleep(0)
         release.set()
 
-    async with httpx2.AsyncClient(
-        transport=httpx2.ASGITransport(app=admin_mcp_proxy), base_url="http://localhost:4000"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=admin_mcp_proxy), base_url="http://localhost:4000"
     ) as client:
         async with admin_mcp_proxy.router.lifespan_context(admin_mcp_proxy) as state:
             assert state == {"tracing_receiver": None, "database": None}
@@ -205,7 +205,7 @@ async def test_proxy_shutdown_drains_active_admin_tool_before_closing_connector(
 async def test_proxy_shutdown_closes_admin_connector_when_drain_is_cancelled(
     admin_mcp_proxy: FastAPI,
 ) -> None:
-    import httpx2
+    import httpx2 as httpx
 
     from litellm.proxy import proxy_server
     from litellm.proxy.middleware.in_flight_requests_middleware import InFlightRequestsMiddleware
@@ -228,8 +228,8 @@ async def test_proxy_shutdown_closes_admin_connector_when_drain_is_cancelled(
             ready.set()
             await shutdown.wait()
 
-    async with httpx2.AsyncClient(
-        transport=httpx2.ASGITransport(app=admin_mcp_proxy), base_url="http://localhost:4000"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=admin_mcp_proxy), base_url="http://localhost:4000"
     ) as client:
         serving: Final = asyncio.create_task(serve())
         await asyncio.wait_for(ready.wait(), timeout=5)

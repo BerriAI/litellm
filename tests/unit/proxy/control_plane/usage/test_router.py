@@ -1,7 +1,7 @@
 from datetime import date
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 from litellm.constants import USAGE_TOP_API_KEYS_MAX

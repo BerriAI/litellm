@@ -4,7 +4,7 @@ import types
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final, cast
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 
 import litellm

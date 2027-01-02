@@ -56,7 +56,7 @@ from typing import (
 )
 
 import anyio
-import httpx
+import httpx2 as httpx
 from typing_extensions import Never, ReadOnly, TypedDict, Unpack
 
 from litellm import _custom_logger_compatible_callbacks_literal
@@ -7455,7 +7455,12 @@ async def query_raw_within_statement_timeout(
             await transaction.execute_raw(f"SET LOCAL statement_timeout = {int(timeout / timedelta(milliseconds=1))}")
             return await transaction.query_raw(sql, *params)
     except Exception as e:
-        if not (PrismaDBExceptionHandler.is_statement_timeout_error(e) or isinstance(e, httpx.ReadTimeout)):
+        from litellm.litellm_core_utils.third_party_httpx import THIRD_PARTY_READ_TIMEOUT_TYPES
+
+        if not (
+            PrismaDBExceptionHandler.is_statement_timeout_error(e)
+            or isinstance(e, (httpx.ReadTimeout, *THIRD_PARTY_READ_TIMEOUT_TYPES))
+        ):
             raise
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

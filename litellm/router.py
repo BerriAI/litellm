@@ -241,7 +241,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable
     from typing import ParamSpec, overload
 
-    import httpx
+    import httpx2 as httpx
     from openai.types.file_deleted import FileDeleted
 
     from litellm.files.types import FileContentStreamingResult

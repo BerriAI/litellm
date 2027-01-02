@@ -3,7 +3,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TypeAlias
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 

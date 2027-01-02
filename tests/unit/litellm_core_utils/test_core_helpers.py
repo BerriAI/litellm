@@ -9,7 +9,7 @@ from collections.abc import Callable, Container, Iterator, Mapping
 from types import MappingProxyType, SimpleNamespace
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 from openai.types.chat import ChatCompletionChunk
 

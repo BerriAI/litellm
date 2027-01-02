@@ -6,7 +6,7 @@ from itertools import accumulate, groupby
 from typing import Final, Protocol, TypeAlias
 from urllib.parse import urlencode
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger

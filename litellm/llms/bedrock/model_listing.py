@@ -5,11 +5,12 @@ from types import MappingProxyType
 from typing import ClassVar, Final, Protocol, TypeAlias
 from urllib.parse import quote, urlencode
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.litellm_core_utils.url_utils import validated_url_host
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, bedrock_bearer_token
 from litellm.llms.bedrock.common_utils import BedrockError, bedrock_control_plane_base_url
 from litellm.llms.bedrock.web_identity_session_policy import (
@@ -74,7 +75,7 @@ def _regional_fallback_enabled(value: object) -> bool:
 def _is_absolute_http_url(url: str) -> bool:
     try:
         parsed: Final = httpx.URL(url)
-        host: Final = parsed.host
+        host: Final = validated_url_host(parsed)
     except (httpx.InvalidURL, ValueError):
         return False
     return parsed.scheme in ("http", "https") and bool(host)

@@ -15,8 +15,7 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
-import httpx2
+import httpx2 as httpx
 import pytest
 import pytest_asyncio
 import respx
@@ -4243,19 +4242,19 @@ _ON_REPORTS: Final = MappingProxyType(
 )
 
 
-def _fake_mcp_server(call: str) -> Callable[[httpx2.Request], Awaitable[httpx2.Response]]:
+def _fake_mcp_server(call: str) -> Callable[[httpx.Request], Awaitable[httpx.Response]]:
     """A streamable HTTP MCP server whose one tool works, answers isError or never answers, or that refuses."""
 
-    async def respond(request: httpx2.Request) -> httpx2.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         if call == "refused":
-            raise httpx2.ConnectError("Connection refused", request=request)
+            raise httpx.ConnectError("Connection refused", request=request)
         if call == "hangs":
             await asyncio.Event().wait()
         if request.method != "POST":
-            return httpx2.Response(405)
+            return httpx.Response(405)
         message: Final = json.loads(request.content)
         if "id" not in message:
-            return httpx2.Response(202)
+            return httpx.Response(202)
         results: Final = {
             "initialize": lambda: {
                 "protocolVersion": message["params"]["protocolVersion"],
@@ -4274,7 +4273,7 @@ def _fake_mcp_server(call: str) -> Callable[[httpx2.Request], Awaitable[httpx2.R
             if message["method"] in results
             else {"error": {"code": -32601, "message": "Method not found"}}
         )
-        return httpx2.Response(200, json={**reply, **answer})
+        return httpx.Response(200, json={**reply, **answer})
 
     return respond
 
@@ -4286,7 +4285,7 @@ def mcp_upstream(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], None]:
 
     def serve(call: str) -> None:
         monkeypatch.setattr(
-            global_mcp_server_manager, "_upstream_transport", httpx2.MockTransport(_fake_mcp_server(call))
+            global_mcp_server_manager, "_upstream_transport", httpx.MockTransport(_fake_mcp_server(call))
         )
         monkeypatch.setitem(
             global_mcp_server_manager.registry,

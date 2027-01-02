@@ -8,7 +8,7 @@ from email.parser import BytesParser
 from email.policy import HTTP
 from typing import Final, cast
 
-import httpx
+import httpx2 as httpx
 import openai
 import pytest
 from integration._support.client import JSON_OBJECT, Gateway, object_value, string_value

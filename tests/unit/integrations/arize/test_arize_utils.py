@@ -6,7 +6,7 @@ from typing import Final, Optional
 
 import asyncio
 
-import httpx
+import httpx2 as httpx
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 

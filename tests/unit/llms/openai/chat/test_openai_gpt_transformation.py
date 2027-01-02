@@ -9,10 +9,10 @@ import threading
 from collections.abc import Callable, Mapping
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
-from httpx import Request, Response
+from httpx2 import Request, Response
 
 import litellm
 from litellm.integrations.custom_secret_manager import CustomSecretManager

@@ -12,7 +12,7 @@ from types import MappingProxyType, TracebackType
 from typing import ClassVar, Final, Literal, Protocol
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
+import httpx2 as httpx
 import openai
 import pytest
 import respx

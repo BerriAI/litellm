@@ -3,7 +3,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
-from httpx import Headers
+from httpx2 import Headers
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm.litellm_core_utils.audio_utils.utils import BARE_ISO_639_1_TO_BCP47

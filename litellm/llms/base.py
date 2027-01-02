@@ -3,7 +3,7 @@ from collections.abc import Mapping, Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Union
 
-import httpx
+import httpx2 as httpx
 
 import litellm
 
@@ -55,12 +55,7 @@ class BaseLLM:
         return model_response
 
     def create_client_session(self):
-        if litellm.client_session:
-            _client_session = litellm.client_session
-        else:
-            _client_session = httpx.Client()
-
-        return _client_session
+        return litellm.client_session or httpx.Client()
 
     def __exit__(self):
         if hasattr(self, "_client_session") and self._client_session is not None:

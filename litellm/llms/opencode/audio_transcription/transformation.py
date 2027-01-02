@@ -1,7 +1,7 @@
 from collections.abc import Mapping, Sequence
 from typing import ClassVar, Final
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.audio_utils.transcription_streaming import transcription_stream_requested

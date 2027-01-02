@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import Final
 from uuid import uuid4
 
-import httpx
+import httpx2 as httpx
 import pytest
 import responses
 import respx
@@ -233,7 +233,7 @@ def _vcr_outcome_gate(request, vcr):
 async def test_gemini_pass_through_endpoint_forwards_key_and_body(
     respx_mock: "respx.MockRouter", httpx_transport: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import httpx
+    import httpx2 as httpx
     from fastapi import Request, Response
 
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
@@ -461,7 +461,7 @@ async def test_gemini_pass_through_returns_the_upload_url_when_a_resumable_uploa
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import httpx
+    import httpx2 as httpx
 
     from litellm.proxy import proxy_server
 
@@ -489,7 +489,7 @@ async def test_gemini_pass_through_file_list_leaves_out_files_the_caller_does_no
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import httpx
+    import httpx2 as httpx
 
     from litellm.proxy import proxy_server
 
@@ -515,7 +515,7 @@ async def test_gemini_pass_through_file_list_leaves_out_a_file_the_response_give
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import httpx
+    import httpx2 as httpx
 
     from litellm.proxy import proxy_server
 
@@ -538,7 +538,7 @@ async def test_gemini_pass_through_refuses_a_file_list_it_cannot_read_as_json(
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import httpx
+    import httpx2 as httpx
     from fastapi import HTTPException
 
     from litellm.proxy import proxy_server
@@ -586,7 +586,7 @@ async def test_gemini_pass_through_refuses_a_file_the_caller_does_not_own(
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import httpx
+    import httpx2 as httpx
     from fastapi import HTTPException
 
     from litellm.proxy import proxy_server
@@ -612,7 +612,7 @@ async def test_gemini_pass_through_refuses_an_encoded_path_the_provider_would_re
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import httpx
+    import httpx2 as httpx
     from fastapi import HTTPException
 
     from litellm.proxy import proxy_server
@@ -643,7 +643,7 @@ async def test_gemini_pass_through_rejects_a_file_path_encoded_too_many_times(
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import httpx
+    import httpx2 as httpx
     from fastapi import HTTPException
 
     from litellm.proxy import proxy_server
@@ -671,7 +671,7 @@ async def test_gemini_pass_through_refuses_a_method_override_on_a_file_the_calle
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import httpx
+    import httpx2 as httpx
     from fastapi import HTTPException
 
     from litellm.proxy import proxy_server
@@ -709,7 +709,7 @@ async def test_gemini_pass_through_checks_file_ownership_only_on_single_file_get
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import httpx
+    import httpx2 as httpx
 
     from litellm.proxy import proxy_server
 

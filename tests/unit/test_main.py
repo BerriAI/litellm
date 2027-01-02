@@ -24,7 +24,7 @@ from typing import Final, Literal, NoReturn, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 import time_machine
@@ -12224,7 +12224,7 @@ def test_bedrock_deepseek_known_tokenizer_config(monkeypatch):
     model = "deepseek_r1/arn:aws:bedrock:us-west-2:888602223428:imported-model/bnnr6463ejgf"
     from unittest.mock import Mock
 
-    import httpx
+    import httpx2 as httpx
 
     from litellm.llms.custom_httpx.http_handler import HTTPHandler
 

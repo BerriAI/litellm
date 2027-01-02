@@ -14,7 +14,7 @@ from typing import Final, Literal
 from unittest.mock import patch
 
 import anthropic
-import httpx
+import httpx2 as httpx
 import pytest
 from anthropic.types import Message, TextBlock, ToolUseBlock
 

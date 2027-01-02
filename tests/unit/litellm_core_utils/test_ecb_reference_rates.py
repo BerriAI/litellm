@@ -3,7 +3,7 @@ from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta, timezone
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 
 from litellm.litellm_core_utils.ecb_reference_rates import (

@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from typing import Final
 from uuid import uuid4
 
-import httpx
+import httpx2 as httpx
 import pytest
 from integration._support import device_login
 from integration._support.client import JSON_OBJECT, Gateway, gateway_from_environment, string_value

@@ -6,7 +6,7 @@ from functools import cache
 from typing import Any, Final, TypeAlias, cast
 from urllib.parse import urlparse
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger

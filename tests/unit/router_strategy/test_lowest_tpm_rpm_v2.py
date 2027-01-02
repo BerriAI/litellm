@@ -20,7 +20,7 @@ from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outco
 
 from unittest.mock import patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from PIL import Image

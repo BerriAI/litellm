@@ -23,7 +23,7 @@ from types import SimpleNamespace
 from typing import Final
 from unittest.mock import patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 
@@ -2338,7 +2338,7 @@ class TestAnthropicThinkingSignatureSelfHeal:
         assert normalize_anthropic_tool_use_id(f"{base}{THOUGHT_SIGNATURE_SEPARATOR}{sig}") == base
 
     def test_anthropic_messages_config_http_retry_helpers(self):
-        import httpx
+        import httpx2 as httpx
 
         from litellm.llms.anthropic.messages.native.transformation import (
             AnthropicMessagesConfig,
@@ -2797,7 +2797,7 @@ def clean_anthropic_env(monkeypatch):
 def wif_engine(monkeypatch, clean_anthropic_env):
     """Route the wiring's WIF tier through a fresh engine (never the module
     singleton, to avoid cross-test cache pollution) and count its consultations."""
-    import httpx
+    import httpx2 as httpx
 
     from litellm.llms.anthropic import common_utils as anthropic_common_utils
     from litellm.llms.anthropic.wif import get_anthropic_wif_token
@@ -2825,7 +2825,7 @@ def wif_async_engine(monkeypatch, clean_anthropic_env):
     """Route both WIF facades through one fresh engine; the poster records the
     thread each exchange ran on and sync-facade consultations are counted so
     async tests can prove the mint went through the async seam, off the loop."""
-    import httpx
+    import httpx2 as httpx
 
     from litellm.llms.anthropic import common_utils as anthropic_common_utils
     from litellm.llms.anthropic.wif import aget_anthropic_wif_token, get_anthropic_wif_token
@@ -3622,7 +3622,7 @@ class TestWifRespxEndToEnd:
         """Drives the REAL kwargs funnel through litellm.completion: the mint hits
         /v1/oauth/token, the data plane carries the minted Bearer + oauth beta, and
         NONE of the six anthropic_* keys leak into the /v1/messages body."""
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm
@@ -3703,7 +3703,7 @@ class TestWifRespxEndToEnd:
         """Regression: a trailing-slash api_base defeated the endswith check in
         main.py AND the removesuffix surgery, sending the exchange POST to
         .../v1/messages/v1/oauth/token (404)."""
-        import httpx
+        import httpx2 as httpx
         import respx
 
         import litellm
@@ -3760,7 +3760,7 @@ class TestWifRespxEndToEnd:
     def test_get_auth_header_with_litellm_params_mints_via_real_engine(
         self, monkeypatch, tmp_path, clean_anthropic_env
     ):
-        import httpx
+        import httpx2 as httpx
         import respx
 
         from litellm.llms.anthropic import common_utils as anthropic_common_utils
@@ -3899,7 +3899,7 @@ class TestWifProviderAllowlist:
 
 
 def _models_page_response(page: dict, status_code: int = 200):
-    import httpx
+    import httpx2 as httpx
 
     return httpx.Response(status_code, json=page, request=httpx.Request("GET", "https://api.anthropic.com/v1/models"))
 

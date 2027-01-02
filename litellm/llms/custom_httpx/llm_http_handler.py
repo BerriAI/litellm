@@ -37,11 +37,11 @@ from typing import (
 )
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
-import httpx
+import httpx2 as httpx
 import openai
 from h2.events import ConnectionTerminated
-from httpx import USE_CLIENT_DEFAULT
-from httpx._types import FileContent
+from httpx2 import USE_CLIENT_DEFAULT
+from httpx2._types import FileContent
 from openai.types.file_deleted import FileDeleted
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly
@@ -1275,7 +1275,7 @@ class BaseLLMHTTPHandler:
         max_retry_on_unprocessable_entity_error: Final = provider_config.max_retry_on_unprocessable_entity_error
         max_attempts: Final = max(max_retry_on_unprocessable_entity_error, 1)
 
-        response: httpx.Response | None = None
+        response: httpx.Response | None = None  # rebind-ok: populated inside the retry loop
         request_data = data  # rebind-ok: retry transforms a copy of the request payload
         recovered_records: tuple[StandardLoggingRecoveredProviderError, ...] = ()  # rebind-ok: per-attempt records
         for i in range(max_attempts):
@@ -1355,7 +1355,7 @@ class BaseLLMHTTPHandler:
         max_retry_on_unprocessable_entity_error: Final = provider_config.max_retry_on_unprocessable_entity_error
         max_attempts: Final = max(max_retry_on_unprocessable_entity_error, 1)
 
-        response: httpx.Response | None = None
+        response: httpx.Response | None = None  # rebind-ok: populated inside the retry loop
         request_data = data  # rebind-ok: retry transforms a copy of the request payload
         recovered_records: tuple[StandardLoggingRecoveredProviderError, ...] = ()  # rebind-ok: per-attempt records
 

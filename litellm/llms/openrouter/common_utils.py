@@ -3,7 +3,7 @@ from types import MappingProxyType
 from typing import Annotated, Final
 from urllib.parse import urlparse
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, BeforeValidator, ConfigDict
 
 import litellm

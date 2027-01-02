@@ -2,7 +2,7 @@ import re
 from collections.abc import Mapping
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 
 from litellm.llms.azure.common_utils import BaseAzureLLM, is_azure_openai_v1_base
 from litellm.llms.openai.vector_stores.transformation import OpenAIVectorStoreConfig

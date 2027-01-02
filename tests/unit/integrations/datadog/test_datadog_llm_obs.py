@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 from typing import Any, Final, TypeVar
 from unittest.mock import AsyncMock, patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 

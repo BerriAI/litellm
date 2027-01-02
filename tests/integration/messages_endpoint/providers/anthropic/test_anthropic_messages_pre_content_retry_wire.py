@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Final, Literal
 
 import anthropic
-import httpx
+import httpx2 as httpx
 import pytest
 import yaml
 from integration._support.anthropic_sse import (

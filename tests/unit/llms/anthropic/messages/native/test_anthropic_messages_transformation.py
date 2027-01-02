@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Final
 from unittest.mock import patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.experimental_pass_through.transformation import (
@@ -409,7 +409,7 @@ async def test_a_json_provider_gets_safeguards_and_the_beta_together_unless_drop
     drop_params the request transform itself drops the beta along with the field."""
     import json
 
-    import httpx
+    import httpx2 as httpx
 
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 

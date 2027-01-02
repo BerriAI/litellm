@@ -5,9 +5,9 @@ from collections.abc import Iterator, Mapping
 from functools import cache
 from typing import Final, cast  # noqa: TID251  # httpcore types Request.extensions as partly Unknown
 
-import httpcore
-import httpcore._async.http2
-import httpcore._sync.http2
+import httpcore2 as httpcore
+import httpcore2._async.http2 as _async_http2
+import httpcore2._sync.http2 as _sync_http2
 from h2.config import H2Configuration
 from h2.connection import H2Connection
 from h2.errors import ErrorCodes
@@ -288,5 +288,5 @@ class _DrainingHTTP2Connection(httpcore.HTTP2Connection):
 
 @cache
 def drain_http2_connections_on_graceful_goaway() -> None:
-    httpcore._async.http2.AsyncHTTP2Connection = _DrainingAsyncHTTP2Connection
-    httpcore._sync.http2.HTTP2Connection = _DrainingHTTP2Connection
+    _async_http2.AsyncHTTP2Connection = _DrainingAsyncHTTP2Connection
+    _sync_http2.HTTP2Connection = _DrainingHTTP2Connection

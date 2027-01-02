@@ -22,10 +22,10 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
-import httpcore
-import httpcore._async.http2
-import httpcore._sync.http2
-import httpx
+import httpcore2 as httpcore
+import httpcore2._async.http2
+import httpcore2._sync.http2
+import httpx2 as httpx
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -35,7 +35,7 @@ from h2.config import H2Configuration
 from h2.connection import H2Connection
 from h2.errors import ErrorCodes
 from h2.events import PingAckReceived, StreamEnded
-from httpx._config import DEFAULT_LIMITS
+from httpx2._config import DEFAULT_LIMITS
 from hypercorn.asyncio import (
     serve,  # pyright: ignore[reportUnknownVariableType]  # hypercorn's serve signature passes through untyped worker hooks
 )

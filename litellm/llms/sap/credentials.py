@@ -12,7 +12,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Final, Protocol
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
@@ -453,7 +453,7 @@ def _request_token(
     if client_secret:
         data["client_secret"] = client_secret
 
-    resp: httpx.Response | None = None
+    resp: httpx.Response | None = None  # rebind-ok: set inside the request branch
     try:
         if cert_pair:
             with httpx.Client(cert=cert_pair) as raw_client:

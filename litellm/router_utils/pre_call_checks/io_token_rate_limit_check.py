@@ -24,7 +24,7 @@ from itertools import zip_longest
 from types import MappingProxyType
 from typing import Any, Final
 
-import httpx
+import httpx2 as httpx
 from pydantic import TypeAdapter, ValidationError
 
 import litellm

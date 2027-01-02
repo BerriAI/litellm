@@ -2,7 +2,7 @@ import base64
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, Literal
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.images.fan_out import image_request_count

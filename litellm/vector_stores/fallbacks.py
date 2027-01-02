@@ -12,7 +12,7 @@ from typing import Final, Generic, TypeAlias, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
-import httpx
+import httpx2 as httpx
 from pydantic import ConfigDict, StrictStr, TypeAdapter
 
 import litellm

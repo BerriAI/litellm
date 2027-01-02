@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 import responses
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter

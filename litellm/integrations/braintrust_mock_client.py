@@ -22,8 +22,8 @@ from litellm.integrations.mock_client_factory import (
 )
 
 if TYPE_CHECKING:
-    import httpx
-    from httpx._types import RequestFiles
+    import httpx2 as httpx
+    from httpx2._types import RequestFiles
 
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
     from litellm.llms.custom_httpx.http_handler import HTTPHandler

@@ -10,7 +10,7 @@ from typing import (
     cast,  # noqa: TID251  # PrismaWrapper dynamically delegates database methods
 )
 
-import httpx
+import httpx2 as httpx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
 from pydantic import ConfigDict, SecretStr, TypeAdapter, ValidationError
 from starlette.types import Receive, Scope, Send

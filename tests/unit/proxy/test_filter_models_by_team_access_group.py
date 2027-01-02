@@ -10,7 +10,7 @@ auth_checks.py:model_in_access_group().
 import logging
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
+import httpx2 as httpx
 import pytest
 from prisma.errors import PrismaError
 

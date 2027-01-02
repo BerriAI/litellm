@@ -3,7 +3,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
-import httpx
+import httpx2 as httpx
 
 import litellm
 from litellm.utils import calculate_retry_after, should_retry

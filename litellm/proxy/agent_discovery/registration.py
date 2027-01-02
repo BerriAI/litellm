@@ -4,10 +4,11 @@ from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 from urllib.parse import unquote, urlsplit
 
-import httpx
+import httpx2 as httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm.a2a_protocol.litellm_completion_bridge.handler import bridge_model_name
+from litellm.litellm_core_utils.url_utils import validated_url_host
 from litellm.llms.azure_ai.common_utils import FOUNDRY_ROUTE_SUFFIX, foundry_project_root
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.proxy.agent_endpoints.agent_fields import SECRET_REFERENCES
@@ -43,8 +44,7 @@ def _plain_https(endpoint: object) -> httpx.URL | None:
     try:
         base: Final = httpx.URL(endpoint)
         raw: Final = urlsplit(endpoint)
-        # Decoded on each read, and malformed punycode raises only here.
-        host: Final = base.host
+        host: Final = validated_url_host(base)
     except (httpx.InvalidURL, ValueError):
         return None
     if base.scheme != "https" or raw.netloc.lower() != host or "#" in endpoint:

@@ -3,7 +3,7 @@ from collections import UserString
 from types import SimpleNamespace
 from typing import Final
 
-import httpx
+import httpx2 as httpx
 import pytest
 import respx
 from botocore.exceptions import ClientError

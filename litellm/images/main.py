@@ -12,7 +12,7 @@ from typing_extensions import TypedDict
 if TYPE_CHECKING:
     from litellm.images.utils import ImageEditRequestUtils
 
-import httpx
+import httpx2 as httpx
 import openai
 
 import litellm

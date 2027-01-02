@@ -2,7 +2,7 @@ import base64
 import json
 from typing import Final, cast
 
-import httpx
+import httpx2 as httpx
 import pytest
 from respx import MockRouter
 from typing_extensions import ReadOnly, TypedDict

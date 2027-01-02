@@ -9,8 +9,7 @@ from typing import Final
 if sys.version_info < (3, 11):  # BaseExceptionGroup is a builtin only from 3.11
     from exceptiongroup import BaseExceptionGroup
 
-import httpx
-import httpx2
+import httpx2 as httpx
 import pytest
 from mcp import MCPError
 from mcp.types import CONNECTION_CLOSED
@@ -113,7 +112,7 @@ def test_sse_event_limit_is_a_safe_upstream_fault(sdk_wrapped: bool, nested: boo
     failure: Final = (
         MCPError(code=CONNECTION_CLOSED, message=f"SSE stream failed: {decoder_message}")
         if sdk_wrapped
-        else httpx2.SSEError(decoder_message)
+        else httpx.SSEError(decoder_message)
     )
     wrapped: Final = BaseExceptionGroup("private-upstream-secret", [failure]) if nested else failure
     fault: Final = classify_list_exception(wrapped)
@@ -147,8 +146,8 @@ def test_sse_event_limit_is_a_safe_upstream_fault(sdk_wrapped: bool, nested: boo
             code=CONNECTION_CLOSED,
             message=("SSE stream failed: Server-sent event exceeded the 1024 byte limit. private-secret"),
         ),
-        httpx2.SSEError("private-secret Server-sent event exceeded the 1024 byte limit."),
-        httpx2.SSEError("Expected response with content type 'text/event-stream', got 'private-secret'."),
+        httpx.SSEError("private-secret Server-sent event exceeded the 1024 byte limit."),
+        httpx.SSEError("Expected response with content type 'text/event-stream', got 'private-secret'."),
         RuntimeError("SSE stream failed: Server-sent event exceeded the 1024 byte limit."),
     ),
 )
@@ -161,13 +160,13 @@ def test_unrelated_errors_do_not_claim_an_sse_event_limit(failure: Exception) ->
 
 @pytest.mark.parametrize("status_code", (401, 403))
 def test_upstream_auth_takes_precedence_over_sse_event_limit(status_code: int) -> None:
-    request: Final = httpx2.Request("POST", "https://upstream.example/mcp")
-    response: Final = httpx2.Response(status_code, request=request)
+    request: Final = httpx.Request("POST", "https://upstream.example/mcp")
+    response: Final = httpx.Response(status_code, request=request)
     failure: Final = BaseExceptionGroup(
         "upstream errors",
         [
-            httpx2.SSEError("Server-sent event exceeded the 1024 byte limit."),
-            httpx2.HTTPStatusError("private-secret", request=request, response=response),
+            httpx.SSEError("Server-sent event exceeded the 1024 byte limit."),
+            httpx.HTTPStatusError("private-secret", request=request, response=response),
         ],
     )
     fault: Final = classify_list_exception(failure)
@@ -401,13 +400,11 @@ def test_pure_non_auth_response_still_classifies_upstream_error():
         (403, 'Bearer error="insufficient_scope", scope="tools.write", Basic realm="other"', None),
     ],
 )
-@pytest.mark.parametrize("client", ["httpx", "httpx2"])
-def test_managed_scope_step_up_only_accepts_unambiguous_bearer_challenges(status, challenge, expected, client):
-    import httpx2
+def test_managed_scope_step_up_only_accepts_unambiguous_bearer_challenges(status, challenge, expected):
 
     from litellm.proxy.mcp_server.faults.list_outcomes import upstream_insufficient_scope
 
-    transport = httpx if client == "httpx" else httpx2
+    transport = httpx
     response = transport.Response(
         status, headers={"www-authenticate": challenge}, request=transport.Request("POST", "https://peer.test/mcp")
     )
@@ -715,10 +712,10 @@ def test_per_user_refresh_failure_does_not_become_a_sign_in_challenge(
     from litellm.proxy.mcp_server.faults.list_outcomes import raise_classified_list_failure
     from litellm.proxy.mcp_server.outbound_credentials.httpx_auth import PER_USER_OAUTH_RECOVERY_EXTENSION
 
-    request: Final = httpx2.Request("POST", "https://upstream.example.com/mcp")
-    response: Final = httpx2.Response(401, request=request)
+    request: Final = httpx.Request("POST", "https://upstream.example.com/mcp")
+    response: Final = httpx.Response(401, request=request)
     response.extensions[PER_USER_OAUTH_RECOVERY_EXTENSION] = error_factory()
-    exc: Final = httpx2.HTTPStatusError("rejected", request=request, response=response)
+    exc: Final = httpx.HTTPStatusError("rejected", request=request, response=response)
 
     with pytest.raises(MCPServerListError) as exc_info:
         raise_classified_list_failure(exc, "srv")
@@ -729,14 +726,14 @@ def test_per_user_dead_grant_listing_is_a_gateway_managed_reauth_challenge():
     from litellm.proxy.mcp_server.faults.list_outcomes import raise_classified_list_failure
     from litellm.proxy.mcp_server.outbound_credentials.httpx_auth import PER_USER_OAUTH_RECOVERY_EXTENSION
 
-    request: Final = httpx2.Request("POST", "https://upstream.example.com/mcp")
-    response: Final = httpx2.Response(
+    request: Final = httpx.Request("POST", "https://upstream.example.com/mcp")
+    response: Final = httpx.Response(
         401,
         headers={"www-authenticate": 'Bearer resource_metadata="https://upstream.example.com/.well-known"'},
         request=request,
     )
     response.extensions[PER_USER_OAUTH_RECOVERY_EXTENSION] = CredError.of_unauthorized("sign in again")
-    exc: Final = httpx2.HTTPStatusError("rejected", request=request, response=response)
+    exc: Final = httpx.HTTPStatusError("rejected", request=request, response=response)
 
     with pytest.raises(MCPUpstreamAuthError) as exc_info:
         raise_classified_list_failure(exc, "srv")
