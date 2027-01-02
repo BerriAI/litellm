@@ -99,7 +99,10 @@ class CiscoAIDefenseGuardrailConfigModelOptionalParams(LiteLLMBaseModel):
         description=(
             "Action to take when Cisco AI Defense flags content. 'block' raises "
             "an HTTPException; 'monitor' logs the detection and lets the "
-            "request continue."
+            "request continue. For Redact verdicts, LiteLLM applies the rewrite "
+            "when it can do so safely. If it cannot safely apply the rewrite, "
+            "the request or response is blocked even in monitor mode to avoid "
+            "forwarding unredacted content."
         ),
     )
     fallback_on_error: Literal["allow", "block"] | None = Field(

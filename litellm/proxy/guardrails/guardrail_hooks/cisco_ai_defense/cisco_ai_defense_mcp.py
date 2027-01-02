@@ -5,14 +5,17 @@ The public guardrail class imports this private mixin from
 while preserving the existing public import path.
 """
 
-from collections.abc import Mapping, Sequence
+import json
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Optional
 
 from fastapi import HTTPException
 
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
+from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.callback_utils import (
     add_guardrail_to_applied_guardrails_header,
@@ -67,6 +70,12 @@ class _CiscoAIDefenseMcpMixin:
         inspection_type: str
         _PROVIDER_NAME: str
         guardrail_name: str | None
+
+        @classmethod
+        def _mcp_values_only_changed(cls, original: object, sanitized: object) -> bool: ...
+
+        @classmethod
+        def _mcp_has_string_change(cls, original: object, sanitized: object) -> bool: ...
 
         def should_run_guardrail(self, data: dict[str, object], event_type: GuardrailEventHooks) -> bool: ...
 
@@ -146,17 +155,18 @@ class _CiscoAIDefenseMcpMixin:
             )
             return None
 
-        mcp_tool_response: Final = self._extract_mcp_tool_call_response(response_obj)
+        original_response: Final = kwargs.get("original_response")
+        mcp_tool_response: Final = (
+            original_response if original_response is not None else self._extract_mcp_tool_call_response(response_obj)
+        )
         if mcp_tool_response is None:
             verbose_proxy_logger.debug("Cisco AI Defense guardrail: no MCP tool response payload to scan, skipping")
             return None
 
-        original_response: Final = kwargs.get("original_response")
         try:
             await self._inspect_mcp_response(
                 request_data=request_data,
                 response=mcp_tool_response,
-                redact_response_obj=(original_response if original_response is not None else mcp_tool_response),
             )
         except HTTPException as exc:
             blocking_response = self._build_blocking_mcp_response(detail=exc.detail, original_response_obj=response_obj)
@@ -248,7 +258,7 @@ class _CiscoAIDefenseMcpMixin:
             response_obj[:] = replacement
             return True
 
-        if isinstance(response_obj, dict):
+        if is_str_keyed_dict(response_obj):
             result: Final = response_obj.get("result")
             if isinstance(result, dict):
                 result["content"] = replacement
@@ -325,7 +335,6 @@ class _CiscoAIDefenseMcpMixin:
         request_data: dict[str, object],
         response: object,
         user_api_key_dict: UserAPIKeyAuth | None = None,
-        redact_response_obj: object = None,
     ) -> object:
         del user_api_key_dict  # carried via logging metadata, not the wire payload
         url: Final = f"{self.api_base}{self.inspect_path}"
@@ -357,12 +366,12 @@ class _CiscoAIDefenseMcpMixin:
             request_data=request_data,
             context=_ScanContext(surface="mcp", direction="output"),
             start_time=start_time,
-            response_obj=(response if redact_response_obj is None else redact_response_obj),
+            response_obj=response,
         )
 
     def _build_mcp_request_payload(
         self,
-        data: dict[str, object],
+        data: Mapping[str, object],
     ) -> dict[str, object] | None:
         """Build the JSON-RPC ``tools/call`` envelope sent to ``/inspect/mcp``.
 
@@ -402,7 +411,7 @@ class _CiscoAIDefenseMcpMixin:
 
     def _build_mcp_response_payload(
         self,
-        request_data: dict[str, object],
+        request_data: Mapping[str, object],
         response: object,
     ) -> dict[str, object] | None:
         """Build the MCP response-inspection body sent to ``/inspect/mcp``."""
@@ -427,6 +436,153 @@ class _CiscoAIDefenseMcpMixin:
         if "error" in normalized:
             payload["error"] = normalized["error"]
         return payload
+
+    def _redact_mcp_tool_response(
+        self,
+        request_data: Mapping[str, object],
+        response_obj: object,
+        sanitized_payload: Mapping[str, object] | None,
+    ) -> bool:
+        """Apply MCP response masks only when the inspected JSON-RPC shape is intact."""
+        if sanitized_payload is None:
+            return False
+        original_payload: Final = self._build_mcp_response_payload(request_data, response_obj)
+        if original_payload is None or not self._mcp_response_payload_is_aligned(original_payload, sanitized_payload):
+            return False
+
+        for section in ("result", "error"):
+            if section not in sanitized_payload:
+                continue
+            if self._apply_mcp_response_section(response_obj, section, sanitized_payload[section]):
+                return True
+        return False
+
+    @classmethod
+    def _mcp_response_payload_is_aligned(
+        cls,
+        original: Mapping[str, object],
+        sanitized: Mapping[str, object],
+    ) -> bool:
+        """Require stable JSON-RPC structure and allow only string-value rewrites."""
+        if original.keys() != sanitized.keys():
+            return False
+        if any(original.get(key) != sanitized.get(key) for key in ("jsonrpc", "id", "method")):
+            return False
+        if "params" in original and not cls._mcp_values_only_changed(original["params"], sanitized["params"]):
+            return False
+        sections: Final = tuple(key for key in ("result", "error") if key in original)
+        return bool(sections) and all(
+            cls._mcp_values_only_changed(original[key], sanitized[key])
+            and cls._mcp_has_string_change(original[key], sanitized[key])
+            for key in sections
+        )
+
+    @classmethod
+    def _apply_mcp_response_section(cls, response_obj: object, section: str, sanitized: object) -> bool:
+        """Rewrite only the result/error content while retaining the response wrapper."""
+        if is_str_keyed_dict(response_obj):
+            if section in response_obj:
+                response_obj[section] = sanitized  # rebind-ok: the MCP dispatcher returns the same response object
+                return True
+            if section != "result" or not is_str_keyed_dict(sanitized):
+                return False
+            if not cls._apply_mcp_content(response_obj.get("content"), sanitized.get("content")):
+                return False
+            structured: Final = sanitized.get("structuredContent", sanitized.get("structured_content"))
+            return structured is None or cls._apply_mcp_structured_content(response_obj, structured)
+
+        inner: Final[object] = getattr(response_obj, "mcp_tool_call_response", None)
+        if inner is not None:
+            return cls._apply_mcp_response_section(inner, section, sanitized)
+        if section == "error" or not is_str_keyed_dict(sanitized):
+            return False
+
+        content: Final = sanitized.get("content")
+        if content is not None and not cls._apply_mcp_content(cls._coerce_to_content_list(response_obj), content):
+            return False
+        structured_content: Final = sanitized.get("structuredContent", sanitized.get("structured_content"))
+        if structured_content is not None:
+            return cls._apply_mcp_structured_content(response_obj, structured_content)
+        return content is not None
+
+    @classmethod
+    def _apply_mcp_content(cls, original: object, sanitized: object) -> bool:
+        original_items: Final = as_object_list(original)
+        items: Final = as_object_list(sanitized)
+        if original_items is None or items is None or len(original_items) != len(items):
+            return False
+        return all(
+            is_str_keyed_dict(item) and cls._apply_mcp_content_item(original_item, item)
+            for original_item, item in zip(original_items, items)
+        )
+
+    @staticmethod
+    def _apply_mcp_structured_content(response: object, structured: object) -> bool:
+        if is_str_keyed_dict(response):
+            key: Final = "structured_content" if "structured_content" in response else "structuredContent"
+            if key not in response:
+                return False
+            response[key] = structured  # rebind-ok: the MCP dispatcher returns the same response object
+            return True
+        if isinstance(response, list):
+            items: Final[list[object]] = response
+            pairs: Final = tuple(
+                (item[0], item[1])
+                for item in items
+                if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str)
+            )
+            if len(pairs) == len(items):
+                for index, (name, _) in enumerate(pairs):
+                    if name in ("structuredContent", "structured_content"):
+                        items[index] = (name, structured)
+                        return True
+                return False
+        attr: Final = "structured_content"
+        if not hasattr(response, attr):
+            return False
+        try:
+            setattr(response, attr, structured)
+        except (AttributeError, TypeError, ValueError):
+            return False
+        return True
+
+    @staticmethod
+    def _apply_mcp_content_item(original: object, sanitized: Mapping[str, object]) -> bool:
+        """Copy sanitized fields into an existing MCP content item without changing its type."""
+        if is_str_keyed_dict(original):
+            if original.keys() != sanitized.keys():
+                return False
+            original.update(sanitized)
+            return True
+        if isinstance(original, tuple):
+            return False
+        model_dump: Final[object] = getattr(original, "model_dump", None)
+        if callable(model_dump):
+            try:
+                original_fields = model_dump(exclude_none=True, by_alias=True)
+            except TypeError:
+                original_fields = model_dump()
+            if not is_str_keyed_dict(original_fields) or original_fields.keys() != sanitized.keys():
+                return False
+        elif any(getattr(original, key, None) is None for key in sanitized):
+            return False
+        for key, value in sanitized.items():
+            if getattr(original, key, None) == value:
+                continue
+            attr = key
+            if not hasattr(original, attr):
+                parts = key.split("_")
+                attr = parts[0] + "".join(part.title() for part in parts[1:])
+            if not hasattr(original, attr):
+                # MCP SDK models commonly use snake_case for camelCase wire fields.
+                attr = "".join(("_" + ch.lower()) if ch.isupper() else ch for ch in key)
+            if not hasattr(original, attr):
+                return False
+            try:
+                setattr(original, attr, value)
+            except (AttributeError, TypeError, ValueError):
+                return False
+        return True
 
     @staticmethod
     def _hydrate_mcp_tool_context(request_data: dict[str, object]) -> None:
@@ -460,7 +616,15 @@ class _CiscoAIDefenseMcpMixin:
         Handles JSON-RPC dicts, raw content lists, MCP SDK models, and
         Pydantic-coerced ``[(field_name, value)]`` lists.
         """
-        if isinstance(response, dict):
+        wrapper_content: Final[object] = getattr(response, "mcp_tool_call_response", None)
+        inner: Final = (
+            response.get("mcp_tool_call_response")
+            if wrapper_content is None and is_str_keyed_dict(response)
+            else wrapper_content
+        )
+        if inner is not None:
+            return CiscoAIDefenseMcpMixin._normalize_mcp_response(inner)
+        if is_str_keyed_dict(response):
             if response.get("jsonrpc") == "2.0":
                 return dict(response)
             if isinstance(response.get("result"), dict):
@@ -582,13 +746,22 @@ class _CiscoAIDefenseMcpMixin:
         return replaced
 
     @staticmethod
-    def _coerce_to_content_list(response_obj: object) -> list[object] | None:
+    def _coerce_to_content_list(response_obj: object) -> Sequence[object] | None:
         """Find the MCP content list inside supported response shapes."""
         if response_obj is None:
             return None
         inner: Final[object | None] = getattr(response_obj, "mcp_tool_call_response", None)
         if inner is not None:
             return CiscoAIDefenseMcpMixin._coerce_to_content_list(inner)
+        if is_str_keyed_dict(response_obj):
+            result: Final = response_obj.get("result")
+            if is_str_keyed_dict(result):
+                result_content: Final = as_object_list(result.get("content"))
+                if result_content is not None:
+                    return result_content
+            content_value: Final = as_object_list(response_obj.get("content"))
+            if content_value is not None:
+                return content_value
         content: Final = getattr(response_obj, "content", None)
         if isinstance(content, list):
             return content
@@ -608,42 +781,66 @@ class _CiscoAIDefenseMcpMixin:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _extract_sanitized_mcp_arguments(
-        inspect_response: dict[str, object],
-    ) -> dict[str, object] | None:
-        """Pull sanitized MCP tool-call arguments off the verdict.
+    def _mcp_verdict_containers(inspect_response: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+        yield inspect_response
+        yield from (
+            container
+            for container in (inspect_response.get("result"), inspect_response.get("data"))
+            if is_str_keyed_dict(container)
+        )
 
-        Cisco can return them at the top level (``params.arguments``) or
-        under ``sanitized_payload`` / ``modified_payload``.
-        """
-        containers: Final = [inspect_response]
-        for container_key in ("result", "data"):
-            container = inspect_response.get(container_key)
-            if isinstance(container, dict):
-                containers.append(container)
-
-        for container in containers:
-            params = container.get("params")
-            if isinstance(params, dict):
-                args = params.get("arguments")
-                if isinstance(args, dict) and args:
-                    return dict(args)
-            for key in (
+    @staticmethod
+    def _mcp_redaction_payloads(container: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+        for value in map(
+            container.get,
+            (
                 "sanitized_payload",
                 "sanitizedPayload",
                 "modified_payload",
                 "modifiedPayload",
-            ):
-                payload = container.get(key)
-                if isinstance(payload, dict):
-                    inner_params = payload.get("params")
-                    if isinstance(inner_params, dict):
-                        args = inner_params.get("arguments")
-                        if isinstance(args, dict) and args:
-                            return dict(args)
-                    direct = payload.get("arguments")
-                    if isinstance(direct, dict) and direct:
-                        return dict(direct)
+                "redacted_content",
+                "redactedContent",
+            ),
+        ):
+            try:
+                payload: object = json.loads(value) if isinstance(value, str) else value
+            except (TypeError, ValueError):
+                continue
+            if is_str_keyed_dict(payload):
+                yield payload
+
+    @staticmethod
+    def _mcp_arguments_from_params(container: Mapping[str, object]) -> Mapping[str, object] | None:
+        params: Final = container.get("params")
+        args: Final = params.get("arguments") if is_str_keyed_dict(params) else None
+        return args if is_str_keyed_dict(args) and args else None
+
+    @classmethod
+    def _extract_sanitized_mcp_arguments(
+        cls,
+        inspect_response: Mapping[str, object],
+    ) -> dict[str, object] | None:
+        """Pull sanitized MCP tool arguments from the verdict."""
+        for container in cls._mcp_verdict_containers(inspect_response):
+            if args := cls._mcp_arguments_from_params(container):
+                return dict(args)
+            for payload in cls._mcp_redaction_payloads(container):
+                if inner_args := cls._mcp_arguments_from_params(payload):
+                    return dict(inner_args)
+                if is_str_keyed_dict(direct := payload.get("arguments")) and direct:
+                    return dict(direct)
+        return None
+
+    @classmethod
+    def _extract_sanitized_mcp_payload(
+        cls,
+        inspect_response: Mapping[str, object],
+    ) -> Mapping[str, object] | None:
+        """Extract the full masked MCP JSON-RPC payload returned by AI Defense."""
+        for container in cls._mcp_verdict_containers(inspect_response):
+            for payload in cls._mcp_redaction_payloads(container):
+                if payload.get("jsonrpc") == "2.0":
+                    return payload
         return None
 
 
