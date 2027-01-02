@@ -17,15 +17,14 @@ litellm-http.workspace = true
 litellm-inference.workspace = true
 litellm-llms.workspace = true
 litellm-llms-types.workspace = true
+litellm-secret-value.workspace = true
 litellm-secrets.workspace = true
+litellm-ws-relay.workspace = true
 reqwest.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
-tokio = { workspace = true, features = ["sync"] }
-tokio-tungstenite.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-litellm-secret-value.workspace = true
 litellm-http = { workspace = true, features = ["test-support"] }
 litellm-cache.workspace = true
 litellm-cache-memory.workspace = true
@@ -34,4 +33,6 @@ litellm-host-rust.workspace = true
 litellm-inference-testing.workspace = true
 litellm-tracing.workspace = true
 rstest.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
 wiremock.workspace = true

@@ -54,7 +54,8 @@ impl ResponsesWebSocketConnection {
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         crate::execution::run_async_value(py, async move {
-            inner.close().await.map_err(route_error_to_pyerr)
+            inner.close().await;
+            Ok(())
         })
     }
 }
