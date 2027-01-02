@@ -60,6 +60,7 @@ from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.proxy.auth.dpop import DPOP_ALGORITHM, DPOP_PROOF_WINDOW_SECONDS, DpopProof, open_dpop_proof
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
+    GATEWAY_AUTH_CODE_PREFIX,
     decrypt_bearer_token,
     decrypt_value_helper,
     encrypt_bearer_token,
@@ -113,10 +114,6 @@ endpoints can route an aggregate-flow request without decrypting, and existing p
 flows (whose client_ids are upstream-issued) are never captured by the aggregate arm."""
 
 GATEWAY_SERVER_SCOPE_PREFIX: Final = "litellm:mcp_server:"
-
-GATEWAY_AUTH_CODE_PREFIX: Final = "llm_gcode_"
-"""Marker prefix on the gateway-sealed authorization code, distinct from the bridge
-``llm_bcode_`` so neither flow can consume the other's codes."""
 
 CONNECT_FLOW_COOKIE_PREFIX: Final = "mcp_connect_flow_"
 """Per-flow HttpOnly cookie holding the sealed connect flow, keyed by a short random

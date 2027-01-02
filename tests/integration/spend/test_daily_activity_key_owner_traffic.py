@@ -1,5 +1,4 @@
 import json
-import os
 import threading
 import uuid
 from collections.abc import Iterable
@@ -34,6 +33,7 @@ from integration._support.database import read_rows
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue
 
+from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_UserTable
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
@@ -226,7 +226,7 @@ def test_key_purged_from_the_key_tables_is_reported_with_the_alias_its_spend_log
 def test_cli_session_spend_is_reported_with_the_user_and_team_of_the_session(
     gateway: Gateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+    monkeypatch.setattr(proxy_server, "master_key", gateway.key)
     prompt: Final = _prompt()
     with wire_server(_provider) as wire, gateway.scenario() as scenario:
         model: Final = _priced_model(scenario, wire.url)

@@ -26,6 +26,7 @@ from integration._support.process import owned_proxy
 from pydantic import BaseModel, JsonValue
 
 from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy import proxy_server
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
 pytestmark: Final = pytest.mark.shares_worker_state
@@ -449,7 +450,7 @@ def test_ui_session_lists_and_fetches_team_granted_config_server(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-integration-salt")
+    monkeypatch.setattr(proxy_server, "master_key", gateway.key)
     with mcp_peer() as peer, gateway.scenario() as scenario:
         alias: Final = "lit3974_config_" + uuid.uuid4().hex[:8]
         server_id: Final = "lit3974-" + uuid.uuid4().hex[:12]

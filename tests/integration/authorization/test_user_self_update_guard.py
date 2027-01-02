@@ -1,4 +1,3 @@
-import os
 import uuid
 from typing import Final
 
@@ -8,6 +7,7 @@ from integration._support.database import read_rows
 from pydantic import BaseModel, JsonValue
 
 from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy import proxy_server
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
 _SELF_SERVICE_ROUTES: Final = ("/user/update", "/user/bulk_update", "/user/new", "/user/info")
@@ -163,7 +163,7 @@ def test_ui_session_token_cannot_update_own_protected_fields(
     field: str,
     value: JsonValue,
 ) -> None:
-    monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+    monkeypatch.setattr(proxy_server, "master_key", gateway.key)
     with gateway.scenario() as scenario:
         user_id: Final = scenario.user(user_role="internal_user", max_budget=10.0)
         token: Final = ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(

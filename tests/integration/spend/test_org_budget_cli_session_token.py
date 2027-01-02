@@ -1,4 +1,3 @@
-import os
 import uuid
 from typing import Final
 
@@ -7,6 +6,7 @@ import pytest
 from integration._support.client import Gateway, eventually, string_value
 from integration._support.database import read_rows
 
+from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_UserTable
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
@@ -20,7 +20,7 @@ def _cli_session_token(user_id: str, team_id: str) -> str:
 def test_cli_session_token_without_org_id_charges_and_caps_the_team_organization(
     gateway: Gateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+    monkeypatch.setattr(proxy_server, "master_key", gateway.key)
     with (
         gateway.scenario() as scenario,
         httpx.Client(base_url=gateway.upstream_url, timeout=5, trust_env=False) as upstream,
