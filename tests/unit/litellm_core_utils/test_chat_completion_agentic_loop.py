@@ -1639,3 +1639,69 @@ async def test_a_malformed_choice_dropped_by_drop_params_never_holds_back_the_ch
     )
 
     assert (hook.runs, response.choices[0].message.content) == (1, "ran the hook")
+
+
+@pytest.mark.asyncio
+async def test_chat_completion_agentic_followup_model_time_is_not_reported_as_request_overhead(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from unittest.mock import Mock
+
+    from litellm.litellm_core_utils.llm_response_utils.response_metadata import response_timing_metrics
+    from litellm.litellm_core_utils.logging_utils import _set_duration_in_model_call_details
+
+    received_at: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+
+    def after(seconds: float) -> datetime.datetime:
+        return received_at + datetime.timedelta(seconds=seconds)
+
+    request_metadata: Final = {"litellm_received_at": received_at, "generation_id": "gen-1"}
+    request_logging: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=False,
+        call_type="acompletion",
+        start_time=received_at,
+        litellm_call_id="call-1",
+        function_id="function-1",
+    )
+    request_logging.model_call_details = {"litellm_params": {"litellm_metadata": request_metadata}}
+    _set_duration_in_model_call_details(request_logging, after(0.1), after(1.1))
+
+    async def fake_acompletion(
+        **kwargs: object,  # kwargs-ok: test stub mirrors litellm.acompletion follow-up kwargs
+    ) -> ModelResponse:
+        follow_up_logging: Final = Mock(
+            model_call_details={"litellm_params": {"litellm_metadata": kwargs["litellm_metadata"]}}
+        )
+        _set_duration_in_model_call_details(follow_up_logging, after(1.2), after(3.2))
+        return ModelResponse(
+            choices=[Choices(finish_reason="stop", message=Message(role="assistant", content="done"))]
+        )
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    await _execute_chat_completion_agentic_plan(
+        response=_tool_call_model_response(),
+        plan=AgenticLoopPlan(
+            run_agentic_loop=True,
+            request_patch=AgenticLoopRequestPatch(model="gpt-4o-mini", messages=[{"role": "user", "content": "x"}]),
+        ),
+        callback=CustomLogger(),
+        model="gpt-4o-mini",
+        optional_params={},
+        kwargs={"litellm_metadata": request_metadata},
+        logging_obj=request_logging,
+        custom_llm_provider="openai",
+        depth=0,
+        max_loops=3,
+        fingerprints=[],
+        fingerprint="fp",
+    )
+
+    timing: Final = response_timing_metrics(after(0.1), after(3.3), request_logging)
+    assert timing["_response_ms"] == pytest.approx(3300.0)
+    assert timing["litellm_overhead_time_ms"] == pytest.approx(300.0), (
+        f"3.3s request with 1s + 2s of model calls, windows={request_metadata.get('llm_api_timing_windows')}"
+    )
+    assert request_metadata["generation_id"] == "gen-1"

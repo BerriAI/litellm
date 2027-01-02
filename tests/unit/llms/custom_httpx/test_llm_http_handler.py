@@ -6404,6 +6404,66 @@ async def test_responses_agentic_followup_model_time_is_not_reported_as_request_
 
 
 @pytest.mark.asyncio
+async def test_anthropic_messages_agentic_followup_model_time_is_not_reported_as_request_overhead(monkeypatch):
+    """The request waits for its follow-up's model call, so that time is provider time in the request's overhead"""
+    import datetime
+
+    from litellm.anthropic_interface import messages as anthropic_messages
+    from litellm.litellm_core_utils.llm_response_utils.response_metadata import response_timing_metrics
+    from litellm.litellm_core_utils.logging_utils import _set_duration_in_model_call_details
+    from litellm.types.integrations.custom_logger import AgenticLoopPlan, AgenticLoopRequestPatch
+
+    received_at: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+
+    def after(seconds: float) -> datetime.datetime:
+        return received_at + datetime.timedelta(seconds=seconds)
+
+    request_metadata: Final = {"litellm_received_at": received_at, "generation_id": "gen-1"}
+    request_logging: Final = Mock(
+        litellm_call_id="call-1",
+        caching_details=None,
+        model_call_details={"litellm_params": {"litellm_metadata": request_metadata}},
+    )
+    _set_duration_in_model_call_details(request_logging, after(0.1), after(1.1))
+
+    async def fake_acreate(
+        **kwargs: object,  # kwargs-ok: test stub mirrors anthropic_messages.acreate follow-up kwargs
+    ) -> str:
+        follow_up_logging: Final = Mock(
+            model_call_details={"litellm_params": {"litellm_metadata": kwargs["litellm_metadata"]}}
+        )
+        _set_duration_in_model_call_details(follow_up_logging, after(1.2), after(3.2))
+        return "followup-response"
+
+    monkeypatch.setattr(anthropic_messages, "acreate", fake_acreate)
+
+    await BaseLLMHTTPHandler()._execute_anthropic_agentic_plan(
+        plan=AgenticLoopPlan(
+            run_agentic_loop=True,
+            request_patch=AgenticLoopRequestPatch(
+                model="claude-sonnet-4-5", messages=[{"role": "user", "content": "x"}]
+            ),
+        ),
+        model="claude-sonnet-4-5",
+        messages=[{"role": "user", "content": "x"}],
+        anthropic_messages_optional_request_params={"max_tokens": 128},
+        logging_obj=request_logging,
+        kwargs={"litellm_metadata": request_metadata},
+        depth=0,
+        max_loops=3,
+        fingerprints=[],
+        fingerprint="fp",
+    )
+
+    timing: Final = response_timing_metrics(after(0.1), after(3.3), request_logging)
+    assert timing["_response_ms"] == pytest.approx(3300.0)
+    assert timing["litellm_overhead_time_ms"] == pytest.approx(300.0), (
+        f"3.3s request with 1s + 2s of model calls, windows={request_metadata.get('llm_api_timing_windows')}"
+    )
+    assert request_metadata["generation_id"] == "gen-1"
+
+
+@pytest.mark.asyncio
 async def test_responses_agentic_followup_sends_the_plans_request_param_over_a_stale_kwargs_copy(monkeypatch):
     from litellm.integrations.custom_logger import CustomLogger
     from litellm.types.integrations.custom_logger import AgenticLoopPlan, AgenticLoopRequestPatch

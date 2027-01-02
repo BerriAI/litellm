@@ -7111,6 +7111,7 @@ class BaseLLMHTTPHandler:
                 **kwargs_for_followup,
             }
         )
+        count_follow_up_provider_time(logging_obj, kwargs_for_followup)
         logging_obj.record_served_agentic_follow_up()
 
         if callback is not None:

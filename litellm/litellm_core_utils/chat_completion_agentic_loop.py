@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.get_litellm_params import AGENTIC_LOOP_TOOL_CHOI
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
 from litellm.litellm_core_utils.litellm_logging import UncachedPrice
+from litellm.litellm_core_utils.logging_utils import count_follow_up_provider_time
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.responses.mcp.parked_stream_dispatch import SERVED_FROM_CACHE
 from litellm.responses.mcp.round_billing import billed_for_every_round, summed_cost_breakdown
@@ -557,6 +558,8 @@ async def _execute_chat_completion_agentic_plan(
                 **kwargs_for_followup,
                 **{key: kwargs[key] for key in (WEBSEARCH_PROVIDER_STREAM_OPTIONS_KEY,) if key in kwargs},
             )
+        if isinstance(logging_obj, LiteLLMLoggingObject):
+            count_follow_up_provider_time(logging_obj, kwargs_for_followup)
         if _post_hook_overridden(callback):
             try:
                 response_followup = _HOOK_RESPONSE.validate_python(
