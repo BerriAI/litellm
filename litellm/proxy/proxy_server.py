@@ -3159,6 +3159,11 @@ def configured_max_request_size_mb() -> int | float | None:
 _ROUTE_MAX_REQUEST_SIZE_MB: Final[Mapping[tuple[str, str], float]] = MappingProxyType(
     {
         ("POST", "/claude-code/plugins/upload"): 11,
+        ("POST", "/sarvam/speech-to-text/job/v1"): 1,
+        ("POST", "/sarvam/speech-to-text/job/v1/upload-files"): 1,
+        ("POST", "/sarvam/speech-to-text/job/v1/{job_id}/start"): 1,
+        ("GET", "/sarvam/speech-to-text/job/v1/{job_id}/status"): 1,
+        ("POST", "/sarvam/speech-to-text/job/v1/download-files"): 1,
         ("POST", "/skill-hub/skills/upload"): 11,
         ("POST", "/skill-hub/skills/scan"): 11,
         ("PUT", "/skill-hub/skills/{name}/upload"): 11,

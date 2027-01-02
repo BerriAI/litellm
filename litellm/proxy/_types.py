@@ -508,6 +508,11 @@ class LiteLLMRoutes(enum.Enum):
     )
 
     litellm_native_routes = [
+        "/sarvam/speech-to-text/job/v1",
+        "/sarvam/speech-to-text/job/v1/upload-files",
+        "/sarvam/speech-to-text/job/v1/{job_id}/start",
+        "/sarvam/speech-to-text/job/v1/{job_id}/status",
+        "/sarvam/speech-to-text/job/v1/download-files",
         "/rag/ingest",
         "/v1/rag/ingest",
         "/rag/query",
