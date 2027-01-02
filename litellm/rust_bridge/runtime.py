@@ -10,13 +10,17 @@ from litellm._logging import redact_aws_sigv4_echoes
 from litellm.exceptions import APIError
 from litellm.rust_bridge import _rust
 from litellm.rust_bridge.bindings import NativeBinding
-from litellm.rust_bridge.catalog import RouteContext, Rules, decision
+from litellm.rust_bridge.catalog import Route, RouteContext, Rules, decision
 from litellm.rust_bridge.configuration import Decision
 from litellm.rust_bridge.response_metadata import mark_rust_response
 
 NativeT = TypeVar("NativeT")
 ResultT = TypeVar("ResultT")
 ErrorT = TypeVar("ErrorT", bound=BaseException)
+
+# Routes that make real egress calls — upstream_proxy must be honoured or refused.
+# Token counter and tokenizer are local operations with no outbound connection.
+_EGRESS_ROUTES: Final = frozenset(Route) - frozenset({Route.TOKEN_COUNTER, Route.TOKENIZER})
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +60,31 @@ class NoPythonImplementationError(RuntimeError):
     pass
 
 
+def _guard_upstream_proxy(context: RouteContext, selected: Decision) -> None:
+    """Refuse egress routes dispatched to Rust when an upstream proxy is active.
+
+    The Rust bridge manages its own HTTP client and cannot honour the
+    upstream_proxy ContextVar.  Silently skipping it would let traffic leave
+    through the wrong path, so we raise instead.
+    """
+    if selected is Decision.PYTHON:
+        return
+    if context.route not in _EGRESS_ROUTES:
+        return
+    from litellm.llms.custom_httpx.upstream_proxy import current_upstream_proxy
+
+    if current_upstream_proxy() is not None:
+        remedy: Final = (
+            "This route runs only on the Rust bridge, so remove upstream_proxy from this deployment."
+            if selected is Decision.RUST_REQUIRED
+            else "Set LITELLM_RUST=false to route this deployment through Python."
+        )
+        raise ValueError(
+            f"upstream_proxy cannot be used with {context.route.value} when the Rust bridge handles it "
+            f"(provider={context.provider!r}, model={context.model!r}). {remedy}"
+        )
+
+
 def run(
     context: RouteContext,
     *,
@@ -65,6 +94,7 @@ def run(
     rules: Rules | None = None,
 ) -> ResultT:
     selected: Final = decision(context, rules)
+    _guard_upstream_proxy(context, selected)
     if isinstance(python, NoPythonImplementation):
         _require_rust(context, selected)
         return _required(_attempt_native(context, binding, native), context)
@@ -89,6 +119,7 @@ async def arun(
     rules: Rules | None = None,
 ) -> ResultT:
     selected: Final = decision(context, rules)
+    _guard_upstream_proxy(context, selected)
     if isinstance(python, NoPythonImplementation):
         _require_rust(context, selected)
         return _required(await _aattempt_native(context, binding, native), context)

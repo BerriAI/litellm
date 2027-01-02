@@ -13,6 +13,7 @@ const FORM_PARAMS = new Set([
   "keepalive_timeout",
   "model",
   "litellm_credential_name",
+  "upstream_proxy",
   "cache_control_injection_points",
   "vector_store_ids",
   "guardrails",

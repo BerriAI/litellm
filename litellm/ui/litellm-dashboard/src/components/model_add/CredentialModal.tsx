@@ -28,6 +28,7 @@ import {
   type CredentialSubmission,
 } from "./credential_form_helpers";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { MountedUpstreamProxyField } from "@/components/upstream_proxies/UpstreamProxySelect";
 import ClaudeSubscriptionCommand from "./ClaudeSubscriptionCommand";
 import FederationFields from "./FederationFields";
 import InternalIssuerJwks from "./InternalIssuerJwks";
@@ -312,6 +313,8 @@ export default function CredentialModal({
               )}
 
               <InternalIssuerJwks panel={jwksPanelFor(existingCredential, selection)} />
+
+              <MountedUpstreamProxyField />
 
               <div className="flex justify-between items-center">
                 <SimpleTooltip content={t("modelAdd.credentialModal.helpTooltip")}>

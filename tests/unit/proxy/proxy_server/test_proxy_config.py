@@ -2335,6 +2335,7 @@ def _db_model_sync(monkeypatch: pytest.MonkeyPatch, proxy_config: ProxyConfig) -
     monkeypatch.setattr(proxy_server, "proxy_config", proxy_config)
     monkeypatch.setattr(proxy_server, "prefetch_config_params", AsyncMock())
     monkeypatch.setattr(proxy_server, "get_config_param", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy_server, "sync_upstream_proxy_registry", AsyncMock())
     monkeypatch.setattr(proxy_config, "_init_non_llm_objects_in_db", AsyncMock())
     monkeypatch.setattr(proxy_config, "get_models_from_db", AsyncMock(return_value=[]))
     fake_prisma: Final = MagicMock()
@@ -5294,6 +5295,7 @@ async def test_ProxyConfig_reload_search_tools_from_db_serializes_overlapping_re
         _read_db,
     )
 
+    monkeypatch.setattr(proxy_server, "DB_RECONCILE_LOCK", asyncio.Lock())
     stale = asyncio.create_task(pc.reload_search_tools_from_db())
     await stale_read_started.wait()
     deleter = asyncio.create_task(pc.reload_search_tools_from_db())
@@ -7426,6 +7428,7 @@ async def test_ProxyConfig_add_deployment_applies_db_router_settings(monkeypatch
     fake_router = MagicMock()
     fake_router.registry.return_value.deployments.return_value = []
     fake_prisma = MagicMock()
+    monkeypatch.setattr(proxy_server, "sync_upstream_proxy_registry", AsyncMock())
     fake_prisma.db.litellm_config.find_first = AsyncMock(
         return_value=SimpleNamespace(param_value={"routing_strategy": "latency-based-routing"})
     )
@@ -7503,6 +7506,7 @@ async def test_ProxyConfig_add_deployment_loads_db_credentials_before_reconcilin
     fake_prisma = MagicMock()
     fake_prisma.db.litellm_credentialstable.find_many = AsyncMock(return_value=[])
     _stub_add_deployment_collaborators(monkeypatch, pc, fake_prisma)
+    monkeypatch.setattr(proxy_server, "sync_upstream_proxy_registry", AsyncMock())
     monkeypatch.setattr(proxy_server, "general_settings", {})
     installed = MagicMock()
 
@@ -8902,6 +8906,7 @@ async def test_ProxyConfig_add_deployment_continues_after_null_pass_through_endp
         AsyncMock(return_value=SimpleNamespace(param_value={"pass_through_endpoints": None})),
     )
     settings_refresh = AsyncMock()
+    monkeypatch.setattr(proxy_server, "sync_upstream_proxy_registry", AsyncMock())
     monkeypatch.setattr(proxy_server, "sync_ui_settings_to_general_settings", settings_refresh)
     monkeypatch.setattr(pc, "_should_load_db_object", lambda *, object_type: False)
     monkeypatch.setattr(pc, "get_credentials", AsyncMock())
@@ -8937,6 +8942,7 @@ async def test_ProxyConfig_add_deployment_rebuilds_pass_through_routes_only_from
     monkeypatch.setattr(pass_through_endpoints, "initialize_pass_through_endpoints_in_db", rebuild_routes)
     monkeypatch.setattr(pc, "_should_load_db_object", lambda *, object_type: object_type == "pass_through_endpoints")
     monkeypatch.setattr(pc, "get_credentials", AsyncMock())
+    monkeypatch.setattr(proxy_server, "sync_upstream_proxy_registry", AsyncMock())
 
     await pc.add_deployment(prisma_client=MagicMock(), proxy_logging_obj=MagicMock(), ui_settings_already_synced=True)
 

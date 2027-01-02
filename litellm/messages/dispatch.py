@@ -1,5 +1,6 @@
 import inspect
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
+from functools import partial
 from types import MappingProxyType
 from typing import Final, TypeAlias, cast  # noqa: TID251  # native binding selects a sync result or an async awaitable
 
@@ -11,6 +12,11 @@ from litellm.llms.anthropic.messages.native import handler as main
 from litellm.llms.anthropic.messages.native.utils import provider_messages_config
 from litellm.llms.claude_subscription_preference import subscription_with_api_key
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+from litellm.llms.custom_httpx.upstream_proxy import (
+    UPSTREAM_PROXY_PARAM,
+    aiohttp_transport_in_use,
+    upstream_proxy_scope,
+)
 from litellm.rust_bridge import catalog, detectors
 from litellm.rust_bridge.catalog import Feature, Route, RouteContext, Target
 from litellm.rust_bridge.configuration import Rollout
@@ -319,7 +325,8 @@ def anthropic_messages_handler(
         )
 
     subscription_first: Final = subscription_with_api_key(call_kwargs, call_kwargs.get("model"))
-    return dispatched(call_kwargs) if subscription_first is None else subscription_first.run(dispatched)
+    with upstream_proxy_scope(call_kwargs.get(UPSTREAM_PROXY_PARAM), lambda: False):
+        return dispatched(call_kwargs) if subscription_first is None else subscription_first.run(dispatched)
 
 
 async def anthropic_messages(*args: object, **kwargs: object) -> MessagesResult:  # kwargs-ok: public call shape
@@ -336,7 +343,10 @@ async def anthropic_messages(*args: object, **kwargs: object) -> MessagesResult:
         )
 
     subscription_first: Final = subscription_with_api_key(call_kwargs, call_kwargs.get("model"))
-    return await (dispatched(call_kwargs) if subscription_first is None else subscription_first.arun(dispatched))
+    with upstream_proxy_scope(
+        call_kwargs.get(UPSTREAM_PROXY_PARAM), partial(aiohttp_transport_in_use, call_kwargs.get("client"))
+    ):
+        return await (dispatched(call_kwargs) if subscription_first is None else subscription_first.arun(dispatched))
 
 
 anthropic_messages_handler.__doc__ = _PYTHON_MESSAGES.__doc__
