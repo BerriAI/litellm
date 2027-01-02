@@ -31,11 +31,16 @@ untouched (deliberate opt-out for raw OpenAI IDs).
 from __future__ import annotations
 
 import json
+import posixpath
 import re
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
+from contextlib import aclosing
+from itertools import pairwise
 from typing import (
     TYPE_CHECKING,
     Final,
+    Literal,
+    TypeAlias,
     TypeVar,
     cast,  # noqa: TID251  # prisma stubs type Json columns as fields.Json but de-serialize them on read
     overload,
@@ -46,6 +51,7 @@ from fastapi import HTTPException
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.base_llm.managed_resources.isolation import (
     build_owner_filter,
     can_access_resource,
@@ -55,6 +61,7 @@ from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.batches_endpoints.common_utils import validate_batch_list_limit
 from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
+from litellm.repositories.chunked_in import count_in
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.repositories.table_repositories import ManagedObjectRepository
 from litellm.types.llms.openai import BATCH_GUARDRAIL_RESPONSE_FIELD, OpenAIFileObject
@@ -67,10 +74,12 @@ from litellm.types.passthrough_endpoints.managed_id_rewriter import (
     ManagedObjectRow,
     ManagedObjectTable,
     ManagedResourceRow,
+    ManagedRowData,
     ManagedTable,
     PrismaWhere,
     PrismaWhereValue,
     ResourceKind,
+    ResponseIdIssuance,
     SortOrder,
 )
 
@@ -179,8 +188,10 @@ BUILTIN_OUTPUT_ID_FIELD_MAP: Final[dict[_MapKey, list[_FieldSpec]]] = {
 # Prefixes that live in the *file* table rather than the object table.
 _FILE_PREFIXES: Final[frozenset[str]] = frozenset({"file-"})
 
+_RESPONSE_ID_PREFIX: Final = "resp_"
+
 # Raw provider-ID prefixes that live in the object table (batches, responses).
-_OBJECT_PREFIXES: Final[frozenset[str]] = frozenset({"batch_", "resp_"})
+_OBJECT_PREFIXES: Final[frozenset[str]] = frozenset({"batch_", _RESPONSE_ID_PREFIX})
 
 # Guards request-body rewriting against stack exhaustion from adversarially
 # deep payloads. Real OpenAI files/batches bodies nest only a few levels.
@@ -259,6 +270,14 @@ def _passthrough_provider_marker(provider: str) -> str:
     return f"_passthrough_provider:{provider}"
 
 
+_BATCH_OUTPUT_FILE_FIELDS: Final = frozenset({"output_file_id", "error_file_id"})
+_PASSTHROUGH_BATCH_OUTPUT_MARKER_KEY: Final = "_passthrough_batch_output_marker"
+
+
+def _passthrough_batch_output_marker(provider: str) -> str:
+    return f"_passthrough_batch_output:{provider}"
+
+
 def _managed_id_matches_provider(unified_id: str, provider: str) -> bool:
     payload: Final = decode(unified_id)
     return payload is not None and payload.provider == provider
@@ -271,6 +290,11 @@ def _managed_id_matches_provider(unified_id: str, provider: str) -> bool:
 #   /azure/openai/files           -> /files  (_canonical_path then prepends /v1/)
 #   /azure_ai/openai/files        -> /files
 _PASSTHROUGH_PREFIX_RE: Final = re.compile(r"^/(?:azure(?:_ai)?/)?openai(?:_passthrough)?(?=/|$)")
+_AZURE_API_BASE_RELATIVE_RESPONSES_RE: Final = re.compile(r"^/azure(?:_ai)?(?:/v1)?(?=/responses(?:/|$))")
+
+
+def _normalized_path(path: str) -> str:
+    return posixpath.normpath("/" + path.lstrip("/"))
 
 
 def _canonical_path(route: str) -> str:
@@ -282,12 +306,16 @@ def _canonical_path(route: str) -> str:
       /openai/v1/files               -> /v1/files
       /azure/openai/files            -> /v1/files   (Azure omits /v1/)
       /azure/openai/batches/batch_x  -> /v1/batches/batch_x
+      /azure/responses               -> /v1/responses   (api_base already ends in /openai or /openai/v1)
+      /openai_passthrough/v1//responses -> /v1/responses   (empty and dot segments resolved)
     """
-    stripped = _PASSTHROUGH_PREFIX_RE.sub("", route) or "/"
-    # Azure API paths don't include /v1/ — add it so they match the map keys.
-    if not stripped.startswith("/v1/") and stripped != "/":
-        stripped = "/v1" + stripped
-    return stripped
+    stripped: Final = (
+        _AZURE_API_BASE_RELATIVE_RESPONSES_RE.sub(
+            "", _PASSTHROUGH_PREFIX_RE.sub("", _normalized_path(route), count=1), count=1
+        )
+        or "/"
+    )
+    return stripped if stripped.startswith("/v1/") or stripped == "/" else "/v1" + stripped
 
 
 # ---------------------------------------------------------------------------
@@ -473,6 +501,40 @@ async def _guard_raw_provider_id(
             raise HTTPException(status_code=404, detail="Managed resource not found.")
 
 
+def _addressed_raw_response_ids(path: str, body: Mapping[str, object]) -> frozenset[str]:
+    segments: Final = tuple(_normalized_path(unquote(path)).split("/"))
+    path_ids: Final = frozenset(
+        seg for parent, seg in pairwise(segments) if parent == "responses" and seg.startswith(_RESPONSE_ID_PREFIX)
+    )
+    prompt_cache_options: Final = as_str_mapping(body.get("prompt_cache_options"))
+    body_ids: Final = (
+        body.get("previous_response_id"),
+        None if prompt_cache_options is None else prompt_cache_options.get("comparison_response_id"),
+    )
+    return path_ids | frozenset(
+        value for value in body_ids if isinstance(value, str) and value.startswith(_RESPONSE_ID_PREFIX)
+    )
+
+
+async def addressed_response_id_issuance(
+    path: str,
+    body: Mapping[str, object],
+    provider: str,
+    prisma_client: PrismaClient | None,
+) -> ResponseIdIssuance:
+    if prisma_client is None:
+        return "issued"
+    object_ids: Final = tuple(f"passthrough:{provider}:{raw_id}" for raw_id in _addressed_raw_response_ids(path, body))
+    if not object_ids:
+        return "issued"
+    try:
+        issued_count: Final = await count_in(_object_table(prisma_client), "model_object_id", object_ids)
+    except Exception:  # noqa: BLE001  # fail closed: a lookup that cannot answer refuses with a retryable 503
+        verbose_proxy_logger.warning("managed_id_rewriter: response id ownership lookup failed", exc_info=True)
+        return "unverified"
+    return "issued" if issued_count == len(object_ids) else "unissued"
+
+
 # ---------------------------------------------------------------------------
 # OUTPUT path — helpers for minting and storing managed IDs
 # ---------------------------------------------------------------------------
@@ -503,6 +565,7 @@ async def _mint_or_reuse_file(
     managed_files_hook: CustomLogger | None,
     file_object_snapshot: Mapping[str, JsonValue] | None = None,
     is_create_route: bool = True,
+    is_batch_output: bool = False,
 ) -> str:
     """Return an existing managed file ID or mint + store a new one."""
     if prisma_client is None and managed_files_hook is None:
@@ -579,6 +642,11 @@ async def _mint_or_reuse_file(
                 model_mappings={
                     _passthrough_sentinel_model_id(provider): raw_id,
                     _PASSTHROUGH_PROVIDER_MARKER_KEY: _passthrough_provider_marker(provider),
+                    **(
+                        {_PASSTHROUGH_BATCH_OUTPUT_MARKER_KEY: _passthrough_batch_output_marker(provider)}
+                        if is_batch_output
+                        else {}
+                    ),
                 },
                 user_api_key_dict=user_api_key_dict,
             )
@@ -592,6 +660,12 @@ async def _mint_or_reuse_file(
             )
             return raw_id
     return managed_id
+
+
+def _stored_object_snapshot(file_purpose: str, body_snapshot: Mapping[str, JsonValue]) -> str:
+    return json.dumps(
+        {key: value for key, value in body_snapshot.items() if file_purpose != "response" or key != "output"}
+    )
 
 
 async def _mint_or_reuse_object(
@@ -615,6 +689,7 @@ async def _mint_or_reuse_object(
     # This mirrors the pattern in container_endpoints/ownership.py which uses
     # f"{purpose}:{provider}:{raw_id}" for the same reason.
     namespaced_model_object_id: Final = f"passthrough:{provider}:{raw_id}"
+    stored_snapshot: Final = _stored_object_snapshot(file_purpose, body_snapshot)
 
     async def _reuse_existing(existing: ManagedObjectRow, refresh_snapshot: bool) -> str:
         """Resolve an already-persisted namespaced row: enforce the access
@@ -648,7 +723,7 @@ async def _mint_or_reuse_object(
                 await _object_table(prisma_client).update(
                     where={"unified_object_id": existing.unified_object_id},
                     data={
-                        "file_object": json.dumps(body_snapshot),
+                        "file_object": stored_snapshot,
                         "updated_by": user_api_key_dict.user_id,
                     },
                 )
@@ -686,7 +761,7 @@ async def _mint_or_reuse_object(
             data={
                 "create": {
                     "unified_object_id": managed_id,
-                    "file_object": json.dumps(body_snapshot),
+                    "file_object": stored_snapshot,
                     "model_object_id": namespaced_model_object_id,
                     "file_purpose": file_purpose,
                     "created_by": resolve_resource_owner_id(user_api_key_dict),
@@ -793,6 +868,7 @@ async def rewrite_response_ids(
             # references do not, so only the former is persisted as a snapshot.
             file_object_snapshot=body if field_name == "id" else None,
             is_create_route=is_create_route,
+            is_batch_output=field_name in _BATCH_OUTPUT_FILE_FIELDS,
         )
         _record(field_name, raw_value, managed_id)
 
@@ -824,10 +900,9 @@ async def rewrite_response_ids(
     return mutated if changed else body
 
 
-_RESPONSE_ID_PREFIX: Final = "resp_"
 _STREAMED_RESPONSE_ID_SPEC: Final[_FieldSpec] = ("id", _RESPONSE_ID_PREFIX)
 _SSE_DATA_PREFIX: Final = "data:"
-_SSE_EVENT_ADAPTER: Final = TypeAdapter(Mapping[str, JsonValue])
+_JSON_OBJECT_ADAPTER: Final = TypeAdapter(Mapping[str, JsonValue])
 
 
 def _first_streamed_response(frames: bytes) -> tuple[str, Mapping[str, JsonValue]] | None:
@@ -835,7 +910,7 @@ def _first_streamed_response(frames: bytes) -> tuple[str, Mapping[str, JsonValue
         if not line.startswith(_SSE_DATA_PREFIX):
             continue
         try:
-            event = _SSE_EVENT_ADAPTER.validate_json(line[len(_SSE_DATA_PREFIX) :])
+            event = _JSON_OBJECT_ADAPTER.validate_json(line[len(_SSE_DATA_PREFIX) :])
         except ValidationError:
             continue
         response = event.get("response")
@@ -937,6 +1012,211 @@ async def rewrite_streamed_response_ids(
     tail: Final = rewriter.flush()
     if tail:
         yield tail
+
+
+_FILE_CONTENT_ROUTE: Final = "/v1/files/{file_id}/content"
+_RESPONSE_ID_NEEDLE: Final = f'"{_RESPONSE_ID_PREFIX}'.encode()
+_BATCH_OUTPUT_ROWS_PER_WRITE: Final = 1_000
+_MAX_UNSCANNED_LINE_BYTES: Final = 64 * 1024
+_MAX_BATCH_OUTPUT_LINE_BYTES: Final = 16 * 1024 * 1024
+
+_BatchOutputScan: TypeAlias = Literal["unscanned", "recording", "off"]
+
+
+def _content_file_id(upstream_path: str) -> str | None:
+    match tuple(_normalized_path(upstream_path).split("/")[-3:]):
+        case ("files", file_id, "content") if file_id:
+            return file_id
+        case _:
+            return None
+
+
+def _batch_output_response(line: bytes) -> tuple[str, Mapping[str, JsonValue]] | None:
+    if _RESPONSE_ID_NEEDLE not in line:
+        return None
+    try:
+        record: Final = _JSON_OBJECT_ADAPTER.validate_json(line)
+    except ValidationError:
+        return None
+    match record.get("response"):
+        case {"body": {"object": "response", "id": str() as raw_id} as body} if raw_id.startswith(_RESPONSE_ID_PREFIX):
+            return raw_id, body
+        case _:
+            return None
+
+
+class BatchOutputResponseOwners:
+    """Gives each response in a served batch output file its owner row, owned like the file itself.
+
+    Only a file row the gateway marked when minting it from a batch's ``output_file_id`` or ``error_file_id``
+    counts, so a caller can never claim response ids by uploading content shaped like batch output.
+    """
+
+    __slots__ = (
+        "_line",
+        "_line_bytes",
+        "_needle_tail",
+        "_owner",
+        "_pending",
+        "_prisma_client",
+        "_provider",
+        "_raw_file_id",
+        "_scan",
+        "_skipping_line",
+        "_user_api_key_dict",
+    )
+
+    def __init__(
+        self,
+        provider: str,
+        raw_file_id: str,
+        user_api_key_dict: UserAPIKeyAuth,
+        prisma_client: PrismaClient,
+    ) -> None:
+        self._provider: Final = provider
+        self._raw_file_id: Final = raw_file_id
+        self._user_api_key_dict: Final = user_api_key_dict
+        self._prisma_client: Final = prisma_client
+        self._scan: _BatchOutputScan = "unscanned"
+        self._owner: ManagedFileRow | None = None
+        self._needle_tail = b""
+        self._line: tuple[bytes, ...] = ()
+        self._line_bytes = 0
+        self._skipping_line = False
+        self._pending: tuple[ManagedRowData, ...] = ()
+
+    async def relay(self, stream: AsyncGenerator[bytes, None]) -> AsyncGenerator[bytes, None]:
+        async with aclosing(stream) as chunks:
+            async for chunk in chunks:
+                await self.feed(chunk)
+                yield chunk
+        await self.finish()
+
+    async def feed(self, chunk: bytes) -> None:
+        if self._scan == "unscanned" and self._holds_response_id(chunk):
+            self._owner = await self._batch_output_owner()
+            if self._owner is None:
+                self._stop()
+            else:
+                self._scan = "recording"
+        if self._scan == "off":
+            return
+        lines: Final = self._complete_lines(chunk)
+        if self._owner is not None:
+            await self._record(lines, self._owner)
+            await self._write_pending()
+
+    async def finish(self) -> None:
+        if self._owner is not None:
+            await self._record(self._unterminated_line(), self._owner)
+            await self._write_pending()
+        self._stop()
+
+    def _stop(self) -> None:
+        self._scan, self._owner = "off", None
+        self._line, self._line_bytes, self._skipping_line, self._pending = (), 0, False, ()
+
+    def _unterminated_line(self) -> tuple[bytes, ...]:
+        return () if self._skipping_line or not self._line else (b"".join(self._line),)
+
+    def _holds_response_id(self, chunk: bytes) -> bool:
+        window: Final = self._needle_tail + chunk
+        self._needle_tail = window[1 - len(_RESPONSE_ID_NEEDLE) :]
+        return _RESPONSE_ID_NEEDLE in window
+
+    def _complete_lines(self, chunk: bytes) -> tuple[bytes, ...]:
+        pieces: Final = chunk.split(b"\n")
+        if len(pieces) == 1:
+            self._extend_line(chunk)
+            return ()
+        first: Final = () if self._skipping_line else (b"".join((*self._line, pieces[0])),)
+        self._line, self._line_bytes, self._skipping_line = (), 0, False
+        self._extend_line(pieces[-1])
+        return (*first, *pieces[1:-1])
+
+    def _extend_line(self, piece: bytes) -> None:
+        if self._skipping_line or not piece:
+            return
+        limit: Final = _MAX_BATCH_OUTPUT_LINE_BYTES if self._scan == "recording" else _MAX_UNSCANNED_LINE_BYTES
+        if self._line_bytes + len(piece) > limit:
+            self._line, self._line_bytes, self._skipping_line = (), 0, True
+            return
+        self._line = (*self._line, piece)
+        self._line_bytes += len(piece)
+
+    async def _batch_output_owner(self) -> ManagedFileRow | None:
+        try:
+            rows: Final = await _file_table(self._prisma_client).find_many(
+                where={
+                    "flat_model_file_ids": {
+                        "hasEvery": [self._raw_file_id, _passthrough_batch_output_marker(self._provider)]
+                    }
+                },
+                order={"created_at": "asc"},
+            )
+        except Exception:  # noqa: BLE001  # a failed lookup serves the download and grants nothing
+            verbose_proxy_logger.warning("managed_id_rewriter: batch output file lookup failed", exc_info=True)
+            return None
+        return next(
+            (
+                row
+                for row in rows
+                if _managed_id_matches_provider(row.unified_file_id, self._provider)
+                and can_access_resource(self._user_api_key_dict, row.created_by, row.team_id)
+            ),
+            None,
+        )
+
+    async def _record(self, lines: Iterable[bytes], owner: ManagedFileRow) -> None:
+        responses: Final = (response for line in lines if (response := _batch_output_response(line)) is not None)
+        for raw_id, body in responses:
+            self._pending = (*self._pending, self._owner_row(raw_id, body, owner))
+            if len(self._pending) >= _BATCH_OUTPUT_ROWS_PER_WRITE and not await self._write_pending():
+                return
+
+    def _owner_row(self, raw_id: str, body: Mapping[str, JsonValue], owner: ManagedFileRow) -> ManagedRowData:
+        return {
+            "unified_object_id": new_managed_id(self._provider, raw_id),
+            "file_object": _stored_object_snapshot("response", body),
+            "model_object_id": f"passthrough:{self._provider}:{raw_id}",
+            "file_purpose": "response",
+            "created_by": owner.created_by,
+            "team_id": owner.team_id,
+            "updated_by": self._user_api_key_dict.user_id,
+        }
+
+    async def _write_pending(self) -> bool:
+        rows: Final = self._pending
+        self._pending = ()
+        if not rows:
+            return True
+        try:
+            await _object_table(self._prisma_client).create_many(data=rows, skip_duplicates=True)
+        except Exception:  # noqa: BLE001  # a failed write serves the download and grants nothing
+            verbose_proxy_logger.warning(
+                "managed_id_rewriter: could not record the owners of a batch output's responses", exc_info=True
+            )
+            self._stop()
+            return False
+        return True
+
+
+def batch_output_response_owners(
+    provider: str,
+    method: str,
+    route: str,
+    upstream_path: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    prisma_client: PrismaClient,
+) -> BatchOutputResponseOwners | None:
+    from litellm.proxy.auth.auth_utils import normalize_request_route
+
+    if method != "GET" or normalize_request_route(_canonical_path(route)) != _FILE_CONTENT_ROUTE:
+        return None
+    raw_file_id: Final = _content_file_id(upstream_path)
+    if raw_file_id is None:
+        return None
+    return BatchOutputResponseOwners(provider, raw_file_id, user_api_key_dict, prisma_client)
 
 
 # ---------------------------------------------------------------------------
