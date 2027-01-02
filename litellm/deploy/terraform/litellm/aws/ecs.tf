@@ -221,8 +221,30 @@ locals {
   metrics_mount_points  = local.metrics_enabled ? [{ sourceVolume = local.metrics_volume, containerPath = local.metrics_multiproc_dir }] : []
   metrics_health_cmd    = "import socket; socket.create_connection(('127.0.0.1', ${coalesce(var.gateway_metrics_port, 0)}), timeout=2).close()"
 
-  gateway_metrics_container = local.metrics_enabled ? [
+  # ECS mounts task volumes as root:root 0755, but the image does not run as root.
+  metrics_volume_dependency = local.metrics_enabled ? { dependsOn = [{ containerName = "metrics-volume-init", condition = "SUCCESS" }] } : {}
+  metrics_volume_init_container = local.metrics_enabled ? [
     {
+      name        = "metrics-volume-init"
+      image       = local.image
+      essential   = false
+      user        = "0"
+      entryPoint  = ["chmod", "1777", local.metrics_multiproc_dir]
+      mountPoints = local.metrics_mount_points
+
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          awslogs-group         = aws_cloudwatch_log_group.gateway.name
+          awslogs-region        = var.region
+          awslogs-stream-prefix = "metrics-volume-init"
+        }
+      }
+    }
+  ] : []
+
+  gateway_metrics_container = local.metrics_enabled ? [
+    merge({
       name      = "metrics"
       image     = local.image
       essential = false
@@ -248,7 +270,7 @@ locals {
           awslogs-stream-prefix = "metrics"
         }
       }
-    }
+    }, local.metrics_volume_dependency)
   ] : []
 
   collector_address = "tcp://127.0.0.1:${var.collector_port}"
@@ -303,6 +325,38 @@ locals {
 }
 
 # ---------- Gateway ----------
+locals {
+  gateway_containers = concat([
+    merge(
+      {
+        name      = "gateway"
+        image     = local.image
+        essential = true
+
+        portMappings = [{ containerPort = 4000, protocol = "tcp" }]
+        environment  = local.gateway_environment
+        secrets      = concat(local.shared_secrets, local.gateway_extra_secrets_list)
+        mountPoints  = local.metrics_mount_points
+
+        # Container-level healthCheck intentionally omitted — the wolfi
+        # runtime image doesn't ship curl/wget. The ALB target group polls
+        # /health/readiness.
+
+        logConfiguration = {
+          logDriver = "awslogs"
+          options = {
+            awslogs-group         = aws_cloudwatch_log_group.gateway.name
+            awslogs-region        = var.region
+            awslogs-stream-prefix = "gateway"
+          }
+        }
+      },
+      local.component_overrides.gateway,
+      local.metrics_volume_dependency,
+    )
+  ], local.metrics_volume_init_container, local.gateway_metrics_container, local.collector_container)
+}
+
 resource "aws_ecs_task_definition" "gateway" {
   lifecycle {
     precondition {
@@ -336,34 +390,7 @@ resource "aws_ecs_task_definition" "gateway" {
   execution_role_arn       = aws_iam_role.task_execution.arn
   task_role_arn            = aws_iam_role.task.arn
 
-  container_definitions = jsonencode(concat([
-    merge(
-      {
-        name      = "gateway"
-        image     = local.image
-        essential = true
-
-        portMappings = [{ containerPort = 4000, protocol = "tcp" }]
-        environment  = local.gateway_environment
-        secrets      = concat(local.shared_secrets, local.gateway_extra_secrets_list)
-        mountPoints  = local.metrics_mount_points
-
-        # Container-level healthCheck intentionally omitted — the wolfi
-        # runtime image doesn't ship curl/wget. The ALB target group polls
-        # /health/readiness.
-
-        logConfiguration = {
-          logDriver = "awslogs"
-          options = {
-            awslogs-group         = aws_cloudwatch_log_group.gateway.name
-            awslogs-region        = var.region
-            awslogs-stream-prefix = "gateway"
-          }
-        }
-      },
-      local.component_overrides.gateway,
-    )
-  ], local.gateway_metrics_container, local.collector_container))
+  container_definitions = jsonencode(local.gateway_containers)
 
   dynamic "volume" {
     for_each = local.metrics_enabled ? [1] : []

@@ -248,7 +248,9 @@ Metering also requires an enterprise license. To tune the export cadence, set
 (`python -m litellm.proxy.prometheus_metrics_server`) to the gateway task that
 aggregates the workers' samples over a shared task volume, so a scrape never
 runs on an inference worker. The ALB never routes to that port and the tasks
-security group only opens it to `gateway_metrics_scrape_cidrs`. See
+security group only opens it to `gateway_metrics_scrape_cidrs`. ECS creates that
+volume writable by root only, so a short-lived `metrics-volume-init` container
+runs as root before the other two and opens it to the image's non-root user. See
 [Prometheus metrics](https://docs.litellm.ai/docs/proxy/prometheus) for the
 metrics themselves.
 
