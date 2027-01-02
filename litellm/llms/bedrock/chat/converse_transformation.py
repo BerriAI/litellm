@@ -127,7 +127,11 @@ from litellm.llms.bedrock.request_metadata import (
     resolve_bedrock_request_metadata,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
-from litellm.types.llms.anthropic import ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER
+from litellm.types.llms.anthropic import (
+    ANTHROPIC_COMPUTER_TOOL_NAME,
+    ANTHROPIC_COMPUTER_TOOL_TYPE_PREFIX,
+    ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER,
+)
 from litellm.types.llms.bedrock import *
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -1623,22 +1627,21 @@ class AmazonConverseConfig(BaseConfig):
 
             transformed_tool: dict[str, object] = {}
             if is_computer_use_tool:
-                if tool_type.startswith("computer_") and "function" in tool:
+                if tool_type.startswith(ANTHROPIC_COMPUTER_TOOL_TYPE_PREFIX) and "function" in tool:
                     # Computer use tool with function format
                     func = tool["function"]
                     transformed_tool = {
-                        "type": tool_type,
-                        "name": func.get("name", "computer"),
                         **func.get("parameters", {}),
+                        "type": tool_type,
+                        "name": func.get("name", ANTHROPIC_COMPUTER_TOOL_NAME),
                     }
                 else:
                     # Direct tools - just need to ensure name is present
                     transformed_tool = dict(tool)
-                    if "name" not in transformed_tool:
-                        if tool_type.startswith("bash_"):
-                            transformed_tool["name"] = "bash"
-                        elif tool_type.startswith("text_editor_"):
-                            transformed_tool["name"] = "str_replace_editor"
+                    if "name" not in transformed_tool and (
+                        unnamed_tool_name := bedrock_unnamed_claude_tool_name(tool_type)
+                    ):
+                        transformed_tool["name"] = unnamed_tool_name
             else:
                 # Pass through other tools as-is
                 transformed_tool = dict(tool)

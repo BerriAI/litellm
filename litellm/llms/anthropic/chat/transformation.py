@@ -96,8 +96,11 @@ from litellm.llms.base_llm.base_utils import (
 )
 from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, BaseConfig, BaseLLMException
 from litellm.types.llms.anthropic import (
+    ANTHROPIC_ADVISOR_TOOL_NAME,
     ANTHROPIC_ADVISOR_TOOL_TYPE,
     ANTHROPIC_BETA_HEADER_VALUES,
+    ANTHROPIC_COMPUTER_TOOL_NAME,
+    ANTHROPIC_COMPUTER_TOOL_TYPE_PREFIX,
     ANTHROPIC_HOSTED_TOOLS,
     ANTHROPIC_TOOL_SEARCH_TOOL_TYPES,
     CONTAINER_UPLOAD_CODE_EXECUTION_TYPE,
@@ -1701,7 +1704,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
             returned_tool = _tool
 
-        elif tool["type"].startswith("computer_"):
+        elif tool["type"].startswith(ANTHROPIC_COMPUTER_TOOL_TYPE_PREFIX):
             ## check if all required 'display_' params are given
             if "parameters" not in tool["function"]:
                 raise ValueError("Missing required parameter: parameters")
@@ -1713,7 +1716,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
             _computer_tool: Final = AnthropicComputerTool(
                 type=tool["type"],
-                name=tool["function"].get("name", "computer"),
+                name=tool["function"].get("name", ANTHROPIC_COMPUTER_TOOL_NAME),
                 display_width_px=_display_width_px,
                 display_height_px=_display_height_px,
             )
@@ -1776,7 +1779,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 raise ValueError("Advisor tool must have a valid model")
             _advisor_tool: Final = AnthropicAdvisorTool(
                 type=ANTHROPIC_ADVISOR_TOOL_TYPE,
-                name="advisor",
+                name=ANTHROPIC_ADVISOR_TOOL_NAME,
                 model=advisor_model,
             )
             if _tool_dict.get("max_uses") is not None:

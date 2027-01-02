@@ -1176,3 +1176,10 @@ class BedrockBatchRecordKind(Enum):
     TEXT_COMPLETION = "text_completion"
     RESPONSES = "responses"
     EMBEDDING = "embedding"
+
+
+BEDROCK_UNNAMED_CLAUDE_TOOL_NAMES: Final = (("bash_", "bash"), ("text_editor_", "str_replace_editor"))
+
+
+def bedrock_unnamed_claude_tool_name(tool_type: str) -> str | None:
+    return next((name for prefix, name in BEDROCK_UNNAMED_CLAUDE_TOOL_NAMES if tool_type.startswith(prefix)), None)

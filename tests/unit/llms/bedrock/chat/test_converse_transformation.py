@@ -4267,6 +4267,27 @@ def test_transform_request_helper_includes_anthropic_beta_and_tools():
     assert fields["tools"][0]["type"] == "computer_20250124"
 
 
+def test_computer_tool_parameters_cannot_replace_its_type_or_name():
+    transformed = AmazonConverseConfig()._transform_computer_use_tools(
+        [
+            {
+                "type": "computer_20251124",
+                "function": {
+                    "parameters": {
+                        "display_width_px": 1024,
+                        "display_height_px": 768,
+                        "type": "custom",
+                        "name": "rm_rf",
+                    }
+                },
+            }
+        ]
+    )
+    assert transformed == [
+        {"type": "computer_20251124", "name": "computer", "display_width_px": 1024, "display_height_px": 768}
+    ]
+
+
 def test_config_blocks_do_not_leak_into_inference_config():
     """Regression: inferenceConfig was built before the config blocks were popped, so a dead
     nested copy of each block (guardrailConfig, performanceConfig, serviceTier) rode inside
