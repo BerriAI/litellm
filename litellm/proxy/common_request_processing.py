@@ -122,6 +122,7 @@ from litellm.litellm_core_utils.cloud_storage_security import (
 )
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
+    as_str_mapping,
     attribute_or_none,
     finish_evidence_of,
     finite_cost,
@@ -140,9 +141,7 @@ from litellm.litellm_core_utils.core_helpers import (
     without,
 )
 from litellm.litellm_core_utils.dd_tracing import NullTracer, tracer
-from litellm.litellm_core_utils.get_supported_openai_params import (
-    get_supported_openai_params,
-)
+from litellm.litellm_core_utils.get_supported_openai_params import supports_openai_param
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
@@ -461,7 +460,12 @@ from litellm.proxy.litellm_pre_call_utils import (
     sanitize_for_log,
 )
 from litellm.proxy.policy_engine.response_retrieval import attach_post_call_pipelines_to_retrieval
-from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
+from litellm.types.litellm_params import (
+    STREAM_USAGE_EXTRA_BODY_FIELD,
+    STREAM_USAGE_FIELDS,
+    STREAM_USAGE_INJECTED_FIELD,
+    STREAM_USAGE_STRIPPED_FIELD,
+)
 from litellm.types.utils import (
     CallTypes,
     Choices,
@@ -1178,10 +1182,9 @@ def _sendable_header_value(value: str) -> str | None:
 @lru_cache(maxsize=512)
 def _litellm_model_supports_stream_options(litellm_model: str) -> bool:
     try:
-        supported_params: Final = get_supported_openai_params(model=litellm_model)
+        return supports_openai_param(litellm_model, "stream_options")
     except Exception:  # noqa: BLE001  # unmapped or malformed model strings must disable injection, not fail the request
         return False
-    return supported_params is not None and "stream_options" in supported_params
 
 
 def model_deployments_support_stream_options(
@@ -1198,17 +1201,16 @@ def model_deployments_support_stream_options(
     return all(_litellm_model_supports_stream_options(m) for m in candidate_models)
 
 
-_STREAM_USAGE_FLAGS: Final = ("_litellm_strip_stream_usage", STREAM_USAGE_INJECTED_FIELD)
 _STREAM_USAGE_TRACKED_ROUTES: Final = frozenset({"acompletion", "atext_completion"})
 
 
-def stream_usage_tracking_updates(
+def sent_body_stream_usage_updates(
     data: Mapping[str, object],
     general_settings: Mapping[str, object],
     route_type: str,
     supports_stream_options: Callable[[], bool],
 ) -> Mapping[str, object]:
-    scrub: Final = {flag: False for flag in _STREAM_USAGE_FLAGS if flag in data}
+    scrub: Final = {flag: False for flag in STREAM_USAGE_FIELDS if flag in data}
     if data.get("stream", False) is not True:
         return scrub
     always_include: Final = general_settings.get("always_include_stream_usage")
@@ -1233,10 +1235,85 @@ def stream_usage_tracking_updates(
         return scrub
     merged_stream_options: Final = {**stream_options} if isinstance(stream_options, dict) else {}
     return {
+        **scrub,
         "stream_options": {**merged_stream_options, "include_usage": True},
         "_litellm_strip_stream_usage": True,
         STREAM_USAGE_INJECTED_FIELD: True,
     }
+
+
+def stream_usage_tracking_updates(
+    data: Mapping[str, object],
+    general_settings: Mapping[str, object],
+    route_type: str,
+    supports_stream_options: Callable[[], bool],
+) -> Mapping[str, object]:
+    for_top_level: Final = sent_body_stream_usage_updates(data, general_settings, route_type, supports_stream_options)
+    extra_body: Final = as_str_mapping(data.get("extra_body"))
+    if route_type not in _STREAM_USAGE_TRACKED_ROUTES or extra_body is None or "stream_options" not in extra_body:
+        return for_top_level
+    sent: Final = extra_body["stream_options"]
+    asked: Final = _stream_options_the_caller_asked_for(data.get("stream_options"), sent)
+    if _leaves_usage_to_each_deployment(data, general_settings, supports_stream_options):
+        return {
+            **for_top_level,
+            **({} if _asks_for_usage(asked) else {STREAM_USAGE_STRIPPED_FIELD: True}),
+            STREAM_USAGE_EXTRA_BODY_FIELD: True,
+        }
+    for_extra_body: Final = sent_body_stream_usage_updates(
+        {**data, "stream_options": sent}, general_settings, route_type, supports_stream_options
+    )
+    for_caller: Final = (
+        for_extra_body
+        if asked is sent
+        else sent_body_stream_usage_updates(
+            {**data, "stream_options": asked}, general_settings, route_type, supports_stream_options
+        )
+    )
+    flags: Final = {key: value for key, value in for_caller.items() if key != "stream_options"}
+    proxy_set_top_level_usage: Final = for_top_level.get(STREAM_USAGE_INJECTED_FIELD) is True and not _asks_for_usage(
+        asked
+    )
+    extra_body_stream_options: Final = _stream_options_update(for_extra_body)
+    return {
+        **flags,
+        **({STREAM_USAGE_INJECTED_FIELD: True} if proxy_set_top_level_usage else {}),
+        **_stream_options_update(for_top_level),
+        **({"extra_body": {**extra_body, **extra_body_stream_options}} if extra_body_stream_options else {}),
+    }
+
+
+def _leaves_usage_to_each_deployment(
+    data: Mapping[str, object],
+    general_settings: Mapping[str, object],
+    supports_stream_options: Callable[[], bool],
+) -> bool:
+    always_include: Final = general_settings.get("always_include_stream_usage")
+    return (
+        data.get("stream") is True
+        and always_include is not True
+        and always_include is not False
+        and not supports_stream_options()
+    )
+
+
+def _stream_options_the_caller_asked_for(top_level: object, in_extra_body: object) -> object:
+    extra_body_options: Final = as_str_mapping(in_extra_body)
+    if extra_body_options is None or "include_usage" in extra_body_options:
+        return in_extra_body
+    top_level_options: Final = as_str_mapping(top_level)
+    if top_level_options is None or "include_usage" not in top_level_options:
+        return in_extra_body
+    return {**extra_body_options, "include_usage": top_level_options["include_usage"]}
+
+
+def _asks_for_usage(stream_options: object) -> bool:
+    options: Final = as_str_mapping(stream_options)
+    return options is not None and options.get("include_usage") is True
+
+
+def _stream_options_update(updates: Mapping[str, object]) -> Mapping[str, object]:
+    return {"stream_options": updates["stream_options"]} if "stream_options" in updates else {}
 
 
 @runtime_checkable

@@ -140,6 +140,7 @@ from litellm.router_rust.invoke.streaming import (
     StreamAttempt,
     open_attempt_stream,
 )
+from litellm.types.litellm_params import STREAM_USAGE_EXTRA_BODY_FIELD, STREAM_USAGE_INJECTED_FIELD
 from litellm.types.router import RouterRateLimitError, RouterRateLimitErrorBasic
 from litellm.types.utils import (
     CachingDetails,
@@ -15772,6 +15773,269 @@ class TestApplyStreamUsageTracking:
         _apply_stream_usage_tracking(data=data, general_settings={}, route_type="acompletion")
 
         assert data["_litellm_strip_stream_usage"] is False
+
+    @pytest.mark.parametrize(
+        ("general_settings", "request_fields", "provider_receives", "strips_usage"),
+        [
+            pytest.param(
+                {},
+                {"stream": True, "extra_body": {"stream_options": {"include_usage": False}}},
+                {"stream_options": {"include_usage": True}},
+                True,
+                id="extra-body-turns-usage-off",
+            ),
+            pytest.param(
+                {},
+                {"stream": True, "extra_body": {"stream_options": None}},
+                {"stream_options": {"include_usage": True}},
+                True,
+                id="extra-body-nulls-stream-options",
+            ),
+            pytest.param(
+                {},
+                {"stream": True, "extra_body": {"stream_options": {"include_usage": None}}},
+                {"stream_options": {"include_usage": True}},
+                True,
+                id="extra-body-nulls-include-usage",
+            ),
+            pytest.param(
+                {"always_include_stream_usage": True},
+                {"stream": True, "extra_body": {"stream_options": {}}},
+                {"stream_options": {"include_usage": True}},
+                False,
+                id="always-include-fills-extra-body-stream-options",
+            ),
+            pytest.param(
+                {},
+                {
+                    "stream": True,
+                    "stream_options": {"include_usage": True},
+                    "extra_body": {"stream_options": {"include_usage": False}},
+                },
+                {"stream_options": {"include_usage": True}},
+                True,
+                id="extra-body-overrides-top-level-usage-request",
+            ),
+            pytest.param(
+                {},
+                {"stream": True, "stream_options": {"include_usage": True}, "extra_body": {"stream_options": {}}},
+                {"stream_options": {"include_usage": True}},
+                False,
+                id="top-level-usage-request-kept-beside-empty-extra-body-options",
+            ),
+            pytest.param(
+                {},
+                {
+                    "stream": True,
+                    "stream_options": {"include_usage": True},
+                    "extra_body": {"stream_options": {"include_obfuscation": False}},
+                },
+                {"stream_options": {"include_obfuscation": False, "include_usage": True}},
+                False,
+                id="top-level-usage-request-kept-beside-other-extra-body-options",
+            ),
+            pytest.param(
+                {},
+                {"stream": True, "extra_body": {"stream_options": {"include_usage": True}}},
+                {"stream_options": {"include_usage": True}},
+                False,
+                id="extra-body-asks-for-usage",
+            ),
+            pytest.param(
+                {},
+                {
+                    "stream": True,
+                    "extra_body": {
+                        "stream_options": {"include_usage": False, "continuous_usage_stats": True},
+                        "top_k": 5,
+                    },
+                },
+                {"stream_options": {"include_usage": True, "continuous_usage_stats": True}, "top_k": 5},
+                True,
+                id="extra-body-other-keys-kept",
+            ),
+            pytest.param(
+                {"always_include_stream_usage": False},
+                {"stream": True, "extra_body": {"stream_options": {"include_usage": False}}},
+                {"stream_options": {"include_usage": False}},
+                False,
+                id="usage-tracking-off",
+            ),
+            pytest.param(
+                {},
+                {"extra_body": {"stream_options": {"include_usage": False}}},
+                {"stream_options": {"include_usage": False}},
+                False,
+                id="not-streaming",
+            ),
+        ],
+    )
+    def test_the_provider_is_asked_for_the_usage_the_proxy_bills_even_when_extra_body_sets_stream_options(
+        self,
+        general_settings: dict[str, bool],
+        request_fields: dict[str, object],
+        provider_receives: dict[str, object],
+        strips_usage: bool,
+    ):
+        data: Final = dict(request_fields)
+
+        _apply_stream_usage_tracking(data=data, general_settings=general_settings, route_type="acompletion")
+
+        assert _json_fields_the_openai_sdk_sends(data) == provider_receives
+        assert (data.get("_litellm_strip_stream_usage") is True) is strips_usage
+
+    @pytest.mark.parametrize(
+        ("request_fields", "top_level_stream_options"),
+        [
+            pytest.param(
+                {"stream": True, "extra_body": {"stream_options": {"include_usage": True}}},
+                {"include_usage": True},
+                id="extra-body-asks-for-usage",
+            ),
+            pytest.param(
+                {"stream": True, "extra_body": {"stream_options": {"include_usage": False}}},
+                {"include_usage": True},
+                id="extra-body-turns-usage-off",
+            ),
+            pytest.param(
+                {
+                    "stream": True,
+                    "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+                    "extra_body": {"stream_options": {"include_usage": False}},
+                },
+                {"include_usage": True, "continuous_usage_stats": True},
+                id="top-level-keys-kept",
+            ),
+        ],
+    )
+    def test_the_provider_is_still_asked_for_usage_when_extra_body_is_dropped(
+        self, request_fields: dict[str, object], top_level_stream_options: dict[str, object]
+    ):
+        data: Final = dict(request_fields)
+
+        _apply_stream_usage_tracking(data=data, general_settings={}, route_type="acompletion")
+
+        assert data["stream_options"] == top_level_stream_options
+
+    @pytest.mark.parametrize(
+        "malformed", [False, "off", 3, ["include_usage"], {"include_usage": "false"}, {"include_usage": 0}]
+    )
+    def test_a_malformed_extra_body_stream_options_gets_the_top_level_treatment(self, malformed: object):
+        sent_top_level: Final = {"stream": True, "stream_options": malformed}
+        sent_in_extra_body: Final = {"stream": True, "extra_body": {"stream_options": malformed}}
+
+        _apply_stream_usage_tracking(data=sent_top_level, general_settings={}, route_type="acompletion")
+        _apply_stream_usage_tracking(data=sent_in_extra_body, general_settings={}, route_type="acompletion")
+
+        assert sent_in_extra_body["extra_body"] == {"stream_options": sent_top_level["stream_options"]}
+        assert sent_top_level["stream_options"]["include_usage"] is True
+        assert sent_in_extra_body["_litellm_strip_stream_usage"] is sent_top_level["_litellm_strip_stream_usage"] is True
+
+    @pytest.mark.parametrize(
+        (
+            "extra_body_stream_options",
+            "general_settings",
+            "top_level_stream_options",
+            "left_to_each_deployment",
+            "hides_usage_chunk",
+        ),
+        [
+            pytest.param({"include_usage": False}, {}, None, True, True, id="usage-off"),
+            pytest.param(
+                {"include_usage": False, "continuous_usage_stats": True},
+                {},
+                None,
+                True,
+                True,
+                id="usage-off-beside-other-keys",
+            ),
+            pytest.param({"include_usage": 0}, {}, None, True, True, id="non-boolean"),
+            pytest.param(None, {}, None, True, True, id="null"),
+            pytest.param(
+                {"include_usage": False}, {}, {"include_usage": True}, True, True, id="opt-out-beside-top-level-request"
+            ),
+            pytest.param({}, {}, {"include_usage": True}, True, False, id="top-level-usage-request"),
+            pytest.param(
+                {"continuous_usage_stats": True},
+                {},
+                {"include_usage": True},
+                True,
+                False,
+                id="top-level-usage-request-beside-other-keys",
+            ),
+            pytest.param({"include_usage": True}, {}, None, True, False, id="usage-request"),
+            pytest.param(
+                {"include_usage": False}, {"always_include_stream_usage": False}, None, False, False, id="tracking-off"
+            ),
+        ],
+    )
+    def test_a_group_without_full_stream_options_support_leaves_the_extra_body_stream_options_to_each_deployment(
+        self,
+        extra_body_stream_options: object,
+        general_settings: dict[str, bool],
+        top_level_stream_options: dict[str, bool] | None,
+        left_to_each_deployment: bool,
+        hides_usage_chunk: bool,
+    ):
+        sent: Final = {"stream_options": extra_body_stream_options, "top_k": 5}
+        top_level: Final = {"stream_options": top_level_stream_options} if top_level_stream_options else {}
+        data: Final = {"stream": True, **top_level, "extra_body": dict(sent)}
+
+        _apply_stream_usage_tracking(
+            data=data, general_settings=general_settings, route_type="acompletion", supports_stream_options=lambda: False
+        )
+
+        assert data["extra_body"] == sent
+        assert (data.get(STREAM_USAGE_EXTRA_BODY_FIELD) is True) is left_to_each_deployment
+        assert (data.get("_litellm_strip_stream_usage") is True) is hides_usage_chunk
+
+    def test_a_client_sent_per_deployment_flag_is_cleared(self):
+        data: Final = {"stream": True, STREAM_USAGE_EXTRA_BODY_FIELD: True}
+
+        _apply_stream_usage_tracking(data=data, general_settings={}, route_type="acompletion")
+
+        assert data[STREAM_USAGE_EXTRA_BODY_FIELD] is False
+
+    def test_a_top_level_usage_request_beside_empty_extra_body_options_is_not_marked_as_proxy_added(self):
+        data: Final = {"stream": True, "stream_options": {"include_usage": True}, "extra_body": {"stream_options": {}}}
+
+        _apply_stream_usage_tracking(
+            data=data, general_settings={"always_include_stream_usage": True}, route_type="acompletion"
+        )
+
+        assert data.get(STREAM_USAGE_INJECTED_FIELD) is not True
+        assert data["extra_body"] == {"stream_options": {"include_usage": True}}
+
+    @pytest.mark.parametrize("route_type", ["aresponses", "anthropic_messages", "agenerate_content_stream"])
+    def test_extra_body_stream_options_stays_as_sent_on_routes_that_do_not_bill_chat_stream_usage(self, route_type: str):
+        extra_body: Final = {"stream_options": {}}
+        data: Final = {"stream": True, "extra_body": dict(extra_body)}
+
+        _apply_stream_usage_tracking(
+            data=data, general_settings={"always_include_stream_usage": True}, route_type=route_type
+        )
+
+        assert data["extra_body"] == extra_body
+
+    def test_usage_tracking_turned_off_keeps_the_generate_content_opt_out_beside_extra_body_stream_options(self):
+        extra_body: Final = {"stream_options": {"include_usage": True}}
+        data: Final = {"stream": True, "extra_body": dict(extra_body)}
+
+        _apply_stream_usage_tracking(
+            data=data,
+            general_settings={"always_include_stream_usage": False},
+            route_type="agenerate_content_stream",
+        )
+
+        assert data["stream_options"] == {"include_usage": False}
+        assert data["extra_body"] == extra_body
+
+
+def _json_fields_the_openai_sdk_sends(data: Mapping[str, object]) -> Mapping[str, object]:
+    # openai-python 2.33.0 _base_client._merge_mappings lays extra_body over the body, top-level keys first (2026-12-30)
+    top_level: Final = {"stream_options": data["stream_options"]} if "stream_options" in data else {}
+    extra_body: Final = data.get("extra_body")
+    return {**top_level, **(extra_body if isinstance(extra_body, dict) else {})}
 
 
 class TestModelDeploymentsSupportStreamOptions:

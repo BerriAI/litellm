@@ -557,7 +557,7 @@ from litellm.secret_managers.main import get_secret_bool, str_to_bool
 from litellm.types.litellm_params import (
     AGENTIC_LOOP_KWARG_NAMES,
     PROMPT_MANAGEMENT_APPLIED_FIELD,
-    STREAM_USAGE_INJECTED_FIELD,
+    STREAM_USAGE_FIELDS,
 )
 from litellm.types.llms.anthropic import ANTHROPIC_ADVISOR_TOOL_TYPE, ANTHROPIC_API_HEADERS
 from litellm.types.router import (
@@ -3965,8 +3965,7 @@ def refresh_proxy_server_request_body_snapshot(
                 "litellm_logging_obj",
                 VECTOR_STORE_CALLER_METADATA_KWARG,
                 GOOGLE_DECISIONS_REQUEST_KWARG,
-                STREAM_USAGE_INJECTED_FIELD,
-                "_litellm_strip_stream_usage",
+                *STREAM_USAGE_FIELDS,
                 "_headroom_request_context",
                 SENT_SESSION_ID_PARAM_KEY,
                 FALLBACK_ENTRY_CREDENTIALS_KWARG,

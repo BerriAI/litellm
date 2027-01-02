@@ -60,7 +60,7 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_llm import CustomLLM
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
-from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED_FIELD, ControlOptions
+from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED_FIELD, STREAM_USAGE_EXTRA_BODY_FIELD, ControlOptions
 from litellm.types.llms.openai import AllMessageValues, HttpxBinaryResponseContent, ResponsesAPIResponse
 from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.router import ForwardedClientHeaders
@@ -4533,6 +4533,20 @@ def test_openai_chat_applies_additional_drop_params_to_a_reasoning_object(
     )
 
     assert json.loads(openai_chat_route.calls[0].request.content).get("reasoning_effort") == expected_effort
+
+
+def test_openai_chat_keeps_the_extra_body_stream_options_of_a_call_that_does_not_stream(
+    openai_chat_route: respx.Route,
+):
+    litellm.completion(
+        model="openai/gpt-6.1-standard-only",
+        messages=[{"role": "user", "content": "hello"}],
+        extra_body={"stream_options": {"include_usage": False}},
+        api_key="fake-key",
+        **{STREAM_USAGE_EXTRA_BODY_FIELD: True},
+    )
+
+    assert json.loads(openai_chat_route.calls[0].request.content)["stream_options"] == {"include_usage": False}
 
 
 @pytest.mark.parametrize("key", ["reasoning", "reasoning_effort"])

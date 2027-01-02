@@ -117,6 +117,7 @@ from litellm.litellm_core_utils.chat_completion_agentic_loop import (
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout, StreamKind
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.exception_mapping_utils import mapped_stream_exception
+from litellm.litellm_core_utils.extra_body_stream_usage import extra_body_for_deployment_stream_usage
 from litellm.litellm_core_utils.get_litellm_params import (
     AGENTIC_LOOP_CONTROL_KWARGS_KEYS,
     AGENTIC_LOOP_TOOL_CHOICE_KEY,
@@ -241,6 +242,7 @@ from litellm.types.completion import (
 from litellm.types.integrations.custom_logger import provider_stream_params
 from litellm.types.litellm_params import (
     PROMPT_MANAGEMENT_APPLIED,
+    STREAM_USAGE_EXTRA_BODY_FIELD,
     ControlOptions,
     RetryStrategy,
     params_the_prompt_hook_changed,
@@ -5602,7 +5604,7 @@ def completion(
         reasoning_model_group: Final = model_group_from_metadata(
             routing_kwargs.get("metadata"), routing_kwargs.get("litellm_metadata")
         )
-        chat_params: Final = drop_refused_extra_body_reasoning(
+        reasoning_checked_params: Final = drop_refused_extra_body_reasoning(
             non_default_params,
             model=model,
             base_model=deployment_base_model,
@@ -5610,6 +5612,12 @@ def completion(
             api_base=reached_api_base,
             deployment_model_info=deployment_model_info,
             drop_params=drop_unsupported_reasoning,
+        )
+        chat_params: Final = extra_body_for_deployment_stream_usage(
+            reasoning_checked_params,
+            bills_stream_usage=stream is True and routing_kwargs.get(STREAM_USAGE_EXTRA_BODY_FIELD) is True,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
         )
         requested_output_config: Final = as_str_mapping(chat_params.get("output_config"))
         chat_reasoning: Final = resolve_chat_reasoning(

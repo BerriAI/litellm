@@ -112,6 +112,7 @@ def test_queue_chat_completions_drops_client_sent_stream_usage_flags(
         "priority": 0,
         "_litellm_strip_stream_usage": True,
         "_litellm_stream_usage_injected": True,
+        "_litellm_extra_body_stream_usage": True,
     }
     with auth_as():
         response: Final = client.post("/queue/chat/completions", json=payload)
@@ -119,6 +120,7 @@ def test_queue_chat_completions_drops_client_sent_stream_usage_flags(
     forwarded: Final = patched_queue.schedule_acompletion.call_args.kwargs
     assert "_litellm_strip_stream_usage" not in forwarded
     assert "_litellm_stream_usage_injected" not in forwarded
+    assert "_litellm_extra_body_stream_usage" not in forwarded
     assert forwarded["messages"] == [{"role": "user", "content": "hi"}]
 
 

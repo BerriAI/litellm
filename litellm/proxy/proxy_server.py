@@ -1273,7 +1273,11 @@ from litellm.secret_managers.main import (
     str_to_bool,
 )
 from litellm.types.integrations.slack_alerting import AlertType, SlackAlertingArgs
-from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
+from litellm.types.litellm_params import (
+    STREAM_USAGE_EXTRA_BODY_FIELD,
+    STREAM_USAGE_INJECTED_FIELD,
+    STREAM_USAGE_STRIPPED_FIELD,
+)
 from litellm.types.llms.anthropic import (
     AnthropicMessagesRequest,
     AnthropicResponse,
@@ -19528,10 +19532,6 @@ class _SupportsCopy(Protocol):
     def copy(self) -> object: ...
 
 
-class _SupportsPop(Protocol):
-    def pop(self, key: str, default: object = None, /) -> object: ...
-
-
 class _SupportsLower(Protocol):
     def lower(self) -> object: ...
 
@@ -22089,10 +22089,11 @@ async def async_queue_request(
     try:
         request_body = await parse_json_route_body(request)
         queued_body: Final = _UNTYPED_VALUE.validate_python(request_body)
-        require_attributes(queued_body, _SupportsPop, "pop").pop("_litellm_strip_stream_usage", None)
         str_keyed_body: Final = as_str_mapping(queued_body)
         data: Final = str_keyed_body if isinstance(str_keyed_body, dict) else {**unpackable_mapping(queued_body)}
+        data.pop(STREAM_USAGE_STRIPPED_FIELD, None)
         data.pop(STREAM_USAGE_INJECTED_FIELD, None)
+        data.pop(STREAM_USAGE_EXTRA_BODY_FIELD, None)
         drop_client_set_user_api_key_fields(data)
         strip_queued_request_callback_credentials(data)
         await refuse_s3_media_the_key_may_not_read(

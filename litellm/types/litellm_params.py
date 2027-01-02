@@ -60,6 +60,8 @@ ADDRESSED_RESPONSE_ID_FIELD: Final = "_litellm_addressed_response_id"
 ADDRESSED_COMPARISON_RESPONSE_ID_FIELD: Final = "_litellm_addressed_comparison_response_id"
 STREAM_USAGE_INJECTED_FIELD: Final = "_litellm_stream_usage_injected"
 STREAM_USAGE_STRIPPED_FIELD: Final = "_litellm_strip_stream_usage"
+STREAM_USAGE_EXTRA_BODY_FIELD: Final = "_litellm_extra_body_stream_usage"
+STREAM_USAGE_FIELDS: Final = (STREAM_USAGE_STRIPPED_FIELD, STREAM_USAGE_INJECTED_FIELD, STREAM_USAGE_EXTRA_BODY_FIELD)
 PROMPT_MANAGEMENT_APPLIED_FIELD: Final = "_litellm_prompt_management_applied"
 
 
@@ -491,6 +493,7 @@ class ProxyRequestState:
     )
     strip_stream_usage: bool | None = field(default=None, metadata=wire(STREAM_USAGE_STRIPPED_FIELD))
     stream_usage_injected: bool | None = field(default=None, metadata=wire(STREAM_USAGE_INJECTED_FIELD))
+    extra_body_stream_usage: bool | None = field(default=None, metadata=wire(STREAM_USAGE_EXTRA_BODY_FIELD))
     client_side_timeout: bool | None = None
     client_side_stream_ttft_timeout: bool | None = None
     model_file_id_mapping: Mapping[str, Mapping[str, str]] | None = None
