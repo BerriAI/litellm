@@ -350,6 +350,52 @@ async def test_pre_call_hook_keeps_every_value_when_secret_keys_redact_to_the_sa
     }
 
 
+@pytest.mark.asyncio
+async def test_pre_call_hook_masks_a_secret_in_a_replayed_answer_part_and_drops_the_logprobs_that_spell_it():
+    key: Final = "AKIA" + "".join(("Q", "7", "Z", "4")) * 4
+    tokens: Final = ("The deploy key is ", key[:2], key[2:4], key[4:12], key[12:], ".")
+    data: Final = {
+        "model": "gpt-4.1",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "What is the deploy key?"}]},
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": "".join(tokens),
+                        "annotations": [],
+                        "logprobs": [
+                            {
+                                "token": token,
+                                "bytes": list(token.encode()),
+                                "logprob": -0.1,
+                                "top_logprobs": [{"token": token, "bytes": list(token.encode()), "logprob": -0.1}],
+                            }
+                            for token in tokens
+                        ],
+                    }
+                ],
+            },
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Thanks."}]},
+        ],
+        "metadata": {},
+    }
+
+    await _guardrail().async_pre_call_hook(UserAPIKeyAuth(), DualCache(), data, "aresponses")
+
+    part: Final = data["input"][1]["content"][0]
+    spellings: Final = (
+        json.dumps(data, default=str),
+        "".join(entry["token"] for entry in part["logprobs"]),
+        b"".join(bytes(entry["bytes"]) for entry in part["logprobs"]).decode(),
+        "".join(entry["top_logprobs"][0]["token"] for entry in part["logprobs"]),
+    )
+    assert part["text"] == "The deploy key is [REDACTED]."
+    assert [spelling for spelling in spellings if key in spelling] == []
+
+
 @pytest.mark.parametrize(
     ("payload", "expected"),
     (
