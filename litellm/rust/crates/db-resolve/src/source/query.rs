@@ -1,6 +1,6 @@
 //! A database url's query: the keys this crate reads, and the pairs a url wrote.
 
-use url::Url;
+use url::form_urlencoded;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
 #[strum(serialize_all = "kebab-case")]
@@ -42,8 +42,12 @@ pub(crate) enum Key {
 pub(crate) struct Query(#[redact(with = "[REDACTED]")] Vec<(String, String)>);
 
 impl Query {
-    pub(crate) fn from_url(url: &Url) -> Self {
-        Self(url.query_pairs().into_owned().collect())
+    pub(crate) fn parse(text: &str) -> Self {
+        Self(
+            form_urlencoded::parse(text.as_bytes())
+                .into_owned()
+                .collect(),
+        )
     }
 
     /// The last value the url gives `key` that is not empty.
@@ -78,38 +82,33 @@ impl FromIterator<(Key, String)> for Query {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use url::Url;
 
     use super::{Key, Query, SslModeText};
 
-    fn query(text: &str) -> Query {
-        Query::from_url(&Url::parse(&format!("postgresql://u@db/proxy{text}")).unwrap())
-    }
-
     #[rstest]
-    #[case::the_last_value_wins("?schema=a&schema=b", Some("b"))]
-    #[case::an_empty_value_is_unset("?schema=", None)]
-    #[case::an_empty_value_does_not_hide_an_earlier_one("?schema=a&schema=", Some("a"))]
-    #[case::a_value_is_percent_decoded("?schema=a%20b", Some("a b"))]
-    #[case::another_key_is_not_read("?schemas=a", None)]
+    #[case::the_last_value_wins("schema=a&schema=b", Some("b"))]
+    #[case::an_empty_value_is_unset("schema=", None)]
+    #[case::an_empty_value_does_not_hide_an_earlier_one("schema=a&schema=", Some("a"))]
+    #[case::a_value_is_percent_decoded("schema=a%20b", Some("a b"))]
+    #[case::another_key_is_not_read("schemas=a", None)]
     fn a_key_reads_as_its_last_value_that_is_not_empty(
         #[case] text: &str,
         #[case] schema: Option<&str>,
     ) {
-        assert_eq!(query(text).get(Key::Schema), schema);
+        assert_eq!(Query::parse(text).get(Key::Schema), schema);
     }
 
     #[rstest]
     #[case::unset("", SslModeText::Prefer)]
-    #[case::a_libpq_mode("?sslmode=verify-ca", SslModeText::VerifyCa)]
-    #[case::a_mode_no_dialect_knows("?sslmode=allow", SslModeText::Unknown)]
-    #[case::a_mode_in_another_case("?sslmode=REQUIRE", SslModeText::Unknown)]
+    #[case::a_libpq_mode("sslmode=verify-ca", SslModeText::VerifyCa)]
+    #[case::a_mode_no_dialect_knows("sslmode=allow", SslModeText::Unknown)]
+    #[case::a_mode_in_another_case("sslmode=REQUIRE", SslModeText::Unknown)]
     #[case::the_marker_wins_over_the_mode(
-        "?sslmode=require&libpq_sslmode=verify-ca",
+        "sslmode=require&libpq_sslmode=verify-ca",
         SslModeText::VerifyCa
     )]
     fn the_ssl_mode_is_read_from_its_text(#[case] text: &str, #[case] mode: SslModeText) {
-        assert_eq!(query(text).ssl_mode(), mode);
+        assert_eq!(Query::parse(text).ssl_mode(), mode);
     }
 
     #[rstest]
@@ -117,7 +116,7 @@ mod tests {
     #[case::a_key_the_crate_does_not_read("password")]
     #[case::a_key_the_crate_reads("options")]
     fn debug_output_never_shows_a_value(#[case] name: &str) {
-        let shown = format!("{:?}", query(&format!("?{name}=credential-value")));
+        let shown = format!("{:?}", Query::parse(&format!("{name}=credential-value")));
 
         assert!(!shown.contains("credential-value"), "{shown}");
         assert!(shown.contains("[REDACTED]"), "{shown}");
@@ -130,6 +129,6 @@ mod tests {
         let built: Query = [(key, "value".to_owned())].into_iter().collect();
 
         assert_eq!(built.get(key), Some("value"));
-        assert_eq!(built, query(&format!("?{name}=value")));
+        assert_eq!(built, Query::parse(&format!("{name}=value")));
     }
 }
