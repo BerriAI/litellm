@@ -3491,11 +3491,9 @@ class CustomStreamWrapper:
             ).start()
 
     def log_failure_to_open_sync(self, error: Exception) -> None:
-        """Log a ``fetch_sync_stream`` failure for a caller that opens the stream outside litellm's call."""
         self._dispatch_sync_stream_failure(self._surfaced_error(error), traceback.format_exc())
 
     async def log_failure_to_open(self, error: Exception) -> None:
-        """Log a ``fetch_stream`` failure for a caller that opens the stream outside litellm's call."""
         await self._dispatch_stream_failure(self._surfaced_error(error), traceback.format_exc())
 
     def fetch_sync_stream(self):

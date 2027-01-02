@@ -2755,13 +2755,13 @@ class _DeploymentFailureLog(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.failures: tuple[tuple[type, object], ...] = ()  # rebind-ok: the failures logged so far, in order
-        self.logged: Final = threading.Event()
+        self._recording: Final = threading.Lock()
 
     def _record(self, kwargs: object) -> None:
         details: Final = cast(dict[str, object], kwargs)  # cast-ok: litellm's model_call_details
         payload: Final = cast(dict[str, object], details.get("standard_logging_object") or {})  # cast-ok: see above
-        self.failures = (*self.failures, (type(details.get("exception")), payload.get("model_id")))
-        self.logged.set()
+        with self._recording:
+            self.failures = (*self.failures, (type(details.get("exception")), payload.get("model_id")))
 
     def log_failure_event(self, kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
         self._record(kwargs)
@@ -2780,7 +2780,6 @@ def _router_with_a_spent_gemini_deployment(
 ) -> litellm.Router:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "callbacks", [failure_log])
-    litellm.in_memory_llm_clients_cache.flush_cache()
     _ = respx_mock.post(url__startswith=_GEMINI_API_BASE).mock(
         return_value=httpx.Response(429, json=_GEMINI_QUOTA_SPENT)
     )
@@ -2802,6 +2801,17 @@ def _router_with_a_spent_gemini_deployment(
     )
 
 
+def _tasks_started_since(before: frozenset[asyncio.Task[object]]) -> tuple[asyncio.Task[object], ...]:
+    current: Final = asyncio.current_task()
+    return tuple(task for task in asyncio.all_tasks() if task not in before and task is not current)
+
+
+def _unnamed_threads_started_since(before: frozenset[threading.Thread]) -> tuple[threading.Thread, ...]:
+    return tuple(
+        thread for thread in threading.enumerate() if thread not in before and thread.name.startswith("Thread-")
+    )
+
+
 @pytest.mark.asyncio
 @_FIRST_OUTPUT_DEADLINES
 async def test_an_async_router_logs_a_gemini_stream_that_fails_to_open_once_under_its_deployment(
@@ -2809,17 +2819,17 @@ async def test_an_async_router_logs_a_gemini_stream_that_fails_to_open_once_unde
 ) -> None:
     failure_log: Final = _DeploymentFailureLog()
     router: Final = _router_with_a_spent_gemini_deployment(monkeypatch, respx_mock, failure_log, stream_ttft_timeout)
+    tasks_before: Final[frozenset[asyncio.Task[object]]] = frozenset(asyncio.all_tasks())
 
     with pytest.raises(litellm.RateLimitError):
-        stream: Final = await router.acompletion(
-            model="gemini", messages=[{"role": "user", "content": "hi"}], stream=True
-        )
-        _ = [chunk async for chunk in stream]
+        _ = await router.acompletion(model="gemini", messages=[{"role": "user", "content": "hi"}], stream=True)
 
-    logged: Final = await anyio.to_thread.run_sync(failure_log.logged.wait, _WAIT_AT_MOST)
-    litellm.in_memory_llm_clients_cache.flush_cache()
-    assert logged
-    assert failure_log.failures == ((litellm.RateLimitError, "spent-gemini"),)
+    _ = await asyncio.wait_for(
+        asyncio.gather(*_tasks_started_since(tasks_before), return_exceptions=True), _WAIT_AT_MOST
+    )
+    assert failure_log.failures == ((litellm.RateLimitError, "spent-gemini"),), (
+        "a stream that fails to open must log exactly one failure, under the deployment that failed"
+    )
 
 
 @_FIRST_OUTPUT_DEADLINES
@@ -2828,11 +2838,13 @@ def test_a_sync_router_logs_a_gemini_stream_that_fails_to_open_once_under_its_de
 ) -> None:
     failure_log: Final = _DeploymentFailureLog()
     router: Final = _router_with_a_spent_gemini_deployment(monkeypatch, respx_mock, failure_log, stream_ttft_timeout)
+    threads_before: Final = frozenset(threading.enumerate())
 
     with pytest.raises(litellm.RateLimitError):
         _ = list(router.completion(model="gemini", messages=[{"role": "user", "content": "hi"}], stream=True))
 
-    logged: Final = failure_log.logged.wait(_WAIT_AT_MOST)
-    litellm.in_memory_llm_clients_cache.flush_cache()
-    assert logged
-    assert failure_log.failures == ((litellm.RateLimitError, "spent-gemini"),)
+    for thread in _unnamed_threads_started_since(threads_before):
+        thread.join(_WAIT_AT_MOST)
+    assert failure_log.failures == ((litellm.RateLimitError, "spent-gemini"),), (
+        "a stream that fails to open must log exactly one failure, under the deployment that failed"
+    )
