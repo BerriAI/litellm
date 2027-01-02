@@ -374,6 +374,7 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     max_tokens: Required[int | None]
     max_input_tokens: Required[int | None]
     max_output_tokens: Required[int | None]
+    max_context_tokens: ReadOnly[int | None]
     input_cost_per_token: Required[float | None]
     input_cost_per_token_flex: float | None  # OpenAI flex service tier pricing
     input_cost_per_token_priority: float | None  # OpenAI priority service tier pricing
@@ -4588,6 +4589,8 @@ DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS: Final[frozenset[str]] = frozenset(
     {"max_input_tokens", "max_output_tokens", "max_tokens"}
 )
 
+DEPLOYMENT_SCOPED_CONTEXT_WINDOW_FIELDS: Final[frozenset[str]] = frozenset({"max_context_tokens"})
+
 DEPLOYMENT_SCOPED_RATE_LIMIT_FIELDS: Final[frozenset[str]] = frozenset({"tpm", "rpm"})
 
 DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS: Final[frozenset[str]] = frozenset(
@@ -4613,6 +4616,7 @@ SHARED_BACKEND_MODEL_INFO_FIELDS: Final[frozenset[str]] = (
     - frozenset(CustomPricingLiteLLMParams.model_fields)
     - DEPLOYMENT_SCOPED_PRICING_FIELDS
     - DEPLOYMENT_SCOPED_CAPABILITY_FIELDS
+    - DEPLOYMENT_SCOPED_CONTEXT_WINDOW_FIELDS
     - DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS
     - DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS
     - DEPLOYMENT_SCOPED_RATE_LIMIT_FIELDS

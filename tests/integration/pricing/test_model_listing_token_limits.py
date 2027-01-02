@@ -1,14 +1,22 @@
 import json
 import uuid
 from collections.abc import Mapping
+from hashlib import sha256
 from pathlib import Path
 from typing import Final
 
 import pytest
-from litellm import get_model_info
-from integration._support.client import Gateway, object_value
+from integration._support.client import Gateway, eventually, object_value
 from integration._support.process import owned_proxy
+from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue
+
+from litellm import get_model_info
+
+MODEL_INFO_PATHS: Final = ("/model/info", "/v1/model/info", "/v2/model/info")
+
+ARGON: Final = "gemini/gemini-4-argon"
+CUSTOM_PRICE: Final = {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}
 
 SIBLING_LIMITS: Final = {"max_input_tokens": 4321, "max_output_tokens": 987}
 
@@ -118,6 +126,128 @@ def test_v1_models_keeps_a_sibling_override_off_a_plain_deployment_of_the_same_m
 
         assert _limits(listed_plain) == (catalog_info["max_input_tokens"], catalog_info["max_output_tokens"])
         assert _limits(listed_override) == (4321, 987)
+
+
+def _registered_model_info(gateway: Gateway, path: str, model: str) -> dict[str, JsonValue]:
+    entries: Final = gateway.get(path, {"model": model})["data"]
+    assert isinstance(entries, list)
+    return next(
+        object_value(object_value(entry)["model_info"])
+        for entry in entries
+        if object_value(entry)["model_name"] == model
+    )
+
+
+@pytest.mark.parametrize("path", MODEL_INFO_PATHS)
+def test_model_info_reports_the_shared_context_window_of_the_cost_map_or_the_deployment(
+    gateway: Gateway, path: str
+) -> None:
+    with gateway.scenario() as scenario:
+        overridden: Final = scenario.model(model=ARGON, model_info={"max_context_tokens": 4321})
+        plain: Final = scenario.model(model=ARGON)
+        other: Final = scenario.model(model="openai/gpt-4o-mini")
+
+        plain_info: Final = _registered_model_info(gateway, path, plain)
+        catalog_window: Final = get_model_info(ARGON).get("max_context_tokens")
+        assert isinstance(plain_info.get("max_context_tokens"), int), plain_info
+        assert plain_info["max_context_tokens"] == catalog_window
+        assert catalog_window != 4321
+        assert _registered_model_info(gateway, path, overridden)["max_context_tokens"] == 4321
+
+        other_info: Final = _registered_model_info(gateway, path, other)
+        assert "max_context_tokens" in other_info, other_info
+        assert other_info["max_context_tokens"] == get_model_info("openai/gpt-4o-mini")["max_context_tokens"]
+
+
+@pytest.mark.parametrize("path", MODEL_INFO_PATHS)
+def test_model_info_keeps_a_context_window_override_off_a_sibling_the_cost_map_does_not_list(
+    gateway: Gateway, path: str
+) -> None:
+    unlisted: Final = f"openai/custom-{uuid.uuid4().hex}"
+    with gateway.scenario() as scenario:
+        overridden: Final = scenario.model(model=unlisted, model_info={"max_context_tokens": 4321})
+        plain: Final = scenario.model(model=unlisted)
+
+        assert _registered_model_info(gateway, path, overridden)["max_context_tokens"] == 4321
+        plain_info: Final = _registered_model_info(gateway, path, plain)
+        assert plain_info.get("max_context_tokens") is None, plain_info
+
+
+def test_model_info_lookup_reports_the_catalog_window_without_a_deployment(gateway: Gateway) -> None:
+    info: Final = object_value(gateway.get("/utils/model_info", {"model": ARGON})["model_info"])
+    assert isinstance(info.get("max_context_tokens"), int), info
+    assert info["max_context_tokens"] == get_model_info(ARGON)["max_context_tokens"]
+
+
+def _gemini_reply(request: Request) -> Reply:
+    assert request.method == "POST"
+    assert request.target.split("?")[0].endswith(":generateContent"), request.target
+    assert b'"max_context_tokens"' not in request.body
+    return Reply(
+        body=json.dumps(
+            {
+                "candidates": [
+                    {"content": {"parts": [{"text": "ok"}], "role": "model"}, "finishReason": "STOP", "index": 0}
+                ],
+                "usageMetadata": {"promptTokenCount": 11, "candidatesTokenCount": 7, "totalTokenCount": 18},
+            }
+        ).encode()
+    )
+
+
+@pytest.mark.parametrize(
+    ("deployment_price", "request_price"),
+    (
+        pytest.param({}, {}, id="catalog-priced"),
+        pytest.param(CUSTOM_PRICE, {}, id="deployment-priced"),
+        pytest.param({}, CUSTOM_PRICE, id="request-priced"),
+    ),
+)
+def test_spend_row_records_the_shared_context_window_of_the_entry_that_priced_the_call(
+    gateway: Gateway,
+    deployment_price: Mapping[str, float],
+    request_price: Mapping[str, float],
+) -> None:
+    catalog: Final = get_model_info(ARGON)
+    price: Final = {**deployment_price, **request_price}
+    with wire_server(_gemini_reply) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model=ARGON,
+            api_base=wire.url,
+            model_info={"max_context_tokens": 4321},
+            configurable_clientside_auth_params=list(request_price),
+            **deployment_price,
+        )
+        key: Final = scenario.key(models=[model], metadata={"allow_client_pricing_override": True})
+        response: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": f"window {uuid.uuid4().hex}"}],
+                **request_price,
+            },
+            key=key,
+        )
+        assert response.status_code == 200, response.text
+        rows: Final = eventually(
+            lambda: gateway.rows(
+                'SELECT spend, metadata FROM "LiteLLM_SpendLogs" WHERE api_key=%s',
+                (sha256(key.encode()).hexdigest(),),
+            ),
+            lambda values: len(values) == 1,
+            seconds=70,
+        )
+    metadata: Final = rows[0]["metadata"]
+    parsed: Final = object_value(json.loads(metadata) if isinstance(metadata, str) else metadata)
+    logged: Final = object_value(object_value(parsed["model_map_information"])["model_map_value"])
+    window: Final = 4321 if price else catalog["max_context_tokens"]
+    assert isinstance(window, int)
+    assert logged["max_context_tokens"] == window, logged
+    input_rate: Final = price["input_cost_per_token"] if price else catalog["input_cost_per_token"]
+    output_rate: Final = price["output_cost_per_token"] if price else catalog["output_cost_per_token"]
+    assert input_rate is not None and output_rate is not None
+    assert float(str(rows[0]["spend"])) == pytest.approx(11 * input_rate + 7 * output_rate), rows
 
 
 def test_v1_models_carries_deployment_model_info_limits_for_an_unknown_model(gateway: Gateway) -> None:

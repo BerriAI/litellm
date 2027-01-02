@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import Final
 
 import pytest
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
+from pydantic import BaseModel, ConfigDict, JsonValue, PositiveInt, TypeAdapter
 
 import litellm
 from litellm.cost.entry import completion_cost
@@ -1865,6 +1865,53 @@ def test_gemini_4_argon_google_rows_carry_supports_continuation_in_both_cost_map
     }
     assert long_decode_rows <= main_rows, sorted(main_rows)
     assert _supports_continuation_rows(BACKUP_PRICES_PATH) == main_rows
+
+
+class _SharedWindowRow(BaseModel):
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    max_context_tokens: PositiveInt
+    max_input_tokens: int | None = None
+    max_output_tokens: int | None = None
+
+
+def _shared_window_rows(path: Path) -> Mapping[str, _SharedWindowRow]:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    return MappingProxyType(
+        {
+            key: _SharedWindowRow.model_validate(row)
+            for key, row in prices.items()
+            if key != "sample_spec" and isinstance(row, dict) and "max_context_tokens" in row
+        }
+    )
+
+
+def test_google_rows_with_a_unified_token_limit_declare_it_in_both_cost_map_copies() -> None:
+    main_rows: Final = _shared_window_rows(PRICES_PATH)
+    # input and output share one window on the latest Gemini models:
+    # https://docs.cloud.google.com/gemini/platform/models/start/get-started-with-gemini-4.md.txt and
+    # https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-argon (2026-12-29)
+    unified_limit_rows: Final = {
+        f"{provider}/{model}"
+        for provider, model in product(
+            ("gemini", "vertex_ai"),
+            ("gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium"),
+        )
+    } | {
+        f"vertex_ai/{model}-cyber-permissive"
+        for model in ("gemini-4-argon", "gemini-4-carbon", "gemini-4-neon", "gemini-helium")
+    }
+    assert unified_limit_rows <= main_rows.keys(), sorted(main_rows)
+    assert _shared_window_rows(BACKUP_PRICES_PATH) == main_rows
+
+
+def test_a_shared_context_window_is_never_smaller_than_the_input_or_output_limit() -> None:
+    too_small: Final = {
+        key: row
+        for key, row in _shared_window_rows(PRICES_PATH).items()
+        if row.max_context_tokens < max(row.max_input_tokens or 0, row.max_output_tokens or 0)
+    }
+    assert too_small == {}
 
 
 def test_gemini_4_rows_share_the_gemini_3_search_allowance_in_both_cost_map_copies() -> None:

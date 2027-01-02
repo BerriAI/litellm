@@ -926,6 +926,20 @@ def test_supports_continuation_is_unset_when_the_cost_map_omits_it(
     assert litellm.get_model_info(model).get("supports_continuation") is None
 
 
+@pytest.mark.parametrize("row_window", [{"max_context_tokens": 1000}, {}], ids=["shared-window", "no-shared-window"])
+def test_get_model_info_reports_the_shared_context_window_only_when_the_row_sets_one(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, row_window: dict[str, int]
+) -> None:
+    model: Final = "gemini/context-window-model"
+    split_limits: Final = {"max_input_tokens": 900, "max_output_tokens": 300}
+    monkeypatch.setitem(
+        litellm.model_cost, model, {"litellm_provider": "gemini", "mode": "chat", **split_limits, **row_window}
+    )
+    info: Final = litellm.get_model_info(model)
+    assert info["max_context_tokens"] == row_window.get("max_context_tokens")
+    assert (info["max_input_tokens"], info["max_output_tokens"], info["max_tokens"]) == (900, 300, 300)
+
+
 def test_get_optional_params_image_gen():
     from litellm.llms.azure.image_generation import AzureGPTImageGenerationConfig
 
@@ -1575,6 +1589,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "code_interpreter_cost_per_session": {"type": "number"},
             "inference_geo": {"type": "string"},
             "litellm_provider": {"type": "string"},
+            "max_context_tokens": {"type": "number"},
             "max_input_tokens": {"type": "number"},
             "max_output_tokens": {"type": "number"},
             "max_tokens": {"type": "number"},
