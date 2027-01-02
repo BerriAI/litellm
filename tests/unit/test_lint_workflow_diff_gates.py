@@ -90,6 +90,7 @@ class WorkflowJob(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     defaults: JobDefaults = Field(default_factory=JobDefaults)
+    condition: str = Field(default="", alias="if")
     steps: tuple[WorkflowStep, ...] = ()
 
 
@@ -267,12 +268,19 @@ def _event_context(pull_request: Mapping[str, str]) -> Mapping[str, str]:
         {
             "github.repository": REPOSITORY,
             "github.token": "fake-token",
+            "github.event_name": "pull_request",
+            "github.sha": pull_request.get("head.sha", ""),
             **{f"github.event.pull_request.{field}": value for field, value in pull_request.items()},
         }
     )
 
 
 def _context_value(context: Mapping[str, str], expression: str) -> str:
+    first, operator, fallback = expression.partition("||")
+    if operator:
+        return _context_value(context, first.strip()) or _context_value(context, fallback.strip())
+    if expression.startswith(("github.event.pull_request.", "github.event.merge_group.")):
+        return context.get(expression, "")
     if expression not in context:
         pytest.fail(f"the fake runner has no value for ${{{{ {expression} }}}}")
     return context[expression]
@@ -287,8 +295,8 @@ def _install_tool(path: Path, script: str) -> None:
     path.chmod(0o755)
 
 
-def _runner(tmp_path: Path, upstream: StaleBaseUpstream, pull_request: Mapping[str, str], live_base_ref: str) -> Runner:
-    runner: Final = Runner(tmp_path, upstream, live_base_ref, _event_context(pull_request))
+def _runner(tmp_path: Path, upstream: StaleBaseUpstream, context: Mapping[str, str], live_base_ref: str) -> Runner:
+    runner: Final = Runner(tmp_path, upstream, live_base_ref, context)
     runner.tools.mkdir()
     runner.temp.mkdir()
     for name, script in (("gh", FAKE_GH), ("npm", FAKE_ARGV_RECORDER), ("uv", FAKE_ARGV_RECORDER)):
@@ -298,7 +306,7 @@ def _runner(tmp_path: Path, upstream: StaleBaseUpstream, pull_request: Mapping[s
 
 def _check_out_like_the_job(job: WorkflowJob, runner: Runner) -> None:
     checkout: Final = next(step for step in job.steps if step.uses.startswith("actions/checkout@"))
-    ref: Final = _resolved(checkout.with_.get("ref", "${{ github.event.pull_request.head.sha }}"), runner.context)
+    ref: Final = _resolved(checkout.with_.get("ref", "${{ github.sha }}"), runner.context)
     _git(runner.root, "init", "-q", str(runner.checkout))
     _git(runner.checkout, "remote", "add", "origin", f"file://{runner.upstream.path}")
     _git(runner.checkout, "fetch", "-q", "--no-tags", "--depth=1", "origin", ref)
@@ -480,12 +488,96 @@ def test_merge_base_step_hands_its_consumer_the_events_base_unless_that_branch_i
             "user.type": "User",
         }
     )
-    runner: Final = _runner(tmp_path, upstream, pull_request, live_base_ref)
+    runner: Final = _runner(tmp_path, upstream, _event_context(pull_request), live_base_ref)
     _check_out_like_the_job(step.job, runner)
     _run_step(step.step, step.job, runner.context, runner)
     consumer: Final = CONSUMERS[step.job_key]
     measured_ref: Final = event_base_ref if event_base_ref in upstream.tip_by_ref else live_base_ref
     assert consumer.observe(StepRun(step, runner)) == consumer.expect(upstream, measured_ref)
+
+
+MERGE_GROUP_JOBS: Final = frozenset(
+    {
+        "test-linting.yml:python",
+        "test-linting.yml:typecheck",
+        "test-linting.yml:ui",
+        "test-unit.yml:unit",
+        "test-unit.yml:unit-python-310",
+        "cost-map-guard.yml:cost-map-guard",
+    }
+)
+
+
+def _merge_group_context(upstream: StaleBaseUpstream, base_branch: str) -> Mapping[str, str]:
+    return MappingProxyType(
+        {
+            "github.repository": REPOSITORY,
+            "github.token": "fake-token",
+            "github.event_name": "merge_group",
+            "github.sha": upstream.head,
+            "github.event.merge_group.base_sha": upstream.tip_by_ref["main"],
+            "github.event.merge_group.base_ref": f"refs/heads/{base_branch}",
+            "github.event.merge_group.head_sha": upstream.head,
+            "github.event.merge_group.head_ref": f"refs/heads/gh-readonly-queue/{base_branch}/group",
+        }
+    )
+
+
+def _plan_outputs_on_a_merge_group(
+    tmp_path: Path, upstream: StaleBaseUpstream, workflow: str, base_branch: str
+) -> Mapping[str, str]:
+    job: Final = _workflow(WORKFLOWS_DIR / workflow).jobs["plan"]
+    step: Final = next(step for step in job.steps if step.id == "plan")
+    expressions: Final = GITHUB_EXPRESSION.findall(" ".join(step.env.values()))
+    decisions: Final = {expression: "run" for expression in expressions if expression.startswith("steps.")}
+    context: Final = MappingProxyType({**_merge_group_context(upstream, base_branch), **decisions})
+    runner: Final = _runner(tmp_path, upstream, context, "main")
+    _check_out_like_the_job(job, runner)
+    _run_step(step, job, context, runner)
+    return _key_values(runner.github_output)
+
+
+def test_lint_plan_runs_every_lint_job_on_a_merge_group(tmp_path: Path, upstream: StaleBaseUpstream) -> None:
+    outputs: Final = _plan_outputs_on_a_merge_group(tmp_path, upstream, "test-linting.yml", "main")
+    excluded_by_mode: Final = f"mode != '{outputs['mode']}'"
+    assert json.loads(outputs["skipped"]) == []
+    assert not {job_id for job_id, job in _workflow(WORKFLOW).jobs.items() if excluded_by_mode in job.condition}
+
+
+@pytest.mark.parametrize(
+    ("base_branch", "release_base"),
+    (("main", "false"), ("rc/1.2.3", "true"), ("stable/1.2", "true"), ("lts/1", "true")),
+)
+def test_unit_plan_reads_the_release_base_from_a_merge_group(
+    tmp_path: Path, upstream: StaleBaseUpstream, base_branch: str, release_base: str
+) -> None:
+    outputs: Final = _plan_outputs_on_a_merge_group(tmp_path, upstream, "test-unit.yml", base_branch)
+    assert outputs["release-base"] == release_base
+
+
+@pytest.mark.parametrize(
+    "step",
+    tuple(
+        step
+        for step in MERGE_BASE_STEPS
+        if step.job_key in MERGE_GROUP_JOBS
+    ),
+    ids=lambda step: step.job_key,
+)
+def test_merge_group_steps_use_the_group_revisions_and_lint_all_ui_files(
+    upstream: StaleBaseUpstream, tmp_path: Path, step: MergeBaseStep
+) -> None:
+    context: Final = _merge_group_context(upstream, "main")
+    runner: Final = _runner(tmp_path, upstream, context, "main")
+    _check_out_like_the_job(step.job, runner)
+    _run_step(step.step, step.job, context, runner)
+    run: Final = StepRun(step, runner)
+    if step.job_key == "test-linting.yml:ui":
+        files: Final = _git(upstream.path, "ls-tree", "-r", "--name-only", f"{upstream.head}:{UI_DASHBOARD}")
+        assert _ui_files_queued_for_prettier(run) == frozenset(files.splitlines())
+        return
+    consumer: Final = CONSUMERS[step.job_key]
+    assert consumer.observe(run) == consumer.expect(upstream, "main")
 
 
 COST_MAP: Final = "model_prices_and_context_window.json"
@@ -533,7 +625,7 @@ def test_cost_map_guard_loads_the_cost_map_the_merge_would_ship(tmp_path: Path) 
             "user.type": "User",
         }
     )
-    runner: Final = _runner(tmp_path, upstream, pull_request, "main")
+    runner: Final = _runner(tmp_path, upstream, _event_context(pull_request), "main")
     _install_tool(runner.tools / "cargo", FAKE_CARGO_LOADER)
     job: Final = _workflow(WORKFLOWS_DIR / "cost-map-guard.yml").jobs["cost-map-guard"]
     _check_out_like_the_job(job, runner)
@@ -732,7 +824,7 @@ def test_a_job_on_the_pr_head_runs_its_lint_tools_from_wherever_the_head_keeps_t
     tmp_path: Path, upstream: StaleBaseUpstream, job_id: str, layout: str
 ) -> None:
     job: Final = _workflow(WORKFLOW).jobs[job_id]
-    runner: Final = _runner(tmp_path, upstream, MappingProxyType({}), "main")
+    runner: Final = _runner(tmp_path, upstream, _event_context(MappingProxyType({})), "main")
     _install_tool(runner.tools / "uv", FAKE_UV)
     _install_tool(runner.tools / "python", FAKE_PYTHON)
     head: Final = _check_out_repo_in_layout(runner.checkout, LAYOUTS[layout])
