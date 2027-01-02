@@ -19,6 +19,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     get_httpx_client,
 )
+from litellm.llms.custom_httpx.stream_close import SyncStreamThatClosesItsResponse
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 from litellm.utils import CustomStreamWrapper
@@ -102,8 +103,9 @@ def make_sync_call(
         )
     else:
         decoder: Final = AWSEventStreamDecoder(model=model, json_mode=json_mode)
-        completion_stream = decoder.iter_bytes(
-            response.iter_bytes(chunk_size=stream_chunk_size), response_headers=response.headers
+        completion_stream = SyncStreamThatClosesItsResponse(
+            decoder.iter_bytes(response.iter_bytes(chunk_size=stream_chunk_size), response_headers=response.headers),
+            response,
         )
 
     # LOGGING

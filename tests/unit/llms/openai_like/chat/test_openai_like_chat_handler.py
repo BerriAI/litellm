@@ -1,5 +1,7 @@
+import gc
 import json
-from collections.abc import Callable
+import threading
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import datetime
 from typing import Final
 
@@ -303,3 +305,54 @@ def test_sync_non_stream_read_timeout_maps_to_a_408() -> None:
         _complete(client, acompletion=False, stream=False, timeout=8.0)
 
     assert raised.value.status_code == 408
+
+
+class _ClosableSseBody(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.closed: Final = threading.Event()
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield f"data: {json.dumps(_ANSWER_CHUNK)}\n\ndata: [DONE]\n\n".encode()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield f"data: {json.dumps(_ANSWER_CHUNK)}\n\ndata: [DONE]\n\n".encode()
+
+    def close(self) -> None:
+        self.closed.set()
+
+    async def aclose(self) -> None:
+        self.closed.set()
+
+
+def _replies_with(body: _ClosableSseBody) -> httpx.MockTransport:
+    return httpx.MockTransport(lambda _request: httpx.Response(200, stream=body))
+
+
+def _open_unread_sync_stream_then_leave(body: _ClosableSseBody, *, close_first: bool) -> None:
+    client: Final = HTTPHandler(client=httpx.Client(transport=_replies_with(body)))
+    stream: Final = _complete(client, acompletion=False, stream=True, timeout=8.0)
+    if close_first:
+        stream.close()
+
+
+@pytest.mark.parametrize("close_first", [True, False], ids=["closed", "dropped"])
+def test_an_unread_sync_stream_gives_back_its_response(close_first: bool) -> None:
+    body: Final = _ClosableSseBody()
+    gc.disable()
+    try:
+        _open_unread_sync_stream_then_leave(body, close_first=close_first)
+        assert body.closed.is_set()
+    finally:
+        gc.enable()
+
+
+@pytest.mark.asyncio
+async def test_closing_an_unread_async_stream_gives_back_its_response() -> None:
+    body: Final = _ClosableSseBody()
+    stream: Final = await _complete(
+        AsyncHTTPHandler(transport=_replies_with(body)), acompletion=True, stream=True, timeout=8.0
+    )
+
+    await stream.aclose()
+
+    assert body.closed.is_set()

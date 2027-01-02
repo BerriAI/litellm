@@ -21,6 +21,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
 )
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
+from litellm.llms.custom_httpx.stream_close import SyncStreamThatClosesItsResponse
 from litellm.types.utils import TextChoices
 from litellm.utils import CustomStreamWrapper, TextCompletionResponse
 
@@ -344,7 +345,7 @@ class CodestralTextCompletion:
                 stream=stream,
             )
             _response: Final = CustomStreamWrapper(
-                iter_sse_lines(response.iter_text()),
+                SyncStreamThatClosesItsResponse(iter_sse_lines(response.iter_text()), response),
                 model,
                 custom_llm_provider="text-completion-codestral",
                 logging_obj=logging_obj,

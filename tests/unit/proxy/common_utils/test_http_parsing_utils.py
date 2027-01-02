@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import gc
 import gzip
 import importlib
 import io
@@ -250,11 +251,13 @@ async def test_json_body_at_the_nesting_limit_still_parses_through_the_fallback(
 
 def _python_calls_to_decode(text: str) -> int:
     calls: Final[list[object]] = []
+    gc.disable()
     sys.setprofile(lambda _frame, event, _arg: calls.append(event) if event == "call" else None)
     try:
         decoded: Final = http_parsing_utils.decode_json_within_nesting_limit(text)
     finally:
         sys.setprofile(None)
+        gc.enable()
     assert isinstance(decoded, http_parsing_utils.DecodedJson), decoded
     return len(calls)
 

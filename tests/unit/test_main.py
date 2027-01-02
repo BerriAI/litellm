@@ -6402,6 +6402,30 @@ def test_maritalk_stream_sends_the_stream_timeout_to_the_upstream_request(respx_
     assert route.calls[0].request.extensions["timeout"]["read"] == 8.0
 
 
+@pytest.mark.parametrize(
+    ("model", "api_base"),
+    [("maritalk/sabia-3", "https://maritalk.example/api"), ("amazon_nova/nova-pro-v1", "https://nova.example/v1")],
+)
+async def test_an_async_stream_on_maritalk_and_amazon_nova_returns_its_chunks(
+    model: str, api_base: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    chunk: Final = {"id": "chatcmpl-async", "choices": [{"index": 0, "delta": {"content": "oi"}}]}
+    respx_mock.post(f"{api_base}/chat/completions").respond(
+        200, content=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+    )
+
+    response: Final = await litellm.acompletion(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        api_key="fake-key",
+        api_base=api_base,
+    )
+
+    assert "".join([part.choices[0].delta.content or "" async for part in response]) == "oi"
+
+
 _FOUNDRY_RESPONSES_FUNCTION_CALL_BODY: Final = {
     "id": "resp_foundry",
     "object": "response",

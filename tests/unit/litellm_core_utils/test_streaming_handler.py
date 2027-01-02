@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import gc
 import itertools
 import json
 import logging
@@ -13051,6 +13052,194 @@ async def test_leaving_an_async_with_block_closes_the_provider_stream():
     async with _wrapper_over(stream):
         pass
     assert stream.close_calls == 1
+
+
+class _RecordingSseBody(httpx.SyncByteStream):
+    def __init__(self) -> None:
+        self.closed: Final = threading.Event()
+
+    def __iter__(self) -> Iterator[bytes]:
+        for index in range(20):
+            chunk: Final = {
+                "id": "chatcmpl-dropped",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "dropped-stream-model",
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": f"word{index} "}}],
+            }
+            yield f"data: {json.dumps(chunk)}\n\n".encode()
+        yield b"data: [DONE]\n\n"
+
+    def close(self) -> None:
+        self.closed.set()
+
+
+def _sse_client(body: _RecordingSseBody) -> httpx.Client:
+    return httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=body)
+        )
+    )
+
+
+def _sync_stream_on(route: str, body: _RecordingSseBody) -> CustomStreamWrapper:
+    messages: Final = [{"role": "user", "content": "hi"}]
+    if route == "openai":
+        return completion(
+            model="openai/gpt-5.4-mini",
+            messages=messages,
+            stream=True,
+            client=OpenAI(api_key="test-key", base_url="http://openai.test/v1", http_client=_sse_client(body)),
+        )
+    return completion(
+        model=f"{route}/dropped-stream-model",
+        messages=messages,
+        stream=True,
+        api_key="test-key",
+        api_base=f"http://{route}.test/v1",
+        client=HTTPHandler(client=_sse_client(body)),
+    )
+
+
+def _read_then_drop(route: str, body: _RecordingSseBody, chunks_read: int) -> None:
+    stream: Final = _sync_stream_on(route, body)
+    _ = list(islice(stream, chunks_read))
+
+
+@pytest.mark.parametrize("route", ["openai", "hosted_vllm", "databricks"])
+@pytest.mark.parametrize("chunks_read", [0, 1])
+def test_a_dropped_sync_stream_closes_its_response_without_garbage_collection(route: str, chunks_read: int):
+    body: Final = _RecordingSseBody()
+    gc.disable()
+    try:
+        _read_then_drop(route, body, chunks_read)
+        assert body.closed.wait(timeout=10)
+    finally:
+        gc.enable()
+
+
+class _PoolLockedSseBody(_RecordingSseBody):
+    def __init__(self, pool_lock: threading.Lock) -> None:
+        super().__init__()
+        self.pool_lock: Final = pool_lock
+        self.close_blocked_on_its_own_thread: Final = threading.Event()
+
+    def close(self) -> None:
+        if not self.pool_lock.acquire(timeout=2):
+            self.close_blocked_on_its_own_thread.set()
+            return
+        self.pool_lock.release()
+        super().close()
+
+
+class _SelfReferencingHolder:
+    def __init__(self, stream: CustomStreamWrapper) -> None:
+        self.stream: Final = stream
+        self.holder: Final = self
+
+
+def _drop_unread_inside_a_reference_cycle(route: str, body: _RecordingSseBody) -> None:
+    _ = _SelfReferencingHolder(_sync_stream_on(route, body))
+
+
+@pytest.mark.parametrize("route", ["openai", "hosted_vllm", "databricks"])
+def test_an_unread_sync_stream_the_collector_frees_inside_the_pool_lock_closes_without_deadlocking(route: str):
+    pool_lock: Final = threading.Lock()
+    body: Final = _PoolLockedSseBody(pool_lock)
+    gc.disable()
+    try:
+        _drop_unread_inside_a_reference_cycle(route, body)
+        with pool_lock:
+            _ = gc.collect()
+        assert not body.close_blocked_on_its_own_thread.is_set()
+        assert body.closed.wait(timeout=10)
+    finally:
+        gc.enable()
+
+
+def _drop_unread_with_litellm_params_that_are_not_a_dict(body: _RecordingSseBody) -> None:
+    stream: Final = _sync_stream_on("hosted_vllm", body)
+    stream.logging_obj.model_call_details["litellm_params"] = "not-a-dict"
+
+
+def test_a_dropped_sync_stream_closes_when_its_litellm_params_are_not_a_dict():
+    body: Final = _RecordingSseBody()
+    gc.disable()
+    try:
+        _drop_unread_with_litellm_params_that_are_not_a_dict(body)
+        assert body.closed.is_set()
+    finally:
+        gc.enable()
+
+
+def _open_unread_sync_stream_then_leave(route: str, *, close_first: bool) -> None:
+    stream: Final = completion(
+        model=route,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        api_key="test-key",
+        aws_access_key_id="test-key-id",
+        aws_secret_access_key="test-key-secret",
+        aws_region_name="us-east-1",
+    )
+    if close_first:
+        stream.close()
+
+
+def _replies_with(body: _RecordingSseBody) -> Callable[[httpx.Request], httpx.Response]:
+    return lambda _request: httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=body)
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "cohere_chat/command-a-03-2025",
+        "text-completion-codestral/codestral-latest",
+        "bedrock/converse/anthropic.claude-sonnet-5-6",
+    ],
+)
+@pytest.mark.parametrize("close_first", [True, False], ids=["closed", "dropped"])
+def test_an_unread_sync_stream_on_a_route_with_its_own_stream_reader_gives_back_its_response(
+    route: str, close_first: bool
+):
+    body: Final = _RecordingSseBody()
+    gc.disable()
+    try:
+        with respx.mock(assert_all_called=False, assert_all_mocked=False) as upstream:
+            upstream.post().mock(side_effect=_replies_with(body))
+            _open_unread_sync_stream_then_leave(route, close_first=close_first)
+        assert body.closed.is_set()
+    finally:
+        gc.enable()
+
+
+class _RecordingAsyncSseBody(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.closed: Final = threading.Event()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b"data: [DONE]\n\n"
+
+    async def aclose(self) -> None:
+        self.closed.set()
+
+
+@pytest.mark.asyncio
+async def test_closing_an_unread_async_stream_on_a_route_with_its_own_stream_reader_gives_back_its_response(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    body: Final = _RecordingAsyncSseBody()
+    with respx.mock(assert_all_called=False, assert_all_mocked=False) as upstream:
+        upstream.post().mock(return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=body))
+        stream: Final = await litellm.acompletion(
+            model="cohere_chat/command-a-03-2025",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            api_key="test-key",
+        )
+        await stream.aclose()
+    assert body.closed.is_set()
 
 
 def _final_chunk_with_dict_usage(choices) -> ModelResponseStream:

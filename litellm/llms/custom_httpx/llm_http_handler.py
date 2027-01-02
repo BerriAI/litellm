@@ -205,7 +205,11 @@ from litellm.llms.custom_httpx.http_handler import (
     header_value,
 )
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
-from litellm.llms.custom_httpx.stream_close import aiter_bytes_then_close
+from litellm.llms.custom_httpx.stream_close import (
+    AsyncStreamThatClosesItsResponse,
+    SyncStreamThatClosesItsResponse,
+    aiter_bytes_then_close,
+)
 from litellm.llms.openai.common_utils import read_create_answer
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
@@ -294,6 +298,32 @@ from litellm.utils import (
     ProviderConfigManager,
     async_pre_call_deployment_hook,
 )
+
+
+@runtime_checkable
+class _Chunks(Protocol):
+    def __iter__(self) -> Iterator[object]: ...
+
+    def __next__(self) -> object: ...
+
+
+@runtime_checkable
+class _AsyncChunks(Protocol):
+    def __aiter__(self) -> AsyncIterator[object]: ...
+
+    async def __anext__(self) -> object: ...
+
+
+def _sync_stream_that_closes(stream: object, response: httpx.Response) -> object:
+    if isinstance(stream, BaseModelResponseIterator) or not isinstance(stream, _Chunks):
+        return stream
+    return SyncStreamThatClosesItsResponse(iter(stream), response)
+
+
+def _async_stream_that_closes(stream: object, response: httpx.Response) -> object:
+    if isinstance(stream, BaseModelResponseIterator) or not isinstance(stream, _AsyncChunks):
+        return stream
+    return AsyncStreamThatClosesItsResponse(aiter(stream), response)
 
 
 def _merge_headers_case_insensitive(
@@ -1822,7 +1852,7 @@ class BaseLLMHTTPHandler:
 
             completion_stream: object = MockResponseIterator(model_response=model_response, json_mode=json_mode)
         else:
-            completion_stream = provider_config.get_model_response_iterator_for_request(
+            provider_stream: Final = provider_config.get_model_response_iterator_for_request(
                 streaming_response=iter_sse_lines(response.iter_text()),
                 sync_stream=True,
                 json_mode=json_mode,
@@ -1830,8 +1860,9 @@ class BaseLLMHTTPHandler:
                 logging_obj=logging_obj,
                 litellm_params=litellm_params,
             )
-            if isinstance(completion_stream, BaseModelResponseIterator):
-                completion_stream.http_response = response
+            if isinstance(provider_stream, BaseModelResponseIterator):
+                provider_stream.http_response = response
+            completion_stream = _sync_stream_that_closes(provider_stream, response)
 
         # LOGGING
         logging_obj.post_call(
@@ -1966,7 +1997,7 @@ class BaseLLMHTTPHandler:
 
             completion_stream: object = MockResponseIterator(model_response=model_response, json_mode=json_mode)
         else:
-            completion_stream = provider_config.get_model_response_iterator_for_request(
+            provider_stream: Final = provider_config.get_model_response_iterator_for_request(
                 streaming_response=aiter_sse_lines(response.aiter_text()),
                 sync_stream=False,
                 json_mode=json_mode,
@@ -1974,8 +2005,9 @@ class BaseLLMHTTPHandler:
                 logging_obj=logging_obj,
                 litellm_params=litellm_params,
             )
-            if isinstance(completion_stream, BaseModelResponseIterator):
-                completion_stream.http_response = response
+            if isinstance(provider_stream, BaseModelResponseIterator):
+                provider_stream.http_response = response
+            completion_stream = _async_stream_that_closes(provider_stream, response)
         # LOGGING
         logging_obj.post_call(
             input=messages,

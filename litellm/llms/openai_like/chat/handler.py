@@ -20,6 +20,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import without_tex
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, decode_error_body
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
+from litellm.llms.custom_httpx.stream_close import AsyncStreamThatClosesItsResponse, SyncStreamThatClosesItsResponse
 from litellm.llms.databricks.streaming_utils import ModelResponseIterator
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.llms.openai.openai import OpenAIConfig
@@ -60,13 +61,16 @@ async def make_call(
     response: Final = await client.post(api_base, headers=headers, data=data, stream=not fake_stream, timeout=timeout)
 
     if streaming_decoder is not None:
-        completion_stream = streaming_decoder.aiter_bytes(response.aiter_bytes(chunk_size=1024))
+        completion_stream = AsyncStreamThatClosesItsResponse(
+            streaming_decoder.aiter_bytes(response.aiter_bytes(chunk_size=1024)), response
+        )
     elif fake_stream:
         model_response: Final = _fake_streamed_model_response(_DECODED_JSON.validate_python(response.json()))
         completion_stream = MockResponseIterator(model_response=model_response)
     else:
-        completion_stream = ModelResponseIterator(
-            streaming_response=aiter_sse_lines(response.aiter_text()), sync_stream=False
+        completion_stream = AsyncStreamThatClosesItsResponse(
+            aiter(ModelResponseIterator(streaming_response=aiter_sse_lines(response.aiter_text()), sync_stream=False)),
+            response,
         )
     # LOGGING
     logging_obj.post_call(
@@ -100,13 +104,15 @@ def make_sync_call(
         raise OpenAILikeError(status_code=response.status_code, message=decode_error_body(response.read(), response))
 
     if streaming_decoder is not None:
-        completion_stream = streaming_decoder.iter_bytes(response.iter_bytes(chunk_size=1024))
+        completion_stream = SyncStreamThatClosesItsResponse(
+            streaming_decoder.iter_bytes(response.iter_bytes(chunk_size=1024)), response
+        )
     elif fake_stream:
         model_response: Final = _fake_streamed_model_response(_DECODED_JSON.validate_python(response.json()))
         completion_stream = MockResponseIterator(model_response=model_response)
     else:
-        completion_stream = ModelResponseIterator(
-            streaming_response=iter_sse_lines(response.iter_text()), sync_stream=True
+        completion_stream = SyncStreamThatClosesItsResponse(
+            ModelResponseIterator(streaming_response=iter_sse_lines(response.iter_text()), sync_stream=True), response
         )
 
     # LOGGING

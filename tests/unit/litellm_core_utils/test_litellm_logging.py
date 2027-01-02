@@ -1039,6 +1039,7 @@ def _request_logging(
     callback: _Callback = "",
     logger_fn: object = None,
     request_debug: bool = False,
+    acompletion: bool = False,
 ) -> LitellmLogging:
     request_logging: Final = LitellmLogging(
         model=_RETENTION_MODEL,
@@ -1055,7 +1056,7 @@ def _request_logging(
         dynamic_async_failure_callbacks=[callback] if callback_list == "dynamic_async_failure_callbacks" else None,
     )
     request_logging.update_environment_variables(
-        litellm_params={"logger_fn": logger_fn, "litellm_request_debug": request_debug},
+        litellm_params={"logger_fn": logger_fn, "litellm_request_debug": request_debug, "acompletion": acompletion},
         optional_params={},
     )
     return request_logging
@@ -1141,6 +1142,52 @@ def test_post_call_leaves_values_that_are_not_json_objects_untouched(response: o
     request_logging.post_call(original_response=response)
 
     assert request_logging.model_call_details["original_response"] is response
+
+
+class _SyncAndAsyncChunkIterator:
+    def __iter__(self) -> "_SyncAndAsyncChunkIterator":
+        return self
+
+    def __next__(self) -> str:
+        raise StopIteration
+
+    def __aiter__(self) -> "_SyncAndAsyncChunkIterator":
+        return self
+
+    async def __anext__(self) -> str:
+        raise StopAsyncIteration
+
+
+@pytest.mark.usefixtures("no_response_readers")
+def test_post_call_does_not_keep_a_sync_stream_it_is_handed() -> None:
+    request_logging: Final = _request_logging()
+    stream: Final = _SyncAndAsyncChunkIterator()
+
+    request_logging.post_call(original_response=stream)
+
+    retained: Final = request_logging.model_call_details["original_response"]
+    assert retained is not stream
+    assert isinstance(retained, str)
+
+
+@pytest.mark.usefixtures("no_response_readers")
+def test_post_call_logs_a_stream_when_litellm_params_is_not_a_dict() -> None:
+    request_logging: Final = _request_logging()
+    request_logging.model_call_details["litellm_params"] = "not-a-dict"
+
+    request_logging.post_call(original_response=_SyncAndAsyncChunkIterator())
+
+    assert isinstance(request_logging.model_call_details["original_response"], str)
+
+
+@pytest.mark.usefixtures("no_response_readers")
+def test_post_call_keeps_an_async_stream_it_is_handed() -> None:
+    request_logging: Final = _request_logging(acompletion=True)
+    stream: Final = _SyncAndAsyncChunkIterator()
+
+    request_logging.post_call(original_response=stream)
+
+    assert request_logging.model_call_details["original_response"] is stream
 
 
 @pytest.mark.usefixtures("no_response_readers")
