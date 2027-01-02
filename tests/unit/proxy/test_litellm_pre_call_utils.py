@@ -94,6 +94,8 @@ from litellm.proxy.litellm_pre_call_utils import (
 )
 from litellm.proxy.pricing_currency import ReferenceRateLookup
 from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting, get_logging_payload
+from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
+from litellm.responses.mcp.tool_precheck import names_whole_gateway
 from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
 from litellm.types.litellm_params import AGENTIC_LOOP_KWARG_NAMES, PROMPT_MANAGEMENT_APPLIED_FIELD
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
@@ -2248,6 +2250,71 @@ async def test_key_metadata_enable_prompt_caching_promoted_to_request_root(key_v
     )
 
     assert updated.get("enable_prompt_caching") == expected
+
+
+_CLIENT_FUNCTION_TOOL: Final = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+
+
+async def _tools_after_setup(
+    key_metadata: dict[str, object],
+    team_metadata: dict[str, object],
+    route_type: str | None,
+    body: Mapping[str, object],
+) -> object:
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-5", "messages": [{"role": "user", "content": "hello"}], **copy.deepcopy(dict(body))},
+        request=_request_for("/v1/chat/completions"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", metadata=key_metadata, team_metadata=team_metadata),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+        route_type=route_type,
+    )
+    return updated.get("tools")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key_metadata, team_metadata, body",
+    [
+        ({"mcp_auto_attach": True}, {}, {}),
+        ({}, {"mcp_auto_attach": True}, {}),
+        ({"mcp_auto_attach": True}, {"mcp_auto_attach": False}, {}),
+        ({"mcp_auto_attach": True}, {}, {"tools": []}),
+    ],
+)
+async def test_mcp_auto_attach_gives_a_tool_less_chat_request_the_auto_executed_gateway(
+    key_metadata, team_metadata, body
+):
+    tools = await _tools_after_setup(key_metadata, team_metadata, "acompletion", body)
+
+    assert isinstance(tools, list) and len(tools) == 1
+    assert names_whole_gateway(tools[0])
+    gateway_tools, other_tools = await LiteLLM_Proxy_MCP_Handler.split_mcp_tools(tools)
+    assert other_tools == []
+    assert LiteLLM_Proxy_MCP_Handler.should_auto_execute_tools(gateway_tools)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key_metadata, team_metadata, route_type, body, expected_tools",
+    [
+        ({}, {}, "acompletion", {}, None),
+        ({"mcp_auto_attach": False}, {"mcp_auto_attach": True}, "acompletion", {}, None),
+        ({"mcp_auto_attach": "yes"}, {}, "acompletion", {}, None),
+        ({}, {"mcp_auto_attach": "true"}, "acompletion", {}, None),
+        ({}, {}, "acompletion", {"mcp_auto_attach": True}, None),
+        ({"mcp_auto_attach": True}, {}, "aresponses", {}, None),
+        ({"mcp_auto_attach": True}, {}, "anthropic_messages", {}, None),
+        ({"mcp_auto_attach": True}, {}, None, {}, None),
+        ({"mcp_auto_attach": True}, {}, "acompletion", {"tools": [_CLIENT_FUNCTION_TOOL]}, [_CLIENT_FUNCTION_TOOL]),
+        ({"mcp_auto_attach": True}, {}, "acompletion", {"functions": [_CLIENT_FUNCTION_TOOL["function"]]}, None),
+    ],
+)
+async def test_mcp_auto_attach_leaves_tools_alone_unless_enabled_for_a_tool_less_chat_request(
+    key_metadata, team_metadata, route_type, body, expected_tools
+):
+    assert await _tools_after_setup(key_metadata, team_metadata, route_type, body) == expected_tools
 
 
 @pytest.mark.asyncio

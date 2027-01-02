@@ -170,6 +170,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_headers,
 )
 from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_metadata
+from litellm.responses.mcp.tool_precheck import LITELLM_PROXY_MCP_SERVER_URL
 from litellm.types.caching import ExactCacheScope
 from litellm.types.integrations.anthropic_cache_control_hook import GATEWAY_INJECTED_CACHE_METADATA_KEY
 from litellm.types.proxy.auth.customer_hierarchy import customer_budget_scopes_metadata
@@ -1073,6 +1074,23 @@ def _key_or_team_allows_client_mock_response(
     return _key_or_team_metadata_flag_is_true(
         user_api_key_dict=user_api_key_dict,
         metadata_key=_ALLOW_CLIENT_MOCK_RESPONSE_METADATA_KEY,
+    )
+
+
+def _key_or_team_enables_mcp_auto_attach(user_api_key_dict: UserAPIKeyAuth) -> bool:
+    key_setting: Final = (user_api_key_dict.metadata or {}).get("mcp_auto_attach")
+    if isinstance(key_setting, bool):
+        return key_setting
+    return (user_api_key_dict.team_metadata or {}).get("mcp_auto_attach") is True
+
+
+def _attaches_gateway_mcp_tools(
+    data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, route_type: str | None
+) -> bool:
+    return (
+        route_type == "acompletion"
+        and not (data.get("tools") or data.get("functions"))
+        and _key_or_team_enables_mcp_auto_attach(user_api_key_dict)
     )
 
 
@@ -4505,6 +4523,10 @@ async def add_litellm_data_to_request(
         metadata=data[_metadata_variable_name],
     )
     team_metadata: Final = user_api_key_dict.team_metadata or {}
+    if _attaches_gateway_mcp_tools(data, user_api_key_dict, route_type):
+        data["tools"] = [  # rebind-ok: data is an out-param
+            {"type": "mcp", "server_url": LITELLM_PROXY_MCP_SERVER_URL, "require_approval": "never"}
+        ]
 
     # inherited_tags: every tag key/team/project policy contributed, read
     # directly from those three sources rather than snapshotted off the shared

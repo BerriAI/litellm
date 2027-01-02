@@ -5103,6 +5103,7 @@ LiteLLM_ManagementEndpoint_MetadataFields: Final = [
     "enforced_file_expires_after",
     "throttle_on_budget_exceeded",
     "enable_prompt_caching",
+    "mcp_auto_attach",
     "end_user_budget_id",
     "require_trace_id",
 ]

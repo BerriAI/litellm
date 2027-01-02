@@ -2485,6 +2485,18 @@ async def test_update_key_enable_prompt_caching_folds_into_metadata(flag_value):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("flag_value", [True, False])
+async def test_update_key_mcp_auto_attach_folds_into_metadata(flag_value):
+    data = UpdateKeyRequest(key="sk-1", mcp_auto_attach=flag_value)
+    existing_key = LiteLLM_VerificationToken(token="hashed", metadata={"mcp_auto_attach": not flag_value})
+
+    updated = await prepare_key_update_data(data=data, existing_key_row=existing_key)
+
+    assert updated["metadata"]["mcp_auto_attach"] is flag_value
+    assert "mcp_auto_attach" not in {k for k in updated if k != "metadata"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("tpd_limit", [250000, None])
 async def test_update_key_writes_tpd_limit_as_a_column(tpd_limit):
     data = UpdateKeyRequest(key="sk-1", tpd_limit=tpd_limit)
