@@ -36,7 +36,11 @@ from litellm.litellm_core_utils.tool_fields import OPENAI_MAX_TOOL_NAME_LENGTH
 from litellm.llms.anthropic.messages.adapters.handler import (
     LiteLLMMessagesToCompletionTransformationHandler,
 )
-from litellm.llms.anthropic.messages.adapters.transformation import AnthropicAdapter, LiteLLMAnthropicMessagesAdapter, truncate_tool_name
+from litellm.llms.anthropic.messages.adapters.transformation import (
+    AnthropicAdapter,
+    LiteLLMAnthropicMessagesAdapter,
+    truncate_tool_name,
+)
 from litellm.llms.anthropic.messages.native.mid_conversation_system import (
     CONVERTED_SYSTEM_NOTE,
 )
@@ -1303,6 +1307,12 @@ _APPLICATION_INFERENCE_PROFILE_ARN: Final = (
         ("us.anthropic.claude-opus-5", "bedrock", None, True),
         ("converse/us.amazon.nova-pro-v1:0", "bedrock", None, False),
         ("anthropic/claude-fable-5-2", "openrouter", None, False),
+        ("claude-fable-5-2", "litellm_proxy", None, True),
+        ("team-coding-model", "litellm_proxy", "claude-fable-5-2", True),
+        ("team-coding-model", "litellm_proxy", None, False),
+        ("gpt-4.1-mini", "litellm_proxy", None, False),
+        ("claude-fable-5-2", "litellm_proxy", "gpt-4.1-mini", False),
+        ("claude-fable-5-2", "openai", None, False),
         ("us.anthropic.claude-fable-5-2", None, None, False),
         (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", None, True),
         (f"converse/{_APPLICATION_INFERENCE_PROFILE_ARN}", "bedrock", None, True),
@@ -1314,7 +1324,7 @@ _APPLICATION_INFERENCE_PROFILE_ARN: Final = (
         (_APPLICATION_INFERENCE_PROFILE_ARN, None, None, False),
     ],
 )
-def test_chat_translation_keeps_claude_code_billing_header_only_for_bedrock_claude(
+def test_chat_translation_keeps_claude_code_billing_header_for_bedrock_claude_and_proxied_gateways(
     model: str, custom_llm_provider: str | None, base_model: str | None, keeps_billing_header: bool
 ) -> None:
     billing: Final = "x-anthropic-billing-header: cc_version=2.1.263.abc; cc_entrypoint=cli; cch=781fd;"
@@ -1339,8 +1349,17 @@ def test_chat_translation_keeps_claude_code_billing_header_only_for_bedrock_clau
     }
 
 
-@pytest.mark.parametrize("model", [_APPLICATION_INFERENCE_PROFILE_ARN, "converse/us.anthropic.claude-fable-5-2"])
-def test_chat_translation_keeps_instructions_after_a_kept_billing_header_line(model: str) -> None:
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock"),
+        ("converse/us.anthropic.claude-fable-5-2", "bedrock"),
+        ("claude-fable-5-2", "litellm_proxy"),
+    ],
+)
+def test_chat_translation_keeps_instructions_after_a_kept_billing_header_line(
+    model: str, custom_llm_provider: str
+) -> None:
     billing: Final = "x-anthropic-billing-header: cc_version=2.1.263.abc; cc_entrypoint=cli; cch=781fd;"
     request: Final[AnthropicMessagesRequest] = {
         "model": model,
@@ -1349,7 +1368,7 @@ def test_chat_translation_keeps_instructions_after_a_kept_billing_header_line(mo
         "system": f"{billing}\nBe concise.\nAnswer in French.",
     }
     translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
-        request, custom_llm_provider="bedrock"
+        request, custom_llm_provider=custom_llm_provider
     )
 
     assert translated["messages"][0] == {
@@ -4000,10 +4019,6 @@ def test_truncate_tool_name_avoids_collisions():
     assert result1 != result2  # Different hashes prevent collision
 
 
-
-
-
-
 def test_translate_anthropic_tools_with_long_names():
     """Tools with long names should be truncated and mapped."""
     long_name = "computer_tool_with_very_long_descriptive_name_that_exceeds_openai_limit_completely"
@@ -5521,7 +5536,10 @@ def test_tool_result_text_document_reaches_foundry_inside_the_tool_turn():
                 {
                     "toolu_01": [
                         {"type": "text", "text": "Read notes.txt"},
-                        {"type": "document", "source": {"type": "base64", "media_type": "text/plain", "data": text_b64}},
+                        {
+                            "type": "document",
+                            "source": {"type": "base64", "media_type": "text/plain", "data": text_b64},
+                        },
                     ]
                 }
             ),
@@ -7685,7 +7703,9 @@ async def test_bedrock_converse_claude_without_a_thinking_block_gets_only_the_ef
 
 
 @pytest.mark.asyncio
-async def test_bedrock_converse_claude_gets_the_task_budget_with_the_beta_that_unlocks_it(_converse_route: respx.Route) -> None:
+async def test_bedrock_converse_claude_gets_the_task_budget_with_the_beta_that_unlocks_it(
+    _converse_route: respx.Route,
+) -> None:
     await litellm.anthropic.messages.acreate(
         model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
         max_tokens=2000,
@@ -7701,7 +7721,9 @@ async def test_bedrock_converse_claude_gets_the_task_budget_with_the_beta_that_u
 
 
 @pytest.mark.asyncio
-async def test_bedrock_converse_claude_drops_the_task_budgets_beta_from_a_request_without_a_task_budget(_converse_route: respx.Route) -> None:
+async def test_bedrock_converse_claude_drops_the_task_budgets_beta_from_a_request_without_a_task_budget(
+    _converse_route: respx.Route,
+) -> None:
     await litellm.anthropic.messages.acreate(
         model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
         max_tokens=2000,

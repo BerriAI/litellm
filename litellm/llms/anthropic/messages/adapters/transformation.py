@@ -270,7 +270,11 @@ class _CarriesUsage(Protocol):
 def target_keeps_claude_code_billing_header(
     model: str | None, custom_llm_provider: str | None, base_model: str | None = None
 ) -> bool:
-    if custom_llm_provider != "bedrock" or model is None:
+    if model is None:
+        return False
+    if custom_llm_provider in PROVIDERS_PROXYING_AN_UNKNOWN_BACKEND:
+        return _names_a_claude_model(base_model or model)
+    if custom_llm_provider != "bedrock":
         return False
     names_no_model: Final = is_bedrock_application_inference_profile_arn(model)
     if names_no_model and base_model is None:
@@ -279,6 +283,10 @@ def target_keeps_claude_code_billing_header(
     return capability_model.startswith("anthropic.claude") or (
         names_no_model and _cost_map_lists_as_anthropic(capability_model)
     )
+
+
+def _names_a_claude_model(model: str) -> bool:
+    return LiteLLMAnthropicMessagesAdapter.is_anthropic_claude_model(model) or _cost_map_lists_as_anthropic(model)
 
 
 def _cost_map_lists_as_anthropic(base_model: str) -> bool:
