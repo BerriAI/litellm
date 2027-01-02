@@ -475,6 +475,9 @@ pub struct PendingIncrement {
     pub increment: f64,
 }
 
+/// `adjustments` holds what each entry's counter has been adjusted by since the entry was reserved,
+/// `None` where that is unchanged. For a `pending` entry that is only what its expired hold already
+/// lost, so settling the entry again still gives it back.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Settlement {
     pub adjustments: Vec<Option<f64>>,
@@ -556,11 +559,12 @@ fn held_adjustment(
 
 /// Ends every hold the entries record, answering by entry what was already taken out of its counter
 /// because the hold expired before its request settled. A settlement gives that much back, so the
-/// counter ends at the actual cost and never loses another request's hold.
+/// counter ends at the actual cost and never loses another request's hold. When Redis does not say
+/// what was taken out, the counters are dropped and read again from the stored spend.
 async fn claim_expired(
     store: &SpendCounters,
     entries: &[Option<ReservationEntry>],
-) -> HashMap<usize, f64> {
+) -> Result<HashMap<usize, f64>, EngineError> {
     let held: Vec<(usize, &str, SpendCounter)> = entries
         .iter()
         .enumerate()
@@ -571,14 +575,14 @@ async fn claim_expired(
         })
         .collect();
     let Some((_, id, _)) = held.first() else {
-        return HashMap::new();
+        return Ok(HashMap::new());
     };
     let counters: Vec<SpendCounter> = held.iter().map(|(_, _, c)| c.clone()).collect();
     match store.claim_holds(id, &counters).await {
-        Ok(expired) => held.iter().map(|(index, ..)| *index).zip(expired).collect(),
+        Ok(expired) => Ok(held.iter().map(|(index, ..)| *index).zip(expired).collect()),
         Err(error) => {
-            tracing::debug!(%error, "ending a budget reservation's holds failed");
-            HashMap::new()
+            store.invalidate(&counters).await;
+            Err(error.into())
         }
     }
 }
@@ -595,7 +599,7 @@ pub async fn settle(
         );
     }
     let default_reserved_cost = request.reservation.reserved_cost.unwrap_or(0.0);
-    let expired = claim_expired(store, entries).await;
+    let expired = claim_expired(store, entries).await?;
     let mut adjustments = Vec::new();
     let mut settled_costs = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
@@ -655,6 +659,13 @@ pub async fn settle(
                 counter_key: adjustment.counter_key.clone(),
                 increment: adjustment.adjustment,
             });
+            if expired
+                .get(&adjustment.index)
+                .is_some_and(|taken| *taken != 0.0)
+            {
+                settlement.adjustments[adjustment.index] =
+                    Some(adjustment.target - adjustment.adjustment);
+            }
             continue;
         }
         settlement.adjustments[adjustment.index] = Some(adjustment.target);

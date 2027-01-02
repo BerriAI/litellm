@@ -38,6 +38,16 @@ end
     };
 }
 
+/// Starts the counter over at a spend, which drops the holds recorded on the old one in the same
+/// step, so a hold placed right after it is kept. Answers whether it wrote. `ARGV`: the spend, the
+/// TTL in seconds, and `1` to leave a counter that exists alone.
+pub(super) const START_OVER: &str = r"
+if ARGV[3] == '1' and redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+for i = 2, #KEYS do redis.call('DEL', KEYS[i]) end
+return 1
+";
+
 /// `ARGV`: the hold's id, its amount, the counter's TTL in milliseconds.
 pub(super) const HOLD: &str = concat!(
     reap!(),

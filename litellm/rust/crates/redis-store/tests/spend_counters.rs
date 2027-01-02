@@ -829,7 +829,7 @@ async fn without_redis_counters_live_in_memory() {
 }
 
 // Python's RedisCache: async_increment(refresh_ttl=True), MGET for a batched read, async_set_max as
-// a plain EVAL, SET EX NX for a seed and one multi-key DEL per chunk
+// a plain EVAL and one multi-key DEL per chunk. A seed is a script, which also drops old holds
 #[rstest]
 #[tokio::test]
 async fn spend_counters_send_the_commands_main_sends(
@@ -868,7 +868,7 @@ async fn spend_counters_send_the_commands_main_sends(
     assert_eq!(calls("incrbyfloat").await, 1);
     assert_eq!(calls("expire").await, 2);
     assert_eq!(calls("eval").await, 1);
-    assert_eq!(calls("evalsha").await, 0);
+    assert!(calls("evalsha").await > 0);
     assert_eq!(calls("set").await, 2);
     assert!(calls("mget").await > 0);
     assert_eq!(calls("get").await, 1);
@@ -980,6 +980,59 @@ async fn an_expired_hold_gives_back_the_amount_it_was_resized_to() {
     keep_counter_alive(&store, Traffic::Charges).await;
 
     assert_eq!(hold(&store, "next", 1.0).await, 1.0);
+}
+
+#[rstest]
+#[case::seeded(false)]
+#[case::set(true)]
+#[tokio::test]
+async fn a_hold_placed_while_its_counter_starts_over_still_expires(#[case] set: bool) {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let writer = expiring_store(connect(&deployment));
+    let holder = expiring_store(connect(&deployment));
+    let raw = connect(&deployment);
+    let fresh = Number::Float(3.0);
+    let counters: Vec<SpendCounter> = (0..40).map(|id| team(&id.to_string())).collect();
+
+    for counter in &counters {
+        let start_over = async {
+            if set {
+                writer.set(counter, fresh, None).await.unwrap();
+            } else {
+                writer
+                    .seed(counter, fresh, LostSeed::ReturnSeed)
+                    .await
+                    .unwrap();
+            }
+        };
+        let hold_at_once = async {
+            while raw
+                .send(commands::get::<Vec<u8>>(&counter.key()))
+                .await
+                .unwrap()
+                .is_none()
+            {}
+            holder
+                .hold_many("crashed", &[(counter.clone(), Number::Float(5.0))])
+                .await
+                .unwrap();
+        };
+        tokio::join!(start_over, hold_at_once);
+    }
+    for _ in 0..5 {
+        tokio::time::sleep(PAST_SHORT_TTL / 5).await;
+        for counter in &counters {
+            holder.increment(counter, Number::Float(0.0)).await.unwrap();
+        }
+    }
+
+    for counter in &counters {
+        let totals = holder
+            .hold_many("next", &[(counter.clone(), Number::Float(1.0))])
+            .await
+            .unwrap();
+        assert_eq!(totals, [Number::Float(4.0)], "{}", counter.key());
+    }
 }
 
 /// How a counter is started over while an old hold on it is still recorded.

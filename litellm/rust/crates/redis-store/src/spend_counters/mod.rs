@@ -17,6 +17,7 @@ use tokio::sync::{Mutex, MutexGuard};
 use litellm_python_compat::repr::to_str;
 use litellm_redis_client::{Declared, Expiry, RedisBatch, commands};
 
+use self::holds::Write;
 pub use self::keys::{NotASpendCounter, SpendCounter};
 pub use self::types::{LostSeed, Reading};
 use crate::{
@@ -373,7 +374,7 @@ impl SpendCounters {
         Ok(stored.map(Number::Float))
     }
 
-    /// `SpendCounterReseed.coalesced(_window)`: seed a cold counter with `SET NX` so one pod wins,
+    /// `SpendCounterReseed.coalesced(_window)`: seed a cold counter only while it is missing, so one pod wins,
     /// answer with whatever the counter holds, and mirror it into memory. Without Redis, memory
     /// keeps the larger of the seed and what it held.
     pub async fn seed(
@@ -398,12 +399,7 @@ impl SpendCounters {
             })?);
         };
         let ttl = self.ttl(counter, *default_ttl);
-        let current = if client
-            .send(commands::set_nx(&key, spend.to_json(), ttl))
-            .await?
-        {
-            let records = holds::record_keys(client, std::slice::from_ref(counter));
-            self.cache.delete_keys(&records).await?;
+        let current = if holds::start_over(client, counter, spend, ttl, Write::IfMissing).await? {
             spend
         } else {
             match types::decode(client.send(commands::get::<Vec<u8>>(&key)).await?)? {
@@ -438,12 +434,8 @@ impl SpendCounters {
             return Ok(());
         };
         let ttl = ttl.unwrap_or_else(|| self.ttl(counter, remote.default_ttl));
-        remote
-            .client
-            .send(commands::set(&key, spend.to_json(), ttl))
-            .await?;
-        let records = holds::record_keys(&remote.client, std::slice::from_ref(counter));
-        self.cache.delete_keys(&records).await
+        holds::start_over(&remote.client, counter, spend, ttl, Write::Always).await?;
+        Ok(())
     }
 
     /// Drop counters and the records of their holds from memory, then from Redis in one round trip.
@@ -452,7 +444,7 @@ impl SpendCounters {
             .cache
             .redis()
             .client()
-            .map(|client| holds::record_keys(&client, counters));
+            .map(|client| holds::record_keys(client, counters));
         let keys: Vec<String> = counters
             .iter()
             .map(SpendCounter::stored_key)

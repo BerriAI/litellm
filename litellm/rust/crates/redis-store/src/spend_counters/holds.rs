@@ -6,6 +6,7 @@ use super::{SpendCounter, SpendCounters, lua};
 use crate::{Error, Number};
 
 static HOLD: LazyLock<Script> = LazyLock::new(|| Script::new(lua::HOLD));
+static START_OVER: LazyLock<Script> = LazyLock::new(|| Script::new(lua::START_OVER));
 static RENEW: LazyLock<Script> = LazyLock::new(|| Script::new(lua::RENEW));
 static RESIZE: LazyLock<Script> = LazyLock::new(|| Script::new(lua::RESIZE));
 static CLAIM: LazyLock<Script> = LazyLock::new(|| Script::new(lua::CLAIM));
@@ -30,6 +31,38 @@ pub(super) fn record_keys(client: &RedisClient, counters: &[SpendCounter]) -> Ve
         .filter_map(|counter| hold_keys(client, counter))
         .flat_map(|[_, expiries, amounts]| [expiries, amounts])
         .collect()
+}
+
+/// Which counters [`start_over`] writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Write {
+    Always,
+    IfMissing,
+}
+
+/// Starts `counter` over at `spend` without the holds recorded on it, answering whether it wrote.
+pub(super) async fn start_over(
+    client: &RedisClient,
+    counter: &SpendCounter,
+    spend: Number,
+    ttl: Duration,
+    write: Write,
+) -> Result<bool, Error> {
+    let key = counter.stored_key();
+    let records = record_keys(client, std::slice::from_ref(counter));
+    let keys: Vec<&str> = std::iter::once(&key)
+        .chain(&records)
+        .map(String::as_str)
+        .collect();
+    let args = (
+        spend.to_json(),
+        ttl.as_secs(),
+        u8::from(write == Write::IfMissing),
+    );
+    let written: i64 = client
+        .send(commands::eval(&START_OVER, &keys, args))
+        .await?;
+    Ok(written == 1)
 }
 
 impl SpendCounters {
@@ -133,7 +166,7 @@ impl SpendCounters {
         let declared: Vec<Option<Declared<f64>>> = counters
             .iter()
             .map(|counter| {
-                let keys = hold_keys(&client, counter)?;
+                let keys = hold_keys(client, counter)?;
                 Some(pipeline.add(commands::eval(
                     script,
                     &keys.each_ref().map(String::as_str),

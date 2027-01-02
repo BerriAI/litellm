@@ -1,9 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
 use litellm_callbacks::{BudgetPlan, BudgetPlanCounter, BudgetReservation};
-use litellm_callbacks_budgets::{Admission, BudgetCounterSpend, Budgets, Settle, Settlement};
+use litellm_callbacks_budgets::{
+    Admission, BudgetCounterSpend, Budgets, EngineError, Settle, Settlement,
+};
 use litellm_redis_client::{
-    Credentials, Namespace, RedisClient, RedisConfig, RedisUrl, Target, Timeouts,
+    Credentials, Namespace, RedisClient, RedisConfig, RedisUrl, Target, Timeouts, commands,
 };
 use litellm_redis_store::{
     Number, Remote,
@@ -99,6 +101,18 @@ async fn settle(
     record: &BudgetReservation,
     actual: f64,
 ) -> Settlement {
+    try_settle(budgets, store, record, actual, true)
+        .await
+        .unwrap()
+}
+
+async fn try_settle(
+    budgets: &Budgets,
+    store: &SpendCounters,
+    record: &BudgetReservation,
+    actual: f64,
+    apply_consistent: bool,
+) -> Result<Settlement, EngineError> {
     let mut observed = Vec::new();
     for entry in record.entries.iter().flatten().flatten() {
         let counter = SpendCounter::parse(entry.counter_key.as_deref().unwrap()).unwrap();
@@ -117,10 +131,9 @@ async fn settle(
             window_resets: &[],
             observed: &observed,
             actual,
-            apply_consistent: true,
+            apply_consistent,
         })
         .await
-        .unwrap()
 }
 
 #[rstest]
@@ -239,7 +252,14 @@ async fn an_observed_spend_with_no_room_charges_counters_one_at_a_time_and_refus
 const HOLD_TTL: Duration = Duration::from_secs(1);
 
 fn expiring_store(server: &RedisServer) -> Arc<SpendCounters> {
-    let client = RedisClient::new(RedisConfig {
+    Arc::new(SpendCounters::new(Some(Remote {
+        client: connect(server),
+        default_ttl: HOLD_TTL,
+    })))
+}
+
+fn connect(server: &RedisServer) -> RedisClient {
+    RedisClient::new(RedisConfig {
         target: Target::Url(RedisUrl {
             url: litellm_secret_value::SecretValue::new(server.url().to_owned()),
             tls: None,
@@ -255,11 +275,7 @@ fn expiring_store(server: &RedisServer) -> Arc<SpendCounters> {
         health_check: None,
         keepalive: true,
     })
-    .unwrap();
-    Arc::new(SpendCounters::new(Some(Remote {
-        client,
-        default_ttl: HOLD_TTL,
-    })))
+    .unwrap()
 }
 
 async fn spend(store: &SpendCounters) -> Option<f64> {
@@ -328,4 +344,61 @@ async fn a_request_that_settles_after_its_hold_expired_keeps_the_other_holds(#[c
 
     settle(&budgets, &store, &other, 1.0).await;
     assert_eq!(spend(&store).await, Some(actual + 1.0));
+}
+
+#[rstest]
+#[case::charged(2.0)]
+#[case::charged_what_it_held(6.0)]
+#[case::released(0.0)]
+#[tokio::test]
+async fn settling_before_and_after_the_spend_is_stored_gives_an_expired_hold_back_once(
+    #[case] actual: f64,
+) {
+    let server = RedisServer::start().await.unwrap();
+    let store = expiring_store(&server);
+    let budgets = Budgets::new(Arc::clone(&store));
+    let mut slow = held(&budgets, &request("slow", 6.0)).await;
+    outlive_a_hold(&store).await;
+    held(&budgets, &request("other", 6.0)).await;
+    assert_eq!(spend(&store).await, Some(6.0));
+
+    let before = try_settle(&budgets, &store, &slow, actual, false)
+        .await
+        .unwrap();
+    stamp(&mut slow, &before.adjustments);
+    assert_eq!(spend(&store).await, Some(6.0));
+    let after = try_settle(&budgets, &store, &slow, actual, false)
+        .await
+        .unwrap();
+    for pending in &after.pending {
+        let counter = SpendCounter::parse(&pending.counter_key).unwrap();
+        store
+            .increment(&counter, Number::Float(pending.increment))
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(spend(&store).await, Some(6.0 + actual));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_counter_whose_expired_hold_cannot_be_read_is_dropped_to_be_seeded_again(
+    #[values(true, false)] apply_consistent: bool,
+) {
+    let server = RedisServer::start().await.unwrap();
+    let store = expiring_store(&server);
+    let budgets = Budgets::new(Arc::clone(&store));
+    let reservation = held(&budgets, &request("slow", 6.0)).await;
+    let client = connect(&server);
+    let amounts = client.sibling_key(KEY, "hold_amounts").unwrap();
+    client
+        .send(commands::set(&amounts, "not a hash", HOLD_TTL))
+        .await
+        .unwrap();
+
+    let settled = try_settle(&budgets, &store, &reservation, 2.0, apply_consistent).await;
+
+    assert!(settled.is_err());
+    assert_eq!(spend(&store).await, None);
 }

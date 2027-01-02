@@ -52,6 +52,7 @@ def refused_redis_client() -> RedisClient:
 
 SET_MAX_SCRIPT_MARKER: Final = "tonumber(cur) < tonumber(ARGV[1])"
 HOLD_SCRIPT_MARKER: Final = "redis.call('INCRBYFLOAT', KEYS[1], ARGV[2])"
+START_OVER_SCRIPT_MARKER: Final = "redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])"
 RENEW_SCRIPT_MARKER: Final = "return keep(ARGV[2])"
 HOLD_RECORD_LABELS: Final = (":hold_expiries:", ":hold_amounts:")
 _INFO_SERVER_TEXT: Final = b"# Server\r\nredis_version:7.4.0\r\n"
@@ -155,6 +156,10 @@ class RespRedis:
             if not total.startswith(b"-"):
                 _ = self.answer(("EXPIRE", key, args[2]))
             return total
+        if START_OVER_SCRIPT_MARKER in source:
+            only_missing: Final = ("NX",) if args[2] == "1" else ()
+            stored: Final = self.answer(("SET", key, args[0], "EX", args[1], *only_missing))
+            return {b"+OK\r\n": b":1\r\n", b"$-1\r\n": b":0\r\n"}.get(stored, stored)
         if RENEW_SCRIPT_MARKER in source:
             return self.answer(("EXPIRE", key, args[1]))
         return b"$1\r\n0\r\n"
