@@ -9148,7 +9148,7 @@ def speech(
             stream=stream_audio,
         )
     elif (
-        custom_llm_provider in ("gnani", "gradium", "openrouter", "opencode")
+        custom_llm_provider in ("gnani", "gradium", "openrouter", "opencode", "lokutor")
         and text_to_speech_provider_config is not None
     ):
         if api_base is not None:
