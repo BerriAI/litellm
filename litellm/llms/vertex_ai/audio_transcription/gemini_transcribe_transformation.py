@@ -13,6 +13,8 @@ from litellm.litellm_core_utils.audio_utils.utils import (
     normalize_transcription_language_to_bcp47,
     parse_google_duration_seconds,
     process_audio_file,
+    requested_transcription_diarization,
+    requests_word_timestamps,
 )
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.audio_transcription.transformation import (
@@ -175,6 +177,7 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
         litellm_params: Mapping[str, object],
     ) -> AudioTranscriptionRequestData:
         processed_audio: Final = process_audio_file(audio_file)
+        word_timestamps: Final = requests_word_timestamps(optional_params.get("timestamp_granularities"))
         request_body: Final = VertexGeminiTranscriptionRequest(
             contents=(
                 VertexGeminiTranscriptionContent(
@@ -193,8 +196,11 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
                 audioTranscriptionConfig=_audio_transcription_config(
                     model,
                     optional_params.get("language"),
-                    optional_params.get("timestamp_granularities"),
                     _keywords_for_audio(optional_params.get("keywords"), processed_audio.file_content),
+                    word_timestamps=word_timestamps,
+                    diarize=requested_transcription_diarization(
+                        optional_params, litellm_params, llm_provider="vertex_ai", word_timestamps=word_timestamps
+                    ),
                 )
             ),
         )
@@ -290,7 +296,7 @@ def _keywords_for_audio(keywords: object, audio: bytes) -> object:
 
 
 def _audio_transcription_config(
-    model: str, language: object, timestamp_granularities: object, keywords: object
+    model: str, language: object, keywords: object, word_timestamps: bool, diarize: bool
 ) -> VertexGeminiTranscriptionAudioConfig:
     custom_vocabulary: Final = _custom_vocabulary(keywords)
     language_config: Final = (
@@ -301,15 +307,18 @@ def _audio_transcription_config(
     vocabulary_config: Final[VertexGeminiTranscriptionAudioConfig] = (
         {**language_config, "customVocabulary": custom_vocabulary} if custom_vocabulary else language_config
     )
-    if not isinstance(timestamp_granularities, list) or "word" not in timestamp_granularities:
+    if not word_timestamps:
         return vocabulary_config
-    word_timestamp_config: Final[VertexGeminiTranscriptionAudioConfig] = {
-        # Word timestamps have always carried speaker labels, and Vertex returns none from some
-        # models once customVocabulary is set, so the vocabulary goes out only where both come back.
-        **(vocabulary_config if vertex_ai_keeps_speaker_labels_with_custom_vocabulary(model) else language_config),
-        "wordTimestamp": True,
-        "diarization": True,
-    }
+    if diarize:
+        diarized_config: Final[VertexGeminiTranscriptionAudioConfig] = {
+            # Vertex returns no speaker labels from some models once customVocabulary is set, so the
+            # vocabulary goes out with diarization only where both come back.
+            **(vocabulary_config if vertex_ai_keeps_speaker_labels_with_custom_vocabulary(model) else language_config),
+            "wordTimestamp": True,
+            "diarization": True,
+        }
+        return diarized_config
+    word_timestamp_config: Final[VertexGeminiTranscriptionAudioConfig] = {**vocabulary_config, "wordTimestamp": True}
     return word_timestamp_config
 
 

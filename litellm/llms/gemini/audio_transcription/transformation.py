@@ -14,6 +14,8 @@ from litellm.litellm_core_utils.audio_utils.utils import (
     normalize_transcription_language_to_bcp47,
     parse_google_duration_seconds,
     process_audio_file,
+    requested_transcription_diarization,
+    requests_word_timestamps,
 )
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.audio_transcription.transformation import (
@@ -134,7 +136,7 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         request: Final = _build_interaction_request(
             model=model,
             audio_input=audio_input,
-            transcription_config=_build_transcription_config(optional_params),
+            transcription_config=_build_transcription_config(optional_params, litellm_params),
         )
         return AudioTranscriptionRequestData(data=dict(request))
 
@@ -210,17 +212,10 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
 
 _EMPTY_TRANSCRIPTION_CONFIG: Final[GeminiTranscriptionConfig] = {}
 _WORD_TIMESTAMP_CONFIG: Final[GeminiTranscriptionConfig] = {
-    "mode": {
-        "type": "verbatim",
-        "timestamp_granularities": ("word",),
-        "diarization_mode": "speaker",
-    },
+    "mode": {"type": "verbatim", "timestamp_granularities": ("word",)},
 }
-_SEGMENT_TIMESTAMP_CONFIG: Final[GeminiTranscriptionConfig] = {
-    "mode": {
-        "type": "verbatim",
-        "timestamp_granularities": ("word",),
-    },
+_DIARIZED_WORD_TIMESTAMP_CONFIG: Final[GeminiTranscriptionConfig] = {
+    "mode": {"type": "verbatim", "timestamp_granularities": ("word",), "diarization_mode": "speaker"},
 }
 
 
@@ -253,27 +248,34 @@ def _language_config(language: object) -> GeminiTranscriptionConfig:
 
 
 def _wants_words(timestamp_granularities: object, response_format: object) -> bool:
-    return (isinstance(timestamp_granularities, list) and "word" in timestamp_granularities) or (
+    return requests_word_timestamps(timestamp_granularities) or (
         isinstance(response_format, str) and response_format in SUBTITLE_RESPONSE_FORMATS
     )
 
 
 def _wants_segments(timestamp_granularities: object) -> bool:
-    return isinstance(timestamp_granularities, list) and "segment" in timestamp_granularities
+    return isinstance(timestamp_granularities, (list, tuple)) and "segment" in timestamp_granularities
 
 
-def _timestamp_config(timestamp_granularities: object, response_format: object) -> GeminiTranscriptionConfig:
-    if _wants_words(timestamp_granularities, response_format):
+def _timestamp_config(word_timestamps: bool, segment_timestamps: bool, diarize: bool) -> GeminiTranscriptionConfig:
+    if word_timestamps:
+        return _DIARIZED_WORD_TIMESTAMP_CONFIG if diarize else _WORD_TIMESTAMP_CONFIG
+    if segment_timestamps:
         return _WORD_TIMESTAMP_CONFIG
-    if _wants_segments(timestamp_granularities):
-        return _SEGMENT_TIMESTAMP_CONFIG
     return _EMPTY_TRANSCRIPTION_CONFIG
 
 
-def _build_transcription_config(optional_params: Mapping[str, object]) -> GeminiTranscriptionConfig:
+def _build_transcription_config(
+    optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
+) -> GeminiTranscriptionConfig:
+    timestamp_granularities: Final = optional_params.get("timestamp_granularities")
+    word_timestamps: Final = _wants_words(timestamp_granularities, optional_params.get("response_format"))
+    diarize: Final = requested_transcription_diarization(
+        optional_params, litellm_params, llm_provider="gemini", word_timestamps=word_timestamps
+    )
     transcription_config: Final[GeminiTranscriptionConfig] = {
         **_language_config(optional_params.get("language")),
-        **_timestamp_config(optional_params.get("timestamp_granularities"), optional_params.get("response_format")),
+        **_timestamp_config(word_timestamps, _wants_segments(timestamp_granularities), diarize),
     }
     return transcription_config
 

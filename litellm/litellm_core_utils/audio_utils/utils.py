@@ -17,7 +17,8 @@ from typing import Final, Protocol
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes
+from litellm.exceptions import UnsupportedParamsError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, has_attributes, lax_bool
 from litellm.types.files import (
     AUDIO_FILE_TYPES,
     FILE_EXTENSIONS,
@@ -188,6 +189,50 @@ def normalize_transcription_language_to_bcp47(language: str) -> str:
     if "-" in language:
         return language
     return BARE_ISO_639_1_TO_BCP47.get(language.lower(), language)
+
+
+@dataclass(frozen=True, slots=True)
+class _MalformedTranscriptionDiarize:
+    message: str
+
+
+def _transcription_diarize_flag(value: object, drop_params: bool) -> bool | None | _MalformedTranscriptionDiarize:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    parsed: Final = lax_bool(value)
+    if parsed is not None or drop_params:
+        return parsed
+    return _MalformedTranscriptionDiarize(
+        message=(
+            f"`diarize` must be true or false, got {value!r}. "
+            "To drop it from the call, set `litellm.drop_params = True`."
+        )
+    )
+
+
+_DIARIZE_NEEDS_WORD_TIMESTAMPS: Final = (
+    "`diarize=true` adds speaker labels to word timestamps, so it needs `timestamp_granularities` to include "
+    "`word`. To drop it from the call, set `litellm.drop_params = True`."
+)
+
+
+def requests_word_timestamps(timestamp_granularities: object) -> bool:
+    return isinstance(timestamp_granularities, (list, tuple)) and "word" in timestamp_granularities
+
+
+def requested_transcription_diarization(
+    optional_params: Mapping[str, object],
+    litellm_params: Mapping[str, object],
+    llm_provider: str,
+    word_timestamps: bool,
+) -> bool:
+    drop_params: Final = drops_unsupported_params(litellm_params.get("drop_params"))
+    flag: Final = _transcription_diarize_flag(optional_params.get("diarize"), drop_params=drop_params)
+    if isinstance(flag, _MalformedTranscriptionDiarize):
+        raise UnsupportedParamsError(message=flag.message, llm_provider=llm_provider)
+    if flag is True and not word_timestamps and not drop_params:
+        raise UnsupportedParamsError(message=_DIARIZE_NEEDS_WORD_TIMESTAMPS, llm_provider=llm_provider)
+    return word_timestamps and flag is not False
 
 
 class _NamedFile(Protocol):

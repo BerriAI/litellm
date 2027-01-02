@@ -1,15 +1,20 @@
 import base64
 import json
 import os
+from datetime import datetime
 from types import MappingProxyType
 from typing import Final, Literal, cast
 
 import httpx
 import pytest
+import respx
 from pydantic import ValidationError
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.vertex_ai.audio_transcription.gemini_transcribe_transformation import (
     VertexGeminiAudioTranscriptionConfig,
 )
@@ -18,10 +23,11 @@ from litellm.llms.vertex_ai.audio_transcription.transformation import (
 )
 from litellm.llms.vertex_ai.common_utils import VertexAIError, vertex_ai_keeps_speaker_labels_with_custom_vocabulary
 from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
-from litellm.types.utils import LlmProviders, TranscriptionUsageTokensObject
+from litellm.types.utils import LlmProviders, TranscriptionResponse, TranscriptionUsageTokensObject
 from litellm.utils import ProviderConfigManager, get_optional_params_transcription
 
 AUDIO_BYTES = b"fake-audio-bytes"
+MALFORMED_DIARIZE_VALUES = ["maybe", "2", 2, 1.5, ["true"]]
 TRANSCRIPT_TEXT = (
     "Four score and seven years ago our fathers brought forth on this continent, a new nation, "
     "conceived in Liberty, and dedicated to the proposition that all men are created equal. "
@@ -221,9 +227,27 @@ class TestTransformRequest:
             ),
             ({"timestamp_granularities": ["segment"]}, {}),
             ({"timestamp_granularities": None, "language": "en"}, {"languageCodes": ("en-US",)}),
+            ({"timestamp_granularities": ["word"], "diarize": True}, {"wordTimestamp": True, "diarization": True}),
+            ({"timestamp_granularities": ("word",), "diarize": True}, {"wordTimestamp": True, "diarization": True}),
+            ({"timestamp_granularities": ("word",), "diarize": False}, {"wordTimestamp": True}),
+            ({"timestamp_granularities": ["word"], "diarize": "TRUE"}, {"wordTimestamp": True, "diarization": True}),
+            ({"timestamp_granularities": ["word"], "diarize": 1}, {"wordTimestamp": True, "diarization": True}),
+            ({"timestamp_granularities": ["word"], "diarize": ""}, {"wordTimestamp": True, "diarization": True}),
+            ({"timestamp_granularities": ["word"], "diarize": " "}, {"wordTimestamp": True, "diarization": True}),
+            ({"response_format": "text", "timestamp_granularities": ["word"], "diarize": "1"}, {"wordTimestamp": True, "diarization": True}),
+            ({"timestamp_granularities": ["word"], "diarize": False}, {"wordTimestamp": True}),
+            ({"timestamp_granularities": ["word"], "diarize": "False"}, {"wordTimestamp": True}),
+            ({"timestamp_granularities": ["word"], "diarize": "0"}, {"wordTimestamp": True}),
+            ({"response_format": "text", "timestamp_granularities": ["word"], "diarize": "off"}, {"wordTimestamp": True}),
+            (
+                {"timestamp_granularities": ["word", "segment"], "language": "en", "diarize": "no"},
+                {"languageCodes": ("en-US",), "wordTimestamp": True},
+            ),
+            ({"diarize": "false"}, {}),
+            ({"timestamp_granularities": ["segment"], "language": "en", "diarize": "false"}, {"languageCodes": ("en-US",)}),
         ],
     )
-    def test_word_timestamp_granularity_requests_word_timestamps_and_diarization(
+    def test_word_timestamps_request_diarization_unless_diarize_is_off(
         self, config, optional_params, expected_audio_config
     ):
         request_data = config.transform_audio_transcription_request(
@@ -233,6 +257,68 @@ class TestTransformRequest:
             litellm_params={},
         )
         assert request_data.data["generationConfig"]["audioTranscriptionConfig"] == expected_audio_config
+
+    @pytest.mark.parametrize(
+        "optional_params",
+        [
+            {"diarize": "TRUE"},
+            {"response_format": "json", "diarize": True},
+            {"response_format": "verbose_json", "diarize": True},
+            {"timestamp_granularities": ["segment"], "diarize": "yes"},
+        ],
+    )
+    def test_diarize_on_without_word_timestamps_answers_400_asking_for_word_timestamps(self, config, optional_params):
+        with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+            config.transform_audio_transcription_request(
+                model="gemini-3.5-transcribe-preview",
+                audio_file=AUDIO_BYTES,
+                optional_params=optional_params,
+                litellm_params={},
+            )
+        assert excinfo.value.status_code == 400
+        assert "`diarize=true`" in str(excinfo.value)
+        assert "`word`" in str(excinfo.value)
+
+    def test_diarize_on_without_word_timestamps_is_dropped_with_request_drop_params(self, config):
+        request_data = config.transform_audio_transcription_request(
+            model="gemini-3.5-transcribe-preview",
+            audio_file=AUDIO_BYTES,
+            optional_params={"response_format": "json", "language": "en", "diarize": True},
+            litellm_params={"drop_params": True},
+        )
+        assert request_data.data["generationConfig"] == {"audioTranscriptionConfig": {"languageCodes": ("en-US",)}}
+
+    @pytest.mark.parametrize("diarize", MALFORMED_DIARIZE_VALUES)
+    def test_malformed_diarize_answers_400_naming_diarize(self, config, diarize):
+        with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+            config.transform_audio_transcription_request(
+                model="gemini-3.5-transcribe-preview",
+                audio_file=AUDIO_BYTES,
+                optional_params={"timestamp_granularities": ["word"], "diarize": diarize},
+                litellm_params={},
+            )
+        assert excinfo.value.status_code == 400
+        assert "`diarize`" in str(excinfo.value)
+
+    @pytest.mark.parametrize("diarize", MALFORMED_DIARIZE_VALUES)
+    def test_malformed_diarize_is_ignored_with_request_drop_params(self, config, diarize):
+        request_data = config.transform_audio_transcription_request(
+            model="gemini-3.5-transcribe-preview",
+            audio_file=AUDIO_BYTES,
+            optional_params={"timestamp_granularities": ["word"], "diarize": diarize},
+            litellm_params={"drop_params": True},
+        )
+        assert request_data.data["generationConfig"] == {"audioTranscriptionConfig": {"wordTimestamp": True, "diarization": True}}
+
+    def test_malformed_diarize_is_ignored_with_global_drop_params(self, config, monkeypatch):
+        monkeypatch.setattr(litellm, "drop_params", True)
+        request_data = config.transform_audio_transcription_request(
+            model="gemini-3.5-transcribe-preview",
+            audio_file=AUDIO_BYTES,
+            optional_params={"diarize": "maybe"},
+            litellm_params={},
+        )
+        assert request_data.data["generationConfig"] == {"audioTranscriptionConfig": {}}
 
     @pytest.mark.parametrize(
         ("filename", "expected_mime_type"),
@@ -406,6 +492,49 @@ def test_word_timestamps_keep_speaker_labels_when_keywords_are_sent(
             **expected_vocabulary,
             "wordTimestamp": True,
             "diarization": True,
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "provider_config",
+    [
+        {"supports_speaker_labels_with_custom_vocabulary": True},
+        {"supports_speaker_labels_with_custom_vocabulary": False},
+        {},
+    ],
+    ids=["row_says_labels_survive", "row_says_labels_are_lost", "row_is_silent"],
+)
+def test_word_timestamps_without_diarization_send_keywords_for_every_model(
+    config: VertexGeminiAudioTranscriptionConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_config: dict[str, bool],
+) -> None:
+    """With diarize=false no speaker labels are asked for, so the vocabulary has none to lose."""
+    model: Final = "gemini-3.5-transcribe"
+    row_key: Final = f"vertex_ai/{model}"
+    monkeypatch.setitem(
+        litellm.model_cost, row_key, {**litellm.model_cost[row_key], "vertex_ai_provider_config": provider_config}
+    )
+    optional_params: Final = get_optional_params_transcription(
+        model=model,
+        custom_llm_provider="vertex_ai",
+        language="en",
+        keywords=["Kubernetes"],
+        timestamp_granularities=["word"],
+        diarize=False,
+    )
+    request_data: Final = config.transform_audio_transcription_request(
+        model=model,
+        audio_file=AUDIO_BYTES,
+        optional_params=optional_params,
+        litellm_params={},
+    )
+    assert request_data.data["generationConfig"] == {
+        "audioTranscriptionConfig": {
+            "languageCodes": ("en-US",),
+            "customVocabulary": ("Kubernetes",),
+            "wordTimestamp": True,
         }
     }
 
@@ -627,6 +756,73 @@ class TestOptionalParams:
         )
         assert "response_format" not in optional_params
         assert optional_params["language"] == "fr-FR"
+
+
+class TestDiarizeThroughHandler:
+    URL = (
+        "https://aiplatform.googleapis.com/v1/projects/resolved-project/locations/global"
+        "/publishers/google/models/gemini-3.5-transcribe-preview:generateContent"
+    )
+
+    @pytest.fixture(autouse=True)
+    def _clear_ambient_vertex_location(self, monkeypatch):
+        monkeypatch.delenv("VERTEXAI_LOCATION", raising=False)
+        monkeypatch.delenv("VERTEX_LOCATION", raising=False)
+
+    def _sent_body(self, **transcription_params):
+        with respx.mock:
+            route = respx.post(self.URL).mock(return_value=httpx.Response(200, json=GENERATE_CONTENT_RESPONSE))
+            self._transcribe(**transcription_params)
+        return json.loads(route.calls.last.request.content)
+
+    def _transcribe(self, **transcription_params):
+        logging_obj = Logging(
+            model="gemini-3.5-transcribe-preview",
+            messages=[],
+            stream=False,
+            call_type="transcription",
+            start_time=datetime(2026, 1, 1),
+            litellm_call_id="diarize",
+            function_id="diarize",
+        )
+        logging_obj.update_environment_variables(
+            model="gemini-3.5-transcribe-preview", user="", optional_params={}, litellm_params={}
+        )
+        BaseLLMHTTPHandler().audio_transcriptions(
+            model="gemini-3.5-transcribe-preview",
+            audio_file=AUDIO_BYTES,
+            optional_params=get_optional_params_transcription(
+                model="gemini-3.5-transcribe-preview", custom_llm_provider="vertex_ai", **transcription_params
+            ),
+            litellm_params={"vertex_project": "resolved-project"},
+            model_response=TranscriptionResponse(),
+            timeout=10,
+            max_retries=0,
+            logging_obj=logging_obj,
+            api_key=None,
+            api_base=None,
+            custom_llm_provider="vertex_ai",
+            client=HTTPHandler(),
+            provider_config=_TokenStubbedConfig(),
+        )
+
+    @pytest.mark.parametrize("diarize", [False, "false"])
+    def test_diarize_off_reaches_vertex_as_word_timestamps_without_diarization(self, diarize):
+        body = self._sent_body(diarize=diarize, timestamp_granularities=["word"])
+        assert set(body) == {"contents", "generationConfig"}
+        assert body["generationConfig"] == {"audioTranscriptionConfig": {"wordTimestamp": True}}
+
+    def test_word_timestamps_alone_reach_vertex_with_diarization(self):
+        body = self._sent_body(timestamp_granularities=["word"])
+        assert body["generationConfig"] == {"audioTranscriptionConfig": {"wordTimestamp": True, "diarization": True}}
+
+    def test_diarize_on_a_json_reply_answers_400_before_calling_vertex(self):
+        with respx.mock:
+            route = respx.post(self.URL).mock(return_value=httpx.Response(200, json=GENERATE_CONTENT_RESPONSE))
+            with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+                self._transcribe(diarize=True, response_format="json")
+        assert excinfo.value.status_code == 400
+        assert route.call_count == 0
 
 
 class TestModelCostEntry:

@@ -1,6 +1,7 @@
 import base64
 import json
 import traceback
+from typing import Final
 
 import httpx
 import pytest
@@ -15,6 +16,10 @@ from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager
 
 AUDIO_BYTES = b"RIFF....WAVEfmt fake-wav-bytes"
+INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+WORD_TIMESTAMP_MODE = {"type": "verbatim", "timestamp_granularities": ["word"]}
+DIARIZED_WORD_TIMESTAMP_MODE = {**WORD_TIMESTAMP_MODE, "diarization_mode": "speaker"}
+MALFORMED_DIARIZE_VALUES = ["maybe", "2", 2, 1.5, ["true"]]
 
 COMPLETED_RESPONSE = {
     "id": "v1_abc123",
@@ -188,13 +193,7 @@ class TestTransformRequest:
             litellm_params={},
         )
         transcription_config = request_data.data["generation_config"]["transcription_config"]
-        assert json.loads(json.dumps(transcription_config)) == {
-            "mode": {
-                "type": "verbatim",
-                "timestamp_granularities": ["word"],
-                "diarization_mode": "speaker",
-            }
-        }
+        assert json.loads(json.dumps(transcription_config)) == {"mode": DIARIZED_WORD_TIMESTAMP_MODE}
 
     @pytest.mark.parametrize("response_format", ["srt", "vtt"])
     def test_subtitle_response_format_requests_word_timestamps(self, config, response_format):
@@ -205,13 +204,7 @@ class TestTransformRequest:
             litellm_params={},
         )
         transcription_config = request_data.data["generation_config"]["transcription_config"]
-        assert json.loads(json.dumps(transcription_config)) == {
-            "mode": {
-                "type": "verbatim",
-                "timestamp_granularities": ["word"],
-                "diarization_mode": "speaker",
-            }
-        }
+        assert json.loads(json.dumps(transcription_config)) == {"mode": DIARIZED_WORD_TIMESTAMP_MODE}
 
     @pytest.mark.parametrize("response_format", ["json", "text", "verbose_json"])
     def test_non_subtitle_response_format_sends_no_mode(self, config, response_format):
@@ -236,6 +229,7 @@ class TestTransformRequest:
         "optional_params",
         [
             {"timestamp_granularities": ["segment"]},
+            {"timestamp_granularities": ("segment",)},
             {"response_format": "verbose_json", "timestamp_granularities": ["segment"]},
         ],
     )
@@ -258,6 +252,186 @@ class TestTransformRequest:
             litellm_params={},
         )
         assert request_data.data["generation_config"]["transcription_config"]["mode"]["diarization_mode"] == "speaker"
+
+
+NO_WORD_TIMESTAMP_PARAMS: Final = (
+    {},
+    {"response_format": "json"},
+    {"response_format": "verbose_json"},
+    {"response_format": "diarized_json"},
+    {"timestamp_granularities": ["segment"]},
+    {"timestamp_granularities": ("segment",)},
+    {"language": "fr"},
+)
+
+
+class TestDiarize:
+    def _request_body(self, config, optional_params, litellm_params=None):
+        return json.loads(
+            json.dumps(
+                config.transform_audio_transcription_request(
+                    model="gemini-3.5-transcribe",
+                    audio_file=("sample.wav", AUDIO_BYTES, "audio/wav"),
+                    optional_params=optional_params,
+                    litellm_params=litellm_params or {},
+                ).data
+            )
+        )
+
+    @pytest.mark.parametrize("diarize", [False, "false", "FALSE", " False ", "0", "no", "off", 0])
+    @pytest.mark.parametrize(
+        "optional_params",
+        [
+            {"timestamp_granularities": ["word"]},
+            {"timestamp_granularities": ("word",)},
+            {"response_format": "verbose_json", "timestamp_granularities": ["word", "segment"]},
+            {"response_format": "diarized_json", "timestamp_granularities": ["word"]},
+            {"response_format": "text", "timestamp_granularities": ["word"]},
+            {"response_format": "srt"},
+            {"response_format": "vtt"},
+        ],
+    )
+    def test_diarize_off_requests_word_timestamps_without_speaker_labels(self, config, diarize, optional_params):
+        body = self._request_body(config, {**optional_params, "diarize": diarize})
+        assert set(body) == {"model", "input", "generation_config"}
+        assert body["generation_config"] == {"transcription_config": {"mode": WORD_TIMESTAMP_MODE}}
+
+    def test_diarize_off_keeps_the_requested_language(self, config):
+        body = self._request_body(config, {"language": "en", "timestamp_granularities": ["word"], "diarize": False})
+        assert body["generation_config"] == {
+            "transcription_config": {"language_codes": ["en-US"], "mode": WORD_TIMESTAMP_MODE}
+        }
+
+    @pytest.mark.parametrize("diarize", [True, "true", "TRUE", "1", "yes", "on", 1, None, "", " "])
+    @pytest.mark.parametrize(
+        "optional_params",
+        [
+            {"timestamp_granularities": ["word"]},
+            {"timestamp_granularities": ("word", "segment")},
+            {"response_format": "diarized_json", "timestamp_granularities": ["word"]},
+            {"response_format": "text", "timestamp_granularities": ["word"]},
+            {"response_format": "vtt"},
+            {"language": "fr", "timestamp_granularities": ["word"]},
+        ],
+    )
+    def test_diarize_on_or_unset_keeps_speaker_labels_on_word_timestamps(self, config, diarize, optional_params):
+        body = self._request_body(config, {**optional_params, "diarize": diarize})
+        assert body["generation_config"]["transcription_config"]["mode"] == DIARIZED_WORD_TIMESTAMP_MODE
+        assert body == self._request_body(config, optional_params)
+
+    @pytest.mark.parametrize("diarize", [False, "off"])
+    @pytest.mark.parametrize("optional_params", NO_WORD_TIMESTAMP_PARAMS)
+    def test_diarize_off_without_word_timestamps_sends_the_same_request_as_no_diarize(
+        self, config, diarize, optional_params
+    ):
+        assert self._request_body(config, {**optional_params, "diarize": diarize}) == self._request_body(
+            config, optional_params
+        )
+
+    @pytest.mark.parametrize("diarize", [True, "1", "yes"])
+    @pytest.mark.parametrize("optional_params", NO_WORD_TIMESTAMP_PARAMS)
+    def test_diarize_on_without_word_timestamps_answers_400_asking_for_word_timestamps(
+        self, config, diarize, optional_params
+    ):
+        with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+            self._request_body(config, {**optional_params, "diarize": diarize})
+        assert excinfo.value.status_code == 400
+        assert "`diarize=true`" in str(excinfo.value)
+        assert "`word`" in str(excinfo.value)
+
+    @pytest.mark.parametrize("optional_params", NO_WORD_TIMESTAMP_PARAMS)
+    def test_diarize_on_without_word_timestamps_is_dropped_with_request_drop_params(self, config, optional_params):
+        assert self._request_body(
+            config, {**optional_params, "diarize": True}, litellm_params={"drop_params": True}
+        ) == self._request_body(config, optional_params)
+
+    def test_diarize_on_without_word_timestamps_is_dropped_with_global_drop_params(self, config, monkeypatch):
+        monkeypatch.setattr(litellm, "drop_params", True)
+        assert self._request_body(config, {"response_format": "json", "diarize": True}) == self._request_body(
+            config, {"response_format": "json"}
+        )
+
+    @pytest.mark.parametrize("diarize", MALFORMED_DIARIZE_VALUES)
+    def test_malformed_diarize_answers_400_naming_diarize(self, config, diarize):
+        with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+            self._request_body(config, {"timestamp_granularities": ["word"], "diarize": diarize})
+        assert excinfo.value.status_code == 400
+        assert "`diarize`" in str(excinfo.value)
+
+    @pytest.mark.parametrize("diarize", MALFORMED_DIARIZE_VALUES)
+    @pytest.mark.parametrize(
+        "optional_params",
+        [{"timestamp_granularities": ["word"]}, {"response_format": "diarized_json", "timestamp_granularities": ["word"]}],
+    )
+    def test_malformed_diarize_is_ignored_with_request_drop_params(self, config, diarize, optional_params):
+        assert self._request_body(
+            config, {**optional_params, "diarize": diarize}, litellm_params={"drop_params": True}
+        ) == self._request_body(config, optional_params)
+
+    def test_malformed_diarize_is_ignored_with_global_drop_params(self, config, monkeypatch):
+        monkeypatch.setattr(litellm, "drop_params", True)
+        body = self._request_body(config, {"timestamp_granularities": ["word"], "diarize": "maybe"})
+        assert body["generation_config"] == {"transcription_config": {"mode": DIARIZED_WORD_TIMESTAMP_MODE}}
+
+
+class TestDiarizeThroughTranscription:
+    def _sent_body(self, **kwargs):
+        with respx.mock:
+            route = respx.post(INTERACTIONS_URL).mock(return_value=httpx.Response(200, json=COMPLETED_RESPONSE))
+            litellm.transcription(
+                model="gemini/gemini-3.5-transcribe",
+                file=("call.wav", AUDIO_BYTES, "audio/wav"),
+                api_key="test-gemini-key",
+                **kwargs,
+            )
+        return json.loads(route.calls.last.request.content)
+
+    @pytest.mark.parametrize("diarize", [False, "false"])
+    def test_diarize_off_reaches_gemini_as_word_timestamps_without_speakers(self, diarize):
+        body = self._sent_body(diarize=diarize, timestamp_granularities=["word"])
+        assert set(body) == {"model", "input", "generation_config"}
+        assert body["generation_config"] == {"transcription_config": {"mode": WORD_TIMESTAMP_MODE}}
+
+    def test_word_timestamps_alone_reach_gemini_with_speaker_diarization(self):
+        body = self._sent_body(timestamp_granularities=["word"])
+        assert body["generation_config"] == {"transcription_config": {"mode": DIARIZED_WORD_TIMESTAMP_MODE}}
+
+    def test_diarize_on_a_json_reply_answers_400_before_calling_gemini(self):
+        with respx.mock:
+            route = respx.post(INTERACTIONS_URL).mock(return_value=httpx.Response(200, json=COMPLETED_RESPONSE))
+            with pytest.raises(litellm.BadRequestError) as excinfo:
+                litellm.transcription(
+                    model="gemini/gemini-3.5-transcribe",
+                    file=("call.wav", AUDIO_BYTES, "audio/wav"),
+                    api_key="test-gemini-key",
+                    diarize=True,
+                    response_format="json",
+                )
+        assert excinfo.value.status_code == 400
+        assert "`diarize=true`" in str(excinfo.value)
+        assert route.call_count == 0
+
+    def test_diarize_on_a_json_reply_reaches_gemini_as_plain_transcription_with_request_drop_params(self):
+        body = self._sent_body(diarize=True, response_format="json", drop_params=True)
+        assert set(body) == {"model", "input"}
+
+    def test_malformed_diarize_answers_400_before_calling_gemini(self):
+        with respx.mock:
+            route = respx.post(INTERACTIONS_URL).mock(return_value=httpx.Response(200, json=COMPLETED_RESPONSE))
+            with pytest.raises(litellm.BadRequestError) as excinfo:
+                litellm.transcription(
+                    model="gemini/gemini-3.5-transcribe",
+                    file=("call.wav", AUDIO_BYTES, "audio/wav"),
+                    api_key="test-gemini-key",
+                    diarize="maybe",
+                )
+        assert excinfo.value.status_code == 400
+        assert "`diarize`" in str(excinfo.value)
+        assert route.call_count == 0
+
+    def test_malformed_diarize_is_ignored_with_request_drop_params(self):
+        body = self._sent_body(diarize="maybe", drop_params=True)
+        assert set(body) == {"model", "input"}
 
 
 class TestTransformResponse:
@@ -427,9 +601,12 @@ def transform_through_handler(config, optional_params, payload):
 
 
 class TestSegmentsThroughHandler:
+    @pytest.mark.parametrize("timestamp_granularities", [["segment"], ("segment",)])
     @pytest.mark.parametrize("response_format", [None, "json", "verbose_json"])
-    def test_segment_granularity_returns_whole_sentences_without_top_level_words(self, config, response_format):
-        optional_params = {"timestamp_granularities": ["segment"]} | (
+    def test_segment_granularity_returns_whole_sentences_without_top_level_words(
+        self, config, response_format, timestamp_granularities
+    ):
+        optional_params = {"timestamp_granularities": timestamp_granularities} | (
             {} if response_format is None else {"response_format": response_format}
         )
         response = transform_through_handler(config, optional_params, two_sentence_response())
