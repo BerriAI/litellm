@@ -359,13 +359,11 @@ class TestOutputConfigStructuredOutput:
         schema: Final = {"type": "object", "properties": {"labels": self._LABELS, "extra": {"type": "object"}}}
         request: Final = _make_request(output_format={"type": "json_schema", "schema": schema})
         chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
+        responses: Final = _ADAPTER.translate_request(request)
 
-        assert chat["response_format"]["json_schema"]["schema"] == {
-            "type": "object",
-            "properties": {"labels": self._LABELS, "extra": {"type": "object"}},
-            "required": ["labels", "extra"],
-            "additionalProperties": False,
-        }
+        expected: Final = {"name": "structured_output", "schema": schema, "strict": False}
+        assert responses["text"]["format"] == {"type": "json_schema", **expected}
+        assert chat["response_format"] == {"type": "json_schema", "json_schema": expected}
 
     def test_strict_schema_keeps_properties_named_like_schema_keywords(self):
         schema: Final = {
