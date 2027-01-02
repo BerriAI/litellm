@@ -21850,6 +21850,10 @@
     "sourceCostMap": "成本表（{{row}}）"
   },
   "modelPricingSummary": {
+    "from": "起价",
+    "cacheRead": "缓存读取：{{cost}} 美元/百万 Token",
+    "cacheWrite": "缓存写入：{{cost}} 美元/百万 Token",
+    "withVideo": "含视频输入",
     "followsCostMap": "沿用模型定价表",
     "customPricing": "自定义定价",
     "overridesCostMap": "覆盖模型定价表中的 {{fields}}",

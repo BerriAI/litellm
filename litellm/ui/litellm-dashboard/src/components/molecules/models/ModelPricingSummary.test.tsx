@@ -6,6 +6,33 @@ import { ModelPricingSummary } from "./ModelPricingSummary";
 const tokenPriced = { input_cost: "1.50", output_cost: "2.00" };
 
 describe("ModelPricingSummary", () => {
+  it("includes cache rates per million, including an explicit zero", () => {
+    render(
+      <ModelPricingSummary
+        model={{
+          ...tokenPriced,
+          model_info: { cache_read_input_token_cost: 0, cache_creation_input_token_cost: 0.000000125 },
+        }}
+      />,
+    );
+    expect(screen.getByText("Cache read: $0/1M tokens")).toBeInTheDocument();
+    expect(screen.getByText("Cache write: $0.125/1M tokens")).toBeInTheDocument();
+  });
+
+  it("shows video input tiers even without a flat output rate", () => {
+    render(
+      <ModelPricingSummary
+        model={{
+          input_cost: "0.00",
+          output_cost: "0.00",
+          output_cost_per_second_tiers: [{ resolution: "720p_with_video_input", cost: 0.04 }],
+        }}
+      />,
+    );
+    expect(screen.getByText("Output (720p with video input): $0.04/s")).toBeInTheDocument();
+    expect(screen.queryByText(/1M tokens/)).not.toBeInTheDocument();
+  });
+
   it("shows per-million-token rates for a token priced model", () => {
     render(<ModelPricingSummary model={tokenPriced} />);
     expect(screen.getByText("Input: $1.50/1M tokens")).toBeInTheDocument();

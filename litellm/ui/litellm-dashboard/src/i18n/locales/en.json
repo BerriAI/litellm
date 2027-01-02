@@ -22266,6 +22266,10 @@
     "sourceCostMap": "Cost map ({{row}})"
   },
   "modelPricingSummary": {
+    "from": "From",
+    "cacheRead": "Cache read: ${{cost}}/1M tokens",
+    "cacheWrite": "Cache write: ${{cost}}/1M tokens",
+    "withVideo": "with video input",
     "followsCostMap": "Follows the model cost map",
     "customPricing": "Custom pricing",
     "overridesCostMap": "Overrides the model cost map for {{fields}}",
