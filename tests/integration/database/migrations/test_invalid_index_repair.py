@@ -3,12 +3,22 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import replace
 from types import MappingProxyType
-from typing import Final
+from typing import ClassVar, Final
 
 import pytest
+from litellm_proxy_extras.migration_data_checks import MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR
 from litellm_proxy_extras.migration_lock import MIGRATION_LOCK_KEY
+from litellm_proxy_extras.request_log_indexes import (
+    REBUILD_LEFTOVER_SUFFIX,
+    REQUEST_LOG_INDEXES,
+    RequestLogIndex,
+    ensure_request_log_indexes,
+)
 from litellm_proxy_extras.utils import INDEX_REPAIR_ADVISORY_LOCK_KEY, ProxyExtrasDBManager, _InvalidIndex
+from typing_extensions import override
 
 psycopg = pytest.importorskip("psycopg")
 
@@ -27,6 +37,16 @@ LOOKALIKE_TABLE: Final = "LiteLLMLookalikeTable"
 LOOKALIKE_INDEX: Final = "LiteLLMLookalikeTable_id_idx"
 PARTITIONED_TABLE: Final = "LiteLLM_PartitionedTable"
 PARTITIONED_INDEX: Final = "LiteLLM_PartitionedTable_id_idx"
+CALL_ID_INDEX: Final = next(
+    index for index in REQUEST_LOG_INDEXES if index.name == "LiteLLM_SpendLogs_litellm_call_id_idx"
+)
+DAILY_SPEND_INDEX: Final = next(
+    index for index in REQUEST_LOG_INDEXES if index.name == "LiteLLM_DailyUserSpend_api_key_date_idx"
+)
+SIZE_CAPPED_INDEX: Final = next(index for index in REQUEST_LOG_INDEXES if index.max_bytes is not None)
+SPEND_LOGS_COLUMNS: Final = (
+    'api_key TEXT, "startTime" TIMESTAMPTZ, litellm_call_id TEXT, session_id TEXT, request_id TEXT, metadata JSONB'
+)
 
 
 def _base_url() -> str:
@@ -45,16 +65,29 @@ def _index_validity(schema: str) -> Mapping[str, bool]:
     return MappingProxyType(dict(rows))
 
 
+def _cancel_once_it_waits_for_an_older_snapshot(pid: int) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        for _ in range(800):
+            if conn.execute(
+                "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = %s AND wait_event = 'virtualxid'",
+                (pid,),
+            ).fetchone():
+                return
+            time.sleep(0.025)
+    pytest.fail("the concurrent build never waited for the older snapshot")
+
+
 def _interrupt_concurrent_build(schema: str, table: str, statement: str) -> None:
     """Abort a CONCURRENTLY build while it waits on an older snapshot, the same
     spot the deadlock loser dies at, so it leaves its index INVALID."""
     with psycopg.connect(_base_url()) as pin:
         pin.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
         pin.execute(f'SELECT count(*) FROM "{schema}"."{table}"')
-        with psycopg.connect(_base_url(), autocommit=True) as builder:
-            builder.execute("SET statement_timeout = '1s'")
+        with psycopg.connect(_base_url(), autocommit=True) as builder, ThreadPoolExecutor(max_workers=1) as pool:
+            cancelled: Final = pool.submit(_cancel_once_it_waits_for_an_older_snapshot, builder.info.backend_pid)
             with pytest.raises(psycopg.errors.QueryCanceled):
                 builder.execute(statement)
+            cancelled.result()
 
 
 def _leave_invalid_index(schema: str, table: str, index: str, columns: str) -> None:
@@ -113,6 +146,528 @@ def test_repair_rebuilds_invalid_litellm_indexes_and_leaves_lookalike_tables_alo
     assert ProxyExtrasDBManager.repair_invalid_indexes() is True
 
     assert _index_validity(scratch_schema) == {HEALTH_INDEX: True, LOOKALIKE_INDEX: False}
+
+
+@requires_db
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_repair_leaves_invalid_request_log_indexes_to_their_builder(scratch_schema: str, partitioned: bool) -> None:
+    table: Final = "LiteLLM_DifferentlyNamedLeaf" if partitioned else "LiteLLM_SpendLogs"
+    builder_owned: Final = CALL_ID_INDEX.partition_index_name(table)
+    operator_index: Final = f"{table}_api_key_date_idx"
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(
+            f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" (api_key TEXT, "startTime" TIMESTAMPTZ, '
+            "litellm_call_id TEXT, session_id TEXT, request_id TEXT, metadata JSONB)"
+            + (' PARTITION BY RANGE ("startTime")' if partitioned else "")
+        )
+        if partitioned:
+            conn.execute(
+                f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs_middle" PARTITION OF '
+                f'"{scratch_schema}"."LiteLLM_SpendLogs" FOR VALUES FROM (MINVALUE) TO (MAXVALUE) '
+                'PARTITION BY RANGE ("startTime")'
+            )
+            conn.execute(
+                f'CREATE TABLE "{scratch_schema}"."{table}" PARTITION OF "{scratch_schema}"."LiteLLM_SpendLogs_middle" '
+                "FOR VALUES FROM (MINVALUE) TO (MAXVALUE)"
+            )
+    _leave_invalid_index(scratch_schema, table, builder_owned, "litellm_call_id")
+    _leave_invalid_index(scratch_schema, table, operator_index, "api_key")
+
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+    assert _index_validity(scratch_schema) == {builder_owned: False, operator_index: True}
+
+    assert ProxyExtrasDBManager.build_request_log_indexes() is True
+    assert _index_validity(scratch_schema)[builder_owned] is True
+
+
+@requires_db
+def test_the_background_build_rebuilds_an_invalid_index_in_place_when_its_entries_cannot_be_checked_in_time(
+    scratch_schema: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(
+            f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" (api_key TEXT, "startTime" TIMESTAMPTZ, '
+            "litellm_call_id TEXT, session_id TEXT, request_id TEXT, metadata JSONB)"
+        )
+        conn.execute(
+            f'INSERT INTO "{scratch_schema}"."LiteLLM_SpendLogs" (litellm_call_id) '
+            "SELECT md5(i::text) || repeat('a', 200) FROM generate_series(1, 300000) AS i"
+        )
+        for index in REQUEST_LOG_INDEXES:
+            if index.table == "LiteLLM_SpendLogs" and index != CALL_ID_INDEX:
+                conn.execute(
+                    f'CREATE INDEX "{index.name}" ON "{scratch_schema}"."LiteLLM_SpendLogs" {index.definition}'
+                )
+    _leave_invalid_index(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name, "litellm_call_id")
+    monkeypatch.setenv(MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR, "0.01")
+
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+    assert _index_validity(scratch_schema)[CALL_ID_INDEX.name] is False
+
+    assert ProxyExtrasDBManager.build_request_log_indexes() is True
+    assert _index_validity(scratch_schema)[CALL_ID_INDEX.name] is True
+
+
+@requires_db
+def test_an_index_too_long_to_rebuild_is_tried_once_and_the_rest_of_the_index_build_still_runs(
+    scratch_schema: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."LiteLLM_DailyUserSpend" (api_key UUID, date DATE)')
+        conn.execute(
+            f'INSERT INTO "{scratch_schema}"."LiteLLM_SpendLogs" (litellm_call_id) '
+            "SELECT md5(i::text) || repeat('a', 200) FROM generate_series(1, 300000) AS i"
+        )
+        conn.execute(
+            f'INSERT INTO "{scratch_schema}"."LiteLLM_SpendLogs" (litellm_call_id) '
+            "SELECT string_agg(md5(i::text), '') FROM generate_series(1, 200) AS i"
+        )
+        with pytest.raises(psycopg.errors.ProgramLimitExceeded):
+            conn.execute(
+                f'CREATE INDEX CONCURRENTLY "{CALL_ID_INDEX.name}" '
+                f'ON "{scratch_schema}"."LiteLLM_SpendLogs" {CALL_ID_INDEX.definition}'
+            )
+    monkeypatch.setenv(MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR, "0.01")
+
+    assert ProxyExtrasDBManager.build_request_log_indexes() is False
+    assert _index_validity(scratch_schema).get(DAILY_SPEND_INDEX.name) is True, (
+        "an index after the failed rebuild must still be built"
+    )
+
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert ProxyExtrasDBManager.build_request_log_indexes() is False
+
+    assert not any(name.endswith("_ccnew") for name in _index_validity(scratch_schema)), (
+        "the next boot must not run the failing rebuild again"
+    )
+    assert any(
+        CALL_ID_INDEX.name in record.getMessage() and MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR in record.getMessage()
+        for record in caplog.records
+    ), "the operator must be told how to let the check finish"
+
+
+def _cancel_the_in_place_rebuild_once_it_waits(
+    schema: str, table: str, pinned: threading.Event, cancelled: threading.Event
+) -> None:
+    with psycopg.connect(_base_url()) as pin, psycopg.connect(_base_url(), autocommit=True) as watcher:
+        pin.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        pin.execute(f'SELECT count(*) FROM "{schema}"."{table}"')
+        pinned.set()
+        deadline: Final = time.monotonic() + 60
+        while not cancelled.is_set() and time.monotonic() < deadline:
+            if watcher.execute(
+                "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE query LIKE %s AND wait_event_type = 'Lock'",
+                (f'REINDEX INDEX CONCURRENTLY "{schema}".%',),
+            ).fetchone():
+                cancelled.set()
+            else:
+                time.sleep(0.05)
+
+
+@requires_db
+def test_a_cancelled_in_place_rebuild_keeps_the_invalid_index_for_the_next_build(
+    scratch_schema: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
+        conn.execute(
+            f'INSERT INTO "{scratch_schema}"."LiteLLM_SpendLogs" (litellm_call_id) '
+            "SELECT md5(i::text) || repeat('a', 200) FROM generate_series(1, 300000) AS i"
+        )
+        for index in REQUEST_LOG_INDEXES:
+            if index.table == "LiteLLM_SpendLogs" and index != CALL_ID_INDEX:
+                conn.execute(
+                    f'CREATE INDEX "{index.name}" ON "{scratch_schema}"."LiteLLM_SpendLogs" {index.definition}'
+                )
+    _leave_invalid_index(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name, "litellm_call_id")
+    monkeypatch.setenv(MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR, "0.01")
+    pinned: Final = threading.Event()
+    cancelled: Final = threading.Event()
+    canceller: Final = threading.Thread(
+        target=_cancel_the_in_place_rebuild_once_it_waits,
+        args=(scratch_schema, "LiteLLM_SpendLogs", pinned, cancelled),
+    )
+    canceller.start()
+    try:
+        assert pinned.wait(30)
+        assert ProxyExtrasDBManager.build_request_log_indexes() is False
+    finally:
+        canceller.join()
+    assert cancelled.is_set()
+    assert _index_validity(scratch_schema).get(CALL_ID_INDEX.name) is False, (
+        "a rebuild that failed for a reason other than the rows must keep the index for the next build"
+    )
+    assert not any(REBUILD_LEFTOVER_SUFFIX.search(name) for name in _index_validity(scratch_schema)), (
+        "the cancelled rebuild must not leave its copy behind"
+    )
+
+    assert ProxyExtrasDBManager.build_request_log_indexes() is True
+    assert _index_validity(scratch_schema).get(CALL_ID_INDEX.name) is True
+
+
+@requires_db
+@pytest.mark.parametrize(
+    "index",
+    [CALL_ID_INDEX, replace(CALL_ID_INDEX, name=f"{CALL_ID_INDEX.name}_{'x' * 22}")],
+    ids=["short_name", "name_cut_to_fit_the_copy"],
+)
+def test_the_background_build_drops_the_copy_a_killed_in_place_rebuild_left(
+    scratch_schema: str, index: RequestLogIndex
+) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
+    _leave_invalid_index(scratch_schema, "LiteLLM_SpendLogs", index.name, "litellm_call_id")
+    _leave_invalid_reindex_leftover(scratch_schema, "LiteLLM_SpendLogs", index.name)
+    assert len(_index_validity(scratch_schema)) == 2
+
+    assert ensure_request_log_indexes(_base_url(), scratch_schema, indexes=(index,)) is True
+    assert _index_validity(scratch_schema) == {index.name: True}
+
+
+def _spend_logs_with_a_valid_call_id_index(schema: str) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE "{schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
+        conn.execute(
+            f'CREATE INDEX "{CALL_ID_INDEX.name}" ON "{schema}"."LiteLLM_SpendLogs" {CALL_ID_INDEX.definition}'
+        )
+
+
+@requires_db
+def test_the_background_build_drops_a_rebuild_copy_left_beside_a_valid_index(scratch_schema: str) -> None:
+    _spend_logs_with_a_valid_call_id_index(scratch_schema)
+    _leave_invalid_reindex_leftover(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name)
+    assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True, f"{CALL_ID_INDEX.name}_ccnew": False}
+
+    assert ensure_request_log_indexes(_base_url(), scratch_schema, indexes=(CALL_ID_INDEX,)) is True
+    assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True}
+
+
+def _wait_until_a_leftover_drop_waits_for_a_lock(schema: str) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        for _ in range(400):
+            if conn.execute(
+                "SELECT 1 FROM pg_stat_activity WHERE query LIKE %s AND wait_event_type = 'Lock'",
+                (f'DROP INDEX CONCURRENTLY IF EXISTS "{schema}".%',),
+            ).fetchone():
+                return
+            time.sleep(0.025)
+    pytest.fail("no leftover drop waited for a lock")
+
+
+def _wait_until_the_index_exists(schema: str, index: str) -> None:
+    for _ in range(400):
+        if index in _index_validity(schema):
+            return
+        time.sleep(0.025)
+    pytest.fail(f"{index} never appeared")
+
+
+@requires_db
+def test_a_rebuild_copy_beside_a_valid_index_does_not_fail_a_second_build_while_a_reader_holds_the_table(
+    scratch_schema: str,
+) -> None:
+    _spend_logs_with_a_valid_call_id_index(scratch_schema)
+    _leave_invalid_reindex_leftover(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name)
+
+    with ThreadPoolExecutor(max_workers=2) as pool, psycopg.connect(_base_url()) as reader:
+        reader.execute(f'SELECT count(*) FROM "{scratch_schema}"."LiteLLM_SpendLogs"')
+        first: Final = pool.submit(ensure_request_log_indexes, _base_url(), scratch_schema, (CALL_ID_INDEX,))
+        _wait_until_a_leftover_drop_waits_for_a_lock(scratch_schema)
+        second: Final = pool.submit(ensure_request_log_indexes, _base_url(), scratch_schema, (CALL_ID_INDEX,))
+        _ = wait((second,), timeout=2)
+        reader.rollback()
+        assert second.result(timeout=90) is True, "a second build must not fail while the first waits on a reader"
+        assert first.result(timeout=90) is True
+    assert _index_validity(scratch_schema)[CALL_ID_INDEX.name] is True
+
+
+def _let_the_deadlock_check_of_the_waiting_drop_pass() -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        row: Final = conn.execute(
+            "SELECT extract(epoch FROM current_setting('deadlock_timeout')::interval)::float8"
+        ).fetchone()
+    assert row is not None
+    time.sleep(2 * float(row[0]))
+
+
+def _reindex_concurrently(schema: str, index: str) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as operator:
+        operator.execute(f'REINDEX INDEX CONCURRENTLY "{schema}"."{index}"')
+
+
+@requires_db
+def test_the_background_build_leaves_the_copy_of_an_operators_running_rebuild_alone(scratch_schema: str) -> None:
+    _spend_logs_with_a_valid_call_id_index(scratch_schema)
+
+    with ThreadPoolExecutor(max_workers=2) as pool, psycopg.connect(_base_url()) as writer:
+        writer.execute(
+            f'INSERT INTO "{scratch_schema}"."LiteLLM_SpendLogs" (litellm_call_id) VALUES (%s)', ("held-open",)
+        )
+        operator: Final = pool.submit(_reindex_concurrently, scratch_schema, CALL_ID_INDEX.name)
+        _wait_until_the_index_exists(scratch_schema, f"{CALL_ID_INDEX.name}_ccnew")
+        build: Final = pool.submit(ensure_request_log_indexes, _base_url(), scratch_schema, (CALL_ID_INDEX,))
+        _wait_until_a_leftover_drop_waits_for_a_lock(scratch_schema)
+        _let_the_deadlock_check_of_the_waiting_drop_pass()
+        writer.commit()
+        operator.result(timeout=60)
+        assert build.result(timeout=90) is True
+    assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True}
+
+
+def _wait_until_the_in_place_rebuild_has_waited_for(schema: str, seconds: float) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        for _ in range(800):
+            if conn.execute(
+                "SELECT 1 FROM pg_stat_activity WHERE query LIKE %s AND wait_event_type = 'Lock' "
+                "AND now() - query_start > make_interval(secs => %s)",
+                (f'REINDEX INDEX CONCURRENTLY "{schema}".%', seconds),
+            ).fetchone():
+                return
+            time.sleep(0.025)
+    pytest.fail(f"no in-place rebuild kept waiting for {seconds} s")
+
+
+@requires_db
+def test_an_in_place_rebuild_beside_a_rebuild_copy_outwaits_a_lock_timeout_instead_of_leaving_another_copy(
+    scratch_schema: str,
+) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
+    _leave_invalid_index(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name, "litellm_call_id")
+    _leave_invalid_reindex_leftover(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name)
+    url_with_a_lock_timeout: Final = f"{_base_url()}?options=-c%20lock_timeout%3D1s"
+
+    with ThreadPoolExecutor(max_workers=1) as pool, psycopg.connect(_base_url()) as reader:
+        reader.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        reader.execute(f'SELECT count(*) FROM "{scratch_schema}"."LiteLLM_SpendLogs"')
+        build: Final = pool.submit(
+            ensure_request_log_indexes, url_with_a_lock_timeout, scratch_schema, (CALL_ID_INDEX,)
+        )
+        _wait_until_the_in_place_rebuild_has_waited_for(scratch_schema, 3)
+        reader.rollback()
+        assert build.result(timeout=90) is True
+    assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True}, (
+        "a rebuild the lock timeout stopped would leave another full-size copy"
+    )
+
+
+class _ReindexStoppedAfterTheSwapConnection(psycopg.Connection[tuple[object, ...]]):
+    """A REINDEX CONCURRENTLY that a lock timeout stops while it drops the old index, after the rebuilt one took over."""
+
+    @override
+    def execute(
+        self,
+        query: psycopg.abc.Query,
+        params: psycopg.abc.Params | None = None,
+        *,
+        prepare: bool | None = None,
+        binary: bool = False,
+    ) -> psycopg.Cursor[tuple[object, ...]]:
+        cursor: Final = super().execute(query, params, prepare=prepare, binary=binary)
+        text: Final = query.as_string(self) if isinstance(query, psycopg.sql.Composable) else str(query)
+        if text.startswith("REINDEX") and "CONCURRENTLY" in text:
+            raise psycopg.errors.LockNotAvailable("canceling statement due to lock timeout")
+        return cursor
+
+
+def _connect_with_a_rebuild_stopped_after_the_swap(database_url: str) -> psycopg.Connection[tuple[object, ...]]:
+    return _ReindexStoppedAfterTheSwapConnection.connect(database_url, autocommit=True)
+
+
+@requires_db
+def test_an_in_place_rebuild_stopped_after_the_rebuilt_index_took_over_counts_as_built(scratch_schema: str) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
+    _leave_invalid_index(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name, "litellm_call_id")
+
+    assert (
+        ensure_request_log_indexes(
+            _base_url(), scratch_schema, (CALL_ID_INDEX,), connect=_connect_with_a_rebuild_stopped_after_the_swap
+        )
+        is True
+    )
+    assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True}
+
+
+@requires_db
+def test_repair_leaves_a_rebuild_copy_of_a_request_log_index_to_the_background_build(scratch_schema: str) -> None:
+    _spend_logs_with_a_valid_call_id_index(scratch_schema)
+    _leave_invalid_reindex_leftover(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name)
+
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+    assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True, f"{CALL_ID_INDEX.name}_ccnew": False}, (
+        "startup must not wait on dropping a copy the background build drops"
+    )
+
+    assert ensure_request_log_indexes(_base_url(), scratch_schema, (CALL_ID_INDEX,)) is True
+    assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True}
+
+
+class _PostgresElevenInfo(psycopg.ConnectionInfo):
+    @property
+    @override
+    def server_version(self) -> int:
+        return 110016
+
+
+class _ReindexRejectingConnection(psycopg.Connection[tuple[object, ...]]):
+    rejection: ClassVar[type[psycopg.Error]]
+    message: ClassVar[str]
+
+    @override
+    def execute(
+        self,
+        query: psycopg.abc.Query,
+        params: psycopg.abc.Params | None = None,
+        *,
+        prepare: bool | None = None,
+        binary: bool = False,
+    ) -> psycopg.Cursor[tuple[object, ...]]:
+        text: Final = query.as_string(self) if isinstance(query, psycopg.sql.Composable) else str(query)
+        if text.startswith("REINDEX") and "CONCURRENTLY" in text:
+            raise self.rejection(self.message)
+        return super().execute(query, params, prepare=prepare, binary=binary)
+
+
+class _PostgresElevenConnection(_ReindexRejectingConnection):
+    """A server older than PostgreSQL 12, which rejects REINDEX CONCURRENTLY as a syntax error."""
+
+    rejection = psycopg.errors.SyntaxError
+    message = 'syntax error at or near "CONCURRENTLY"'
+
+    @property
+    @override
+    def info(self) -> psycopg.ConnectionInfo:
+        return _PostgresElevenInfo(self.pgconn)
+
+
+class _FullDiskConnection(_ReindexRejectingConnection):
+    """A server whose disk cannot hold the second copy a REINDEX CONCURRENTLY builds."""
+
+    rejection = psycopg.errors.DiskFull
+    message = "could not extend file: No space left on device"
+
+
+def _connect_to_postgres_eleven(database_url: str) -> psycopg.Connection[tuple[object, ...]]:
+    return _PostgresElevenConnection.connect(database_url, autocommit=True)
+
+
+def _connect_with_a_full_disk(database_url: str) -> psycopg.Connection[tuple[object, ...]]:
+    return _FullDiskConnection.connect(database_url, autocommit=True)
+
+
+@requires_db
+def test_the_background_build_rebuilds_an_invalid_index_on_a_server_older_than_postgres_12(
+    scratch_schema: str,
+) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
+    _leave_invalid_index(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name, "litellm_call_id")
+
+    assert ensure_request_log_indexes(_base_url(), scratch_schema, connect=_connect_to_postgres_eleven) is True
+    assert _index_validity(scratch_schema).get(CALL_ID_INDEX.name) is True
+
+
+@requires_db
+def test_the_background_build_drops_and_rebuilds_an_invalid_index_the_disk_cannot_hold_twice(
+    scratch_schema: str,
+) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
+    _leave_invalid_index(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name, "litellm_call_id")
+
+    assert ensure_request_log_indexes(_base_url(), scratch_schema, connect=_connect_with_a_full_disk) is True
+    assert _index_validity(scratch_schema).get(CALL_ID_INDEX.name) is True
+
+
+@requires_db
+def test_repair_rebuilds_an_invalid_partition_index_already_attached_to_its_parent(scratch_schema: str) -> None:
+    partition: Final = "LiteLLM_SpendLogs_earlier"
+    child_index: Final = CALL_ID_INDEX.partition_index_name(partition)
+    parent: Final = f'"{scratch_schema}"."LiteLLM_SpendLogs"'
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE {parent} ({SPEND_LOGS_COLUMNS}) PARTITION BY RANGE ("startTime")')
+        conn.execute(
+            f'CREATE TABLE "{scratch_schema}"."{partition}" PARTITION OF {parent} '
+            "FOR VALUES FROM (MINVALUE) TO ('2027-01-01')"
+        )
+        conn.execute(
+            f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs_later" PARTITION OF {parent} '
+            "FOR VALUES FROM ('2027-01-01') TO (MAXVALUE)"
+        )
+        conn.execute(f'CREATE INDEX "{CALL_ID_INDEX.name}" ON ONLY {parent} {CALL_ID_INDEX.definition}')
+    _leave_invalid_index(scratch_schema, partition, child_index, "litellm_call_id")
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(
+            f'ALTER INDEX "{scratch_schema}"."{CALL_ID_INDEX.name}" ATTACH PARTITION "{scratch_schema}"."{child_index}"'
+        )
+
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+    assert _index_validity(scratch_schema)[child_index] is True
+
+    assert ProxyExtrasDBManager.build_request_log_indexes() is True
+    assert _index_validity(scratch_schema)[CALL_ID_INDEX.name] is True
+
+
+@requires_db
+def test_repair_leaves_a_size_capped_index_to_the_operator_on_the_legacy_spend_logs_table(
+    scratch_schema: str,
+) -> None:
+    legacy: Final = "LiteLLM_SpendLogs_legacy"
+    capped: Final = SIZE_CAPPED_INDEX.partition_index_name(legacy)
+    call_id: Final = CALL_ID_INDEX.partition_index_name(legacy)
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(
+            f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS}) PARTITION BY RANGE ("startTime")'
+        )
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."{legacy}" ({SPEND_LOGS_COLUMNS})')
+    _interrupt_concurrent_build(
+        scratch_schema,
+        legacy,
+        f'CREATE INDEX CONCURRENTLY "{capped}" ON "{scratch_schema}"."{legacy}" {SIZE_CAPPED_INDEX.definition}',
+    )
+    _leave_invalid_index(scratch_schema, legacy, call_id, "litellm_call_id")
+
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+
+    assert _index_validity(scratch_schema) == {capped: False, call_id: True}
+
+
+@requires_db
+def test_repair_rebuilds_an_invalid_index_named_like_a_request_log_index_on_another_table(
+    scratch_schema: str,
+) -> None:
+    legacy: Final = "LiteLLM_SpendLogs_legacy"
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(
+            f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS}) PARTITION BY RANGE ("startTime")'
+        )
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."{legacy}" ({SPEND_LOGS_COLUMNS})')
+    _leave_invalid_index(scratch_schema, legacy, CALL_ID_INDEX.name, "litellm_call_id")
+
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+
+    assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True}
+
+
+@requires_db
+def test_repair_rebuilds_an_invalid_index_on_an_inheritance_child_named_like_a_partition_copy(
+    scratch_schema: str,
+) -> None:
+    child: Final = "LiteLLM_SpendLogs_inherited"
+    child_index: Final = CALL_ID_INDEX.partition_index_name(child)
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
+        conn.execute(
+            f'CREATE TABLE "{scratch_schema}"."{child}" () INHERITS ("{scratch_schema}"."LiteLLM_SpendLogs")'
+        )
+    _leave_invalid_index(scratch_schema, child, child_index, "litellm_call_id")
+
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+
+    assert _index_validity(scratch_schema) == {child_index: True}
 
 
 @requires_db
@@ -390,3 +945,16 @@ def test_setup_database_repairs_the_index_after_a_recovered_deploy(fresh_databas
     assert ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=use_v2_resolver) is True
 
     assert _index_validity(fresh_database)[HEALTH_INDEX] is True
+
+
+@requires_db
+@pytest.mark.timeout(300)
+def test_setup_database_leaves_an_invalid_request_log_index_to_the_background_build(fresh_database: str) -> None:
+    assert ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=True) is True
+    _leave_invalid_index(fresh_database, CALL_ID_INDEX.table, CALL_ID_INDEX.name, CALL_ID_INDEX.definition.strip("()"))
+
+    assert ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=True) is True
+    assert _index_validity(fresh_database)[CALL_ID_INDEX.name] is False
+
+    assert ProxyExtrasDBManager.build_request_log_indexes() is True
+    assert _index_validity(fresh_database)[CALL_ID_INDEX.name] is True

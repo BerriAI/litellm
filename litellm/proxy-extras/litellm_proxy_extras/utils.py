@@ -32,9 +32,12 @@ from litellm_proxy_extras.replica_identity import (
     apply_replica_identity_full,
 )
 from litellm_proxy_extras.request_log_indexes import (
+    REBUILD_LEFTOVER_SUFFIX,
     REQUEST_LOG_INDEXES,
     ensure_request_log_indexes,
     filter_request_log_index_diff,
+    is_a_leftover_the_build_drops,
+    request_log_index_locations,
 )
 
 if TYPE_CHECKING:
@@ -69,11 +72,10 @@ _MIGRATION_TS_RE = re.compile(r"^(\d{14})_")
 _MIGRATION_DEADLOCK_MARKER = "deadlock detected"
 _MIGRATION_LOCK_TIMEOUT_MARKER = "canceling statement due to lock timeout"
 INDEX_REPAIR_ADVISORY_LOCK_KEY: Final = int.from_bytes(b"litellm", "big")
-_TRANSIENT_INDEX_SUFFIX_RE: Final = re.compile(r"_cc(?:new|old)\d*$")
 _SIZE_CAPPED_REQUEST_LOG_INDEXES: Final = tuple(index for index in REQUEST_LOG_INDEXES if index.max_bytes is not None)
 _INVALID_LITELLM_INDEXES_SQL: Final = (
     "SELECT n.nspname AS schema, c.relname AS name, pg_size_pretty(pg_table_size(t.oid)) AS table_size, "
-    't.relname AS "table" '
+    't.relname AS "table", EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhrelid = i.indexrelid) AS attached '
     "FROM pg_index i "
     "JOIN pg_class c ON c.oid = i.indexrelid "
     "JOIN pg_class t ON t.oid = i.indrelid "
@@ -93,10 +95,13 @@ class _InvalidIndex:
     name: str
     table_size: str
     table: str
+    attached: bool
 
     @property
     def left_to_the_request_log_index_build(self) -> bool:
-        return any(self.name == index.partition_index_name(self.table) for index in _SIZE_CAPPED_REQUEST_LOG_INDEXES)
+        return is_a_leftover_the_build_drops(self.table, self.name) or any(
+            self.name == index.partition_index_name(self.table) for index in _SIZE_CAPPED_REQUEST_LOG_INDEXES
+        )
 
 
 MAX_MIGRATE_DEPLOY_ATTEMPTS = 4
@@ -878,16 +883,22 @@ class ProxyExtrasDBManager:
     ) -> tuple[_InvalidIndex, ...]:
         from psycopg.rows import class_row
 
+        builder_owned: Final = request_log_index_locations(conn, schema)
         with conn.cursor(row_factory=class_row(_InvalidIndex)) as cursor:
             invalid: Final = cursor.execute(_INVALID_LITELLM_INDEXES_SQL, (schema, "LiteLLM\\_%")).fetchall()
-        return tuple(index for index in invalid if not index.left_to_the_request_log_index_build)
+        return tuple(
+            index
+            for index in invalid
+            if not index.left_to_the_request_log_index_build
+            and (index.attached or (index.table, index.name) not in builder_owned)
+        )
 
     @staticmethod
     def _index_repair(index: _InvalidIndex) -> tuple["psycopg.sql.Composed", str]:
         from psycopg import sql
 
         target: Final = sql.Identifier(index.schema, index.name)
-        if _TRANSIENT_INDEX_SUFFIX_RE.search(index.name):
+        if REBUILD_LEFTOVER_SUFFIX.search(index.name):
             return sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(target), "Dropped leftover"
         return sql.SQL("REINDEX INDEX CONCURRENTLY {}").format(target), "Rebuilt"
 
@@ -925,7 +936,9 @@ class ProxyExtrasDBManager:
         lock and REINDEX CONCURRENTLY all need one server session, which a
         transaction pooler does not give. Each rebuild holds the migration
         coordinator lock on its own, like the migration job's index build, so a resolver
-        booting on another replica waits for one index at most."""
+        booting on another replica waits for one index at most. Leaves the request-log
+        indexes to `ensure_request_log_indexes`, which rebuilds an invalid one without
+        holding back readiness."""
         prisma_url: Final = os.getenv("DATABASE_URL")
         if not prisma_url:
             return False

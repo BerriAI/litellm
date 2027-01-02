@@ -15,7 +15,8 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from itertools import chain
+from functools import partial
+from itertools import chain, product
 from typing import TYPE_CHECKING, Final, Literal
 
 from litellm_proxy_extras._logging import logger
@@ -123,6 +124,8 @@ _DDL_LOCK_ATTEMPTS: Final = 10
 _DDL_RETRY_BASE_SECONDS: Final = 0.25
 _DDL_RETRY_MAX_SECONDS: Final = 8.0
 _LOCK_HANDOVER_SECONDS: Final = 2.0
+_FIRST_SERVER_VERSION_WITH_CONCURRENT_REINDEX: Final = 120000
+REBUILD_LEFTOVER_SUFFIX: Final = re.compile(r"_cc(?:new|old)\d*$")
 _DIGEST_LENGTH: Final = 8
 _CREATE_INDEX_STATEMENT: Final = re.compile(
     r'^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"(?P<index>[^"]+)"\s+ON\b',
@@ -165,9 +168,21 @@ _EQUIVALENT_INDEXES_SQL: Final = (
     "AND NOT EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = x.indexrelid) "
     "ORDER BY x.indisvalid DESC, i.relname"
 )
+_INVALID_INDEXES_ON_TABLE_SQL: Final = (
+    "SELECT i.relname AS name FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid "
+    "WHERE x.indrelid = to_regclass(%s) AND NOT x.indisvalid"
+)
 _INDEX_STATE_SQL: Final = (
     'SELECT x.indisvalid AS valid, t.relname AS "table" '
     "FROM pg_index x JOIN pg_class t ON t.oid = x.indrelid WHERE x.indexrelid = to_regclass(%s)"
+)
+_TABLE_TREES_SQL: Final = (
+    "WITH RECURSIVE tree AS ("
+    "SELECT c.oid, c.relname AS root FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = %s AND c.relname = ANY(%s) "
+    "UNION ALL SELECT h.inhrelid, tree.root FROM tree JOIN pg_inherits h ON h.inhparent = tree.oid "
+    "JOIN pg_class k ON k.oid = h.inhrelid WHERE k.relispartition"
+    ") SELECT tree.root, c.relname AS name FROM tree JOIN pg_class c ON c.oid = tree.oid"
 )
 
 
@@ -185,6 +200,11 @@ class _IndexState:
 
 
 @dataclass(frozen=True, slots=True)
+class _IndexName:
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
 class _EquivalentIndex:
     name: str
     valid: bool
@@ -196,11 +216,18 @@ class _TableKind:
 
 
 @dataclass(frozen=True, slots=True)
+class _TreeTable:
+    root: str
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
 class _TableBytes:
     total: int
 
 
 _IndexOutcome = Literal["in_place", "left_for_operator", "not_in_place"]
+_InPlaceRebuild = Literal["rebuilt", "drop_and_rebuild", "left_for_the_next_build"]
 
 
 def filter_request_log_index_diff(diff_sql: str, indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES) -> str:
@@ -223,6 +250,26 @@ def _changes_owned_index(statement: str, names: frozenset[str], partial_names: f
 
 def _without_comments(statement: str) -> str:
     return "\n".join(line for line in statement.splitlines() if not line.lstrip().startswith("--"))
+
+
+def request_log_index_locations(
+    connection: "psycopg.Connection[tuple[object, ...]]",
+    schema: str,
+    indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES,
+) -> frozenset[tuple[str, str]]:
+    """Every (table, index name) pair `ensure_request_log_indexes` owns in `schema`: each listed
+    index on its own table and its copy on every partition of that table, at any depth."""
+    from psycopg.rows import class_row
+
+    with connection.cursor(row_factory=class_row(_TreeTable)) as cursor:
+        tables: Final = cursor.execute(
+            _TABLE_TREES_SQL, (schema, sorted({index.table for index in indexes}))
+        ).fetchall()
+    return frozenset((index.table, index.name) for index in indexes) | frozenset(
+        (table.name, index.partition_index_name(table.name))
+        for index, table in product(indexes, tables)
+        if index.table == table.root
+    )
 
 
 def _connect(database_url: str) -> "psycopg.Connection[tuple[object, ...]]":
@@ -571,6 +618,91 @@ def _children_without_the_index(
         )
 
 
+def _is_rebuild_leftover(candidate: str, name: str) -> bool:
+    suffix: Final = REBUILD_LEFTOVER_SUFFIX.search(candidate)
+    if suffix is None:
+        return False
+    room: Final = _IDENTIFIER_MAX_BYTES - len(suffix.group().encode())
+    return candidate[: suffix.start()] == name.encode()[:room].decode(errors="ignore")
+
+
+def is_a_leftover_the_build_drops(
+    table: str, index: str, indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES
+) -> bool:
+    """Whether `index` on `table` is a copy an interrupted rebuild of one of `indexes` left on that index's own
+    table, which every `ensure_request_log_indexes` run drops. A size-capped index can be left for an operator
+    before the build reaches its copies, so those stay with setup."""
+    return any(
+        owned.table == table and owned.max_bytes is None and _is_rebuild_leftover(index, owned.name)
+        for owned in indexes
+    )
+
+
+def _rebuild_leftovers(
+    connection: "psycopg.Connection[tuple[object, ...]]", schema: str, table: str, name: str
+) -> tuple[str, ...]:
+    from psycopg.rows import class_row
+
+    with connection.cursor(row_factory=class_row(_IndexName)) as cursor:
+        invalid: Final = cursor.execute(
+            _INVALID_INDEXES_ON_TABLE_SQL, (_regclass_name(connection, schema, table),)
+        ).fetchall()
+    return tuple(index.name for index in invalid if _is_rebuild_leftover(index.name, name))
+
+
+def _drop_index_concurrently(connection: "psycopg.Connection[tuple[object, ...]]", schema: str, index: str) -> bool:
+    from psycopg import sql
+
+    connection.execute(sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(sql.Identifier(schema, index)))
+    return True
+
+
+def _drop_rebuild_leftovers(
+    connection: "psycopg.Connection[tuple[object, ...]]", schema: str, table: str, name: str
+) -> None:
+    """Drop the invalid copies an interrupted REINDEX CONCURRENTLY of the index left on its
+    table, named `<name>_ccnew` or `<name>_ccold` with the name cut to fit 63 bytes. Setup
+    drops them too, but a proxy started with --use_prisma_db_push never runs setup. Each drop
+    waits for open transactions only as long as `_with_bounded_lock` allows, so a long reader
+    never holds the migration lock and an operator's running REINDEX keeps its copy; a copy
+    left that way is dropped by a later index build."""
+    import psycopg
+
+    for leftover in _rebuild_leftovers(connection, schema, table, name):
+        logger.info("Dropping %s, left on %s by an interrupted rebuild of %s", leftover, table, name)
+        try:
+            _with_bounded_lock(
+                connection,
+                partial(_drop_index_concurrently, connection, schema, leftover),
+                f"dropping {leftover} on {table}",
+            )
+        except psycopg.Error as exc:
+            logger.warning("Could not drop %s on %s, leaving it for the next index build: %s", leftover, table, exc)
+
+
+def _reindex_in_place(
+    connection: "psycopg.Connection[tuple[object, ...]]", schema: str, table: str, name: str
+) -> _InPlaceRebuild:
+    import psycopg
+    from psycopg import sql
+
+    if connection.info.server_version < _FIRST_SERVER_VERSION_WITH_CONCURRENT_REINDEX:
+        return "drop_and_rebuild"
+    logger.info("Rebuilding the invalid index %s left by an interrupted build on %s in place", name, table)
+    connection.execute("SET lock_timeout = 0")
+    try:
+        connection.execute(sql.SQL("REINDEX INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
+    except (psycopg.errors.ProgramLimitExceeded, psycopg.errors.DiskFull) as exc:
+        logger.warning(
+            "Could not rebuild the invalid index %s on %s in place, dropping it to build it again: %s", name, table, exc
+        )
+        return "drop_and_rebuild"
+    except psycopg.Error as exc:
+        logger.warning("The in-place rebuild of the invalid index %s on %s stopped: %s", name, table, exc)
+    rebuilt: Final = _index_state(connection, schema, name)
+    return "rebuilt" if rebuilt is not None and rebuilt.valid else "left_for_the_next_build"
+
+
 def _build_leaf_index(
     connection: "psycopg.Connection[tuple[object, ...]]",
     schema: str,
@@ -581,10 +713,12 @@ def _build_leaf_index(
     """Build one plain table's or partition's index with CONCURRENTLY so writes keep
     flowing. The catalog is read under the migration lock, so a replica that saw an
     invalid index before the lock finds the valid one another replica just built and
-    leaves it. An invalid index left by an interrupted build is dropped and rebuilt; a
-    valid index of the same definition under another name is renamed rather than
-    duplicated; an index of that name on another table is a collision this code will
-    not touch."""
+    leaves it. The copies an interrupted rebuild leaves are dropped, beside a valid
+    index too. An invalid index left by an interrupted build is rebuilt in place, and
+    dropped and checked like a missing one only when an entry is too long to index, the
+    disk cannot hold a second copy, or the server predates REINDEX CONCURRENTLY; a valid
+    index of the same definition under another name is renamed rather than duplicated;
+    an index of that name on another table is a collision this code will not touch."""
     from psycopg import sql
 
     def build() -> bool:
@@ -597,8 +731,15 @@ def _build_leaf_index(
         if existing is not None and existing.valid:
             return True
         if existing is not None:
-            logger.info("Dropping the invalid index %s left by an interrupted build on %s", name, table)
-            connection.execute(sql.SQL("DROP INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
+            match _reindex_in_place(connection, schema, table, name):
+                case "rebuilt":
+                    return True
+                case "left_for_the_next_build":
+                    return False
+                case "drop_and_rebuild":
+                    _drop_rebuild_leftovers(connection, schema, table, name)
+                    logger.info("Dropping the invalid index %s left by an interrupted build on %s", name, table)
+                    connection.execute(sql.SQL("DROP INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
         elif _adopt_equivalent_index(connection, schema, table, name, index):
             return True
         blockers: Final = find_blockers(
@@ -616,10 +757,13 @@ def _build_leaf_index(
         return built is not None and built.valid
 
     current: Final = _index_state(connection, schema, name)
-    if current is None or not current.valid or current.table != table:
-        if not _under_migration_lock(connection, build):
-            return False
+    needs_build: Final = current is None or not current.valid or current.table != table
+    built: Final = not needs_build or _under_migration_lock(connection, build)
+    if needs_build and built:
         time.sleep(_LOCK_HANDOVER_SECONDS)
+    _drop_rebuild_leftovers(connection, schema, table, name)
+    if not built:
+        return False
     _report_second_copies(connection, schema, table, name, index, concurrently=True)
     return True
 
