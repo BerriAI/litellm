@@ -857,6 +857,8 @@ class MCPRequestHandler:
 
     LITELLM_MCP_SERVERS_HEADER_NAME = SpecialHeaders.mcp_servers.value
 
+    LITELLM_MCP_SERVERS_EXCLUDE_HEADER_NAME = SpecialHeaders.mcp_servers_exclude.value
+
     LITELLM_MCP_ACCESS_GROUPS_HEADER_NAME = SpecialHeaders.mcp_access_groups.value
 
     @staticmethod
@@ -1069,15 +1071,18 @@ class MCPRequestHandler:
             raw_headers = dict(headers)
             from litellm.proxy.proxy_server import general_settings
 
-            final_user_api_key_auth: Final = MCPRequestHandler._with_trusted_passthrough_team_id(
-                validated_user_api_key_auth,
-                request=request,
-                path=request_route,
-                mcp_servers=mcp_servers,
-                trust_team_header=(
-                    "mcp_passthrough_trust_team_header" in general_settings
-                    and general_settings["mcp_passthrough_trust_team_header"] is True
+            final_user_api_key_auth: Final = MCPRequestHandler.with_excluded_mcp_servers(
+                MCPRequestHandler._with_trusted_passthrough_team_id(
+                    validated_user_api_key_auth,
+                    request=request,
+                    path=request_route,
+                    mcp_servers=mcp_servers,
+                    trust_team_header=(
+                        "mcp_passthrough_trust_team_header" in general_settings
+                        and general_settings["mcp_passthrough_trust_team_header"] is True
+                    ),
                 ),
+                headers,
             )
             custom_key_header_name: Final = OPTIONAL_STRING_ADAPTER.validate_python(
                 general_settings.get("litellm_key_header_name")
@@ -1315,6 +1320,24 @@ class MCPRequestHandler:
                 path="", mcp_servers=mcp_servers, client_ip=client_ip
             )
         )
+
+    @staticmethod
+    def with_excluded_mcp_servers(auth: UserAPIKeyAuth, headers: Mapping[str, str]) -> UserAPIKeyAuth:
+        """Carry the server names the caller's x-litellm-mcp-server-exclude header lists on a copy of
+        ``auth``, so the allowed-server resolution drops them for every list, search and call this
+        request makes. The header can only narrow what the caller was already granted."""
+        header_value: Final = next(
+            (
+                value
+                for name, value in headers.items()
+                if name.lower() == MCPRequestHandler.LITELLM_MCP_SERVERS_EXCLUDE_HEADER_NAME
+            ),
+            None,
+        )
+        if header_value is None:
+            return auth
+        names: Final = tuple(dict.fromkeys(name.strip() for name in header_value.split(",") if name.strip()))
+        return auth.model_copy(update={"mcp_excluded_server_names": names}) if names else auth
 
     @staticmethod
     def _with_trusted_passthrough_team_id(

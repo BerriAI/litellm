@@ -4039,9 +4039,7 @@ class TestMCPDelegateAuthToUpstream:
 
     @staticmethod
     def _serve_as_the_gateway_registry(monkeypatch: pytest.MonkeyPatch, manager: MCPServerManager) -> None:
-        monkeypatch.setattr(
-            "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager
-        )
+        monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
 
     @pytest.mark.parametrize(
         "general_settings, expected",
@@ -9463,7 +9461,10 @@ class TestGatewaySessionAdmission:
             with pytest.raises(HTTPException) as exc_info:
                 await MCPRequestHandler.process_mcp_request(self._scope(token))
 
-        assert (exc_info.value.status_code, exc_info.value.detail) == (403, "LLM API routes are disabled for this instance.")
+        assert (exc_info.value.status_code, exc_info.value.detail) == (
+            403,
+            "LLM API routes are disabled for this instance.",
+        )
         assert slot.auth is not None
         assert (slot.auth.user_id, slot.auth.org_id) == ("blocked-user", "org-123")
 
@@ -14065,3 +14066,107 @@ async def test_passthrough_team_header_does_not_override_authenticated_team_or_a
 )
 def test_passthrough_team_header_allowlist_and_length_bounds(raw_value: str, expected: str | None) -> None:
     assert MCPRequestHandler.parse_trusted_passthrough_team_id({"x-litellm-team-id": raw_value}) == expected
+
+
+def _registry_manager(servers: Mapping[str, str | None]) -> MCPServerManager:
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    manager: Final = MCPServerManager()
+    for server_id, alias in servers.items():
+        manager.registry[server_id] = MCPServer(
+            server_id=server_id,
+            name=server_id,
+            server_name=server_id,
+            alias=alias,
+            url="https://example.com/mcp",
+            transport=MCPTransport.http,
+        )
+    return manager
+
+
+async def _admitted_through_exclude_header(header_value: bytes | None) -> UserAPIKeyAuth:
+    cached_auth: Final = UserAPIKeyAuth(
+        api_key="sk-test", user_id="exclude-user", user_role=LitellmUserRoles.PROXY_ADMIN
+    )
+    headers: Final = [(b"x-litellm-api-key", b"sk-test")] + (
+        [] if header_value is None else [(b"X-LiteLLM-MCP-Server-Exclude", header_value)]
+    )
+    with patch(
+        "litellm.proxy.mcp_server.auth.user_api_key_auth_mcp.user_api_key_auth",
+        new_callable=AsyncMock,
+        return_value=cached_auth,
+    ):
+        admitted, *_ = await MCPRequestHandler.process_mcp_request(
+            {"type": "http", "method": "POST", "path": "/mcp", "headers": headers}
+        )
+    assert cached_auth.mcp_excluded_server_names is None, (
+        "the cached key object must never carry one request's exclusion"
+    )
+    return admitted
+
+
+async def _allowed_for(manager: MCPServerManager, auth: UserAPIKeyAuth) -> set[str]:
+    with (
+        patch.object(MCPServerManager, "get_allow_all_keys_server_ids", return_value=["open-id"]),
+        patch.object(
+            MCPServerManager,
+            "_get_active_submitted_mcp_server_ids_for_user",
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+    ):
+        return set(await manager.get_allowed_mcp_servers(auth))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header_value", "expected"),
+    [
+        (None, {"billing-id", "search-id", "open-id"}),
+        (b"Billing", {"search-id", "open-id"}),
+        (b" billing , open-id ", {"search-id"}),
+        (b"search-id,billing", {"open-id"}),
+        (b"not-a-server", {"billing-id", "search-id", "open-id"}),
+        (b" , ", {"billing-id", "search-id", "open-id"}),
+    ],
+)
+async def test_exclude_header_removes_servers_from_the_allowed_set(
+    header_value: bytes | None, expected: set[str]
+) -> None:
+    """x-litellm-mcp-server-exclude names servers by alias, name or id, case-insensitively, and
+    removes them after every grant, the allow_all_keys union included, so list, search and call
+    all resolve the same narrowed set."""
+    manager: Final = _registry_manager({"billing-id": "billing", "search-id": None, "open-id": None})
+    admitted: Final = await _admitted_through_exclude_header(header_value)
+
+    assert await _allowed_for(manager, admitted) == expected
+
+
+@pytest.mark.asyncio
+async def test_exclude_header_wins_over_x_mcp_servers_include() -> None:
+    from litellm.proxy.mcp_server import operations
+
+    manager: Final = _registry_manager({"billing-id": "billing", "search-id": None, "open-id": None})
+    admitted: Final = await _admitted_through_exclude_header(b"billing")
+
+    with (
+        patch.object(operations, "global_mcp_server_manager", manager),
+        patch.object(MCPServerManager, "get_allow_all_keys_server_ids", return_value=["open-id"]),
+        patch.object(
+            MCPServerManager,
+            "_get_active_submitted_mcp_server_ids_for_user",
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+    ):
+        selected: Final = await operations._get_allowed_mcp_servers(
+            user_api_key_auth=admitted, mcp_servers=["billing", "search-id"]
+        )
+
+    assert [server.server_id for server in selected] == ["search-id"]
+
+
+def test_excluded_server_names_cannot_be_set_from_validated_input() -> None:
+    forged: Final = UserAPIKeyAuth.model_validate({"mcp_excluded_server_names": ["billing"]})
+    assert forged.mcp_excluded_server_names is None

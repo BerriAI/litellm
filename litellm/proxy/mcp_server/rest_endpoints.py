@@ -1191,7 +1191,9 @@ if MCP_AVAILABLE:
         try:
             mcp_server_name = _as_query_str(mcp_server_name)
             toolset_name = _as_query_str(toolset_name)
-            user_api_key_dict = await _resolve_acting_auth(toolset_name, user_api_key_dict)
+            user_api_key_dict = MCPRequestHandler.with_excluded_mcp_servers(
+                await _resolve_acting_auth(toolset_name, user_api_key_dict), request.headers
+            )
 
             # The full catalog (allowlist filter skipped) is admin-only so the
             # REST endpoint can't be used to enumerate deliberately-disabled tools.
@@ -1500,7 +1502,9 @@ if MCP_AVAILABLE:
         reject_disallowed_mcp_client(request.headers, user_api_key_dict)
         raw_body: Final = await read_json_route_body(request)
         try:
-            user_api_key_dict = await acting_user_auth(user_api_key_dict)
+            user_api_key_dict = MCPRequestHandler.with_excluded_mcp_servers(
+                await acting_user_auth(user_api_key_dict), request.headers
+            )
             body: Final = json.loads(raw_body)
 
             tool_name: Final[str | None] = body.get("name")
