@@ -486,7 +486,7 @@ class MCPJWTSigner(CustomGuardrail):
 
     @classmethod
     def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:
-        return [GuardrailEventHooks.pre_mcp_call]
+        return [GuardrailEventHooks.pre_mcp_call, GuardrailEventHooks.pre_a2a_call]
 
     def __init__(
         self,
