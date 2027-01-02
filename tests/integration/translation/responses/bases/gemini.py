@@ -132,6 +132,12 @@ GEMINI_3_8_FLASH_TEST_CASE: Final = TranslationTestCase(
                         "annotations": [],
                     },
                 ],
+                "summary": [
+                    {
+                        "type": "summary_text",
+                        "text": GEMINI_3_8_FLASH_THOUGHT,
+                    }
+                ],
                 "phase": None,
             },
             {
@@ -281,6 +287,12 @@ GEMINI_3_1_PRO_PREVIEW_TEST_CASE: Final = TranslationTestCase(
                         "text": GEMINI_3_1_PRO_PREVIEW_THOUGHT,
                         "annotations": [],
                     },
+                ],
+                "summary": [
+                    {
+                        "type": "summary_text",
+                        "text": GEMINI_3_1_PRO_PREVIEW_THOUGHT,
+                    }
                 ],
                 "phase": None,
             },
@@ -443,6 +455,12 @@ GEMINI_4_ARGON_TEST_CASE: Final = TranslationTestCase(
                         "text": GEMINI_4_ARGON_THOUGHT,
                         "annotations": [],
                     },
+                ],
+                "summary": [
+                    {
+                        "type": "summary_text",
+                        "text": GEMINI_4_ARGON_THOUGHT,
+                    }
                 ],
                 "phase": None,
             },

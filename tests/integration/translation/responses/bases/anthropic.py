@@ -565,6 +565,15 @@ CLAUDE_HAIKU_5_5_TEST_CASE: Final = TranslationTestCase(
                         "annotations": [],
                     }
                 ],
+                "summary": [
+                    {
+                        "type": "summary_text",
+                        "text": "I'll just read the validation.py file directly, starting with a "
+                        "reasonable range near the top of the file since no specific lines were "
+                        "requested.\n"
+                        "\n",
+                    }
+                ],
                 "phase": None,
                 "encrypted_content": json.dumps(
                     [
@@ -731,6 +740,17 @@ CLAUDE_OPUS_5_5_TEST_CASE: Final = TranslationTestCase(
                         "zero, negative, and non-integer inputs before moving to the test file.\n"
                         "\n",
                         "annotations": [],
+                    }
+                ],
+                "summary": [
+                    {
+                        "type": "summary_text",
+                        "text": "Since the user asked for the validation file first, I'll start by reading "
+                        "shop/validation.py around line 18 before looking at anything else.\n"
+                        "\n"
+                        "I'll check validate_quantity in shop/validation.py to see how it handles "
+                        "zero, negative, and non-integer inputs before moving to the test file.\n"
+                        "\n",
                     }
                 ],
                 "phase": None,

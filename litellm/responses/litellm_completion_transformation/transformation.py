@@ -138,6 +138,7 @@ from litellm.types.llms.openai import (
     ChatCompletionCachedContent,
     ChatCompletionFileObject,
     ChatCompletionImageObject,
+    ChatCompletionReasoningSummaryTextBlock,
     ChatCompletionRedactedThinkingBlock,
     ChatCompletionResponseMessage,
     ChatCompletionSystemMessage,
@@ -262,6 +263,10 @@ RESPONSES_TOOL_TYPES_WITHOUT_CHAT_FORM: Final = frozenset({"computer_use", "imag
 _INCOMPLETE_REASON_BY_FINISH_REASON: Final[Mapping[str, Literal["max_output_tokens", "content_filter"]]] = (
     MappingProxyType({"length": "max_output_tokens", "content_filter": "content_filter", "refusal": "content_filter"})
 )
+
+
+def reasoning_summary_parts(text: str) -> Sequence[ChatCompletionReasoningSummaryTextBlock]:
+    return [ChatCompletionReasoningSummaryTextBlock(type="summary_text", text=part) for part in (text,) if part]
 
 
 def annotations_within_text(
@@ -5026,7 +5031,11 @@ class LiteLLMCompletionResponsesConfig:
                                 for text in (reasoning_content,)
                                 if text
                             ],
-                            encrypted_content=encrypted_content,
+                        ).model_copy(
+                            update={
+                                "summary": reasoning_summary_parts(reasoning_content),
+                                "encrypted_content": encrypted_content,
+                            }
                         )
                     ]
         return []
@@ -5081,19 +5090,19 @@ class LiteLLMCompletionResponsesConfig:
         first_run: Final = next(index for index, run in enumerate(runs) if run)
         parts_after_last_thinking: Final = bool(other_parts) and not written[-1][0]
         late_results: Final = decode_late_hosted_tool_results(getattr(reasoning, "encrypted_content", None))
+        run_texts: Final = tuple("".join(str(block.get("thinking") or "") for block in run) for run in runs)
         reasoning_by_run: Final = tuple(
             reasoning.model_copy(
                 update={
                     "id": reasoning.id if index == first_run else mint_reasoning_item_id(),
                     "content": [
-                        OutputText(type="output_text", text=text, annotations=[])
-                        for text in ("".join(str(block.get("thinking") or "") for block in run),)
-                        if text
+                        OutputText(type="output_text", text=text, annotations=[]) for text in (run_text,) if text
                     ],
+                    "summary": reasoning_summary_parts(run_text),
                     "encrypted_content": encode_thinking_blocks(run, late_results if index == first_run else ()),
                 }
             )
-            for index, run in enumerate(runs)
+            for index, (run, run_text) in enumerate(zip(runs, run_texts, strict=True))
         )
         text_ends: Final = tuple(accumulate(map(len, texts)))
         messages: Final = tuple(

@@ -321,7 +321,7 @@ def test_claude_turn_replays_to_openai_without_its_item_and_to_claude_with_its_t
         )
         reasoning, message = _ITEMS.validate_python(produced["output"])
         assert reasoning["type"] == "reasoning" and rv.MINTED_ID.match(str(reasoning["id"])), reasoning
-        assert "summary" not in reasoning, reasoning
+        assert reasoning["summary"] == [{"type": "summary_text", "text": rv.THOUGHT}], reasoning
         (block,) = _decoded_thinking(reasoning)
         assert (block["type"], block["signature"]) == ("thinking", rv.signature(marker)), block
         assert message["type"] == "message", message

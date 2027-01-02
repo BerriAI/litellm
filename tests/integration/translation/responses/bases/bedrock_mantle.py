@@ -701,6 +701,13 @@ CLAUDE_OPUS_5_5_TEST_CASE: Final = TranslationTestCase(
                         "annotations": [],
                     },
                 ],
+                "summary": [
+                    {
+                        "type": "summary_text",
+                        "text": "I'll read shop/validation.py around line 18 first, as the user requested, before "
+                        "looking at anything else.\n\n",
+                    }
+                ],
                 "phase": None,
                 "encrypted_content": json.dumps(
                     [

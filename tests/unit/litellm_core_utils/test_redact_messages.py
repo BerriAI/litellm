@@ -858,6 +858,34 @@ def test_redaction_hides_a_compaction_summary_in_responses_api_output(shape: str
     assert SECRET in str(result)
 
 
+@pytest.mark.parametrize("cache_hit", [False, True], ids=["fresh", "cache_hit"])
+@pytest.mark.parametrize("surface", ["object", "dict", "callback"])
+def test_redaction_hides_bridged_reasoning_summary_text(surface: str, cache_hit: bool) -> None:
+    from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+
+    bridged: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="hi",
+        responses_api_request={},
+        chat_completion_response=ModelResponse(
+            model="claude-sonnet-5-6",
+            choices=[{"index": 0, "message": {"role": "assistant", "content": "done", "reasoning_content": SECRET}}],
+        ),
+    )
+    response: Final = ResponsesAPIResponse(**bridged.model_dump()) if cache_hit else bridged
+
+    redacted: Final = (
+        fully_redacted_response_obj_for_custom_logger(response, CustomLogger(message_logging=False))
+        if surface == "callback"
+        else perform_redaction({}, response if surface == "object" else response.model_dump())
+    )
+
+    logged: Final = redacted if isinstance(redacted, dict) else redacted.model_dump()
+    reasoning: Final = next(item for item in logged["output"] if item["type"] == "reasoning")
+    assert reasoning["summary"] == [{"type": "summary_text", "text": REDACTED_BY_LITELLM}]
+    assert SECRET not in str(logged), logged
+    assert SECRET in str(response.model_dump())
+
+
 @pytest.mark.parametrize("surface", ("typed", "dict", "standard", "callback", "helper"))
 def test_responses_redaction_removes_instructions_without_changing_the_response(surface: str) -> None:
     response: Final = litellm.ResponsesAPIResponse.model_validate(
