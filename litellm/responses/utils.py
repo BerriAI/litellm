@@ -318,7 +318,13 @@ def _prompt_tokens_details_wrapper(details: object) -> PromptTokensDetailsWrappe
         image_tokens=getattr(details, "image_tokens", None),
         cached_tokens_details=getattr(details, "cached_tokens_details", None),
         video_tokens=getattr(details, "video_tokens", None),
-        cache_write_tokens=getattr(details, "cache_write_tokens", None),
+        # Some gateways report cache writes as cache_creation_tokens;
+        # an explicit cache_write_tokens (including 0) wins.
+        cache_write_tokens=(
+            getattr(details, "cache_write_tokens", None)
+            if getattr(details, "cache_write_tokens", None) is not None
+            else getattr(details, "cache_creation_tokens", None)
+        ),
         cache_creation_token_details=_cache_write_lifetimes(getattr(details, "cache_write_tokens_details", None)),
         cache_type=getattr(details, "cache_type", None),
         web_search_requests=getattr(details, "web_search_requests", None),
