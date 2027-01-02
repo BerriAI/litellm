@@ -13,6 +13,11 @@ _API_BASES: Final = (
     "https://my.openai.azure.com/",
     "https://my.openai.azure.com/openai",
 )
+_AZURE_AI_API_BASES: Final = (
+    "https://my.services.ai.azure.com",
+    "https://my.services.ai.azure.com/",
+    "https://my.services.ai.azure.com/openai",
+)
 
 
 class _AzureThatRecordsTheRequest:
@@ -40,6 +45,40 @@ async def test_azure_client_secret_targets_the_ga_v1_surface_even_with_a_dated_a
     )
     (request,) = azure.requests
     assert str(request.url) == "https://my.openai.azure.com/openai/v1/realtime/client_secrets"
+    assert request.headers.get("api-key") == "azure-key"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_base", _AZURE_AI_API_BASES)
+async def test_azure_ai_client_secret_targets_the_ga_v1_surface(api_base: str) -> None:
+    azure: Final = _AzureThatRecordsTheRequest()
+    await litellm.acreate_realtime_client_secret(
+        model="azure_ai/gpt-live-transcribe",
+        api_base=api_base,
+        api_key="azure-key",
+        api_version=_DATED_PREVIEW_API_VERSION,
+        client=azure.client(),
+    )
+    (request,) = azure.requests
+    assert str(request.url) == "https://my.services.ai.azure.com/openai/v1/realtime/client_secrets"
+    assert request.headers.get("api-key") == "azure-key"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_base", _AZURE_AI_API_BASES)
+async def test_azure_ai_transcription_session_targets_the_azure_realtime_surface(api_base: str) -> None:
+    azure: Final = _AzureThatRecordsTheRequest()
+    await litellm.acreate_realtime_transcription_session(
+        model="azure_ai/gpt-live-transcribe",
+        api_base=api_base,
+        api_key="azure-key",
+        api_version=_DATED_PREVIEW_API_VERSION,
+        client=azure.client(),
+    )
+    (request,) = azure.requests
+    assert str(request.url) == (
+        f"https://my.services.ai.azure.com/openai/realtime/transcription_sessions?api-version={_DATED_PREVIEW_API_VERSION}"
+    )
     assert request.headers.get("api-key") == "azure-key"
 
 

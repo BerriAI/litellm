@@ -13165,7 +13165,7 @@ class ProviderConfigManager:
             )
 
             return OpenAIRealtimeHTTPConfig()
-        if LlmProviders.AZURE == provider:
+        if provider in (LlmProviders.AZURE, LlmProviders.AZURE_AI):
             from litellm.llms.azure.realtime.http_transformation import (
                 AzureRealtimeHTTPConfig,
             )
