@@ -1,9 +1,12 @@
-from typing import Literal
+from typing import Annotated, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from litellm.cost.model_config.base import ChatModelCostMapConfig
 from litellm.cost.price_fields import Price
+
+GeminiImageAspectRatio: TypeAlias = Annotated[str, Field(strict=True, pattern=r"^[1-9][0-9]*:[1-9][0-9]*$")]
+GeminiImageSize: TypeAlias = Annotated[str, Field(strict=True, pattern=r"^[1-9][0-9]*K?$")]
 
 
 class GeminiChatModelCostMapConfig(ChatModelCostMapConfig):
@@ -13,9 +16,12 @@ class GeminiChatModelCostMapConfig(ChatModelCostMapConfig):
     the row wrote, so a row that writes `null` stays unset and a reader can prefer the row's flat value.
     """
 
+    image_aspect_ratios: tuple[GeminiImageAspectRatio, ...] | None = None
+    image_sizes: tuple[GeminiImageSize, ...] | None = None
     max_image_size: Literal["512", "1K", "2K", "4K", "8K"] | None = None
     requires_thought_signature: StrictBool | None = None
     supports_continuation: StrictBool | None = None
+    supports_custom_image_size: StrictBool | None = None
     supports_function_call_id: StrictBool | None = None
     supports_image_size: StrictBool | None = None
     supports_integer_enums: StrictBool | None = None

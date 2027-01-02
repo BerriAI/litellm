@@ -162,6 +162,9 @@ def test_a_price_is_read_from_the_flat_field_and_never_from_the_config_object() 
         pytest.param("gemini_realtime_model_config", "native_audio", True, "gemini_native_audio"),
         pytest.param("gemini_chat_model_config", "supports_image_size", True, "supports_image_size"),
         pytest.param("gemini_chat_model_config", "max_image_size", "8K", "gemini_max_image_size"),
+        pytest.param("gemini_chat_model_config", "image_sizes", ["1K", "2K", "4K"], "gemini_image_sizes"),
+        pytest.param("gemini_chat_model_config", "image_aspect_ratios", ["1:1", "21:9"], "gemini_image_aspect_ratios"),
+        pytest.param("gemini_chat_model_config", "supports_custom_image_size", True, "gemini_supports_custom_image_size"),
         pytest.param("vertex_ai_provider_config", "audio_api", "lyria_predict", "vertex_ai_audio_api"),
         pytest.param("openai_chat_model_config", "reasoning_modes", ["standard", "pro"], "reasoning_modes"),
         pytest.param(
@@ -202,6 +205,24 @@ def test_a_computer_tool_version_this_release_does_not_list_keeps_the_rest_of_th
         with_row_configs(row)["anthropic_computer_use_tool_type"],
         with_row_configs(row)["thinking_always_on"],
     ) == ("computer_20260801", True)
+
+
+def test_a_gemini_image_ratio_or_size_this_release_does_not_list_keeps_the_rest_of_the_config_object() -> None:
+    row: Final = {
+        "gemini_chat_model_config": {
+            "image_aspect_ratios": ["16:9", "2:1"],
+            "image_sizes": ["4K", "16K"],
+            "uses_thinking_level": True,
+            "max_image_size": "8K",
+        },
+    }
+
+    assert (
+        with_row_configs(row)["gemini_image_aspect_ratios"],
+        with_row_configs(row)["gemini_image_sizes"],
+        with_row_configs(row)["gemini_uses_thinking_level"],
+        with_row_configs(row)["gemini_max_image_size"],
+    ) == (["16:9", "2:1"], ["4K", "16K"], True, "8K")
 
 
 def test_a_config_object_that_writes_a_key_every_chat_model_has_is_ignored_and_the_flat_field_is_read() -> None:
