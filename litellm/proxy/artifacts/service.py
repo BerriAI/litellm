@@ -18,6 +18,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    JsonValue,
     StringConstraints,
     TypeAdapter,
     ValidationError,
@@ -38,8 +39,14 @@ from litellm.proxy.artifacts import limits
 from litellm.proxy.artifacts.domains import ArtifactDomains
 from litellm.proxy.artifacts.limits import UNLIMITED, Audience, Limit, Scope
 from litellm.proxy.list_api.common import escape_like
+from litellm.repositories.config_repository import CONFIG_PARAM_SHARED_LOCK_SQL
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.repeatable_read_transaction import RepeatableReadConnection, repeatable_read_transaction
+from litellm.repositories.repeatable_read_transaction import (
+    RepeatableReadConnection,
+    RepeatableReadTransaction,
+    repeatable_read_transaction,
+    transaction_with_isolation,
+)
 from litellm.repositories.table_repositories import ArtifactCommentRepository, ArtifactRepository
 from litellm.repositories.user_repository import UserRepository
 
@@ -49,6 +56,7 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 ARTIFACT_SETTINGS_KEY: Final = "artifact_settings"
+ARTIFACT_CAPACITY_SETTING: Final = "artifact_max_per_user"
 ARTIFACT_NOT_FOUND: Final = "Artifact not found"
 NO_USER: Final = "Artifacts need a key that belongs to a gateway user"
 # The MCP transport refuses request bodies over 4 MB, so a page has to fit one with room for JSON escaping.
@@ -105,11 +113,35 @@ class ArtifactSettings(BaseModel):
     allow_public_links: bool = False
     max_artifacts_per_user: int = Field(default=200, ge=1)
 
+    @field_validator("max_artifacts_per_user", mode="before")
+    @classmethod
+    def _reject_boolean_capacity(cls, value: object) -> object:
+        if value is True or value is False:
+            raise ValueError("Artifact capacity must be a positive integer")
+        return value
+
+    @property
+    def capacity_managed_by_config(self) -> bool:
+        return "max_artifacts_per_user" in self.model_fields_set
+
     @model_validator(mode="after")
     def _s3_needs_bucket_and_region(self) -> "ArtifactSettings":
         if self.storage_backend == "s3" and not (self.s3_bucket_name and self.s3_region_name):
             raise ValueError("artifact_settings with storage_backend s3 needs s3_bucket_name and s3_region_name")
         return self
+
+
+class ArtifactCapacity(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    max_artifacts_per_user: int
+    managed_by_config: bool
+
+
+class ArtifactCapacityUpdate(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    artifact_max_per_user: int = Field(strict=True, ge=1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,14 +371,40 @@ async def viewer_for(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> View
 async def sharing_for(prisma_client: "PrismaClient", settings: ArtifactSettings) -> Sharing:
     """``scope_user_search_to_org`` is how an admin says the gateway's organizations are kept apart. It decides
     who can open a page, so it is read from the primary and not from the ten-minute settings cache."""
+    return _sharing_with_defaults(settings, await _saved_artifact_settings(prisma_client))
+
+
+async def _saved_artifact_settings(prisma_client: "PrismaClient | _OpenTransaction") -> Mapping[str, JsonValue]:
     from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import ui_settings_from_primary
 
-    stored: Final = await ui_settings_from_primary(prisma_client)
+    return await ui_settings_from_primary(prisma_client)
+
+
+def _sharing_with_defaults(settings: ArtifactSettings, stored: Mapping[str, JsonValue]) -> Sharing:
     return Sharing(
         public_links=settings.allow_public_links,
         everyone=stored.get("scope_user_search_to_org") is not True,
         viewer_policy=settings.viewer_domains.with_saved_defaults(stored),
     )
+
+
+def _capacity_with_default(settings: ArtifactSettings, stored: Mapping[str, JsonValue]) -> ArtifactCapacity:
+    saved: Final = stored.get(ARTIFACT_CAPACITY_SETTING)
+    return ArtifactCapacity(
+        max_artifacts_per_user=(
+            saved
+            if not settings.capacity_managed_by_config and type(saved) is int and saved > 0
+            else settings.max_artifacts_per_user
+        ),
+        managed_by_config=settings.capacity_managed_by_config,
+    )
+
+
+async def sharing_and_capacity_for(
+    prisma_client: "PrismaClient", settings: ArtifactSettings
+) -> tuple[Sharing, ArtifactCapacity]:
+    stored: Final = await _saved_artifact_settings(prisma_client)
+    return _sharing_with_defaults(settings, stored), _capacity_with_default(settings, stored)
 
 
 async def _within_limits(
@@ -816,6 +874,10 @@ def _share_rows(invited: Sequence[ArtifactRecipient]) -> Sequence[Mapping[str, s
 class _OpenTransaction:
     db: object
 
+    @property
+    def writer_db(self) -> object:
+        return self.db
+
 
 @dataclass(frozen=True, slots=True)
 class _Updated:
@@ -847,19 +909,35 @@ def _at_limit(limit: int) -> Refused:
     )
 
 
+async def _locked_capacity(tx: RepeatableReadTransaction, settings: ArtifactSettings) -> int:
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UI_SETTINGS_ID
+
+    if settings.capacity_managed_by_config:
+        return settings.max_artifacts_per_user
+    await tx.query_raw(CONFIG_PARAM_SHARED_LOCK_SQL, UI_SETTINGS_ID)
+    saved: Final = await _saved_artifact_settings(_OpenTransaction(tx))
+    return _capacity_with_default(settings, saved).max_artifacts_per_user
+
+
 async def _created(
-    prisma_client: "PrismaClient", limit: int, fields: Mapping[str, object], invited: Sequence[ArtifactRecipient] | None
+    prisma_client: "PrismaClient",
+    settings: ArtifactSettings,
+    fields: Mapping[str, object],
+    invited: Sequence[ArtifactRecipient] | None,
 ) -> "prisma_models.LiteLLM_ArtifactTable | Refused":
     """One write for a new artifact, its page and its invites. The owner's row is locked first, so one user's
-    publishes land one at a time and a burst of them cannot pass the limit together. A foreign key refuses the
-    write when the owner, the team or an invited user was deleted meanwhile."""
+    publishes land one at a time. A shared settings lock orders the capacity check against admin writes."""
     from prisma.errors import ForeignKeyViolationError
 
     invites: Final = {"shares": {"create": _share_rows(invited)}} if invited else {}
+    writer: Final = require_attributes(prisma_client.writer_db, RepeatableReadConnection, "_copy")
     try:
-        async with prisma_client.tx() as tx:
+        async with transaction_with_isolation(
+            writer, max_wait=timedelta(seconds=2), timeout=timedelta(seconds=5), isolation_level="ReadCommitted"
+        ) as tx:
             table: Final = ArtifactRepository(_OpenTransaction(tx)).table
             _ = await tx.query_raw(_OWNER_LOCK_SQL, fields["user_id"])
+            limit: Final = await _locked_capacity(tx, settings)
             if await table.count(where={"user_id": fields["user_id"]}) >= limit:
                 return _at_limit(limit)
             return await table.create(data={**fields, **invites}, include=_WITH_SHARES)
@@ -964,7 +1042,10 @@ async def upload_revision(
     prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, artifact_id: str | None
 ) -> datetime | Refused | None:
     if artifact_id is None:
-        limit: Final = settings.max_artifacts_per_user
+        stored: Final[Mapping[str, JsonValue]] = (
+            {} if settings.capacity_managed_by_config else await _saved_artifact_settings(prisma_client)
+        )
+        limit: Final = _capacity_with_default(settings, stored).max_artifacts_per_user
         if await _table(prisma_client).count(where={"user_id": viewer.user_id}) >= limit:
             return _at_limit(limit)
         return None
@@ -992,16 +1073,15 @@ async def prepare_publish(
     change: Final = _visibility_change(request.visibility, existing)
     team_id: Final = existing.team_id if existing is not None else viewer.key_team_id
     owner_id: Final = existing.user_id if existing is not None else viewer.user_id
-    (sharing,) = await _within_limits(
-        prisma_client, await sharing_for(prisma_client, settings), ((request.artifact_id, owner_id, team_id),)
-    )
+    gateway, capacity = await sharing_and_capacity_for(prisma_client, settings)
+    (sharing,) = await _within_limits(prisma_client, gateway, ((request.artifact_id, owner_id, team_id),))
     refused: Final = None if change is None else _visibility_refused(change, team_id, sharing)
     if refused is not None:
         return refused
     invited: Final = await _invited(prisma_client, request.share_with, viewer, sharing, existing)
     if isinstance(invited, Refused):
         return invited
-    limit: Final = settings.max_artifacts_per_user
+    limit: Final = capacity.max_artifacts_per_user
     if existing is None and await _table(prisma_client).count(where={"user_id": viewer.user_id}) >= limit:
         return _at_limit(limit)
     artifact_id: Final = existing.artifact_id if existing is not None else str(uuid.uuid4())
@@ -1037,7 +1117,7 @@ async def prepare_publish(
             saved: Final = (
                 await _created(
                     prisma_client,
-                    limit,
+                    settings,
                     {
                         **fields,
                         "artifact_id": artifact_id,

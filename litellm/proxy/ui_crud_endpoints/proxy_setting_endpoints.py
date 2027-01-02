@@ -39,6 +39,7 @@ from litellm.constants import UI_THEME_ASSET_MAX_SIZE_BYTES
 from litellm.litellm_core_utils.sensitive_data_masker import mask_sensitive_keys
 from litellm.proxy._types import *
 from litellm.proxy.artifacts.domains import domain_updates
+from litellm.proxy.artifacts.service import ARTIFACT_CAPACITY_SETTING, ArtifactCapacityUpdate
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
@@ -95,6 +96,8 @@ from litellm.types.proxy.management_endpoints.ui_sso import (
 
 if TYPE_CHECKING:
     from prisma.errors import PrismaError
+
+    from litellm.proxy.utils import PrismaClient
 
 router: Final = APIRouter()
 
@@ -2015,6 +2018,7 @@ async def update_mcp_tool_search_settings(
 
 
 UI_SETTINGS_CACHE_KEY: Final = "ui_settings:settings_dict"
+UI_SETTINGS_ID: Final = "ui_settings"
 UI_SETTINGS_CACHE_TTL: Final = 600  # 10 minutes
 
 
@@ -2028,7 +2032,7 @@ async def ui_setting_from_primary(prisma_client: object, name: str) -> object:
 @with_service_target(CONFIG_PARAMS_TARGET)
 async def ui_settings_from_primary(prisma_client: object) -> Mapping[str, JsonValue]:
     record: Final = await _ui_settings_db(UISettingsRepository(prisma_client, use_writer=True)).find_unique(
-        where={"id": "ui_settings"}
+        where={"id": UI_SETTINGS_ID}
     )
     stored: Final = record.ui_settings if record else None
     return _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else stored or {}
@@ -2338,6 +2342,26 @@ async def get_ui_settings(
     )
 
 
+async def merge_ui_settings(
+    prisma_client: "PrismaClient", changes: Mapping[str, JsonValue]
+) -> tuple[Mapping[str, JsonValue], Mapping[str, JsonValue]]:
+    async with prisma_client.tx() as transaction:
+        await transaction.query_raw(CONFIG_PARAM_LOCK_SQL, UI_SETTINGS_ID)
+        settings_table: Final = cast(  # cast-ok: generated JSON columns may already be decoded by Prisma
+            "TableActions[_UiSettingsRow]", transaction.litellm_uisettings
+        )
+        row: Final = await settings_table.find_unique(where={"id": UI_SETTINGS_ID})
+        stored: Final = row.ui_settings if row is not None else None
+        existing: Final = _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else dict(stored or {})
+        ui_settings: Final = {**existing, **changes}
+        encoded: Final = json.dumps(ui_settings)
+        await settings_table.upsert(
+            where={"id": UI_SETTINGS_ID},
+            data={"create": {"id": UI_SETTINGS_ID, "ui_settings": encoded}, "update": {"ui_settings": encoded}},
+        )
+    return existing, ui_settings
+
+
 @router.patch(
     "/update/ui_settings",
     tags=["UI Settings"],
@@ -2351,6 +2375,11 @@ async def update_ui_settings(
     """
     Update UI-specific configuration flags.
     Only proxy admins are allowed to modify these settings.
+
+    Set `artifact_max_per_user` to a positive integer to change how many artifacts each user
+    can publish. An explicit `general_settings.artifact_settings.max_artifacts_per_user`
+    in the proxy configuration takes precedence. Proxy admins can read the effective cap
+    at `GET /artifact/list?scope=library`.
     """
     from litellm.proxy.proxy_server import (
         create_config_audit_log,
@@ -2387,6 +2416,11 @@ async def update_ui_settings(
     try:
         settings: Final = effective_cls.model_validate(settings_body)
         domains: Final = domain_updates(settings_body)
+        capacity: Final = (
+            ArtifactCapacityUpdate.model_validate(settings_body).artifact_max_per_user
+            if ARTIFACT_CAPACITY_SETTING in settings_body
+            else None
+        )
     except ValidationError as e:
         raise HTTPException(status_code=422, detail=public_validation_errors(e.errors()))
 
@@ -2427,7 +2461,7 @@ async def update_ui_settings(
         },
     )
 
-    if domains or incoming.get("artifacts_enabled") is True:
+    if domains or capacity is not None or incoming.get("artifacts_enabled") is True:
         from litellm.proxy.artifacts.service import load_artifact_settings
         from litellm.proxy.proxy_server import general_settings_view
 
@@ -2436,21 +2470,12 @@ async def update_ui_settings(
             raise HTTPException(status_code=400, detail="Correct artifact_settings before enabling Artifacts.")
         if any(f"artifact_{field}" in domains for field in configured.viewer_domains.model_fields_set):
             raise HTTPException(status_code=409, detail="This artifact setting is managed by config.")
+        if capacity is not None and configured.capacity_managed_by_config:
+            raise HTTPException(status_code=409, detail="This artifact setting is managed by config.")
 
-    async with prisma_client.tx() as transaction:
-        await transaction.query_raw(CONFIG_PARAM_LOCK_SQL, "ui_settings")
-        settings_table: Final = cast(  # cast-ok: generated JSON columns may already be decoded by Prisma
-            "TableActions[_UiSettingsRow]", transaction.litellm_uisettings
-        )
-        row: Final = await settings_table.find_unique(where={"id": "ui_settings"})
-        stored: Final = row.ui_settings if row is not None else None
-        existing: Final = _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else dict(stored or {})
-        ui_settings: Final = {**existing, **incoming, **domains}
-        encoded: Final = json.dumps(ui_settings)
-        await settings_table.upsert(
-            where={"id": "ui_settings"},
-            data={"create": {"id": "ui_settings", "ui_settings": encoded}, "update": {"ui_settings": encoded}},
-        )
+    existing, ui_settings = await merge_ui_settings(
+        prisma_client, {**incoming, **domains, **({} if capacity is None else {ARTIFACT_CAPACITY_SETTING: capacity})}
+    )
     await publish_config_change_for_object_type("litellm_uisettings")
     apply_runtime_general_settings_flags(ui_settings)
 
@@ -2464,8 +2489,8 @@ async def update_ui_settings(
         create_config_audit_log(
             param_name="ui_settings",
             action="updated",
-            before_value=existing,
-            after_value=ui_settings,
+            before_value=dict(existing),
+            after_value=dict(ui_settings),
             user_api_key_dict=user_api_key_dict,
             table_name=LitellmTableNames.UI_SETTINGS_TABLE_NAME,
         )

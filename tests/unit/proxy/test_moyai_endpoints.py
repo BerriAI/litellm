@@ -98,6 +98,8 @@ async def _exchange_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(proxy_server, "ui_settings_cache", ui_settings_cache)
 
     prisma = MagicMock()
+    prisma.tx.return_value.__aenter__.return_value = prisma.db
+    prisma.db.query_raw = AsyncMock()
     prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=SimpleNamespace(ui_settings={}))
     prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
 
@@ -316,6 +318,8 @@ async def test_persist_moyai_url_writes_ui_settings_cache_under_config_params_ta
     monkeypatch.setattr(proxy_server, "ui_settings_cache", _target_recording_cache(cache))
 
     prisma: Final = MagicMock()
+    prisma.tx.return_value.__aenter__.return_value = prisma.db
+    prisma.db.query_raw = AsyncMock()
     prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
     prisma.db.litellm_uisettings.upsert = AsyncMock()
 

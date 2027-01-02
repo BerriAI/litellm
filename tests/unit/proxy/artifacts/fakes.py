@@ -343,8 +343,8 @@ class FakeConfig:
 
 
 class FakeUISettings:
-    def __init__(self) -> None:
-        self.ui_settings: dict[str, object] = {}
+    def __init__(self, stored: Mapping[str, object] | None = None) -> None:
+        self.ui_settings: dict[str, object] = dict(stored or ())
 
     async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace:
         return SimpleNamespace(ui_settings=dict(self.ui_settings))
@@ -359,6 +359,7 @@ class FakeTransaction:
         self.litellm_artifactcommenttable = database.litellm_artifactcommenttable
         self.litellm_artifacttable = database.litellm_artifacttable
         self.litellm_config = database.litellm_config
+        self.litellm_uisettings = database.litellm_uisettings
         self.litellm_teamtable = database.litellm_teamtable
         self.litellm_organizationmembership = database.litellm_organizationmembership
         self.users = users
@@ -420,6 +421,8 @@ class FakeTransaction:
         return sorted(named, key=lambda row: row["user_id"])[:limit]
 
     async def query_raw(self, query: str, *parameters: object) -> list[dict[str, object]]:
+        if "pg_advisory_xact_lock_shared" in query:
+            return []
         if "FOR NO KEY UPDATE" in query:
             await self.litellm_artifacttable.land_the_other_request()
             return []
@@ -444,7 +447,10 @@ class FakeTransaction:
 
 
 def fake_prisma(
-    users: Mapping[str, Mapping[str, object]] | None = None, team_organizations: Mapping[str, str] | None = None
+    users: Mapping[str, Mapping[str, object]] | None = None,
+    team_organizations: Mapping[str, str] | None = None,
+    *,
+    ui_settings: Mapping[str, object] | None = None,
 ) -> SimpleNamespace:
     people = {user_id: dict(user) for user_id, user in (USERS if users is None else users).items()}
     organizations = {"team-a": None, "team-b": None, **(team_organizations or {})}
@@ -453,7 +459,7 @@ def fake_prisma(
         litellm_artifactcommenttable=FakeComments(),
         litellm_artifacttable=FakeArtifacts(people, organizations),
         litellm_usertable=FakeUsers(people),
-        litellm_uisettings=FakeUISettings(),
+        litellm_uisettings=FakeUISettings(ui_settings),
         litellm_teamtable=FakeTeams(organizations),
         litellm_organizationtable=FakeOrganizations(organizations, people),
         litellm_organizationmembership=FakeMemberships(people),

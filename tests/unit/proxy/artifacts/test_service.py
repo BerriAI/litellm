@@ -619,6 +619,36 @@ async def test_the_limit_counts_a_users_artifacts_and_an_update_never_counts_aga
     assert not isinstance(update, Refused) and not isinstance(by_someone_else, Refused)
 
 
+@pytest.mark.parametrize(("configured_capacity", "expected"), [(None, 1), (2, 2)])
+@pytest.mark.asyncio
+async def test_publish_enforces_saved_capacity_unless_config_sets_it(
+    configured_capacity: int | None, expected: int
+) -> None:
+    prisma: Final = fake_prisma(ui_settings={"artifact_max_per_user": 1})
+    settings: Final = (
+        db_settings() if configured_capacity is None else db_settings(max_artifacts_per_user=configured_capacity)
+    )
+    for _ in range(expected):
+        await _publish(prisma, config=settings)
+    refused: Final = await _try_publish(prisma, config=settings)
+    assert f"You already have {expected} artifacts" in _refusal(refused)
+
+
+@pytest.mark.asyncio
+async def test_publish_uses_the_capacity_at_commit_time() -> None:
+    prisma: Final = fake_prisma(ui_settings={"artifact_max_per_user": 2})
+    existing: Final = await _publish(prisma)
+
+    async def save_lower_capacity() -> None:
+        prisma.db.litellm_uisettings.ui_settings = {"artifact_max_per_user": 1}
+
+    prisma.db.litellm_artifacttable.before_write = save_lower_capacity
+    refused: Final = await _try_publish(prisma)
+
+    assert "You already have 1 artifacts" in _refusal(refused)
+    assert tuple(prisma.db.litellm_artifacttable.rows) == (existing.artifact_id,)
+
+
 @pytest.mark.parametrize(
     "fields",
     [
@@ -900,6 +930,16 @@ async def test_a_page_stays_where_it_was_stored_until_it_is_republished_into_the
         ({"artifacts_enabled": True, "artifact_settings": {"storage_backend": "s3"}}, None),
         ({"artifacts_enabled": True, "artifact_settings": {"storage_backnd": "s3"}}, None),
         ({"artifacts_enabled": True, "artifact_settings": {"max_artifacts_per_user": 0}}, None),
+        ({"artifacts_enabled": True, "artifact_settings": {"max_artifacts_per_user": True}}, None),
+        ({"artifacts_enabled": True, "artifact_settings": {"max_artifacts_per_user": 2.5}}, None),
+        (
+            {"artifacts_enabled": True, "artifact_settings": {"max_artifacts_per_user": 2.0}},
+            ArtifactSettings(max_artifacts_per_user=2),
+        ),
+        (
+            {"artifacts_enabled": True, "artifact_settings": {"max_artifacts_per_user": " +12 "}},
+            ArtifactSettings(max_artifacts_per_user=12),
+        ),
         (
             {"artifacts_enabled": True, "artifact_settings": {"allow_public_links": True}},
             ArtifactSettings(allow_public_links=True),

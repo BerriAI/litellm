@@ -20969,6 +20969,11 @@ export interface paths {
          * Update Ui Settings
          * @description Update UI-specific configuration flags.
          *     Only proxy admins are allowed to modify these settings.
+         *
+         *     Set `artifact_max_per_user` to a positive integer to change how many artifacts each user
+         *     can publish. An explicit `general_settings.artifact_settings.max_artifacts_per_user`
+         *     in the proxy configuration takes precedence. Proxy admins can read the effective cap
+         *     at `GET /artifact/list?scope=library`.
          */
         patch: operations["update_ui_settings_update_ui_settings_patch"];
         trace?: never;
@@ -30690,6 +30695,13 @@ export interface components {
             updated_at: string | null;
             visibility: components["schemas"]["ArtifactVisibility"];
         };
+        /** ArtifactCapacity */
+        ArtifactCapacity: {
+            /** Managed By Config */
+            managed_by_config: boolean;
+            /** Max Artifacts Per User */
+            max_artifacts_per_user: number;
+        };
         /** ArtifactCommentInput */
         ArtifactCommentInput: {
             anchor?: components["schemas"]["CommentAnchor"] | null;
@@ -30722,6 +30734,7 @@ export interface components {
             allow_public_links: boolean;
             /** Allow Sharing With Everyone */
             allow_sharing_with_everyone: boolean;
+            artifact_capacity?: components["schemas"]["ArtifactCapacity"] | null;
             /** Artifacts */
             artifacts: components["schemas"]["Artifact"][];
             /** Has More */
