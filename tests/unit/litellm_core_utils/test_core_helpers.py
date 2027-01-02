@@ -1348,6 +1348,55 @@ class TestAgentAttributionSurvivesASecondMetadataBucket:
         assert "agent_actor_chain" not in resolved
 
 
+class TestProxyAndRouterFieldsSurviveASecondMetadataBucket:
+    """A default-on guardrail plants ``litellm_metadata`` on every chat request, which blanked the model group,
+    the deployment, the requester IP, and the tags of each spend log row."""
+
+    _STAMPED: Final = MappingProxyType(
+        {
+            "user_api_key_auth": "auth",
+            "model_group": "router-group",
+            "deployment": "openai/upstream-model",
+            "model_info": {"id": "deployment-1"},
+            "requester_ip_address": "10.0.0.1",
+            "tags": ["team-a"],
+        }
+    )
+
+    def test_a_planted_bucket_reads_the_same_fields_as_no_bucket(self) -> None:
+        without_hook: Final = get_litellm_metadata_from_kwargs({"litellm_params": {"metadata": dict(self._STAMPED)}})
+        with_hook: Final = get_litellm_metadata_from_kwargs(
+            {"litellm_params": {"metadata": dict(self._STAMPED), "litellm_metadata": {"guardrail": "on"}}}
+        )
+
+        assert with_hook == {**without_hook, "guardrail": "on"}
+
+    def test_a_field_the_planted_bucket_has_is_kept(self) -> None:
+        resolved: Final = get_litellm_metadata_from_kwargs(
+            {"litellm_params": {"metadata": dict(self._STAMPED), "litellm_metadata": {"model_group": "own"}}}
+        )
+
+        assert resolved["model_group"] == "own"
+        assert resolved["requester_ip_address"] == "10.0.0.1"
+
+    def test_a_fallback_attempt_is_read_after_the_first_attempt_was(self) -> None:
+        litellm_params: Final = {"metadata": dict(self._STAMPED), "litellm_metadata": {"guardrail": "on"}}
+        get_litellm_metadata_from_kwargs({"litellm_params": litellm_params})
+
+        litellm_params["metadata"]["model_group"] = "fallback-group"
+
+        assert get_litellm_metadata_from_kwargs({"litellm_params": litellm_params})["model_group"] == "fallback-group"
+
+    def test_caller_metadata_cannot_fill_proxy_fields(self) -> None:
+        caller: Final = {"requester_ip_address": "1.2.3.4", "model_group": "forged", "tags": ["forged"]}
+
+        resolved: Final = get_litellm_metadata_from_kwargs(
+            {"litellm_params": {"metadata": caller, "litellm_metadata": {"user_api_key_auth": "auth"}}}
+        )
+
+        assert resolved == {"user_api_key_auth": "auth"}
+
+
 @pytest.mark.parametrize(
     "buckets",
     (("metadata",), ("litellm_metadata",), ("metadata", "litellm_metadata")),
