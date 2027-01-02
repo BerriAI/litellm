@@ -21068,6 +21068,15 @@
       },
       "costs": {
         "perSecondTooltip": "每百万 Token 成本，/s 表示每秒输入或输出成本",
+        "image": "每张图片",
+        "millionTokens": "每百万 Token",
+        "textInput": "文本输入",
+        "textOutput": "文本输出",
+        "imageInput": "图片输入",
+        "imageOutput": "图片输出",
+        "layer": "分层输出",
+        "freeInputs": "免费输入图片数：{{count}}",
+        "missing": "未配置",
         "tooltip": "每百万 Token 成本",
         "input": "输入",
         "output": "输出"

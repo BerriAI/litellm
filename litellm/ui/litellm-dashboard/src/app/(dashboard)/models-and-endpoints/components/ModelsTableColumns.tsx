@@ -17,6 +17,7 @@ import { Switch } from "@/components/ui/switch";
 import { getDisplayModelName } from "@/components/view_model/model_name_display";
 import { copyToClipboard, formatInputPerSecondCost, formatPerSecondCost, shownCosts } from "@/utils/dataUtils";
 import i18n from "@/i18n/i18n";
+import { ImageCostsCell } from "./ImageCostsCell";
 
 export const MODEL_ID_COLUMN_ID = "model_info_id";
 export const MODEL_NAME_COLUMN_ID = "model_name";
@@ -254,6 +255,9 @@ function CostRow({ label, value }: { label: string; value: string }) {
 
 function CostsCell({ model }: { model: ModelData }) {
   const { t } = useTranslation();
+  if (model.model_info.mode === "image_generation" || model.model_info.mode === "image_edit") {
+    return <ImageCostsCell info={model.model_info} />;
+  }
   const { inputCost, outputCost, inputPerSecond, outputPerSecond } = shownCosts(model);
   const hasPerSecond = inputPerSecond != null || outputPerSecond != null;
 

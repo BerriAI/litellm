@@ -21484,6 +21484,15 @@
       },
       "costs": {
         "perSecondTooltip": "Cost per 1M tokens; /s is cost per second of input or output",
+        "image": "Per image",
+        "millionTokens": "Per 1M tokens",
+        "textInput": "Text input",
+        "textOutput": "Text output",
+        "imageInput": "Image input",
+        "imageOutput": "Image output",
+        "layer": "Layer",
+        "freeInputs": "Free input images: {{count}}",
+        "missing": "Not configured",
         "tooltip": "Cost per 1M tokens",
         "input": "IN",
         "output": "OUT"
