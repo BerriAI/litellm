@@ -220,7 +220,7 @@ resource "google_cloud_run_v2_service" "gateway" {
   name                 = "${local.name}-gateway"
   location             = var.region
   ingress              = var.private_ingress == null ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" : "INGRESS_TRAFFIC_INTERNAL_ONLY"
-  invoker_iam_disabled = var.private_ingress != null
+  invoker_iam_disabled = var.private_ingress != null || var.invoker_iam_disabled == true
   labels               = local.labels
   deletion_protection  = false
 
@@ -491,7 +491,7 @@ resource "google_cloud_run_v2_service" "backend" {
   name                 = "${local.name}-backend"
   location             = var.region
   ingress              = var.private_ingress == null ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" : "INGRESS_TRAFFIC_INTERNAL_ONLY"
-  invoker_iam_disabled = var.private_ingress != null
+  invoker_iam_disabled = var.private_ingress != null || var.invoker_iam_disabled == true
   labels               = local.labels
   deletion_protection  = false
 
@@ -611,7 +611,7 @@ resource "google_cloud_run_v2_service" "ui" {
   name                 = "${local.name}-ui"
   location             = var.region
   ingress              = var.private_ingress == null ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" : "INGRESS_TRAFFIC_INTERNAL_ONLY"
-  invoker_iam_disabled = var.private_ingress != null
+  invoker_iam_disabled = var.private_ingress != null || var.invoker_iam_disabled == true
   labels               = local.labels
   deletion_protection  = false
 
@@ -665,7 +665,7 @@ resource "google_cloud_run_v2_service" "ui" {
 # (LITELLM_MASTER_KEY); these IAM bindings just open up Cloud Run's invoker
 # gate so the LB request makes it to the container.
 resource "google_cloud_run_v2_service_iam_member" "gateway_allusers" {
-  count = local.public_lb ? 1 : 0
+  count = local.public_lb && var.invoker_iam_disabled != true ? 1 : 0
 
   project  = var.project_id
   location = google_cloud_run_v2_service.gateway[0].location
@@ -675,7 +675,7 @@ resource "google_cloud_run_v2_service_iam_member" "gateway_allusers" {
 }
 
 resource "google_cloud_run_v2_service_iam_member" "backend_allusers" {
-  count = local.public_lb ? 1 : 0
+  count = local.public_lb && var.invoker_iam_disabled != true ? 1 : 0
 
   project  = var.project_id
   location = google_cloud_run_v2_service.backend[0].location
@@ -685,7 +685,7 @@ resource "google_cloud_run_v2_service_iam_member" "backend_allusers" {
 }
 
 resource "google_cloud_run_v2_service_iam_member" "ui_allusers" {
-  count = local.public_lb ? 1 : 0
+  count = local.public_lb && var.invoker_iam_disabled != true ? 1 : 0
 
   project  = var.project_id
   location = google_cloud_run_v2_service.ui[0].location

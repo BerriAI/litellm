@@ -420,6 +420,7 @@ example files.
 cd litellm/deploy/terraform/litellm/gcp/examples/default
 cp terraform.tfvars.example terraform.tfvars
 # Edit: project, region, tenant, env, image_registry, proxy_config, gateway_extra_secrets.
+# If your org enforces Domain Restricted Sharing (DRS), also set invoker_iam_disabled = true.
 
 terraform init
 terraform apply
@@ -506,6 +507,27 @@ only internal traffic.
 
 Changing an existing deployment between public and private ingress replaces
 the load balancer and its IP. Plan for DNS changes and an interruption.
+
+## Domain Restricted Sharing (DRS)
+
+Some organizations enforce Domain Restricted Sharing policies that reject
+`allUsers` IAM members on Cloud Run. This module supports those environments
+through the `invoker_iam_disabled` input.
+
+- `invoker_iam_disabled = true`: disables the Cloud Run invoker IAM check on
+  gateway/backend/ui services and skips the `allUsers` `run.invoker` bindings.
+- `invoker_iam_disabled = false` (or unset): implements `allUsers` invoker
+  bindings so the load balancer can call the Cloud Run services.
+
+Private ingress (`private_ingress`) already disables the invoker IAM check
+and skips the `allUsers` bindings, so this input matters only for the
+external load balancer.
+
+Example for DRS-constrained environments:
+
+```hcl
+invoker_iam_disabled = true
+```
 
 ## Using as a module
 
