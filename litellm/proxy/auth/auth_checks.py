@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Generic, Literal, NoReturn, Optional, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, Final, Generic, Literal, NoReturn, Optional, Protocol, TypeAlias, TypeGuard
 
 from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -208,6 +208,7 @@ from .auth_checks_organization import (
     organization_role_based_access_check,
 )
 from .auth_utils import (
+    _format_model_candidates,  # pyright: ignore[reportPrivateUsage]  # reuse existing model list formatter
     get_model_from_request,
     get_request_route,
     get_request_route_template,
@@ -863,10 +864,36 @@ def model_has_no_cost_mapping(model: str | None, llm_router: Router | None) -> b
     return not _is_cost_explicitly_configured(llm_router.registry().deployments(model) or ())
 
 
+def _is_a2a_model_name(model: object) -> TypeGuard[str]:
+    return isinstance(model, str) and model.startswith("a2a/")
+
+
+def _split_a2a_models(model: str | Sequence[str]) -> tuple[tuple[str, ...], list[str]]:
+    candidates: Final[tuple[str, ...]] = (model,) if isinstance(model, str) else tuple(model)
+    a2a_models: Final = tuple(candidate for candidate in candidates if _is_a2a_model_name(candidate))
+    llm_models: Final = [candidate for candidate in candidates if not _is_a2a_model_name(candidate)]
+    return a2a_models, llm_models
+
+
+async def _verify_a2a_models_access(
+    a2a_models: Sequence[str],
+    valid_token: UserAPIKeyAuth | None,
+) -> None:
+    from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler
+
+    for model_name in dict.fromkeys(a2a_models):
+        _ = await AgentRequestHandler.verify_a2a_agent_access(
+            model_name=model_name,
+            user_api_key_auth=valid_token,
+        )
+
+
 def _unpriced_models_in_request(model: str | list[str] | None, llm_router: Router | None) -> tuple[str, ...]:
     candidates: Final = (model,) if isinstance(model, str) else tuple(model or ())
     return tuple(
-        candidate for candidate in candidates if model_has_no_cost_mapping(model=candidate, llm_router=llm_router)
+        candidate
+        for candidate in candidates
+        if not _is_a2a_model_name(candidate) and model_has_no_cost_mapping(model=candidate, llm_router=llm_router)
     )
 
 
@@ -1572,12 +1599,26 @@ async def common_checks(
     if team_object is not None and team_object.blocked is True:
         raise Exception(f"Team={team_object.team_id} is blocked. Update via `/team/unblock` if you're an admin.")
 
+    if project_object is not None and project_object.blocked is True:
+        raise Exception(
+            f"Project={project_object.project_id} is blocked. Update via `/project/update` if you're an admin."
+        )
+
+    _a2a_models, _llm_models = _split_a2a_models(_model) if _model else ((), [])
+    _fallback_models: Final = request_fallback_model_names(_typed_request_body(request_body))
+    _fallback_a2a_models, _fallback_llm_models = _split_a2a_models(_fallback_models)
+    _all_a2a_models: Final = (*_a2a_models, *_fallback_a2a_models)
+    _llm_model: Final = _format_model_candidates(_llm_models)
+
+    if _all_a2a_models:
+        await _verify_a2a_models_access(_all_a2a_models, valid_token)
+
     # 2. If team can call model (or key's access_group_ids grant it)
-    if _model and team_object:
+    if _llm_model and team_object:
         with tracer.trace("litellm.proxy.auth.common_checks.can_team_access_model"):
             try:
                 await can_team_access_model(
-                    model=_model,
+                    model=_llm_model,
                     team_object=team_object,
                     llm_router=llm_router,
                     team_model_aliases=(valid_token.team_model_aliases if valid_token else None),
@@ -1587,7 +1628,7 @@ async def common_checks(
                 if team_denial.type != ProxyErrorTypes.team_model_access_denied:
                     raise
                 if not await key_access_group_grants_model(
-                    model=_model,
+                    model=_llm_model,
                     valid_token=valid_token,
                     team_object=team_object,
                     llm_router=llm_router,
@@ -1596,10 +1637,10 @@ async def common_checks(
                     raise
 
     # 2.2. If team member has per-member model scope, enforce it
-    if _model and team_object and valid_token and valid_token.user_id:
+    if _llm_model and team_object and valid_token and valid_token.user_id:
         with tracer.trace("litellm.proxy.auth.common_checks.check_team_member_model_access"):
             await check_team_member_model_access(
-                model=_model,
+                model=_llm_model,
                 team_object=team_object,
                 valid_token=valid_token,
                 llm_router=llm_router,
@@ -1708,7 +1749,7 @@ async def common_checks(
         )
 
     await can_agent_call_model(
-        model=_model,
+        model=_llm_model,
         valid_token=valid_token,
         llm_router=llm_router,
         prisma_client=prisma_client,
@@ -1718,14 +1759,14 @@ async def common_checks(
 
     ## 2.1 If user can call model (if personal key)
     if (
-        _model
+        _llm_model
         and team_object is None
         and user_object is not None
         and not (_is_dashboard_session(valid_token) and personal_key_team_model_access_applies(valid_token))
     ):
         with tracer.trace("litellm.proxy.auth.common_checks.can_user_call_model"):
             await can_user_call_model(
-                model=_model,
+                model=_llm_model,
                 llm_router=llm_router,
                 user_object=user_object,
                 key_model_aliases=key_model_aliases_for_auth_check(valid_token),
@@ -1734,15 +1775,15 @@ async def common_checks(
 
     if end_user_object is not None and end_user_object.models:
         with tracer.trace("litellm.proxy.auth.common_checks.can_customer_call_model"):
-            if _model:
+            if _llm_model:
                 can_customer_access_model(
-                    model=_model,
+                    model=_llm_model,
                     end_user_object=end_user_object,
                     llm_router=llm_router,
                     valid_token=valid_token,
                     request=request,
                 )
-            for fallback_model in request_fallback_model_names(_typed_request_body(request_body)):
+            for fallback_model in _fallback_llm_models:
                 can_customer_access_model(
                     model=fallback_model,
                     end_user_object=end_user_object,
@@ -1750,12 +1791,14 @@ async def common_checks(
                     valid_token=valid_token,
                 )
 
-    if _model and valid_token is not None and personal_key_team_model_access_applies(valid_token):
+    if (
+        (_llm_models or _fallback_llm_models)
+        and _model
+        and valid_token is not None
+        and personal_key_team_model_access_applies(valid_token)
+    ):
         await can_personal_key_call_model_via_teams(
-            model=(
-                *((_model,) if isinstance(_model, str) else _model),
-                *request_fallback_model_names(_typed_request_body(request_body)),
-            ),
+            model=(*_llm_models, *_fallback_llm_models),
             user_object=user_object,
             valid_token=valid_token,
             llm_router=llm_router,
@@ -1768,7 +1811,7 @@ async def common_checks(
     with tracer.trace("litellm.proxy.auth.common_checks.run_project_checks"):
         await _run_project_checks(
             project_object=project_object,
-            _model=_model,
+            _model=_llm_model,
             llm_router=llm_router,
             skip_budget_checks=skip_all_budget_checks,
             valid_token=valid_token,
@@ -1777,7 +1820,7 @@ async def common_checks(
 
     # 2.3 Which model access groups authorized this request
     matched_model_access_groups: Final = await stamp_matched_model_access_groups(
-        model=_model,
+        model=_llm_model,
         valid_token=valid_token,
         team_object=team_object,
         project_object=project_object,
@@ -6008,6 +6051,13 @@ async def can_key_call_model(
     Raises:
         - Exception: If token not allowed to call model
     """
+    a2a_models, llm_models = _split_a2a_models(model)
+    if a2a_models:
+        await _verify_a2a_models_access(a2a_models, valid_token)
+    llm_model: Final = _format_model_candidates(llm_models)
+    if llm_model is None:
+        return True
+    model = llm_model
     if _is_dashboard_session(valid_token) and personal_key_team_model_access_applies(valid_token):
         from litellm.proxy.proxy_server import (
             prisma_client as dashboard_prisma_client,
@@ -6109,6 +6159,9 @@ async def _can_key_call_resolved_model(
     valid_token: UserAPIKeyAuth,
     llm_router: RegistryReader | None,
 ) -> None:
+    if _is_a2a_model_name(model):
+        await _verify_a2a_models_access((model,), valid_token)
+        return
     from litellm.proxy.auth.customer_hierarchy_auth import check_customer_hierarchy_model_access
     from litellm.proxy.proxy_server import (
         prisma_client,

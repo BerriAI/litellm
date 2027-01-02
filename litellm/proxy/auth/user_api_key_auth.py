@@ -1213,6 +1213,8 @@ async def _is_fallback_model_authorized(
             llm_router=llm_router,
             prisma_client=prisma_client,
         )
+        if model.startswith("a2a/"):
+            return True
         if team_object is not None:
             try:
                 await can_team_access_model(
@@ -1267,7 +1269,7 @@ async def _is_fallback_model_authorized(
                 llm_router=llm_router,
                 key_model_aliases=key_model_aliases_for_auth_check(valid_token),
             )
-    except ProxyException:
+    except (ProxyException, HTTPException):
         return False
     return True
 
@@ -4724,11 +4726,12 @@ async def enforce_key_and_fallback_model_access(
                 llm_router=llm_router,
                 team_aliases_grant_access=team_aliases_grant_access,
             )
-            await is_valid_fallback_model(
-                model=_name,
-                llm_router=llm_router,
-                user_model=None,
-            )
+            if not _name.startswith("a2a/"):
+                await is_valid_fallback_model(
+                    model=_name,
+                    llm_router=llm_router,
+                    user_model=None,
+                )
 
 
 _enforce_key_and_fallback_model_access: Final = enforce_key_and_fallback_model_access  # pyright: ignore[reportUnknownVariableType]  # existing tests use this alias

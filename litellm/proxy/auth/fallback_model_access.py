@@ -14,6 +14,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Final
 
+from fastapi import HTTPException
 from pydantic import ValidationError
 
 from litellm._logging import verbose_proxy_logger
@@ -47,7 +48,7 @@ async def is_model_authorized_for_token(*, model: str, valid_token: UserAPIKeyAu
             valid_token=valid_token,
             llm_router=llm_router,
         )
-    except ProxyException:
+    except (ProxyException, HTTPException):
         return False
     except Exception as e:  # noqa: BLE001  # fail closed: a lookup failure must neither run the fallback nor replace the provider error
         verbose_proxy_logger.warning("Skipping fallback to model=%s: authorization lookup failed: %s", model, e)
