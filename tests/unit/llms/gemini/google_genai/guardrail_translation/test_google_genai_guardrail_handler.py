@@ -5,6 +5,7 @@ Tests for the Google GenAI generateContent guardrail translation handler.
 import copy
 import functools
 import json
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from itertools import chain
 from types import SimpleNamespace
@@ -289,6 +290,60 @@ async def test_a_masked_card_number_replaces_the_json_number_and_other_values_ke
     assert isinstance(sent_rows[0]["card"], str)
     assert "4111111111111111" not in sent_rows[0]["card"]
     assert type(sent_rows[0]["count"]) is int
+
+
+class _NameSpanGuardrail(CustomGuardrail):
+    """Masks a name together with the character after it, the way a Presidio
+    PERSON span can end on the backslash of an escaped quote (#59676)."""
+
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="name-span")
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return GenericGuardrailAPIInputs(
+            texts=[re.sub(r"Jan Kowalski\S", "[PERSON]", text) for text in inputs.get("texts", [])]
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_mask_span_ending_on_an_escaped_quote_in_a_tool_result_still_sends() -> None:
+    guardrailed: Final = await GoogleGenAIGenerateContentHandler().process_input_messages(
+        data=_one_part_request(
+            "user",
+            {"functionResponse": {"name": "f", "response": {"output": 'Jan Kowalski" koniec'}}},
+        ),
+        guardrail_to_apply=_NameSpanGuardrail(),
+    )
+
+    assert guardrailed["contents"][0]["parts"][0]["functionResponse"]["response"] == {"output": "[PERSON] koniec"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "output",
+    ['Jan Kowalski "koniec"', "Jan Kowalski \\ koniec", "Jan Kowalski \ue000\ue001 koniec"],
+    ids=["quote-kept", "backslash-kept", "placeholder-chars-in-value"],
+)
+async def test_a_masked_tool_result_keeps_its_quotes_and_backslashes(output: str) -> None:
+    guardrailed: Final = await GoogleGenAIGenerateContentHandler().process_input_messages(
+        data=_one_part_request(
+            "user",
+            {"functionResponse": {"name": "f", "response": {"output": output, "word": "zebrafruit"}}},
+        ),
+        guardrail_to_apply=_zebrafruit_filter(ContentFilterAction.MASK),
+    )
+
+    assert guardrailed["contents"][0]["parts"][0]["functionResponse"]["response"] == {
+        "output": output,
+        "word": _MASKED,
+    }
+
 
 
 def _without_note_in_reverse_key_order(text: str) -> str:
