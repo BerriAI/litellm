@@ -1826,3 +1826,89 @@ async def test_openrouter_signature_only_first_choice_keeps_the_other_choice_tex
 
     assert "".join(_text_deltas(events)) == "The other answer."
     _assert_deltas_match_their_block_type(events)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("blank_content", ["", None])
+@pytest.mark.asyncio
+async def test_reasoning_items_only_chunk_before_tool_call_opens_no_extra_block(
+    is_async: bool, blank_content: str | None
+) -> None:
+    chunks: Final = [
+        _make_chunk(Delta(content=None, role="assistant", reasoning_content="Checking weather.")),
+        _make_chunk(
+            Delta(
+                content=blank_content,
+                reasoning_items=[
+                    {
+                        "id": "rs_mid",
+                        "type": "reasoning",
+                        "encrypted_content": "enc_mid",
+                        "summary": [{"type": "summary_text", "text": "Checking weather."}],
+                        "index": 0,
+                    }
+                ],
+            )
+        ),
+        _tool_chunk("call_1", "get_weather", '{"city":"Oslo"}'),
+        _make_chunk(Delta(content=None), finish_reason="tool_calls"),
+    ]
+    wrapper: Final = AnthropicStreamWrapper(
+        completion_stream=_AsyncStream(chunks) if is_async else iter(chunks),
+        model="gpt-5.6",
+    )
+
+    events: Final = await _drain_async(wrapper) if is_async else _drain_sync(wrapper)
+
+    assert [event["content_block"]["type"] for event in events if event.get("type") == "content_block_start"] == [
+        "thinking",
+        "tool_use",
+    ]
+    assert _thinking_blocks_as_accumulated(events) == (
+        _AccumulatedThinking(thinking="Checking weather.", signature=""),
+    )
+    assert (
+        "".join(
+            event["delta"]["partial_json"]
+            for event in events
+            if event.get("type") == "content_block_delta" and event["delta"]["type"] == "input_json_delta"
+        )
+        == '{"city":"Oslo"}'
+    )
+    _assert_deltas_match_their_block_type(events)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_reasoning_items_bundled_with_text_preserves_text_delta(is_async: bool) -> None:
+    chunks: Final = [
+        _make_chunk(Delta(content=None, role="assistant", reasoning_content="Checking weather.")),
+        _make_chunk(
+            Delta(
+                content="It is sunny.",
+                reasoning_items=[
+                    {
+                        "id": "rs_bundled",
+                        "type": "reasoning",
+                        "encrypted_content": "enc_bundled",
+                        "summary": [],
+                        "index": 0,
+                    }
+                ],
+            )
+        ),
+        _make_chunk(Delta(content=None), finish_reason="stop"),
+    ]
+    wrapper: Final = AnthropicStreamWrapper(
+        completion_stream=_AsyncStream(chunks) if is_async else iter(chunks),
+        model="gpt-5.6",
+    )
+
+    events: Final = await _drain_async(wrapper) if is_async else _drain_sync(wrapper)
+
+    assert [event["content_block"]["type"] for event in events if event.get("type") == "content_block_start"] == [
+        "thinking",
+        "text",
+    ]
+    assert "".join(_text_deltas(events)) == "It is sunny."
+    _assert_deltas_match_their_block_type(events)

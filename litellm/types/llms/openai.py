@@ -653,6 +653,7 @@ class ChatCompletionReasoningItem(TypedDict, total=False):
     encrypted_content: str | None
     summary: ReadOnly[list[ChatCompletionReasoningSummaryTextBlock]]
     content: ReadOnly[Sequence[ChatCompletionReasoningTextBlock]]
+    index: ReadOnly[int]
 
 
 class WebSearchOptionsUserLocationApproximate(TypedDict, total=False):

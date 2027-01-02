@@ -561,12 +561,13 @@ class _CombinedChunkSplitter:
     @staticmethod
     def _carries_only_unrenderable_reasoning_details(chunk: "ModelResponseStream") -> bool:
         choices: Final = _optional_attr_sequence(chunk, "choices")
+        if len(choices) != 1 or getattr(chunk, "usage", None) is not None:
+            return False
+        delta: Final = _optional_attr(choices[0], "delta")
         return (
-            len(choices) == 1
-            and getattr(chunk, "usage", None) is None
-            and bool(_optional_attr_sequence(_optional_attr(choices[0], "delta"), "reasoning_details"))
-            and _is_blank_delta(chunk)
-        )
+            bool(_optional_attr_sequence(delta, "reasoning_details"))
+            or bool(_optional_attr_sequence(delta, "reasoning_items"))
+        ) and _is_blank_delta(chunk)
 
     def _expand(self, chunk: "ModelResponseStream") -> "tuple[ModelResponseStream, ...]":
         if self._carries_only_unrenderable_reasoning_details(chunk):

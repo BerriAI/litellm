@@ -33920,6 +33920,8 @@ export interface components {
             encrypted_content?: string | null;
             /** Id */
             id?: string;
+            /** Index */
+            index?: number;
             /** Summary */
             summary?: components["schemas"]["ChatCompletionReasoningSummaryTextBlock"][];
             /**

@@ -1951,9 +1951,21 @@ def _last_provider_specific_fields(choices: Iterable[object]) -> Mapping[str, ob
     return carried[-1] if carried else None
 
 
+def _without_stream_reasoning_index(item: object) -> object:
+    mapping: Final = object_mapping(item)
+    if mapping is None or "index" not in mapping:
+        return item
+    return {key: value for key, value in mapping.items() if key != "index"}
+
+
 def _delta_reasoning_items(delta: object) -> Sequence[object]:
     items: Final = _field_of(delta, "reasoning_items")
-    return cast(Sequence[object], items) if isinstance(items, list) else ()  # cast-ok: items forwarded verbatim
+    if not isinstance(items, list):
+        return ()
+    return tuple(
+        _without_stream_reasoning_index(item)
+        for item in cast(Sequence[object], items)  # cast-ok: untyped list
+    )
 
 
 def _chunk_first_delta(chunk: object) -> object:

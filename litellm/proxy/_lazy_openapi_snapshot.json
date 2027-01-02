@@ -57882,6 +57882,10 @@
               "title": "Id",
               "type": "string"
             },
+            "index": {
+              "title": "Index",
+              "type": "integer"
+            },
             "summary": {
               "items": {
                 "$ref": "#/components/schemas/ChatCompletionReasoningSummaryTextBlock"
