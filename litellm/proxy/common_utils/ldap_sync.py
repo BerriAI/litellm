@@ -28,9 +28,6 @@ from litellm.proxy.common_utils.ldap_directory import (
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
-from litellm.proxy.management_endpoints.scim.scim_v2 import (
-    _set_user_keys_blocked,  # pyright: ignore[reportPrivateUsage]  # same key block SCIM deactivation applies
-)
 from litellm.proxy.management_endpoints.team_endpoints import new_team
 from litellm.proxy.management_helpers.audit_logs import create_object_audit_log, is_audit_logging_enabled
 from litellm.proxy.management_helpers.team_roster_sync import (
@@ -40,6 +37,7 @@ from litellm.proxy.management_helpers.team_roster_sync import (
     new_team_request_with_defaults,
     sync_team_roster,
 )
+from litellm.proxy.management_helpers.user_key_blocking import set_user_keys_blocked
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
@@ -229,7 +227,7 @@ class LDAPSync:
     async def _deactivate(self, user: LiteLLM_UserTable) -> None:
         before: Final = _UserMetadata.model_validate(user, from_attributes=True).metadata or {}
         # Keys are blocked first so a failure before the user is marked deactivated is retried on the next run.
-        blocked_keys: Final = await _set_user_keys_blocked(user_id=user.user_id, blocked=True)
+        blocked_keys: Final = await set_user_keys_blocked(user_id=user.user_id, blocked=True)
         metadata: Final = await self.users.deactivate(user.user_id)
         if metadata is None:
             verbose_proxy_logger.warning("LDAP sync skipped user_id=%s: user disappeared", user.user_id)

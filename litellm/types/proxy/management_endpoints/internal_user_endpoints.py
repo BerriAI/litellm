@@ -1,8 +1,8 @@
 from collections.abc import Mapping, Sequence
 from typing import Final, Literal
 
-from pydantic import ConfigDict, Field, ValidationInfo, field_validator
-from typing_extensions import ReadOnly, TypedDict
+from pydantic import ConfigDict, Field, field_validator, model_validator
+from typing_extensions import ReadOnly, Self, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.management_endpoints.management_v1 import ResourceResponse
@@ -48,29 +48,15 @@ class BulkUpdateUserRequest(LiteLLMBaseModel):
     all_users: bool | None = False  # Flag to update all users
     user_updates: UpdateUserRequestNoUserIDorEmail | None = None  # Updates to apply to all users when all_users=True
 
-    @field_validator("users", "all_users", "user_updates")
-    @classmethod
-    def validate_request(cls, v: object, info: ValidationInfo):
-        # Get all field values for validation
-        values: Final[Mapping[str, object]] = info.data if hasattr(info, "data") else {}
-
-        # After all fields are set, validate the combination
-        if info.field_name == "user_updates":  # This is the last field, do validation here
-            users: Final = values.get("users")
-            all_users: Final = values.get("all_users", False)
-            user_updates: Final = v
-
-            # Must specify either users list OR all_users with user_updates
-            if not users and not (all_users and user_updates):
-                raise ValueError(
-                    "Must specify either 'users' for individual updates or 'all_users=True' with 'user_updates' for bulk updates"
-                )
-
-            # Cannot specify both users list and all_users
-            if users and all_users:
-                raise ValueError("Cannot specify both 'users' and 'all_users=True'. Choose one approach.")
-
-        return v
+    @model_validator(mode="after")
+    def validate_request(self) -> Self:
+        if not self.users and not (self.all_users and self.user_updates):
+            raise ValueError(
+                "Must specify either 'users' for individual updates or 'all_users=True' with 'user_updates' for bulk updates"
+            )
+        if self.users and self.all_users:
+            raise ValueError("Cannot specify both 'users' and 'all_users=True'. Choose one approach.")
+        return self
 
 
 class UserUpdateResult(LiteLLMBaseModel):
