@@ -1,6 +1,8 @@
 //! Turning a queued request into what the repository writes: the typed `LiteLLM_SpendLogs` record
 //! with its metadata cut to the retained fields, and its `LiteLLM_SpendLogDelivery` row.
 
+use std::convert::identity;
+
 use chrono::{DateTime, NaiveDateTime};
 use litellm_python_compat::Value;
 use litellm_python_compat::{
@@ -66,12 +68,12 @@ fn int(column: &'static str, value: i64) -> Result<i32, RowError> {
 
 /// The JSON text of a `jsonb` column as the value Postgres stores: non-finite numbers become
 /// null, NUL characters are dropped, nesting past `safe_dumps`'s depth is marked and integers
-/// keep every digit, as the Python insert's `safe_dumps` does. `retention` cuts the fields of an
-/// object to the retained ones.
+/// keep every digit, as the Python insert's `safe_dumps` does. `prepare` cuts the value to what the
+/// column keeps.
 fn json_column(
     column: &'static str,
     text: &str,
-    retention: Option<&Retention>,
+    prepare: impl FnOnce(Value) -> Value,
 ) -> Result<JsonText, RowError> {
     json::loads(text)
         .map(|value| {
@@ -83,23 +85,64 @@ fn json_column(
                 },
             )
         })
-        .map(|value| apply_retention(value, retention))
+        .map(prepare)
         .and_then(|value| json::dumps_compact(&value))
         .ok()
         .and_then(|text| JsonText::new(text).ok())
         .ok_or(RowError::InvalidJson(column))
 }
 
-fn apply_retention(value: Value, retention: Option<&Retention>) -> Value {
-    match (value, retention) {
-        (Value::Dict(fields), Some(retention)) => Value::Dict(
-            fields
-                .into_iter()
-                .filter(|(name, _)| matches!(name, Value::Str(name) if retention.keeps(name)))
-                .collect(),
-        ),
-        (value, _) => value,
-    }
+/// `spend_log_row_with_retained_metadata`: the retained metadata fields, with the model info
+/// entries the cost map leaves unset dropped.
+fn stored_metadata(value: Value, retention: Option<&Retention>) -> Value {
+    let Value::Dict(fields) = value else {
+        return value;
+    };
+    Value::Dict(
+        fields
+            .into_iter()
+            .filter(|(name, _)| {
+                retention.is_none_or(
+                    |retention| matches!(name, Value::Str(name) if retention.keeps(name)),
+                )
+            })
+            .map(|(name, value)| {
+                let value = if is_key(&name, "model_map_information") {
+                    without_unset_model_info(value)
+                } else {
+                    value
+                };
+                (name, value)
+            })
+            .collect(),
+    )
+}
+
+fn without_unset_model_info(information: Value) -> Value {
+    let Value::Dict(fields) = information else {
+        return information;
+    };
+    Value::Dict(
+        fields
+            .into_iter()
+            .map(|(name, value)| match value {
+                Value::Dict(model_info) if is_key(&name, "model_map_value") => (
+                    name,
+                    Value::Dict(
+                        model_info
+                            .into_iter()
+                            .filter(|(_, entry)| !matches!(entry, Value::None))
+                            .collect(),
+                    ),
+                ),
+                value => (name, value),
+            })
+            .collect(),
+    )
+}
+
+fn is_key(name: &Value, key: &str) -> bool {
+    matches!(name, Value::Str(name) if name == key)
 }
 
 /// A text column as the Python insert's `safe_dumps` writes it, with NUL characters dropped,
@@ -142,16 +185,18 @@ fn record(
         custom_llm_provider: Some(text(&row.custom_llm_provider)),
         api_base: Some(text(&row.api_base)),
         user: Some(text(&row.user)),
-        metadata: Some(json_column("metadata", &row.metadata, retention)?),
+        metadata: Some(json_column("metadata", &row.metadata, |value| {
+            stored_metadata(value, retention)
+        })?),
         cache_hit: Some(text(&row.cache_hit)),
         cache_key: Some(text(&row.cache_key)),
-        request_tags: Some(json_column("request_tags", &row.request_tags, None)?),
+        request_tags: Some(json_column("request_tags", &row.request_tags, identity)?),
         team_id: Some(text(&row.team_id)),
         organization_id: Some(text(&row.organization_id)),
         end_user: Some(text(&row.end_user)),
         requester_ip_address: optional_text(row.requester_ip_address.as_deref()),
-        messages: Some(json_column("messages", &row.messages, None)?),
-        response: Some(json_column("response", &row.response, None)?),
+        messages: Some(json_column("messages", &row.messages, identity)?),
+        response: Some(json_column("response", &row.response, identity)?),
         session_id: optional_text(row.session_id.as_deref()),
         status: Some(
             match row.status {
@@ -166,7 +211,7 @@ fn record(
         proxy_server_request: Some(json_column(
             "proxy_server_request",
             &row.proxy_server_request,
-            None,
+            identity,
         )?),
         litellm_call_id: optional_text(row.litellm_call_id.as_deref()),
         created_at: now,
@@ -246,6 +291,42 @@ mod tests {
         assert_eq!(
             write.log.and_then(|log| log.metadata).map(stored),
             Some(expected)
+        );
+    }
+
+    #[rstest]
+    #[case::unconfigured(None)]
+    #[case::exclude(Some(Retention { include: None, exclude: Some(vec!["a".into()]) }))]
+    fn stores_only_the_model_info_entries_that_are_set(#[case] retention: Option<Retention>) {
+        let metadata = json!({
+            "status": null,
+            "model_map_information": {
+                "model_map_key": "my-model",
+                "model_map_value": {
+                    "input_cost_per_token": 0.0,
+                    "supports_vision": false,
+                    "max_tokens": null,
+                    "tiered_pricing": {"above_128k": null},
+                },
+            },
+        });
+        let fields = format!(r#", "metadata": {}"#, json!(metadata.to_string()));
+
+        let write = spend_log_write(&entry(&fields), retention.as_ref(), now()).expect("writes");
+
+        assert_eq!(
+            write.log.and_then(|log| log.metadata).map(stored),
+            Some(json!({
+                "status": null,
+                "model_map_information": {
+                    "model_map_key": "my-model",
+                    "model_map_value": {
+                        "input_cost_per_token": 0.0,
+                        "supports_vision": false,
+                        "tiered_pricing": {"above_128k": null},
+                    },
+                },
+            }))
         );
     }
 

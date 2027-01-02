@@ -8300,6 +8300,54 @@ def test_spend_log_row_keeps_every_metadata_field_when_unconfigured() -> None:
     assert spend_log_row_with_retained_metadata(row, None) is row
 
 
+@pytest.mark.parametrize(
+    "fields", [None, SpendLogsMetadataFields(exclude=("user_api_key_alias",))], ids=["unconfigured", "exclude"]
+)
+def test_spend_log_row_stores_only_the_model_info_entries_that_are_set(fields: SpendLogsMetadataFields | None) -> None:
+    metadata: Final = {
+        "status": "success",
+        "requester_ip_address": None,
+        "model_map_information": {
+            "model_map_key": "my-model",
+            "model_map_value": {
+                "input_cost_per_token": 0.0,
+                "supports_vision": False,
+                "max_tokens": None,
+                "tiered_pricing": {"above_128k": None},
+            },
+        },
+    }
+
+    stored: Final = spend_log_row_with_retained_metadata(_spend_log_row(metadata), fields)
+
+    assert json.loads(cast(str, stored["metadata"])) == {
+        **metadata,
+        "model_map_information": {
+            "model_map_key": "my-model",
+            "model_map_value": {
+                "input_cost_per_token": 0.0,
+                "supports_vision": False,
+                "tiered_pricing": {"above_128k": None},
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize("information", [None, {"model_map_key": "unmapped", "model_map_value": None}])
+def test_spend_log_row_without_model_info_is_stored_as_is(information: Mapping[str, object] | None) -> None:
+    row: Final = _spend_log_row({"status": "success", "model_map_information": information})
+
+    assert spend_log_row_with_retained_metadata(row, None) is row
+
+
+def test_spend_log_row_with_unparseable_metadata_does_not_fail_the_batch_when_unconfigured() -> None:
+    row: Final = _spend_log_row(
+        {"user_agent": "\ud800", "model_map_information": {"model_map_key": "m", "model_map_value": {"mode": None}}}
+    )
+
+    assert spend_log_row_with_retained_metadata(row, None) is row
+
+
 def test_spend_log_row_drops_excluded_metadata_fields_only() -> None:
     row: Final = _spend_log_row(_STORED_METADATA)
 

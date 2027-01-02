@@ -1639,12 +1639,32 @@ def requester_ip_address_logging_disabled() -> bool:
         return False
 
 
+def _without_unset_model_info(information: JsonValue) -> JsonValue:
+    match information:
+        case {"model_map_value": dict() as model_info}:
+            set_entries: Final[JsonValue] = {name: value for name, value in model_info.items() if value is not None}
+            return {**information, "model_map_value": set_entries}
+        case _:
+            return information
+
+
 def spend_log_row_with_retained_metadata(
     row: Mapping[str, object], fields: SpendLogsMetadataFields | None
 ) -> Mapping[str, object]:
     metadata_json: Final = row.get("metadata")
-    if fields is None or not isinstance(metadata_json, str):
+    if not isinstance(metadata_json, str) or (fields is None and '"model_map_value"' not in metadata_json):
         return row
-    metadata: Final = _SPEND_LOGS_METADATA_ADAPTER.validate_json(metadata_json)
-    retained: Final = {name: value for name, value in metadata.items() if fields.keeps(name)}
+    try:
+        metadata: Final = _SPEND_LOGS_METADATA_ADAPTER.validate_json(metadata_json)
+    except ValidationError:
+        if fields is None:
+            return row
+        raise
+    retained: Final = {
+        name: _without_unset_model_info(value) if name == "model_map_information" else value
+        for name, value in metadata.items()
+        if fields is None or fields.keeps(name)
+    }
+    if fields is None and retained == metadata:
+        return row
     return {**row, "metadata": safe_dumps(retained, MAX_SPEND_LOG_JSON_DEPTH, non_finite_as_null=True)}
