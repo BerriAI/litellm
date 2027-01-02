@@ -1,4 +1,4 @@
-use std::{collections::HashSet, iter, time::Duration};
+use std::{borrow::Cow, collections::HashSet, iter, time::Duration};
 
 use jiff::{SignedDuration, Timestamp};
 use jsonwebtoken::{
@@ -6,6 +6,7 @@ use jsonwebtoken::{
 };
 use litellm_config::{JwtIssuerConfig, OneOrMany};
 use serde_json::{Map, Value, json};
+use spiffe::{SpiffeId, TrustDomain};
 use strum::VariantArray;
 
 use super::{JwtSettings, operator::operator_accepts};
@@ -23,6 +24,19 @@ const STALE_CACHE_KEY_PREFIX: &str = "litellm_stale_";
 const STALE_WRITTEN_AT_CACHE_KEY_PREFIX: &str = "litellm_stale_written_at_";
 const UNREACHABLE_CACHE_KEY_PREFIX: &str = "litellm_jwks_unreachable_";
 const OIDC_DISCOVERY_PATH: &str = ".well-known/openid-configuration";
+/// JWT-SVID 2.1: RS, ES and PS. ES512 is absent only because `verifier` cannot check it.
+const JWT_SVID_ALGORITHMS: [Algorithm; 8] = [
+    Algorithm::RS256,
+    Algorithm::RS384,
+    Algorithm::RS512,
+    Algorithm::ES256,
+    Algorithm::ES384,
+    Algorithm::PS256,
+    Algorithm::PS384,
+    Algorithm::PS512,
+];
+/// JWT-SVID 2.3: the only values `typ` may have when the header sets it.
+const JWT_SVID_TYPES: [&str; 2] = ["JWT", "JOSE"];
 
 /// The JWK members the verifier reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
@@ -54,6 +68,16 @@ pub struct Claims(pub Map<String, Value>);
 pub struct Expected {
     pub audience: Vec<String>,
     pub required_claims: Vec<String>,
+    /// The only issuers the caller trusts, in place of the gateway's own.
+    pub issuers: Option<Vec<AcceptedIssuer>>,
+}
+
+/// One issuer a caller trusts. Without a `jwks_url` its keys come from the gateway's entry for the issuer, else from
+/// OIDC discovery.
+#[derive(Clone, Debug)]
+pub struct AcceptedIssuer {
+    pub issuer: String,
+    pub jwks_url: Option<String>,
 }
 
 impl KeyFailure {
@@ -168,6 +192,9 @@ pub async fn verify_with_audience(
             Some(override_aud) => Some(override_aud),
             None => issuer.audience.as_ref().map(OneOrMany::values),
         };
+        if audience.is_none() && issuer.spiffe_trust_domain.is_some() {
+            return Err(VerifyDenial::Invalid(TokenError::SvidAudienceRequired).into());
+        }
         if audience.is_none() && !issuer.disable_audience_validation {
             return Err(VerifyDenial::Invalid(TokenError::AudienceRequired).into());
         }
@@ -175,6 +202,7 @@ pub async fn verify_with_audience(
             audience,
             issuer: Some(&issuer.issuer),
             require: &[],
+            spiffe: issuer.spiffe_trust_domain.as_ref(),
             leeway,
             now,
         };
@@ -183,6 +211,9 @@ pub async fn verify_with_audience(
             .map_err(verify_error);
     }
 
+    if names_an_ungoverned_spiffe_id(token, settings) {
+        return Err(VerifyDenial::Invalid(TokenError::SpiffeIssuerNotMatched).into());
+    }
     let key = match global_key(host, header.kid.as_deref(), settings, now).await? {
         Ok(key) => key,
         Err(failure) => return Err(VerifyDenial::Key(failure).into()),
@@ -195,6 +226,7 @@ pub async fn verify_with_audience(
         audience,
         issuer: settings.issuer.as_deref(),
         require: &[],
+        spiffe: None,
         leeway,
         now,
     };
@@ -224,8 +256,18 @@ pub async fn verify_assertion(
         Ok(header) => header,
         Err(error) => return reject(AssertionRejection::Malformed(error)),
     };
-    let issuer_config = configured_issuer(token, settings);
     let claimed_issuer = unverified_claims(token).and_then(|claims| claims.0.get("iss").cloned());
+    let issuer_config = match &expected.issuers {
+        Some(accepted) => {
+            let claimed = claimed_issuer.as_ref().and_then(Value::as_str);
+            let Some(config) = accepted_issuer_config(accepted, claimed, settings) else {
+                return reject(AssertionRejection::UntrustedIssuer);
+            };
+            Some(Cow::Owned(config))
+        }
+        None => configured_issuer(token, settings).map(Cow::Borrowed),
+    };
+    let issuer_config = issuer_config.as_deref();
     let trusted_issuer = issuer_config
         .map(|config| config.issuer.as_str())
         .or(settings.issuer.as_deref())
@@ -235,6 +277,11 @@ pub async fn verify_assertion(
     let Some(trusted_issuer) = trusted_issuer else {
         return reject(AssertionRejection::UntrustedIssuer);
     };
+    if issuer_config.is_none() && names_an_ungoverned_spiffe_id(token, settings) {
+        return reject(AssertionRejection::Invalid(
+            TokenError::SpiffeIssuerNotMatched,
+        ));
+    }
 
     let key = match issuer_config {
         Some(config) => issuer_key(host, config, header.kid.as_deref(), settings, now).await?,
@@ -245,12 +292,17 @@ pub async fn verify_assertion(
         Err(failure @ KeyFailure::Unreachable { .. }) => {
             return Err(VerifyDenial::Key(failure).into());
         }
+        // A caller's own issuer publishing no keys is its outage, not a bad token.
+        Err(failure @ KeyFailure::NoJwksUri { .. }) if expected.issuers.is_some() => {
+            return Err(VerifyDenial::Key(failure).into());
+        }
         Err(failure) => return reject(AssertionRejection::NoSigningKey(failure)),
     };
     let checks = Checks {
         audience: Some(&expected.audience),
         issuer: Some(trusted_issuer),
         require: &expected.required_claims,
+        spiffe: issuer_config.and_then(|config| config.spiffe_trust_domain.as_ref()),
         leeway: leeway(settings),
         now,
     };
@@ -268,6 +320,25 @@ pub async fn verify_assertion(
     Ok(Claims(verified))
 }
 
+/// Whether a token no configured issuer claims names a SPIFFE ID while some issuer is a SPIFFE trust domain. The
+/// global keys check no trust domain, so accepting it would let a wrong or missing `iss` skip every JWT-SVID rule.
+fn names_an_ungoverned_spiffe_id(token: &str, settings: &JwtSettings) -> bool {
+    settings
+        .config
+        .issuers
+        .iter()
+        .flatten()
+        .any(|issuer| issuer.spiffe_trust_domain.is_some())
+        && unverified_claims(token).is_some_and(|claims| {
+            claims
+                .0
+                .get("sub")
+                .and_then(Value::as_str)
+                .and_then(|sub| sub.split_once("://"))
+                .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("spiffe"))
+        })
+}
+
 fn configured_issuer<'s>(token: &str, settings: &'s JwtSettings) -> Option<&'s JwtIssuerConfig> {
     let issuers = settings
         .config
@@ -281,6 +352,32 @@ fn configured_issuer<'s>(token: &str, settings: &'s JwtSettings) -> Option<&'s J
         .as_str()
         .filter(|issuer| !issuer.is_empty())?;
     issuers.iter().find(|config| config.issuer == issuer)
+}
+
+/// The config that verifies a token against a caller's own issuers: the listed issuer equal to `iss`, on top of the
+/// gateway's entry for it when there is one, so its trust domain and claim mappings still apply.
+fn accepted_issuer_config(
+    accepted: &[AcceptedIssuer],
+    claimed: Option<&str>,
+    settings: &JwtSettings,
+) -> Option<JwtIssuerConfig> {
+    let listed = accepted
+        .iter()
+        .find(|accepted| Some(accepted.issuer.as_str()) == claimed)?;
+    let configured = settings
+        .config
+        .issuers
+        .iter()
+        .flatten()
+        .find(|config| config.issuer == listed.issuer);
+    let base = configured.cloned().unwrap_or_else(|| JwtIssuerConfig {
+        issuer: listed.issuer.clone(),
+        ..JwtIssuerConfig::default()
+    });
+    Some(JwtIssuerConfig {
+        jwks_url: listed.jwks_url.clone().or_else(|| base.jwks_url.clone()),
+        ..base
+    })
 }
 
 fn jwks_url_for_issuer(issuer: &JwtIssuerConfig) -> String {
@@ -360,7 +457,33 @@ async fn issuer_key(
     settings: &JwtSettings,
     now: Timestamp,
 ) -> Lookup<Map<String, Value>> {
-    key_from_jwks_url(host, &jwks_url_for_issuer(issuer), kid, settings, now).await
+    let usable = match issuer.spiffe_trust_domain {
+        Some(_) => verifies_jwt_svids,
+        None => any_key,
+    };
+    key_from_jwks_url(
+        host,
+        &jwks_url_for_issuer(issuer),
+        kid,
+        usable,
+        settings,
+        now,
+    )
+    .await
+}
+
+fn any_key(_: &Map<String, Value>) -> bool {
+    true
+}
+
+/// SPIFFE bundle 4.2.2 names a JWT-SVID key `jwt-svid`, and an OIDC JWKS (RFC 7517 4.2) a signing key `sig` or no
+/// `use` at all, as SPIRE's OIDC Discovery Provider publishes it. Any other use, such as an `x509-svid` CA, is skipped.
+fn verifies_jwt_svids(key: &Map<String, Value>) -> bool {
+    match key.get("use") {
+        None => true,
+        Some(Value::String(key_use)) => key_use == "jwt-svid" || key_use == "sig",
+        Some(_) => false,
+    }
 }
 
 /// `get_public_key`: the first of the global JWKS endpoints (`litellm_jwtauth.public_key_url`, else
@@ -381,7 +504,7 @@ async fn global_key(
         return Ok(Err(KeyFailure::MissingUrl));
     }
     for url in &urls {
-        match key_from_jwks_url(host, url, kid, settings, now).await? {
+        match key_from_jwks_url(host, url, kid, any_key, settings, now).await? {
             Err(KeyFailure::NoMatch { .. }) => continue,
             found => return Ok(found),
         }
@@ -397,6 +520,7 @@ async fn key_from_jwks_url(
     host: &impl AuthHost,
     url: &str,
     kid: Option<&str>,
+    usable: fn(&Map<String, Value>) -> bool,
     settings: &JwtSettings,
     now: Timestamp,
 ) -> Lookup<Map<String, Value>> {
@@ -419,7 +543,7 @@ async fn key_from_jwks_url(
             Ok(keys) => keys,
             Err(failure) => return Ok(Err(failure)),
         };
-    Ok(parse_keys(&keys, kid)
+    Ok(parse_keys(&keys, kid, usable)
         .cloned()
         .ok_or_else(|| KeyFailure::NoMatch {
             keys: Searched::Url(jwks_url),
@@ -430,9 +554,14 @@ async fn key_from_jwks_url(
 /// `parse_keys`: a lone key matches when its kid does or the token names none; among several,
 /// the last whose kid equals the token's. Not `JwkSet::find`, which takes the first, and only after every key in
 /// the set has parsed.
-fn parse_keys<'k>(keys: &'k Value, kid: Option<&str>) -> Option<&'k Map<String, Value>> {
-    let kid_matches =
-        |key: &Map<String, Value>| kid.is_none() || key.get("kid").and_then(Value::as_str) == kid;
+fn parse_keys<'k>(
+    keys: &'k Value,
+    kid: Option<&str>,
+    usable: fn(&Map<String, Value>) -> bool,
+) -> Option<&'k Map<String, Value>> {
+    let kid_matches = |key: &Map<String, Value>| {
+        usable(key) && (kid.is_none() || key.get("kid").and_then(Value::as_str) == kid)
+    };
     match keys {
         Value::Object(key) if key.len() == 1 => kid_matches(key).then_some(key),
         Value::Array(keys) if keys.len() == 1 => {
@@ -442,7 +571,7 @@ fn parse_keys<'k>(keys: &'k Value, kid: Option<&str>) -> Option<&'k Map<String, 
             let kid = kid?;
             keys.iter()
                 .filter_map(Value::as_object)
-                .rfind(|key| key.get("kid").and_then(Value::as_str) == Some(kid))
+                .rfind(|key| usable(key) && key.get("kid").and_then(Value::as_str) == Some(kid))
         }
         _ => None,
     }
@@ -624,6 +753,8 @@ struct Checks<'a> {
     /// `None` turns `verify_iss` off.
     issuer: Option<&'a str>,
     require: &'a [String],
+    /// The issuer's trust domain, which makes the token a JWT-SVID.
+    spiffe: Option<&'a TrustDomain>,
     leeway: SignedDuration,
     now: Timestamp,
 }
@@ -635,9 +766,26 @@ fn decode(
     checks: &Checks<'_>,
 ) -> Result<Map<String, Value>, TokenError> {
     let (key, validation) = verifier(jwk)?;
-    let payload = jsonwebtoken::decode::<Map<String, Value>>(token, &key, &validation)?.claims;
-    validate_claims(&payload, checks)?;
-    Ok(payload)
+    let validation = match checks.spiffe {
+        Some(_) => Validation {
+            algorithms: validation
+                .algorithms
+                .into_iter()
+                .filter(|algorithm| JWT_SVID_ALGORITHMS.contains(algorithm))
+                .collect(),
+            ..validation
+        },
+        None => validation,
+    };
+    let decoded = jsonwebtoken::decode::<Map<String, Value>>(token, &key, &validation)?;
+    if checks.spiffe.is_some()
+        && let Some(typ) = decoded.header.typ
+        && !JWT_SVID_TYPES.contains(&typ.as_str())
+    {
+        return Err(TokenError::NotAnSvidType(typ));
+    }
+    validate_claims(&decoded.claims, checks)?;
+    Ok(decoded.claims)
 }
 
 /// `PyJWT._validate_claims`, in its order. Not `Validation`, which never checks `iat`, and counts an empty `aud` or a
@@ -686,7 +834,36 @@ fn validate_claims(payload: &Map<String, Value>, checks: &Checks<'_>) -> Result<
     if payload.get("jti").is_some_and(|jti| !jti.is_string()) {
         return Err(TokenError::JtiNotString);
     }
-    Ok(())
+    match checks.spiffe {
+        Some(trust_domain) => validate_svid(payload, trust_domain),
+        None => Ok(()),
+    }
+}
+
+/// JWT-SVID 3 and 4: `sub`, `aud` and `exp` are required, and `sub` is a SPIFFE ID. SPIFFE-ID 3 makes an SVID valid
+/// only when an authority of its own trust domain signed it, so the subject must be in the issuer's trust domain.
+/// `SpiffeId` lowercases the scheme and trust domain, but key mappings match the raw `sub`, so only the lowercase
+/// spelling is accepted.
+fn validate_svid(
+    payload: &Map<String, Value>,
+    trust_domain: &TrustDomain,
+) -> Result<(), TokenError> {
+    if let Some(claim) = ["sub", "aud", "exp"]
+        .into_iter()
+        .find(|claim| !payload.get(*claim).is_some_and(value::is_set))
+    {
+        return Err(TokenError::MissingClaim(claim.to_owned()));
+    }
+    let subject = payload
+        .get("sub")
+        .and_then(Value::as_str)
+        .and_then(|sub| SpiffeId::new(sub).ok().filter(|id| id.to_string() == sub))
+        .ok_or(TokenError::SubjectNotSpiffeId)?;
+    if subject.is_member_of(trust_domain) {
+        Ok(())
+    } else {
+        Err(TokenError::ForeignTrustDomain)
+    }
 }
 
 fn validate_audience(payload: &Map<String, Value>, audience: &[String]) -> Result<(), TokenError> {
@@ -2201,7 +2378,152 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
                 "https://gw.example".to_owned(),
             ],
             required_claims: vec!["jti".to_owned(), "exp".to_owned()],
+            issuers: None,
         }
+    }
+
+    fn expected_from(issuer: &str, jwks_url: Option<&str>) -> Expected {
+        Expected {
+            issuers: Some(vec![AcceptedIssuer {
+                issuer: issuer.to_owned(),
+                jwks_url: jwks_url.map(str::to_owned),
+            }]),
+            ..expected_assertion()
+        }
+    }
+
+    #[rstest]
+    #[case::its_own_keys(Some(ISSUER_JWKS), json!({}), Ok(()))]
+    #[case::not_listed(Some(ISSUER_JWKS), json!({"iss": "https://evil.example"}), Err(AssertionRejection::UntrustedIssuer))]
+    #[case::no_issuer(Some(ISSUER_JWKS), json!({"iss": null}), Err(AssertionRejection::UntrustedIssuer))]
+    #[case::not_a_string(Some(ISSUER_JWKS), json!({"iss": 7}), Err(AssertionRejection::UntrustedIssuer))]
+    #[tokio::test]
+    async fn an_assertion_is_checked_against_the_callers_issuers(
+        settings: JwtSettings,
+        #[case] jwks_url: Option<&str>,
+        #[case] claims: Value,
+        #[case] expected: Result<(), AssertionRejection>,
+    ) {
+        let host = host(&[(ISSUER_JWKS, jwks(&[rsa_jwk("k", RSA_A_N)]))]);
+
+        let verified = verify_assertion(
+            &host,
+            &assertion(claims),
+            &expected_from(ISSUER, jwks_url),
+            &settings,
+            AT,
+        )
+        .await;
+
+        assert_eq!(
+            verified.map(|_| ()),
+            expected.map_err(|rejection| VerifyDenial::Assertion(rejection).into())
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn the_callers_issuers_replace_the_gateways_global_issuer(settings: JwtSettings) {
+        let host = host(&[(JWKS, jwks(&[rsa_jwk("k", RSA_A_N)]))]);
+
+        let verified = verify_assertion(
+            &host,
+            &assertion(json!({})),
+            &expected_from("https://other.example", None),
+            &assertion_settings(settings),
+            AT,
+        )
+        .await;
+
+        assert_eq!(
+            verified,
+            Err(VerifyDenial::Assertion(AssertionRejection::UntrustedIssuer).into())
+        );
+        assert_eq!(fetches(&host), Vec::<String>::new());
+    }
+
+    #[rstest]
+    #[case::the_gateway_entry_supplies_the_keys(Some(issuer_config()), &[format!("fetch {ISSUER_JWKS}")])]
+    #[case::discovery(None, &[format!("fetch {ISSUER_DISCOVERY}"), format!("fetch {ISSUER_JWKS}")])]
+    #[tokio::test]
+    async fn a_callers_issuer_without_jwks_url_finds_its_keys(
+        settings: JwtSettings,
+        #[case] configured: Option<JwtIssuerConfig>,
+        #[case] fetched: &[String],
+    ) {
+        let settings = match configured {
+            Some(issuer) => with_issuer(settings, issuer),
+            None => settings,
+        };
+        let host = host(&[
+            (ISSUER_DISCOVERY, Some(json!({"jwks_uri": ISSUER_JWKS}))),
+            (ISSUER_JWKS, jwks(&[rsa_jwk("k", RSA_A_N)])),
+        ]);
+
+        let verified = verify_assertion(
+            &host,
+            &assertion(json!({})),
+            &expected_from(ISSUER, None),
+            &settings,
+            AT,
+        )
+        .await;
+
+        assert_eq!(verified.map(|_| ()), Ok(()));
+        assert_eq!(fetches(&host), fetched);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_callers_issuer_without_a_jwks_uri_is_an_outage(settings: JwtSettings) {
+        let host = host(&[(ISSUER_DISCOVERY, Some(json!({})))]);
+
+        let verified = verify_assertion(
+            &host,
+            &assertion(json!({})),
+            &expected_from(ISSUER, None),
+            &settings,
+            AT,
+        )
+        .await;
+
+        assert_eq!(
+            verified,
+            Err(VerifyDenial::Key(KeyFailure::NoJwksUri {
+                url: ISSUER_DISCOVERY.to_owned()
+            })
+            .into())
+        );
+    }
+
+    #[rstest]
+    #[case::in_the_trust_domain(WORKLOAD, Ok(()))]
+    #[case::outside_it(
+        "spiffe://partner.example/agents/research-bot",
+        Err(AssertionRejection::Invalid(TokenError::ForeignTrustDomain))
+    )]
+    #[tokio::test]
+    async fn a_callers_spiffe_issuer_keeps_the_gateways_trust_domain(
+        settings: JwtSettings,
+        #[case] subject: &str,
+        #[case] expected: Result<(), AssertionRejection>,
+    ) {
+        let settings = with_issuer(settings, spiffe_issuer());
+        let host = host(&[(JWKS, jwks(&[rsa_jwk("k", RSA_A_N)]))]);
+
+        let verified = verify_assertion(
+            &host,
+            &assertion(json!({"sub": subject})),
+            &expected_from(ISSUER, Some(JWKS)),
+            &settings,
+            AT,
+        )
+        .await;
+
+        assert_eq!(
+            verified.map(|_| ()),
+            expected.map_err(|rejection| VerifyDenial::Assertion(rejection).into())
+        );
     }
 
     fn assertion(claims: Value) -> String {
@@ -2415,5 +2737,356 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             verify_with_audience(&host, &token, &settings, AT, Some(&override_aud)).await;
 
         assert_eq!(verified.map(|_| ()), expected.map_err(Error::from));
+    }
+
+    const WORKLOAD: &str = "spiffe://poc.example/agents/research-bot";
+
+    fn spiffe_issuer() -> JwtIssuerConfig {
+        JwtIssuerConfig {
+            spiffe_trust_domain: Some(TrustDomain::new("poc.example").unwrap()),
+            ..issuer_config()
+        }
+    }
+
+    fn svid(signer: (Algorithm, Signer), kid: &str, claims: Value) -> String {
+        let base = json!({"iss": ISSUER, "sub": WORKLOAD, "aud": "proxy", "exp": NOW + 60.0});
+        let merged: Map<String, Value> = object(base).into_iter().chain(object(claims)).collect();
+        let without_nulls = merged
+            .into_iter()
+            .filter(|(_, value)| !value.is_null())
+            .collect();
+        token(signer.0, signer.1, Some(kid), Value::Object(without_nulls))
+    }
+
+    async fn verify_svid(issuer: JwtIssuerConfig, jwk: Value, token: &str) -> Result<(), Error> {
+        let settings = with_issuer(settings(), issuer);
+        let host = host(&[(ISSUER_JWKS, jwks(&[jwk]))]);
+        verify(&host, token, &settings, AT).await.map(|_| ())
+    }
+
+    fn invalid(error: TokenError) -> Result<(), Error> {
+        Err(VerifyDenial::Invalid(error).into())
+    }
+
+    #[rstest]
+    #[case::workload_in_the_trust_domain(json!({}), Ok(()))]
+    #[case::uppercase_trust_domain(
+        json!({"sub": "spiffe://POC.example/agents/research-bot"}),
+        invalid(TokenError::SubjectNotSpiffeId)
+    )]
+    #[case::uppercase_scheme(
+        json!({"sub": "SPIFFE://poc.example/agents/research-bot"}),
+        invalid(TokenError::SubjectNotSpiffeId)
+    )]
+    #[case::other_trust_domain(
+        json!({"sub": "spiffe://partner.example/agents/research-bot"}),
+        invalid(TokenError::ForeignTrustDomain)
+    )]
+    #[case::trust_domain_with_our_name_as_prefix(
+        json!({"sub": "spiffe://poc.example.evil/agents/research-bot"}),
+        invalid(TokenError::ForeignTrustDomain)
+    )]
+    #[case::subdomain_of_our_trust_domain(
+        json!({"sub": "spiffe://evil.poc.example/agents/research-bot"}),
+        invalid(TokenError::ForeignTrustDomain)
+    )]
+    #[case::not_a_uri(json!({"sub": "research-bot"}), invalid(TokenError::SubjectNotSpiffeId))]
+    #[case::other_scheme(json!({"sub": "https://poc.example/agents/research-bot"}), invalid(TokenError::SubjectNotSpiffeId))]
+    #[case::userinfo(json!({"sub": "spiffe://bot@poc.example/agents"}), invalid(TokenError::SubjectNotSpiffeId))]
+    #[case::port(json!({"sub": "spiffe://poc.example:443/agents"}), invalid(TokenError::SubjectNotSpiffeId))]
+    #[case::query(json!({"sub": "spiffe://poc.example/agents?bot"}), invalid(TokenError::SubjectNotSpiffeId))]
+    #[case::fragment(json!({"sub": "spiffe://poc.example/agents#bot"}), invalid(TokenError::SubjectNotSpiffeId))]
+    #[case::dot_dot_segment(json!({"sub": "spiffe://poc.example/../partner"}), invalid(TokenError::SubjectNotSpiffeId))]
+    #[case::empty_segment(json!({"sub": "spiffe://poc.example//agents"}), invalid(TokenError::SubjectNotSpiffeId))]
+    #[case::trailing_slash(json!({"sub": "spiffe://poc.example/agents/"}), invalid(TokenError::SubjectNotSpiffeId))]
+    #[case::percent_encoded(json!({"sub": "spiffe://poc.example/agents%2Fbot"}), invalid(TokenError::SubjectNotSpiffeId))]
+    #[case::no_sub(json!({"sub": null}), invalid(TokenError::MissingClaim("sub".to_owned())))]
+    #[case::empty_sub(json!({"sub": ""}), invalid(TokenError::MissingClaim("sub".to_owned())))]
+    #[case::no_exp(json!({"exp": null}), invalid(TokenError::MissingClaim("exp".to_owned())))]
+    #[tokio::test]
+    async fn a_spiffe_issuer_accepts_only_jwt_svids_for_workloads_in_its_trust_domain(
+        #[case] claims: Value,
+        #[case] expected: Result<(), Error>,
+    ) {
+        let token = svid((Algorithm::ES256, Signer::Ec), "k", claims);
+
+        let verified = verify_svid(spiffe_issuer(), ec_jwk("k"), &token).await;
+
+        assert_eq!(verified, expected);
+    }
+
+    #[rstest]
+    #[case::other_trust_domain(json!({"sub": "spiffe://partner.example/agents/research-bot"}))]
+    #[case::not_a_spiffe_id(json!({"sub": "research-bot"}))]
+    #[case::no_exp(json!({"exp": null}))]
+    #[tokio::test]
+    async fn an_issuer_without_a_trust_domain_keeps_accepting_tokens_that_are_not_jwt_svids(
+        #[case] claims: Value,
+    ) {
+        let token = svid((Algorithm::ES256, Signer::Ec), "k", claims);
+
+        let verified = verify_svid(issuer_config(), ec_jwk("k"), &token).await;
+
+        assert_eq!(verified, Ok(()));
+    }
+
+    #[rstest]
+    #[case::token_for_another_service(json!("another-service"))]
+    #[case::token_with_no_audience(json!(null))]
+    #[tokio::test]
+    async fn a_spiffe_issuer_needs_a_configured_audience_even_when_audience_validation_is_off(
+        #[case] token_aud: Value,
+    ) {
+        let issuer = JwtIssuerConfig {
+            audience: None,
+            disable_audience_validation: true,
+            ..spiffe_issuer()
+        };
+        let token = svid(
+            (Algorithm::ES256, Signer::Ec),
+            "k",
+            json!({"aud": token_aud}),
+        );
+
+        let verified = verify_svid(issuer, ec_jwk("k"), &token).await;
+
+        assert_eq!(verified, invalid(TokenError::SvidAudienceRequired));
+    }
+
+    #[rstest]
+    #[case::es256((Algorithm::ES256, Signer::Ec), ec_jwk("k"), None)]
+    #[case::rs256((Algorithm::RS256, Signer::RsaA), rsa_jwk("k", RSA_A_N), None)]
+    #[case::ps256((Algorithm::PS256, Signer::RsaA), rsa_jwk("k", RSA_A_N), None)]
+    #[case::eddsa_is_not_a_jwt_svid_algorithm(
+        (Algorithm::EdDSA, Signer::Ed),
+        ed_jwk("k"),
+        Some(TokenError::Jwt(ErrorKind::InvalidAlgorithm.into()))
+    )]
+    #[tokio::test]
+    async fn a_spiffe_issuer_verifies_only_jwt_svid_algorithms(
+        #[case] signer: (Algorithm, Signer),
+        #[case] jwk: Value,
+        #[case] rejection: Option<TokenError>,
+    ) {
+        let token = svid(signer, "k", json!({}));
+
+        let as_svid = verify_svid(spiffe_issuer(), jwk.clone(), &token).await;
+        let as_plain_jwt = verify_svid(issuer_config(), jwk, &token).await;
+
+        assert_eq!(as_svid, rejection.map_or(Ok(()), invalid));
+        assert_eq!(as_plain_jwt, Ok(()));
+    }
+
+    #[rstest]
+    #[case::jwt(json!({"typ": "JWT"}), None)]
+    #[case::jose(json!({"typ": "JOSE"}), None)]
+    #[case::unset(json!({}), None)]
+    #[case::access_token(json!({"typ": "at+jwt"}), Some("at+jwt"))]
+    #[case::logout_token(json!({"typ": "logout+jwt"}), Some("logout+jwt"))]
+    #[tokio::test]
+    async fn a_spiffe_issuer_refuses_a_token_typed_as_something_other_than_a_jwt_svid(
+        #[case] typ: Value,
+        #[case] refused: Option<&str>,
+    ) {
+        let header = object(json!({"alg": "ES256", "kid": "k"}))
+            .into_iter()
+            .chain(object(typ))
+            .collect();
+        let claims = json!({"iss": ISSUER, "sub": WORKLOAD, "aud": "proxy", "exp": NOW + 60.0});
+        let token = signed(Algorithm::ES256, Signer::Ec, Value::Object(header), claims);
+
+        let as_svid = verify_svid(spiffe_issuer(), ec_jwk("k"), &token).await;
+        let as_plain_jwt = verify_svid(issuer_config(), ec_jwk("k"), &token).await;
+
+        assert_eq!(
+            as_svid,
+            refused.map_or(Ok(()), |typ| invalid(TokenError::NotAnSvidType(
+                typ.to_owned()
+            )))
+        );
+        assert_eq!(as_plain_jwt, Ok(()));
+    }
+
+    fn ec_jwk_for(key_use: Value) -> Value {
+        let key: Map<String, Value> = object(ec_jwk("k"))
+            .into_iter()
+            .chain([("use".to_owned(), key_use)])
+            .collect();
+        Value::Object(key)
+    }
+
+    #[rstest]
+    #[case::jwt_svid_bundle_entry(json!("jwt-svid"), true)]
+    #[case::oidc_signing_key(json!("sig"), true)]
+    #[case::x509_svid_bundle_entry(json!("x509-svid"), false)]
+    #[case::encryption_key(json!("enc"), false)]
+    #[case::use_with_other_case(json!("JWT-SVID"), false)]
+    #[case::use_not_a_string(json!(["jwt-svid"]), false)]
+    #[tokio::test]
+    async fn a_spiffe_issuer_verifies_only_with_keys_meant_for_jwt_svids(
+        #[case] key_use: Value,
+        #[case] usable: bool,
+    ) {
+        let token = svid((Algorithm::ES256, Signer::Ec), "k", json!({}));
+
+        let as_svid = verify_svid(spiffe_issuer(), ec_jwk_for(key_use.clone()), &token).await;
+        let as_plain_jwt = verify_svid(issuer_config(), ec_jwk_for(key_use), &token).await;
+
+        let no_usable_key = Err(VerifyDenial::Key(KeyFailure::NoMatch {
+            keys: Searched::Url(ISSUER_JWKS.to_owned()),
+            kid: Some("k".to_owned()),
+        })
+        .into());
+        assert_eq!(as_svid, if usable { Ok(()) } else { no_usable_key });
+        assert_eq!(as_plain_jwt, Ok(()));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_spiffe_issuer_verifies_with_oidc_keys_that_name_no_use() {
+        let token = svid((Algorithm::ES256, Signer::Ec), "k", json!({}));
+
+        let verified = verify_svid(spiffe_issuer(), ec_jwk("k"), &token).await;
+
+        assert_eq!(verified, Ok(()));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_spiffe_issuer_skips_an_x509_authority_that_shares_the_tokens_kid(
+        settings: JwtSettings,
+    ) {
+        let settings = with_issuer(settings, spiffe_issuer());
+        let x509_authority = Value::Object(
+            object(rsa_jwk("k", RSA_A_N))
+                .into_iter()
+                .chain([("use".to_owned(), json!("x509-svid"))])
+                .collect(),
+        );
+        let host = host(&[(
+            ISSUER_JWKS,
+            jwks(&[ec_jwk_for(json!("jwt-svid")), x509_authority]),
+        )]);
+        let token = svid((Algorithm::ES256, Signer::Ec), "k", json!({}));
+
+        let verified = verify(&host, &token, &settings, AT).await;
+
+        assert_eq!(verified.map(|_| ()), Ok(()));
+    }
+
+    #[rstest]
+    #[case::workload_in_the_trust_domain(WORKLOAD, Ok(()))]
+    #[case::other_trust_domain(
+        "spiffe://partner.example/agents/research-bot",
+        Err(AssertionRejection::Invalid(TokenError::ForeignTrustDomain))
+    )]
+    #[tokio::test]
+    async fn an_assertion_from_a_spiffe_issuer_must_be_a_jwt_svid_for_its_trust_domain(
+        settings: JwtSettings,
+        #[case] subject: &str,
+        #[case] expected: Result<(), AssertionRejection>,
+    ) {
+        let issuer = JwtIssuerConfig {
+            audience: Some(OneOrMany::One("https://gw.example".to_owned())),
+            ..spiffe_issuer()
+        };
+        let settings = with_issuer(settings, issuer);
+        let host = host(&[(ISSUER_JWKS, jwks(&[ec_jwk("k")]))]);
+        let token = svid(
+            (Algorithm::ES256, Signer::Ec),
+            "k",
+            json!({"sub": subject, "aud": "https://gw.example", "jti": "j1"}),
+        );
+
+        let verified = verify_assertion(&host, &token, &expected_assertion(), &settings, AT).await;
+
+        assert_eq!(
+            verified.map(|_| ()),
+            expected.map_err(|rejection| VerifyDenial::Assertion(rejection).into())
+        );
+    }
+
+    fn trusting_the_same_keys_globally(issuer: JwtIssuerConfig) -> JwtSettings {
+        JwtSettings {
+            issuer: Some(GLOBAL_ISSUER.to_owned()),
+            audience: None,
+            ..with_issuer(settings(), issuer)
+        }
+    }
+
+    const GLOBAL_ISSUER: &str = "https://global.example";
+
+    #[rstest]
+    #[case::no_iss(json!({"iss": null}))]
+    #[case::iss_with_another_trailing_slash(json!({"iss": ISSUER.trim_end_matches('/')}))]
+    #[case::global_issuer(json!({"iss": GLOBAL_ISSUER}))]
+    #[case::uppercase_scheme(json!({"iss": null, "sub": "SPIFFE://poc.example/agents/research-bot"}))]
+    #[case::other_trust_domain(json!({"iss": null, "sub": "spiffe://partner.example/agents/research-bot"}))]
+    #[tokio::test]
+    async fn a_spiffe_id_whose_iss_matches_no_spiffe_issuer_is_refused_by_the_global_keys(
+        #[case] claims: Value,
+    ) {
+        let settings = JwtSettings {
+            issuer: None,
+            ..trusting_the_same_keys_globally(spiffe_issuer())
+        };
+        let host = host(&[(JWKS, jwks(&[ec_jwk("k")]))]);
+        let token = svid((Algorithm::ES256, Signer::Ec), "k", claims);
+
+        let verified = verify(&host, &token, &settings, AT).await;
+
+        assert_eq!(
+            verified.map(|_| ()),
+            invalid(TokenError::SpiffeIssuerNotMatched)
+        );
+    }
+
+    #[rstest]
+    #[case::ordinary_subject(spiffe_issuer(), "research-bot")]
+    #[case::url_subject(spiffe_issuer(), "https://poc.example/agents/research-bot")]
+    #[case::no_spiffe_issuer_configured(issuer_config(), WORKLOAD)]
+    #[tokio::test]
+    async fn the_global_keys_keep_accepting_tokens_that_no_spiffe_issuer_governs(
+        #[case] issuer: JwtIssuerConfig,
+        #[case] subject: &str,
+    ) {
+        let settings = trusting_the_same_keys_globally(issuer);
+        let host = host(&[(JWKS, jwks(&[ec_jwk("k")]))]);
+        let token = svid(
+            (Algorithm::ES256, Signer::Ec),
+            "k",
+            json!({"iss": GLOBAL_ISSUER, "sub": subject}),
+        );
+
+        let verified = verify(&host, &token, &settings, AT).await;
+
+        assert_eq!(verified.map(|_| ()), Ok(()));
+    }
+
+    #[rstest]
+    #[case::spiffe_id(
+        WORKLOAD,
+        Err(AssertionRejection::Invalid(TokenError::SpiffeIssuerNotMatched))
+    )]
+    #[case::ordinary_subject("research-bot", Ok(()))]
+    #[tokio::test]
+    async fn an_assertion_from_the_global_issuer_cannot_name_a_spiffe_id_once_a_spiffe_issuer_is_set(
+        #[case] subject: &str,
+        #[case] expected: Result<(), AssertionRejection>,
+    ) {
+        let settings = trusting_the_same_keys_globally(spiffe_issuer());
+        let host = host(&[(JWKS, jwks(&[ec_jwk("k")]))]);
+        let token = svid(
+            (Algorithm::ES256, Signer::Ec),
+            "k",
+            json!({"iss": GLOBAL_ISSUER, "sub": subject, "aud": "https://gw.example", "jti": "j1"}),
+        );
+
+        let verified = verify_assertion(&host, &token, &expected_assertion(), &settings, AT).await;
+
+        assert_eq!(
+            verified.map(|_| ()),
+            expected.map_err(|rejection| VerifyDenial::Assertion(rejection).into())
+        );
     }
 }

@@ -180,7 +180,19 @@ matching the FastAPI server span); only a genuine error sets `ERROR`.
 
 - **Server spans** (one per HTTP route) are created by the
   `opentelemetry-instrumentation-fastapi` package. It stamps `http.*` attributes
-  and extracts inbound `traceparent` headers. This package does **not** create
+  and extracts inbound `traceparent` headers, unless `OTEL_IGNORE_CONTEXT_PROPAGATION` is `true`
+  (`ignores_context_propagation` in `plumbing/named_trace.py`). That flag starts every HTTP server span as the
+  root of a new trace, so the request's spans sit in the proxy's own trace, the SDK's sampler decides whether it
+  is recorded, and a `trace_id` in the request metadata can name it. Trace context the proxy injects upstream
+  names the proxy's trace, even when a route forwards or sets a `traceparent`, unless `preserve_trace_context` is
+  set, and the `tracestate` sent beside it is only `litellm-caller=<trace id>`, the trace id of the caller the
+  request did not continue (nothing when the caller sent no `traceparent`). An agent or tool that calls the proxy
+  back with both headers keeps that caller's LiteLLM trace id and spend-log session, so the whole flow stays one
+  session. Headers copied as sent still carry the caller's values:
+  `forward_traceparent_to_llm_provider`, an A2A agent served through a model provider (`custom_llm_provider`), A2A
+  `tasks/get`, and A2A `tasks/resubscribe`.
+  LiteLLM's own trace id, the spend-log session, and baggage still follow the caller's headers as with the flag
+  off. This package does **not** create
   server spans. It renames passthrough server spans, sets `litellm.call_id` on
   them, and returns each sampled server span to the client in a `traceresponse`
   response header (`trace_response.py`). A relayed upstream `traceresponse` is
@@ -213,7 +225,9 @@ becomes the global, so server spans export to that backend too.
    scrapes, and asset fetches don't flood traces. Entries are substring-matched, so
    `/metrics` also drops the `/model/metrics` admin-analytics spans. Set
    `OTEL_PYTHON_FASTAPI_EXCLUDED_URLS` to override the whole set (e.g. `""` to trace
-   everything, or your own comma-separated path list).
+   everything, or your own comma-separated path list). A lazily registered route is not
+   in the route table when its first request's span starts, so `LazyFeatureMiddleware`
+   has `mount` name that span again once the route is loaded.
 2. **Startup** (`proxy_server.proxy_startup_event`): after the config (and
    callbacks) is loaded, the already-registered preset `OpenTelemetryV2` logger
    is reused — or a generic one reading `OTEL_*` envs is built when no preset is
@@ -301,6 +315,10 @@ nothing here imports outside it:
   request parent and the post-response work (the response-cache write, the Redis batch flush, success-callback DB
   reads) that would otherwise become a root linked to its request. Model call spans are always exported, and one
   made after the response, like a shadow eval's classifier call, stays in its request's trace.
+  To put the model sent to the provider in `gen_ai.request.model` on LLM call spans, set
+  `LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL=true`, or `provider_model_as_request_model: true` under
+  `callback_settings.otel` for the `otel` callback alone. The model group then moves to `litellm.model_group`.
+  It defaults **off**. Vendor presets listed as callbacks need the env var.
   `excluded_services` withholds datastore spans from key/team `callback_vars`
   destinations or the operator's own exporters: set
   `LITELLM_OTEL_EXCLUDED_SERVICES` (comma-separated) or `excluded_services`
@@ -363,6 +381,9 @@ nothing here imports outside it:
   `{attribute key: value}` dict. They compose: listing several mapper names in
   the config layers multiple attribute vocabularies onto the same span.
   - `genai` — the canonical OpenTelemetry GenAI vocabulary, always present.
+    `OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental` switches its
+    `gen_ai.input.messages` and `gen_ai.output.messages` from the OpenAI chat
+    shape to the convention's `{"role", "parts"}` shape.
   - `legacy` — an additional vocabulary using the older semconv-ai / Traceloop
     attribute key names, for backends that read those.
   - `openinference`, `langfuse`, `weave`, `langtrace`, `mixpanel` — vendor vocabularies.
@@ -406,9 +427,14 @@ lives in [`plumbing/`](./plumbing):
   bills per request on a hosted backend and leaves a histogram that cannot be
   aggregated. So client-supplied and per-request metadata (`requester_metadata`,
   `spend_logs_metadata`, `user_api_key_end_user_id`, `requester_ip_address`) is
-  metric-ineligible and stays on the span, where cardinality is free, unless the
-  operator lists a `requester_metadata.<key>` in `metric_metadata_keys`
-  (`LITELLM_OTEL_METRIC_METADATA_KEYS`). Each listed key is added on top of the
+  metric-ineligible and belongs on spans, where cardinality is free. To put a
+  `spend_logs_metadata` key on the server span, list it as `spend_logs_metadata.<key>` in
+  `server_span_metadata_keys` (`LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS`). It lands as
+  `litellm.spend_logs_metadata.<key>` once guardrails have set its final value. Routes
+  without the proxy's post-call step, such as pass-through, MCP and realtime, get it only
+  when they fail, and a request refused at auth or sent with `no-log` never gets it. The
+  only way onto metrics is a `requester_metadata.<key>` the operator lists in
+  `metric_metadata_keys` (`LITELLM_OTEL_METRIC_METADATA_KEYS`). Each listed key is added on top of the
   ceiling, after the filter, as `litellm.metadata.<key>`. A worker keeps the first 100
   label sets that carry listed values, each counted with the metric's other labels;
   later requests are recorded without the listed keys, so the setting adds at most 100

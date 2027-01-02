@@ -34,7 +34,7 @@ describe("modeLabel", () => {
     expect(modeLabel("image_generation")).toBe("Image generation");
     expect(modeLabel("audio_speech")).toBe("Text to speech");
     expect(modeLabel("custom_thing")).toBe("Custom thing");
-    expect(modeLabel("evaluation")).toBe("Decisions");
+    expect(modeLabel("decisions")).toBe("Decisions");
     expect(modeLabel(undefined)).toBe("-");
   });
 });

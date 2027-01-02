@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, ParamSpec, TypeAlias, TypeVar
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.clientside_credential_handler import UPSTREAM_BOUND_PARAMS
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     filter_internal_params,
     prompt_management_callback_names,
     safe_deep_copy,
@@ -27,6 +28,7 @@ from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED_FIELD
 from litellm.types.utils import CallTypes, CustomPricingLiteLLMParams
 
 FALLBACK_ATTEMPT_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}fallback_attempt"
+MESSAGES_FIELDS_LEFT_OUT_OF_RESPONSES_KWARG: Final = "_litellm_messages_fields_left_out_of_responses"
 
 FallbackChain: TypeAlias = tuple[str | dict[str, object], ...]
 _FALLBACK_CHAIN: Final = TypeAdapter(FallbackChain)
@@ -105,7 +107,8 @@ class _FallbackAttempt:
 class _FallbackPlan:
     original_model: str
     base_kwargs: Mapping[str, object]
-    fallbacks: FallbackChain
+    nested_fallbacks: FallbackChain | None
+    top_level_fallbacks: object
     logging_obj: object
 
 
@@ -157,6 +160,18 @@ def _without_the_applied_prompt_when_the_fallback_renders_its_own(
     return {key: value for key, value in inherited.items() if key != PROMPT_MANAGEMENT_APPLIED_FIELD}
 
 
+def _with_messages_fields_the_target_takes(request: Mapping[str, object], model: str) -> Mapping[str, object]:
+    left_out: Final = as_str_mapping(request.get(MESSAGES_FIELDS_LEFT_OUT_OF_RESPONSES_KWARG))
+    if left_out is None:
+        return request
+    from litellm.responses.bridge_check import chat_request_ends_in_responses_api
+
+    sendable: Final = {
+        key: value for key, value in request.items() if key != MESSAGES_FIELDS_LEFT_OUT_OF_RESPONSES_KWARG
+    }
+    return sendable if chat_request_ends_in_responses_api({**sendable, "model": model}) else {**left_out, **sendable}
+
+
 def _fallback_attempt(plan: _FallbackPlan, fallback: str | Mapping[str, object]) -> _FallbackAttempt:
     overrides: Final = _NO_OVERRIDES if isinstance(fallback, str) else fallback
     model: Final = fallback if isinstance(fallback, str) else str(overrides.get("model", plan.original_model))
@@ -165,7 +180,9 @@ def _fallback_attempt(plan: _FallbackPlan, fallback: str | Mapping[str, object])
         model,
         overrides,
     )
-    request: Final = filter_internal_params(safe_deep_copy({**inherited, **overrides}))
+    request: Final = _with_messages_fields_the_target_takes(
+        filter_internal_params(safe_deep_copy({**inherited, **overrides})), model
+    )
     return _FallbackAttempt(
         model=model,
         kwargs={**request, "model": model, "litellm_logging_obj": plan.logging_obj, FALLBACK_ATTEMPT_KWARG: True},
@@ -175,25 +192,39 @@ def _fallback_attempt(plan: _FallbackPlan, fallback: str | Mapping[str, object])
 def _fallback_plan(runner_kwargs: Mapping[str, object]) -> _FallbackPlan:
     nested_kwargs: Final = _REQUEST_KWARGS.validate_python(runner_kwargs.get("kwargs") or {})
     merged: Final = {**runner_kwargs, **nested_kwargs}
+    nested_fallbacks: Final = nested_kwargs.get("fallbacks")
     return _FallbackPlan(
         original_model=str(runner_kwargs["model"]),
         base_kwargs={
             **{key: value for key, value in merged.items() if key not in _RUNNER_PARAMS},
             "litellm_call_id": merged.get("litellm_call_id") or str(uuid.uuid4()),
         },
-        fallbacks=_FALLBACK_CHAIN.validate_python(nested_kwargs.get("fallbacks") or ()),
+        nested_fallbacks=None if nested_fallbacks is None else _FALLBACK_CHAIN.validate_python(nested_fallbacks or ()),
+        top_level_fallbacks=runner_kwargs.get("fallbacks"),
         logging_obj=merged.get("litellm_logging_obj"),
     )
-
-
-def _fallback_attempts(plan: _FallbackPlan) -> Iterator[_FallbackAttempt]:
-    return (_fallback_attempt(plan, fallback) for fallback in plan.fallbacks)
 
 
 def _all_attempts_failed(last_error: Exception) -> Exception:
     return Exception(
         f"{last_error}. All fallback attempts failed. Enable verbose logging with `litellm.set_verbose=True` for details."
     )
+
+
+def _top_level_fallbacks(plan: _FallbackPlan) -> FallbackChain:
+    try:
+        return _FALLBACK_CHAIN.validate_python(plan.top_level_fallbacks or ())
+    except ValidationError as malformed_fallbacks:
+        verbose_logger.warning(
+            "Ignoring malformed top-level fallbacks: %s",
+            malformed_fallbacks.errors(include_input=False, include_url=False, include_context=False),
+        )
+        return ()
+
+
+def _fallback_attempts(plan: _FallbackPlan) -> Iterator[_FallbackAttempt]:
+    fallbacks: Final = _top_level_fallbacks(plan) if plan.nested_fallbacks is None else plan.nested_fallbacks
+    return (_fallback_attempt(plan, fallback) for fallback in fallbacks)
 
 
 async def _fallback_response(plan: _FallbackPlan, attempt: _FallbackAttempt) -> object:
@@ -234,6 +265,20 @@ async def async_completion_with_fallbacks(**kwargs: object) -> object:
 
 def _is_fallback_attempt(request_kwargs: Mapping[str, object], call_type: str) -> bool:
     return call_type == CallTypes.completion.value and request_kwargs.get(FALLBACK_ATTEMPT_KWARG) is True
+
+
+def open_fallback_attempt_stream(request_kwargs: Mapping[str, object], response: object) -> None:
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+
+    if request_kwargs.get(FALLBACK_ATTEMPT_KWARG) is True and isinstance(response, CustomStreamWrapper):
+        response.fetch_sync_stream()  # pyright: ignore[reportUnknownMemberType]  # untyped method
+
+
+async def aopen_fallback_attempt_stream(request_kwargs: Mapping[str, object], response: object) -> None:
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+
+    if request_kwargs.get(FALLBACK_ATTEMPT_KWARG) is True and isinstance(response, CustomStreamWrapper):
+        await response.fetch_stream()  # pyright: ignore[reportUnknownMemberType]  # untyped method
 
 
 def checked_fallback_attempt(request_kwargs: Mapping[str, object], call_type: str, response: object) -> object:

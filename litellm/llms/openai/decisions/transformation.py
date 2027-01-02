@@ -1,3 +1,4 @@
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Final
 
@@ -112,6 +113,7 @@ def openai_request_to_ir(request: OpenAIDecisionRequestBody) -> DecisionsIRReque
         input=openai_input_to_ir(request.input),
         audio=request.audio,
         videos=request.videos,
+        documents=request.documents,
         questions=tuple(_ir_question(question) for question in request.questions),
         safety_identifier=request.safety_identifier,
         prompt_cache_key=request.prompt_cache_key,
@@ -260,7 +262,7 @@ def _ir_answer(question: DecisionsIRQuestion, answer: OpenAIDecisionAnswer | Non
                 ),
             )
         case DecisionsIRBoxQuestion(), OpenAIBoxAnswer():
-            return DecisionsIRBoxAnswer(box=answer.box, confidence=answer.confidence)
+            return DecisionsIRBoxAnswer(box=answer.box, confidence=answer.confidence, found=answer.found)
         case _:
             return DecisionsIRRefusal()
 
@@ -279,12 +281,12 @@ def _answers_in_question_order(
     answer_names: Final = tuple(answer.name for answer in answers)
     if answer_names == question_names[: len(answer_names)]:
         return (*answers, *(None for _ in questions[len(answers) :]))
-    unknown: Final = tuple(name for name in answer_names if name not in question_names)
+    question_counts: Final = Counter(question_names)
+    unknown: Final = tuple(name for name in answer_names if name not in question_counts)
     if unknown:
         return _unmatched_answers(f"no requested question is named {unknown[0]!r}")
-    ambiguous: Final = tuple(
-        name for name in answer_names if answer_names.count(name) > 1 or question_names.count(name) > 1
-    )
+    answer_counts: Final = Counter(answer_names)
+    ambiguous: Final = tuple(name for name in answer_names if answer_counts[name] > 1 or question_counts[name] > 1)
     if ambiguous:
         return _unmatched_answers(f"answers are out of order and the name {ambiguous[0]!r} is used more than once")
     by_name: Final = {answer.name: answer for answer in answers}
@@ -348,7 +350,7 @@ def _openai_answer(question: DecisionsIRQuestion, answer: DecisionsIRAnswer) -> 
         case DecisionsIRScoreQuestion(), DecisionsIRScoreAnswer():
             return _openai_score_answer(question, answer)
         case DecisionsIRBoxQuestion(), DecisionsIRBoxAnswer():
-            return OpenAIBoxAnswer(name=question.name, box=answer.box, confidence=answer.confidence)
+            return OpenAIBoxAnswer(name=question.name, box=answer.box, confidence=answer.confidence, found=answer.found)
         case _:
             return OpenAIRefusalAnswer(name=question.name)
 
@@ -384,6 +386,7 @@ def ir_to_openai_response(
 class OpenAIDecisionsConfig(BaseDecisionsConfig):
     path = "/v1/decisions"
     supports_safety_identifier = True
+    safety_identifier_max_length = 128
     supports_prompt_cache = True
     supports_developer_and_system_messages = True
     supports_images = True
@@ -413,6 +416,9 @@ class OpenAIDecisionsConfig(BaseDecisionsConfig):
         return False
 
     def supports_video_input(self, model: str, custom_llm_provider: str, deployment_flag: bool | None) -> bool:
+        return False
+
+    def supports_pdf_input(self, model: str, custom_llm_provider: str, deployment_flag: bool | None) -> bool:
         return False
 
     def transform_decisions_request(

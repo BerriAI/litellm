@@ -156,6 +156,26 @@ def test_server_span_without_an_instrumented_url_leaves_full_url_unset() -> None
     assert "http.url" not in attributes and "url.full" not in attributes
 
 
+@pytest.mark.parametrize(
+    "instrumented_url",
+    (
+        "http://[1:2]/api/v1/dataplanes/eu?cursor=private-value",
+        "http://qa-user@[1:2]/api/v1/dataplanes/eu?cursor=private-value",
+    ),
+)
+def test_server_span_redacts_the_url_when_the_host_cannot_be_parsed(instrumented_url: str) -> None:
+    span, exporter = _recording_server_span(
+        {"http.url": instrumented_url, "url.full": instrumented_url, "url.query": "cursor=private-value"}
+    )
+    redact_server_span(span, {"path": "/api/v1/dataplanes/eu", "scheme": "http", "server": ("10.0.0.5", 4000)})
+    span.end()
+    (recorded,) = exporter.get_finished_spans()
+    attributes: Final = recorded.attributes or {}
+    assert attributes["http.url"] == attributes["url.full"] == "http://[1:2]/api/v1/dataplanes/eu"
+    assert attributes["url.query"] == ""
+    assert recorded.events == ()
+
+
 def test_server_span_drops_fragments_from_redacted_urls() -> None:
     instrumented_url: Final = "https://instrumented.test/original#%23&key=sk-live-123"
     span, exporter = _recording_server_span({"http.url": instrumented_url, "url.full": instrumented_url})

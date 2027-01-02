@@ -111,29 +111,42 @@ function extractToolCallsFromResponse(responseData: LoggedResponse | null | unde
     return responseData.tool_calls;
   }
 
+  if (Array.isArray(responseData.output)) {
+    const toolCalls = toolCallsFromOutput(responseData.output);
+    if (toolCalls.length > 0) return toolCalls;
+  }
+
   // Realtime API format: response.results[].response.output[].type === "function_call"
   if (Array.isArray(responseData.results)) {
-    const toolCalls: ToolCall[] = [];
-    for (const result of responseData.results) {
-      if (result.type === "response.done" && result.response?.output) {
-        for (const item of result.response.output) {
-          if (item.type === "function_call") {
-            toolCalls.push({
-              id: item.call_id || "",
-              type: "function",
-              function: {
-                name: item.name || "",
-                arguments: item.arguments || "{}",
-              },
-            });
-          }
-        }
-      }
-    }
+    const toolCalls = responseData.results
+      .filter((result: any) => result.type === "response.done" && Array.isArray(result.response?.output))
+      .flatMap((result: any) => toolCallsFromOutput(result.response.output));
     if (toolCalls.length > 0) return toolCalls;
   }
 
   return [];
+}
+
+interface ResponsesFunctionCallItem {
+  type: "function_call";
+  call_id?: string;
+  name?: string;
+  arguments?: string;
+}
+
+function isResponsesFunctionCallItem(item: unknown): item is ResponsesFunctionCallItem {
+  return typeof item === "object" && item !== null && (item as { type?: unknown }).type === "function_call";
+}
+
+function toolCallsFromOutput(output: readonly unknown[]): ToolCall[] {
+  return output.filter(isResponsesFunctionCallItem).map((item) => ({
+    id: item.call_id || "",
+    type: "function",
+    function: {
+      name: item.name || "",
+      arguments: item.arguments || "{}",
+    },
+  }));
 }
 
 /**
@@ -201,12 +214,4 @@ export function parseToolsFromLog(log: LogEntry): ParsedTool[] {
       callData,
     };
   });
-}
-
-/**
- * Check if a log entry has any tools
- */
-export function hasTools(log: LogEntry): boolean {
-  const requestTools = extractToolsFromRequest(log);
-  return requestTools.length > 0;
 }

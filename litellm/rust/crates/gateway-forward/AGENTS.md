@@ -62,6 +62,7 @@ Never read Python's own settings (`HOST`, `PORT`, `KEEPALIVE_TIMEOUT`, `GRACEFUL
 | `LITELLM_FORWARD_UPSTREAM_KEEPALIVE` | seconds uvicorn keeps an idle connection open |
 | `LITELLM_FORWARD_SHUTDOWN_DRAIN` | seconds to drain on shutdown, already including Python's graceful timeout and teardown headroom |
 | `LITELLM_FORWARD_CONFIG` | absolute path of the local YAML file Python loads its config from, empty when it loads none. This crate only parses it, and the gateway loads the file |
+| `LITELLM_FORWARD_VERSION` | `litellm._version.version`, which the gateway logs as `litellm_version`. The gateway reads it itself, so `settings.rs` has no field for it and it may be missing |
 
 ## Tests
 

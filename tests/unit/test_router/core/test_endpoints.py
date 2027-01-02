@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.router_core import RouterCore
 from litellm.types.utils import EmbeddingResponse, ModelResponse, ModelResponseStream
+from tests.unit.test_router.core.retries_health_helpers import usage_since
 from tests.unit.test_router.core.scripted_host import (
     ScriptedHost,
     bad_request,
@@ -350,13 +351,14 @@ class TestUsageWhenTheHostLogsAfterTheResponse:
         return DeferredLoggingHost()
 
     async def test_one_acompletion_counts_its_tokens_and_request_once(
-        self, make_core: MakeCore, host: DeferredLoggingHost
+        self, make_core: MakeCore, host: DeferredLoggingHost, monkeypatch: pytest.MonkeyPatch
     ):
         core: Final = _one_group(make_core, tpm=100, rpm=5)
+        started: Final = datetime.datetime.now(datetime.timezone.utc)
         await core.acompletion(model="g", messages=MESSAGES)
-        assert await core.health().usage("g") == (10, 1)
+        assert await usage_since(core, monkeypatch, "g", started) == (10, 1)
         await host.drain()
-        assert await core.health().usage("g") == (10, 1)
+        assert await usage_since(core, monkeypatch, "g", started) == (10, 1)
 
 
 async def test_usage_based_routing_registers_its_logger_on_the_host(make_core: MakeCore, host: ScriptedHost):

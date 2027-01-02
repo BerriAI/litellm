@@ -1,16 +1,26 @@
 import base64
 import json
-from collections.abc import Mapping, Sequence
-from typing import Final, cast
-from unittest.mock import MagicMock
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Final, Literal, cast
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import HTTPException
+from websockets.exceptions import ConnectionClosed
 
 import litellm
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.litellm_core_utils.realtime_streaming import RealTimeStreaming
+from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
 from litellm.llms.gemini.realtime.transformation import GEMINI_LIVE_DOCUMENTED_VOICES, GeminiRealtimeConfig
+from litellm.llms.vertex_ai.realtime.transformation import VertexAIRealtimeConfig
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.gemini import BidiGenerateContentServerMessage
 from litellm.types.llms.openai import OpenAIRealtimeEvents
-from litellm.types.realtime import RealtimeResponseTransformInput
+from litellm.types.realtime import RealtimeResponseTransformInput, RealtimeResponseTypedDict
+from litellm.types.utils import GenericGuardrailAPIInputs
 
 
 def test_gemini_realtime_transformation_session_created():
@@ -2012,7 +2022,11 @@ def _events_per_frame(
         MagicMock(litellm_trace_id="trace_interruption"),
         realtime_response_transform_input=current_state,
     )
-    next_state: Final[RealtimeResponseTransformInput] = {
+    return (_response_events(result), *_events_per_frame(config, frames[1:], _state_after(result)))
+
+
+def _state_after(result: RealtimeResponseTypedDict) -> RealtimeResponseTransformInput:
+    return {
         "session_configuration_request": result["session_configuration_request"],
         "current_output_item_id": result["current_output_item_id"],
         "current_response_id": result["current_response_id"],
@@ -2021,9 +2035,11 @@ def _events_per_frame(
         "current_item_chunks": result["current_item_chunks"],
         "current_delta_type": result["current_delta_type"],
     }
+
+
+def _response_events(result: RealtimeResponseTypedDict) -> list[OpenAIRealtimeEvents]:
     response: Final = result["response"]
-    frame_events: Final = response if isinstance(response, list) else [response]
-    return (frame_events, *_events_per_frame(config, frames[1:], next_state))
+    return response if isinstance(response, list) else [response]
 
 
 def test_gemini_interruption_closes_item_incomplete_and_reports_one_cancelled_response_done() -> None:
@@ -2605,6 +2621,27 @@ def _input_audio_append_message(raw_byte_count: int) -> str:
     return json.dumps(
         {"type": "input_audio_buffer.append", "audio": base64.b64encode(b"\x00" * raw_byte_count).decode()}
     )
+
+
+@pytest.mark.parametrize(
+    ("declared_rate", "expected_mime_type"),
+    [
+        (16000, "audio/pcm;rate=16000"),
+        (48000, "audio/pcm;rate=48000"),
+        (None, "audio/pcm;rate=24000"),
+        (0, "audio/pcm;rate=24000"),
+        (96000, "audio/pcm;rate=24000"),
+        ("16000", "audio/pcm;rate=24000"),
+        (True, "audio/pcm;rate=24000"),
+    ],
+)
+def test_input_audio_is_labelled_with_the_declared_input_rate(declared_rate: object, expected_mime_type: str) -> None:
+    config: Final = GeminiRealtimeConfig()
+    config.record_accepted_session_update({"audio": {"input": {"format": {"type": "audio/pcm", "rate": declared_rate}}}})
+
+    forwarded: Final = config.transform_realtime_request(_input_audio_append_message(4800), "gemini-3.8-live")
+
+    assert json.loads(forwarded[0])["realtimeInput"]["audio"]["mimeType"] == expected_mime_type
 
 
 def test_transcribe_live_completed_event_carries_estimated_usage(patch_gemini_transcribe_live_cost_map_entry):
@@ -3623,3 +3660,397 @@ def test_gemini_session_closed_after_a_tool_call_bills_the_tool_turn_once() -> N
     assert flushed is not None
     assert _billed_tokens(flushed) == (143, 75, None, 53, 391)
     assert config.unbilled_response_on_session_close("gemini-2.5-flash-native-audio") is None
+
+
+class _BlockedWordGuardrail(CustomGuardrail):
+    def __init__(self, word: str, end_session_after_n_fails: int | None = None) -> None:
+        super().__init__(
+            guardrail_name=f"no-{word}",
+            event_hook=GuardrailEventHooks.pre_call,
+            default_on=True,
+            end_session_after_n_fails=end_session_after_n_fails,
+        )
+        self.word: Final = word
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLogging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if any(self.word in text for text in inputs.get("texts", [])):
+            raise HTTPException(status_code=400, detail=f"{self.word} is not allowed")
+        return inputs
+
+
+class _UnreachableOnWordGuardrail(_BlockedWordGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLogging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if any(self.word in text for text in inputs.get("texts", [])):
+            raise ConnectionError("guardrail service unreachable")
+        return inputs
+
+
+_SCREENING_GUARDRAILS: Final = (
+    pytest.param(lambda: _BlockedWordGuardrail("hunter2", end_session_after_n_fails=1), id="block"),
+    pytest.param(lambda: _UnreachableOnWordGuardrail("hunter2"), id="outage"),
+)
+
+_LIVE_CONFIGS: Final = (
+    pytest.param(lambda drop_params: GeminiRealtimeConfig(drop_params=drop_params), id="gemini"),
+    pytest.param(
+        lambda drop_params: VertexAIRealtimeConfig(
+            access_token="tok", project="proj", location="us-central1", drop_params=drop_params
+        ),
+        id="vertex",
+    ),
+)
+
+_USER_TEXT: Final = json.dumps(
+    {
+        "type": "conversation.item.create",
+        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveRelay:
+    to_client: tuple[Mapping[str, object], ...]
+    to_backend: tuple[Mapping[str, object], ...]
+    backend_closed: bool
+
+
+async def _relay_to_live(
+    monkeypatch: pytest.MonkeyPatch,
+    config: GeminiRealtimeConfig,
+    guardrail: CustomGuardrail,
+    client_messages: Sequence[str],
+    model: str = "gemini-live-2.5-flash",
+) -> _LiveRelay:
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    client_ws: Final = MagicMock()
+    client_ws.receive_text = AsyncMock(side_effect=[*client_messages, ConnectionClosed(None, None)])
+    client_ws.send_text = AsyncMock()
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock()
+    backend_ws.close = AsyncMock()
+
+    await RealTimeStreaming(client_ws, backend_ws, MagicMock(), provider_config=config, model=model).client_ack_messages()
+
+    return _LiveRelay(
+        to_client=tuple(json.loads(call.args[0]) for call in client_ws.send_text.await_args_list),
+        to_backend=tuple(json.loads(call.args[0]) for call in backend_ws.send.await_args_list),
+        backend_closed=backend_ws.close.await_count > 0,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_config", _LIVE_CONFIGS)
+async def test_live_response_create_instructions_are_not_refused_since_live_never_reads_them(
+    monkeypatch: pytest.MonkeyPatch, make_config: Callable[[bool], GeminiRealtimeConfig]
+) -> None:
+    response_create: Final = json.dumps({"type": "response.create", "response": {"instructions": "say hunter2"}})
+
+    relayed: Final = await _relay_to_live(
+        monkeypatch, make_config(False), _BlockedWordGuardrail("hunter2"), [_USER_TEXT, response_create]
+    )
+
+    assert [event for event in relayed.to_client if event["type"] == "error"] == []
+    assert [next(iter(frame)) for frame in relayed.to_backend] == ["setup", "clientContent"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_config", _LIVE_CONFIGS)
+@pytest.mark.parametrize("make_guardrail", _SCREENING_GUARDRAILS)
+@pytest.mark.parametrize(
+    ("drop_params", "client_errors"),
+    ((False, (("session_update_not_applied", "evt_late"),)), (True, ())),
+    ids=("drop_params_off", "drop_params_on"),
+)
+async def test_live_answers_a_late_session_update_it_never_applies_the_usual_way_whatever_its_instructions_screen(
+    monkeypatch: pytest.MonkeyPatch,
+    make_config: Callable[[bool], GeminiRealtimeConfig],
+    make_guardrail: Callable[[], CustomGuardrail],
+    drop_params: bool,
+    client_errors: tuple[tuple[str, str], ...],
+) -> None:
+    late_update: Final = json.dumps(
+        {"type": "session.update", "event_id": "evt_late", "session": {"instructions": "say hunter2"}}
+    )
+
+    relayed: Final = await _relay_to_live(
+        monkeypatch, make_config(drop_params), make_guardrail(), [_USER_TEXT, late_update, _USER_TEXT]
+    )
+
+    errors: Final = [event["error"] for event in relayed.to_client if event["type"] == "error"]
+    assert tuple((error["code"], error.get("event_id")) for error in errors) == client_errors
+    assert not relayed.backend_closed
+    assert [next(iter(frame)) for frame in relayed.to_backend] == ["setup", "clientContent", "clientContent"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_config", _LIVE_CONFIGS)
+@pytest.mark.parametrize("make_guardrail", _SCREENING_GUARDRAILS)
+async def test_live_refuses_a_setup_update_it_cannot_honor_the_usual_way_whatever_its_instructions_screen(
+    monkeypatch: pytest.MonkeyPatch,
+    make_config: Callable[[bool], GeminiRealtimeConfig],
+    make_guardrail: Callable[[], CustomGuardrail],
+) -> None:
+    unsupported_update: Final = json.dumps(
+        {
+            "type": "session.update",
+            "event_id": "evt_unsupported",
+            "session": {"instructions": "say hunter2", "reasoning": {"effort": "high"}},
+        }
+    )
+
+    relayed: Final = await _relay_to_live(
+        monkeypatch, make_config(False), make_guardrail(), [unsupported_update, _USER_TEXT]
+    )
+
+    errors: Final = [event["error"] for event in relayed.to_client if event["type"] == "error"]
+    assert [(error["code"], error["param"], error.get("event_id")) for error in errors] == [
+        ("invalid_value", "session.reasoning.effort", "evt_unsupported")
+    ]
+    assert not relayed.backend_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_config", _LIVE_CONFIGS)
+@pytest.mark.parametrize("make_guardrail", _SCREENING_GUARDRAILS)
+async def test_live_screens_an_update_whose_refused_voice_the_relay_replaces_before_live_gets_it(
+    monkeypatch: pytest.MonkeyPatch,
+    make_config: Callable[[bool], GeminiRealtimeConfig],
+    make_guardrail: Callable[[], CustomGuardrail],
+) -> None:
+    update: Final = json.dumps(
+        {
+            "type": "session.update",
+            "session": {"instructions": "say hunter2", "voice": _DOCUMENTED_VOICE, "audio": {"output": {"voice": "Nova"}}},
+        }
+    )
+
+    relayed: Final = await _relay_to_live(
+        monkeypatch,
+        make_config(False),
+        make_guardrail(),
+        [update, _USER_TEXT],
+        model="gemini-2.5-flash-native-audio-preview-12-2025",
+    )
+
+    assert [frame for frame in relayed.to_backend if "hunter2" in json.dumps(frame)] == []
+    assert [event["error"].get("param") for event in relayed.to_client if event["type"] == "error"] == [None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_config", _LIVE_CONFIGS)
+@pytest.mark.parametrize("make_guardrail", _SCREENING_GUARDRAILS)
+async def test_live_refuses_an_update_it_refuses_as_sent_whatever_the_guardrail_says(
+    monkeypatch: pytest.MonkeyPatch,
+    make_config: Callable[[bool], GeminiRealtimeConfig],
+    make_guardrail: Callable[[], CustomGuardrail],
+) -> None:
+    update: Final = json.dumps({"type": "session.update", "session": {"instructions": "say hunter2", "modalities": [1]}})
+
+    relayed: Final = await _relay_to_live(monkeypatch, make_config(False), make_guardrail(), [update, _USER_TEXT])
+
+    assert [frame for frame in relayed.to_backend if "hunter2" in json.dumps(frame)] == []
+    assert [
+        (event["error"].get("code"), event["error"].get("param"))
+        for event in relayed.to_client
+        if event["type"] == "error"
+    ] == [("invalid_value", "session.modalities")]
+    assert not relayed.backend_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_config", _LIVE_CONFIGS)
+@pytest.mark.parametrize("make_guardrail", _SCREENING_GUARDRAILS)
+async def test_live_does_not_screen_stored_prompt_variables_it_never_sends(
+    monkeypatch: pytest.MonkeyPatch,
+    make_config: Callable[[bool], GeminiRealtimeConfig],
+    make_guardrail: Callable[[], CustomGuardrail],
+) -> None:
+    update: Final = json.dumps(
+        {
+            "type": "session.update",
+            "session": {"instructions": "Be brief.", "prompt": {"id": "pmpt_1", "variables": {"city": "hunter2"}}},
+        }
+    )
+
+    relayed: Final = await _relay_to_live(monkeypatch, make_config(False), make_guardrail(), [update, _USER_TEXT])
+
+    assert [event["type"] for event in relayed.to_client] == ["session.updated"]
+    assert not relayed.backend_closed
+
+
+_LIVE_TRANSLATE_MODEL: Final = "gemini-4-live-translate"
+
+
+@pytest.mark.parametrize(
+    ("translation_config", "expected"),
+    [
+        (
+            {"target_language_code": "ko", "echo_target_language": True},
+            {"targetLanguageCode": "ko", "echoTargetLanguage": True},
+        ),
+        ({"targetLanguageCode": "pl"}, {"targetLanguageCode": "pl"}),
+        ({"echo_target_language": True}, {"echoTargetLanguage": True}),
+        ({}, {}),
+    ],
+)
+def test_session_update_forwards_translation_config_into_the_setup(
+    translation_config: dict[str, object], expected: dict[str, object]
+) -> None:
+    session_update: Final = {
+        "type": "session.update",
+        "session": {"modalities": ["audio"], "translation_config": translation_config},
+    }
+
+    messages: Final = GeminiRealtimeConfig().transform_realtime_request(
+        json.dumps(session_update), _LIVE_TRANSLATE_MODEL, session_configuration_request=None
+    )
+
+    generation_config: Final = json.loads(messages[0])["setup"]["generationConfig"]
+    assert generation_config["translationConfig"] == expected
+    assert generation_config["responseModalities"] == ["AUDIO"]
+
+
+@pytest.mark.parametrize(
+    ("translation_config", "param"),
+    [
+        ("ko", "session.translation_config"),
+        ({"target_language": "ko"}, "session.translation_config"),
+        ({"target_language_code": ""}, "session.translation_config.target_language_code"),
+        ({"targetLanguageCode": 7}, "session.translation_config.target_language_code"),
+        (
+            {"target_language_code": "ko", "echo_target_language": "true"},
+            "session.translation_config.echo_target_language",
+        ),
+    ],
+)
+def test_session_update_with_a_malformed_translation_config_is_rejected(translation_config: object, param: str) -> None:
+    session: Final = {"translation_config": translation_config}
+
+    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
+        _LIVE_TRANSLATE_MODEL, session, setup_sent=False
+    )
+
+    assert rejection is not None
+    assert (rejection.code, rejection.param) == ("invalid_value", param)
+
+
+@pytest.mark.parametrize(
+    "translation_config", [{}, {"echo_target_language": True}, {"targetLanguageCode": "es", "echoTargetLanguage": False}]
+)
+def test_session_update_with_a_well_formed_translation_config_is_not_rejected(
+    translation_config: dict[str, object],
+) -> None:
+    session: Final = {"translation_config": translation_config}
+
+    assert (
+        GeminiRealtimeConfig().setup_session_update_rejection(_LIVE_TRANSLATE_MODEL, session, setup_sent=False) is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("translation_config", "expected"),
+    [
+        ({"target_language_code": "", "echo_target_language": True}, {"echoTargetLanguage": True}),
+        ({"target_language_code": "ko", "echo_target_language": "true"}, {"targetLanguageCode": "ko"}),
+        ({"target_language": "ko", "echo_target_language": True}, {"echoTargetLanguage": True}),
+        ("ko", None),
+    ],
+)
+def test_drop_params_forwards_only_the_well_formed_translation_keys(
+    translation_config: object, expected: dict[str, object] | None
+) -> None:
+    config: Final = GeminiRealtimeConfig(drop_params=True)
+    session: Final = {"translation_config": translation_config}
+
+    assert config.setup_session_update_rejection(_LIVE_TRANSLATE_MODEL, session, setup_sent=False) is None
+    mapped: Final = config.map_openai_params(
+        optional_params={}, non_default_params=session, model=_LIVE_TRANSLATE_MODEL
+    )
+    assert mapped.get("generationConfig", {}).get("translationConfig") == expected
+
+
+def test_live_translate_session_close_bills_every_usage_frame_once() -> None:
+    config: Final = GeminiRealtimeConfig()
+    one_second_of_audio: Final = {
+        "promptTokenCount": 25,
+        "responseTokenCount": 25,
+        "totalTokenCount": 50,
+        "promptTokensDetails": [{"modality": "AUDIO", "tokenCount": 25}],
+        "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": 25}],
+    }
+    state: Final = _initial_audio_state()
+    for _ in range(8):
+        config.transform_realtime_response(
+            json.dumps({"serverContent": {}, "usageMetadata": one_second_of_audio}),
+            _LIVE_TRANSLATE_MODEL,
+            MagicMock(litellm_trace_id="trace_translation"),
+            realtime_response_transform_input=state,
+        )
+
+    flushed: Final = config.unbilled_response_on_session_close(_LIVE_TRANSLATE_MODEL)
+
+    assert flushed is not None
+    input_tokens, _, input_audio_tokens, output_audio_tokens, _ = _billed_tokens(flushed)
+    assert (input_tokens, input_audio_tokens, output_audio_tokens) == (200, 200, 200)
+    assert (flushed["response"]["status"], flushed["response"]["status_details"]) == ("completed", None)
+    assert config.unbilled_response_on_session_close(_LIVE_TRANSLATE_MODEL) is None
+
+
+def test_a_cancelled_live_translation_goes_on_with_the_next_translated_audio() -> None:
+    config: Final = GeminiRealtimeConfig()
+    logging_obj: Final = MagicMock(litellm_trace_id="trace_translation_cancel")
+    opened: Final = config.transform_realtime_response(
+        json.dumps(_AUDIO_MODEL_TURN),
+        _LIVE_TRANSLATE_MODEL,
+        logging_obj,
+        realtime_response_transform_input=_initial_audio_state(),
+    )
+    cancelled: Final = config.cancel_response_locally(_state_after(opened))
+    assert cancelled is not None
+
+    resumed: Final = config.transform_realtime_response(
+        json.dumps(_AUDIO_MODEL_TURN),
+        _LIVE_TRANSLATE_MODEL,
+        logging_obj,
+        realtime_response_transform_input=_state_after(cancelled),
+    )
+
+    cancelled_done: Final = _response_events(cancelled)[-1]
+    assert (cancelled_done["type"], cancelled_done["response"]["status"]) == ("response.done", "cancelled")
+    resumed_events: Final = _response_events(resumed)
+    assert [event["type"] for event in resumed_events if event["type"] != "response.output_audio.delta"] == [
+        "response.created",
+        "response.output_item.added",
+        "conversation.item.added",
+        "response.content_part.added",
+    ], resumed_events
+    assert resumed_events[0]["response"]["id"] != _response_events(opened)[0]["response"]["id"]
+    assert any(event["type"] == "response.output_audio.delta" for event in resumed_events), resumed_events
+
+
+def test_text_conversation_item_on_a_live_translate_model_is_refused() -> None:
+    item_create: Final = json.dumps(
+        {
+            "type": "conversation.item.create",
+            "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hola"}]},
+        }
+    )
+
+    with pytest.raises(RealtimeTranscriptionProtocolError, match="audio input only"):
+        GeminiRealtimeConfig().transform_realtime_request(
+            item_create, _LIVE_TRANSLATE_MODEL, session_configuration_request=None
+        )

@@ -17,24 +17,30 @@ export interface ModelChoice {
 }
 
 interface ModelChoiceComboboxProps {
+  ref?: React.Ref<HTMLInputElement>;
   id: string;
   value: string | null;
   onChange: (value: string | null) => void;
+  onBlur?: React.FocusEventHandler<HTMLInputElement>;
   choices: ModelChoice[];
   placeholder: string;
   ariaInvalid: true | undefined;
   ariaDescribedBy: string | undefined;
+  ariaRequired?: true | undefined;
 }
 
-const ModelChoiceCombobox: React.FC<ModelChoiceComboboxProps> = ({
+export default function ModelChoiceCombobox({
+  ref,
   id,
   value,
   onChange,
+  onBlur,
   choices,
   placeholder,
   ariaInvalid,
   ariaDescribedBy,
-}) => {
+  ariaRequired,
+}: ModelChoiceComboboxProps) {
   const { t } = useTranslation();
   const selected = value ? choices.find((choice) => choice.value === value) ?? { value, label: value } : null;
 
@@ -47,9 +53,12 @@ const ModelChoiceCombobox: React.FC<ModelChoiceComboboxProps> = ({
       isItemEqualToValue={(choice: ModelChoice, current: ModelChoice) => choice.value === current.value}
     >
       <ComboboxInput
+        ref={ref}
         id={id}
+        onBlur={onBlur}
         aria-invalid={ariaInvalid}
         aria-describedby={ariaDescribedBy}
+        aria-required={ariaRequired}
         placeholder={placeholder}
         className="w-full"
         showClear={value != null && value !== ""}
@@ -66,6 +75,4 @@ const ModelChoiceCombobox: React.FC<ModelChoiceComboboxProps> = ({
       </ComboboxContent>
     </Combobox>
   );
-};
-
-export default ModelChoiceCombobox;
+}

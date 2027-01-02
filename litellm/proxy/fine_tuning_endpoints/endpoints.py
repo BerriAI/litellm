@@ -6,18 +6,22 @@
 ##########################################################################
 
 import asyncio
+from collections.abc import Mapping
 from typing import Final
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.core_helpers import decoded_json_object
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.openai_endpoint_utils import (
+    get_custom_llm_provider_from_request_body,
+    get_custom_llm_provider_from_request_headers,
+    get_custom_llm_provider_from_request_query,
+)
 from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     _is_base64_encoded_unified_file_id,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     is_base64_encoded_unified_file_id,
@@ -27,7 +31,6 @@ from litellm.proxy.utils import handle_exception_on_proxy
 from litellm.types.utils import LiteLLMFineTuningJob
 
 router: Final = APIRouter()
-_DECODED_JSON: Final = TypeAdapter(object)
 
 from litellm.types.llms.openai import LiteLLMFineTuningJobCreate
 
@@ -64,11 +67,24 @@ def get_fine_tuning_provider_config(
     return None
 
 
-async def _decoded_request_body(request: Request) -> object:
-    try:
-        return _DECODED_JSON.validate_python(await request.json())
-    except Exception:
-        return {}
+async def _requested_provider(request: Request, query_provider: str | None) -> str | None:
+    return (
+        get_custom_llm_provider_from_request_headers(request=request)
+        or query_provider
+        or await get_custom_llm_provider_from_request_body(request=request)
+    )
+
+
+_FINE_TUNING_PROVIDERS: Final = ("openai", "azure", "vertex_ai")
+
+
+def _provider_params(custom_llm_provider: str) -> Mapping[str, object]:
+    if custom_llm_provider not in _FINE_TUNING_PROVIDERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid custom_llm_provider. Fine-tuning supports {', '.join(_FINE_TUNING_PROVIDERS)}.",
+        )
+    return {"custom_llm_provider": custom_llm_provider, **(get_fine_tuning_provider_config(custom_llm_provider) or {})}
 
 
 @router.post(
@@ -101,8 +117,9 @@ async def create_fine_tuning_job(
       -H "Content-Type: application/json" \
       -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
       -d '{
-        "model": "gpt-3.5-turbo",
+        "model": "gpt-4.1-mini-2025-04-14",
         "training_file": "file-abc123",
+        "custom_llm_provider": "azure",
         "hyperparameters": {
           "n_epochs": 4
         }
@@ -159,6 +176,11 @@ async def create_fine_tuning_job(
             user_api_key_dict=user_api_key_dict,
             managed_files_obj=proxy_logging_obj.get_proxy_hook("managed_files"),
         )
+        requested_provider: Final = (
+            get_custom_llm_provider_from_request_headers(request=request)
+            or get_custom_llm_provider_from_request_query(request=request)
+            or fine_tuning_request.custom_llm_provider
+        )
         response: LiteLLMFineTuningJob | None = None
         if training_file:
             unified_file_id = (  # rebind-ok: pre-existing rebinding on a rename-only line
@@ -178,15 +200,8 @@ async def create_fine_tuning_job(
             response.validation_file = fine_tuning_request.validation_file
             set_hidden_param(response, "unified_file_id", unified_file_id)
         ## ELSE, Route based on custom_llm_provider
-        elif fine_tuning_request.custom_llm_provider:
-            # get configs for custom_llm_provider
-            llm_provider_config: Final = get_fine_tuning_provider_config(
-                custom_llm_provider=fine_tuning_request.custom_llm_provider,
-            )
-            # add llm_provider_config to data
-            if llm_provider_config is not None:
-                data.update(llm_provider_config)
-
+        elif requested_provider:
+            data.update(_provider_params(requested_provider))
             response = await litellm.acreate_fine_tuning_job(**data)
 
         if response is None:
@@ -298,8 +313,7 @@ async def retrieve_fine_tuning_job(
             route_type=CallTypes.aretrieve_fine_tuning_job.value,
         )
 
-        request_body: Final = decoded_json_object(await _decoded_request_body(request))
-        requested_provider: Final = request_body.get("custom_llm_provider", None) or custom_llm_provider
+        requested_provider: Final = await _requested_provider(request, custom_llm_provider)
 
         ## CHECK IF MANAGED FILE ID
         unified_finetuning_job_id: str | Literal[False] = False
@@ -319,12 +333,7 @@ async def retrieve_fine_tuning_job(
             )
             set_hidden_param(response, "unified_finetuning_job_id", unified_finetuning_job_id)
         elif requested_provider:
-            # get configs for custom_llm_provider
-            llm_provider_config: Final = get_fine_tuning_provider_config(custom_llm_provider=requested_provider)
-
-            if llm_provider_config is not None:
-                data.update(llm_provider_config)
-
+            data.update(_provider_params(requested_provider))
             response = await litellm.aretrieve_fine_tuning_job(
                 **data,
             )
@@ -443,6 +452,7 @@ async def list_fine_tuning_jobs(
         )
 
         response: object = None
+        requested_provider: Final = await _requested_provider(request, custom_llm_provider)
         if target_model_names and isinstance(target_model_names, str):
             target_model_names_list: Final = target_model_names.split(",")
             if len(target_model_names_list) != 1:
@@ -463,13 +473,8 @@ async def list_fine_tuning_jobs(
                 limit=limit,
             )
             return response
-        elif custom_llm_provider:
-            # get configs for custom_llm_provider
-            llm_provider_config: Final = get_fine_tuning_provider_config(custom_llm_provider=custom_llm_provider)
-
-            if llm_provider_config is not None:
-                data.update(llm_provider_config)
-
+        elif requested_provider:
+            data.update(_provider_params(requested_provider))
             response = await litellm.alist_fine_tuning_jobs(
                 **data,
                 after=after,
@@ -534,9 +539,11 @@ async def cancel_fine_tuning_job(
 
     This is the equivalent of POST https://api.openai.com/v1/fine_tuning/jobs/{fine_tuning_job_id}/cancel
 
-    Supported Query Params:
-    - `custom_llm_provider`: Name of the LiteLLM provider
+    Supported Path Params:
     - `fine_tuning_job_id`: The ID of the fine-tuning job to cancel.
+
+    Supported Body Params:
+    - `custom_llm_provider`: Name of the LiteLLM provider
     """
     from litellm.proxy.proxy_server import (
         general_settings,
@@ -572,8 +579,9 @@ async def cancel_fine_tuning_job(
             route_type=CallTypes.acancel_fine_tuning_job.value,
         )
 
-        request_body: Final = decoded_json_object(await _decoded_request_body(request))
-        custom_llm_provider: Final = request_body.get("custom_llm_provider", None)
+        requested_provider: Final = await _requested_provider(
+            request, get_custom_llm_provider_from_request_query(request=request)
+        )
 
         ## CHECK IF MANAGED FILE ID
         unified_finetuning_job_id: str | Literal[False] = False
@@ -593,12 +601,11 @@ async def cancel_fine_tuning_job(
             )
             set_hidden_param(response, "unified_finetuning_job_id", unified_finetuning_job_id)
         else:
-            # get configs for custom_llm_provider
-            llm_provider_config: Final = get_fine_tuning_provider_config(custom_llm_provider=custom_llm_provider)
-
-            if llm_provider_config is not None:
-                data.update(llm_provider_config)
-
+            data.update(
+                _provider_params(requested_provider)
+                if requested_provider
+                else get_fine_tuning_provider_config(custom_llm_provider=None) or {}
+            )
             response = await litellm.acancel_fine_tuning_job(
                 **data,
             )

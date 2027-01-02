@@ -30,6 +30,7 @@ from litellm.constants import (
     USER_PROVIDER_CREDENTIAL_CACHE_PREFIX,
     USER_PROVIDER_CREDENTIAL_NOT_CONNECTED,
 )
+from litellm.models.credentials import ClaudeCodeIdentity
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
@@ -69,17 +70,75 @@ def _cache_key(user_id: str, credential_name: str) -> str:
     return f"{USER_PROVIDER_CREDENTIAL_CACHE_PREFIX}:{pair}"
 
 
-def _encode(payload: GithubCopilotUserConnectionPayload) -> str:
+class ClaudeCodeConnection(BaseModel):
+    """One user's access to a route is on. Rows from before connection tokens were dropped still carry a grant_hash."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+    user_id: str
+    credential_name: str
+
+
+def decode_claude_connection(stored: str, user_id: str, credential_name: str) -> ClaudeCodeConnection | None:
+    decrypted: Final = decrypt_value_helper(
+        value=stored, key="user_provider_credential", exception_type="debug", return_original_value=False
+    )
+    if decrypted is None:
+        return None
+    try:
+        connection: Final = ClaudeCodeConnection.model_validate_json(decrypted)
+    except ValidationError:
+        return None
+    return connection if connection.user_id == user_id and connection.credential_name == credential_name else None
+
+
+async def get_claude_connection(
+    prisma_client: "PrismaClient", user_id: str, credential_name: str
+) -> ClaudeCodeConnection | None:
+    # Always read the writer. Disconnect must take effect across workers immediately.
+    row: Final = await _table(prisma_client).find_unique(
+        where={"user_id_credential_name": {"user_id": user_id, "credential_name": credential_name}}
+    )
+    if row is None or row.provider != "anthropic":
+        return None
+    return decode_claude_connection(row.credential_b64, user_id, credential_name)
+
+
+def _encode(payload: GithubCopilotUserConnectionPayload | ClaudeCodeConnection | ClaudeCodeIdentity) -> str:
     return encrypt_value_helper(payload.model_dump_json())
 
 
-def decode_user_provider_credential(stored: str) -> GithubCopilotUserConnectionPayload | None:
-    decrypted: Final = decrypt_value_helper(
+def decode_claude_code_identity(stored: str) -> ClaudeCodeIdentity | None:
+    decrypted: Final = _decrypt(stored)
+    if decrypted is None:
+        return None
+    try:
+        return ClaudeCodeIdentity.model_validate_json(decrypted)
+    except ValidationError:
+        return None
+
+
+async def get_claude_code_identity(
+    prisma_client: "PrismaClient", user_id: str, credential_name: str
+) -> ClaudeCodeIdentity | None:
+    row: Final = await _table(prisma_client).find_unique(
+        where={"user_id_credential_name": {"user_id": user_id, "credential_name": credential_name}}
+    )
+    if row is None or row.provider != "anthropic":
+        return None
+    return decode_claude_code_identity(row.credential_b64)
+
+
+def _decrypt(stored: str) -> str | None:
+    return decrypt_value_helper(
         value=stored,
         key="user_provider_credential",
         exception_type="debug",
         return_original_value=False,
     )
+
+
+def decode_user_provider_credential(stored: str) -> GithubCopilotUserConnectionPayload | None:
+    decrypted: Final = _decrypt(stored)
     if decrypted is None:
         return None
     try:
@@ -93,7 +152,7 @@ async def upsert_user_provider_credential(
     user_id: str,
     credential_name: str,
     provider: str,
-    payload: GithubCopilotUserConnectionPayload,
+    payload: GithubCopilotUserConnectionPayload | ClaudeCodeConnection | ClaudeCodeIdentity,
 ) -> None:
     await _table(prisma_client).upsert(
         where={"user_id_credential_name": {"user_id": user_id, "credential_name": credential_name}},
@@ -120,6 +179,13 @@ async def get_user_provider_credential(
     if row is None:
         return None
     return decode_user_provider_credential(row.credential_b64)
+
+
+async def delete_claude_code_identity(prisma_client: "PrismaClient", user_id: str, credential_name: str) -> None:
+    """Remove only a database-backed identity, never a cached Copilot login."""
+    await _table(prisma_client).delete_many(
+        where={"user_id": user_id, "credential_name": credential_name, "provider": "anthropic"}
+    )
 
 
 async def delete_user_provider_credential(

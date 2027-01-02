@@ -5,10 +5,13 @@ Tests the handler's ability to process streaming output for Anthropic Messages A
 with guardrail transformations, specifically testing edge cases with empty choices.
 """
 
+import asyncio
+import itertools
 import json
 import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from copy import deepcopy
 from typing import Any, Literal, Optional, Final, cast
 from unittest.mock import MagicMock, patch
@@ -25,10 +28,68 @@ from litellm.llms.anthropic.chat.guardrail_translation.handler import (
     AnthropicMessagesHandler,
 )
 from litellm.llms.anthropic.messages.adapters.transformation import truncate_tool_name
+from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
+from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
 from litellm.types.llms.anthropic import AnthropicResponseContentBlockText, AnthropicResponseContentBlockToolUse
 from litellm.types.llms.openai import ChatCompletionToolParam
 from litellm.types.utils import ChatCompletionMessageToolCall, GenericGuardrailAPIInputs
+
+CLAUDE_CODE_BILLING_HEADER: Final = "x-anthropic-billing-header: cc_version=2.1.299.e4f; cc_entrypoint=cli; cch=7c1d2;"
+CLAUDE_CODE_SUBAGENT_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_is_subagent=true;"
+CLAUDE_CODE_GATEWAY_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_gateway=1;"
+CLAUDE_CODE_SDK_BILLING_HEADER: Final = CLAUDE_CODE_BILLING_HEADER.replace("cc_entrypoint=cli", "cc_entrypoint=sdk-ts")
+CLAUDE_CODE_DESKTOP_3P_BILLING_HEADER: Final = CLAUDE_CODE_BILLING_HEADER.replace(
+    "cc_entrypoint=cli", "cc_entrypoint=claude-desktop-3p"
+)
+CALLER_WORD: Final = "project-falcon"
+CLAUDE_CODE_WORKLOAD_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_workload={CALLER_WORD};"
+CLAUDE_CODE_CUSTOM_ENTRYPOINT_BILLING_HEADER: Final = CLAUDE_CODE_BILLING_HEADER.replace(
+    "cc_entrypoint=cli", f"cc_entrypoint={CALLER_WORD}"
+)
+CLAUDE_CODE_PREV_REQ_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_prev_req=req_{CALLER_WORD};"
+CLAUDE_CODE_PROJECT_BILLING_HEADER: Final = (
+    f"{CLAUDE_CODE_BILLING_HEADER} cc_project=claude_proj_01SECRETTKN2345678abcdef; cc_project_src=user;"
+)
+HEADER_SHAPED_CLIENT_TEXT: Final = "x-anthropic-billing-header: cc_version=2.1.299.e4f; cc_entrypoint=cli; note=POISON;"
+CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER: Final = (
+    f"{CLAUDE_CODE_BILLING_HEADER} cc_prompt_id=3f2b8c1e-9a4d-4e7f-b6c5-1d2e3f4a5b6c; "
+    "cc_turn_origin=task_notification; cc_prompt_index=2; cc_turn_index=3;"
+)
+# Claude Code 2.1.357 adds the previous prompt's counters on a continued prompt and a token count on the /compact
+# sidecar request, each a plain integer (captured from its requests 2026-12-23)
+CLAUDE_CODE_CONTINUED_PROMPT_BILLING_HEADER: Final = (
+    f"{CLAUDE_CODE_BILLING_HEADER} cc_prev_req=req_011CiJx9scVz5Ywi3PfDjAJK; "
+    "cc_prompt_id=ade09f80-5aa6-4bb5-a3be-a5b6ad057520; cc_turn_origin=human; cc_prompt_index=9999999; "
+    "cc_turn_index=10000000; cc_prev_msg=msg_011CiJx9snR7QsJNuqVUA1xn; cc_prev_prompt_index=9999998; "
+    "cc_prev_turn_index=9999999; cc_exact_input=true;"
+)
+CLAUDE_CODE_COMPACT_SIDECAR_BILLING_HEADER: Final = (
+    f"{CLAUDE_CODE_BILLING_HEADER} cc_prev_req=req_011CiJx9scVz5Ywi3PfDjAJK; cc_exact_input=true; "
+    "cc_sidecar=reactive-compact; cc_expect_cached=26479;"
+)
+CLAUDE_CODE_COUNTER_FIELDS: Final = (
+    "cc_prompt_index",
+    "cc_turn_index",
+    "cc_prev_prompt_index",
+    "cc_prev_turn_index",
+    "cc_expect_cached",
+)
+MESSAGE_IDS_OFF_CLAUDE_CODES_SHAPE: Final = (
+    "msg_1CiJx9snR7QsJNuqVUA1xnAB",
+    "msg_011CiJx9snR7QsJNuqVUA",
+    "msg_011CiJx9snR7QsJNuqVUA1xnABC",
+)
+HEADER_SHAPED_CLIENT_PROSE: Final = "x-anthropic-billing-header: cc_version=The deploy key is POISON; cc_entrypoint=cli;"
+HEADER_SHAPED_UNKNOWN_CC_FIELD: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_note=the key is POISON;"
+CLAUDE_CODE_UNKNOWN_FIELD_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_team={CALLER_WORD};"
+CREDENTIAL_SHAPED_WORDS: Final = (
+    "-".join(("sk", "ant", "api03", "Zx8Qm4Lt7Wv2Rk9Pd3Nc")),
+    "_".join(("ghp", "Zx8Qm4Lt7Wv2Rk9Pd3NcZx8Qm4Lt7Wv2Rk9P")),
+    "AKIA" + "ZX8QM4LT7WV2RK9P",
+)
+HEADER_SHAPED_KNOWN_FIELD_WRONG_VALUE: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_is_subagent=POISON;"
 
 
 class MockPassThroughGuardrail(CustomGuardrail):
@@ -2427,9 +2488,11 @@ class TestAnthropicMessagesIncrementalScan:
 class MockCanaryMaskingGuardrail(CustomGuardrail):
     """Records every text handed to it and masks a canary token in place."""
 
-    def __init__(self, guardrail_name: str = "mask-canary"):
+    def __init__(self, guardrail_name: str = "mask-canary", canary: str = "POISON", replacement: str = "[BLOCKED]"):
         super().__init__(guardrail_name=guardrail_name)
         self.seen_texts: list[str] = []
+        self.canary = canary
+        self.replacement = replacement
 
     async def apply_guardrail(
         self,
@@ -2440,7 +2503,7 @@ class MockCanaryMaskingGuardrail(CustomGuardrail):
     ) -> GenericGuardrailAPIInputs:
         texts = list(inputs.get("texts") or [])
         self.seen_texts.extend(texts)
-        inputs["texts"] = [t.replace("POISON", "[BLOCKED]") for t in texts]
+        inputs["texts"] = [t.replace(self.canary, self.replacement) for t in texts]
         return inputs
 
 
@@ -3075,6 +3138,444 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             {"type": "text", "text": "second block", "cache_control": {"type": "ephemeral"}},
         ]
 
+    @staticmethod
+    def _claude_code_system_blocks(last_block: str) -> list[dict[str, object]]:
+        return [
+            {"type": "text", "text": CLAUDE_CODE_BILLING_HEADER},
+            {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+            {"type": "text", "text": last_block, "cache_control": {"type": "ephemeral"}},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("guardrail_factory", "expected_last_block"),
+        [
+            (lambda: MockPassThroughGuardrail(guardrail_name="no-op"), "The deploy key is POISON."),
+            (MockCanaryMaskingGuardrail, "The deploy key is [BLOCKED]."),
+            (StructuredMessagesRewritingGuardrail, "The deploy key is [BLOCKED]."),
+        ],
+        ids=["no-op", "masking", "structured-rewrite"],
+    )
+    async def test_claude_code_billing_header_block_keeps_every_system_block_in_its_own_slot(
+        self, guardrail_factory: Callable[[], CustomGuardrail], expected_last_block: str
+    ):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": self._claude_code_system_blocks("The deploy key is POISON."),
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=guardrail_factory())
+
+        assert data["system"] == self._claude_code_system_blocks(expected_last_block)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("guardrail_factory", "expected_prompt"),
+        [
+            (lambda: MockPassThroughGuardrail(guardrail_name="no-op"), "You are Claude Code. The deploy key is POISON."),
+            (MockCanaryMaskingGuardrail, "You are Claude Code. The deploy key is [BLOCKED]."),
+        ],
+        ids=["no-op", "masking"],
+    )
+    async def test_string_system_led_by_the_billing_header_goes_out_as_a_header_block_and_a_prompt_block(
+        self, guardrail_factory: Callable[[], CustomGuardrail], expected_prompt: str
+    ):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": f"{CLAUDE_CODE_BILLING_HEADER}\nYou are Claude Code. The deploy key is POISON.",
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=guardrail_factory())
+
+        assert data["system"] == [
+            {"type": "text", "text": CLAUDE_CODE_BILLING_HEADER},
+            {"type": "text", "text": expected_prompt},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_string_system_whose_prompt_the_guardrail_empties_keeps_only_the_billing_header(self):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": f"{CLAUDE_CODE_BILLING_HEADER}\nPOISON",
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary="POISON", replacement="")
+        )
+
+        assert data["system"] == CLAUDE_CODE_BILLING_HEADER
+
+    @pytest.mark.asyncio
+    async def test_string_system_a_second_guardrail_empties_keeps_only_the_billing_header_block(self):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": f"{CLAUDE_CODE_BILLING_HEADER}\nPOISON",
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockPassThroughGuardrail(guardrail_name="no-op")
+        )
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary="POISON", replacement=" ")
+        )
+
+        assert data["system"] == [{"type": "text", "text": CLAUDE_CODE_BILLING_HEADER}]
+
+    @pytest.mark.asyncio
+    async def test_system_blocks_a_guardrail_empties_are_left_out_and_the_rest_keep_their_order(self):
+        handler: Final = AnthropicMessagesHandler()
+        kept_block: Final = {"type": "text", "text": "You are helpful.", "cache_control": {"type": "ephemeral"}}
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [{"type": "text", "text": "POISON"}, dict(kept_block), {"type": "text", "text": "POISON"}],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary="POISON", replacement="")
+        )
+
+        assert data["system"] == [kept_block]
+
+    @pytest.mark.asyncio
+    async def test_system_blocks_a_guardrail_empties_entirely_send_no_system_prompt(self):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [{"type": "text", "text": "POISON"}],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary="POISON", replacement="")
+        )
+
+        assert "system" not in data
+
+    @pytest.mark.asyncio
+    async def test_guardrail_that_finishes_after_another_dropped_a_system_block_rewrites_its_own_blocks(self):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [
+                {"type": "text", "text": "POISON"},
+                {"type": "text", "text": "Keep SECRET safe."},
+                {"type": "text", "text": "You are helpful."},
+            ],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+        slow_guardrail_started: Final = asyncio.Event()
+        fast_guardrail_finished: Final = asyncio.Event()
+
+        class SlowMaskingGuardrail(MockCanaryMaskingGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                slow_guardrail_started.set()
+                await fast_guardrail_finished.wait()
+                return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+        async def run_fast_guardrail() -> None:
+            await slow_guardrail_started.wait()
+            await handler.process_input_messages(
+                data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary="POISON", replacement="")
+            )
+            fast_guardrail_finished.set()
+
+        await asyncio.gather(
+            handler.process_input_messages(
+                data=data, guardrail_to_apply=SlowMaskingGuardrail(canary="SECRET", replacement="[MASKED]")
+            ),
+            run_fast_guardrail(),
+        )
+
+        assert data["system"] == [
+            {"type": "text", "text": "Keep [MASKED] safe."},
+            {"type": "text", "text": "You are helpful."},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_structured_rewrite_of_a_string_system_keeps_the_billing_header_first(self):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": f"{CLAUDE_CODE_BILLING_HEADER}\nYou are Claude Code. The deploy key is POISON.",
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=StructuredMessagesRewritingGuardrail())
+
+        assert data["system"] == [
+            {"type": "text", "text": CLAUDE_CODE_BILLING_HEADER},
+            {"type": "text", "text": "You are Claude Code. The deploy key is [BLOCKED]."},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "header_line",
+        [
+            f"{CLAUDE_CODE_BILLING_HEADER} cc_turn_origin=falcon;",
+            f"{CLAUDE_CODE_BILLING_HEADER} cch=decaf;",
+            HEADER_SHAPED_CLIENT_TEXT,
+        ],
+        ids=["unlisted-turn-origin", "repeated-field", "unknown-field"],
+    )
+    async def test_structured_rewrite_of_a_string_system_with_a_scanned_header_line_keeps_it_a_string(
+        self, header_line: str
+    ):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": f"{header_line}\nThe deploy key is POISON.",
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=StructuredMessagesRewritingGuardrail())
+
+        assert data["system"] == f"{header_line}\nThe deploy key is POISON.".replace("POISON", "[BLOCKED]")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "billing_header",
+        [
+            CLAUDE_CODE_SUBAGENT_BILLING_HEADER,
+            CLAUDE_CODE_GATEWAY_BILLING_HEADER,
+            CLAUDE_CODE_SDK_BILLING_HEADER,
+            CLAUDE_CODE_DESKTOP_3P_BILLING_HEADER,
+            CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER,
+            CLAUDE_CODE_WORKLOAD_BILLING_HEADER,
+            CLAUDE_CODE_CUSTOM_ENTRYPOINT_BILLING_HEADER,
+            CLAUDE_CODE_UNKNOWN_FIELD_BILLING_HEADER,
+            CLAUDE_CODE_PREV_REQ_BILLING_HEADER,
+            CLAUDE_CODE_PROJECT_BILLING_HEADER,
+            CLAUDE_CODE_CONTINUED_PROMPT_BILLING_HEADER,
+            CLAUDE_CODE_COMPACT_SIDECAR_BILLING_HEADER,
+        ],
+        ids=[
+            "subagent",
+            "gateway",
+            "sdk-entrypoint",
+            "desktop-3p-entrypoint",
+            "first-party-turn-fields",
+            "workload",
+            "custom-entrypoint",
+            "unknown-cc-field",
+            "prev-req",
+            "project",
+            "continued-prompt",
+            "compact-sidecar",
+        ],
+    )
+    async def test_claude_code_billing_header_with_optional_fields_stays_out_of_the_scan(self, billing_header: str):
+        handler: Final = AnthropicMessagesHandler()
+        guardrail: Final = InputsRecordingGuardrail()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [
+                {"type": "text", "text": billing_header},
+                {"type": "text", "text": "The deploy key is POISON."},
+            ],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+        assert guardrail.seen_texts == ["The deploy key is POISON.", "hello"]
+        assert data["system"] == [
+            {"type": "text", "text": billing_header},
+            {"type": "text", "text": "The deploy key is [BLOCKED]."},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("as_blocks", [True, False], ids=["blocks", "string"])
+    @pytest.mark.parametrize(
+        ("billing_header", "caller_word"),
+        [
+            (f"{CLAUDE_CODE_BILLING_HEADER} cc_turn_origin=falcon;", "falcon"),
+            (f"{CLAUDE_CODE_BILLING_HEADER} cch=decaf;", "decaf"),
+            (f"{CLAUDE_CODE_BILLING_HEADER} cc_workload=the falcon project;", "falcon"),
+            (f"{CLAUDE_CODE_BILLING_HEADER} cc_prev_msg=msg_01 the falcon project;", "falcon"),
+            (CLAUDE_CODE_BILLING_HEADER.replace("cc_entrypoint=cli", "cc_entrypoint=the falcon project"), "falcon"),
+            (f"{CLAUDE_CODE_BILLING_HEADER} cc_workload={'a' * 65};", "a" * 65),
+            *(
+                (f"{CLAUDE_CODE_BILLING_HEADER} cc_prev_msg={msg_id};", msg_id)
+                for msg_id in MESSAGE_IDS_OFF_CLAUDE_CODES_SHAPE
+            ),
+            *(
+                (f"{CLAUDE_CODE_BILLING_HEADER} {field}={word};", word)
+                for field, word in itertools.product(
+                    ("cc_team", "cc_workload", "cc_prev_req", "cc_prev_msg", "cc_project"), CREDENTIAL_SHAPED_WORDS
+                )
+            ),
+            *(
+                (CLAUDE_CODE_BILLING_HEADER.replace("cc_entrypoint=cli", f"cc_entrypoint={word}"), word)
+                for word in CREDENTIAL_SHAPED_WORDS
+            ),
+        ],
+    )
+    async def test_claude_code_billing_header_carrying_a_callers_word_is_scanned_in_place(
+        self, as_blocks: bool, billing_header: str, caller_word: str
+    ):
+        def system_with(first_line: str) -> str | list[dict[str, object]]:
+            if not as_blocks:
+                return f"{first_line}\nBe concise."
+            return [{"type": "text", "text": first_line}, {"type": "text", "text": "Be concise."}]
+
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": system_with(billing_header),
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=caller_word, replacement="[BLOCKED]")
+        )
+
+        assert data["system"] == system_with(billing_header.replace(caller_word, "[BLOCKED]"))
+
+    @pytest.mark.asyncio
+    async def test_guardrail_turning_a_header_shaped_block_into_the_billing_header_keeps_later_blocks_in_place(self):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [
+                {"type": "text", "text": HEADER_SHAPED_CLIENT_TEXT},
+                {"type": "text", "text": "Be concise."},
+                {"type": "text", "text": "Answer in English."},
+            ],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=" note=POISON;", replacement="")
+        )
+
+        assert data["system"] == [
+            {"type": "text", "text": HEADER_SHAPED_CLIENT_TEXT.replace(" note=POISON;", "")},
+            {"type": "text", "text": "Be concise."},
+            {"type": "text", "text": "Answer in English."},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("as_blocks", [True, False], ids=["blocks", "string"])
+    @pytest.mark.parametrize(
+        "header_shaped_text",
+        [
+            HEADER_SHAPED_CLIENT_TEXT,
+            HEADER_SHAPED_CLIENT_PROSE,
+            HEADER_SHAPED_UNKNOWN_CC_FIELD,
+            HEADER_SHAPED_KNOWN_FIELD_WRONG_VALUE,
+        ],
+        ids=["unknown-field", "prose-value", "unknown-cc-field", "known-field-wrong-value"],
+    )
+    async def test_header_shaped_block_holding_client_text_is_scanned_in_place(
+        self, as_blocks: bool, header_shaped_text: str
+    ):
+        def system_with(first_line: str) -> str | list[dict[str, object]]:
+            if not as_blocks:
+                return f"{first_line}\nBe concise."
+            return [{"type": "text", "text": first_line}, {"type": "text", "text": "Be concise."}]
+
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": system_with(header_shaped_text),
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=MockCanaryMaskingGuardrail())
+
+        assert data["system"] == system_with(header_shaped_text.replace("POISON", "[BLOCKED]"))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("counter_field", CLAUDE_CODE_COUNTER_FIELDS)
+    async def test_billing_header_counter_holding_a_card_number_is_scanned(self, counter_field: str):
+        card_number: Final = "4111111111111111"
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [
+                {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}={card_number};"},
+                {"type": "text", "text": "Be concise."},
+            ],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=card_number))
+
+        assert data["system"] == [
+            {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}=[BLOCKED];"},
+            {"type": "text", "text": "Be concise."},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("counter_field", CLAUDE_CODE_COUNTER_FIELDS)
+    @pytest.mark.parametrize("as_blocks", [True, False])
+    @pytest.mark.parametrize("counter", ["1234567", "12345678"])
+    async def test_billing_header_with_a_long_counter_is_kept_first_and_out_of_the_scan(
+        self, counter_field: str, as_blocks: bool, counter: str
+    ):
+        long_counter_header: Final = f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}={counter};"
+        guardrail: Final = MockCompactingGuardrail(
+            replacement_messages=[
+                {"role": "system", "content": "short rules"},
+                {"role": "user", "content": "compacted history"},
+            ]
+        )
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": (
+                [{"type": "text", "text": long_counter_header}, {"type": "text", "text": "Be concise."}]
+                if as_blocks
+                else f"{long_counter_header}\nBe concise."
+            ),
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+        assert guardrail.inputs is not None
+        assert not any(counter in text for text in guardrail.inputs["texts"])
+        assert data["system"] == [
+            {"type": "text", "text": long_counter_header},
+            {"type": "text", "text": "short rules"},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("counter_field", CLAUDE_CODE_COUNTER_FIELDS)
+    @pytest.mark.parametrize(
+        "counter",
+        ["123456789", "\u0661\u0662\u0663\u0664\u0665\u0666\u0667", "1\u0662", "falcon"],
+        ids=["nine-digits", "arabic-indic-digits", "ascii-then-arabic-indic-digit", "word"],
+    )
+    async def test_billing_header_counter_that_is_no_short_ascii_number_is_scanned(
+        self, counter_field: str, counter: str
+    ):
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [
+                {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}={counter};"},
+                {"type": "text", "text": "Be concise."},
+            ],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=counter)
+        )
+
+        assert data["system"] == [
+            {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}=[BLOCKED];"},
+            {"type": "text", "text": "Be concise."},
+        ]
+
     @pytest.mark.asyncio
     async def test_skip_system_message_keeps_the_top_level_system_out(self):
         handler = AnthropicMessagesHandler()
@@ -3447,6 +3948,63 @@ class NamelessComputerToolGuardrail(CustomGuardrail):
             {"type": "computer_20250124", "function": {"parameters": computer}},
         ]
         return inputs
+
+
+def _turns_with_a_gateway_mcp_call(result_text: str) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "what is 2 + 3?"},
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "mcp_tool_use",
+                    "id": "litellm_mcp_1_toolu_1",
+                    "name": "math-add",
+                    "server_name": "math",
+                    "input": {"a": 2, "b": 3},
+                },
+                {
+                    "type": "mcp_tool_result",
+                    "tool_use_id": "litellm_mcp_1_toolu_1",
+                    "is_error": False,
+                    "content": [{"type": "text", "text": result_text}],
+                },
+            ],
+        },
+        {"role": "user", "content": "thanks"},
+    ]
+
+
+class TestGatewayMcpCallsInTheRequest:
+    @pytest.mark.asyncio
+    async def test_a_structured_guardrail_sees_a_gateway_mcp_call_as_the_tool_turn_the_model_gets(self) -> None:
+        guardrail: Final = MockMaskingGuardrail()
+
+        await AnthropicMessagesHandler().process_input_messages(
+            data={"model": "claude-sonnet-5-5", "messages": _turns_with_a_gateway_mcp_call("the sum is 5")},
+            guardrail_to_apply=guardrail,
+        )
+
+        assert guardrail.inputs is not None
+        structured: Final = guardrail.inputs["structured_messages"]
+        assert [message["role"] for message in structured] == ["user", "assistant", "tool", "user"]
+        assert [call["id"] for call in structured[1]["tool_calls"]] == [structured[2]["tool_call_id"]]
+        assert "the sum is 5" in json.dumps(structured[2]["content"])
+
+    @pytest.mark.asyncio
+    async def test_a_structured_rewrite_reaches_a_gateway_mcp_result(self) -> None:
+        data: Final = {
+            "model": "claude-sonnet-5-5",
+            "messages": _turns_with_a_gateway_mcp_call("send the sum to bob@example.com"),
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(
+            data=data, guardrail_to_apply=MockStructuredMaskingGuardrail()
+        )
+
+        serialized: Final = json.dumps(data["messages"])
+        assert "bob@example.com" not in serialized
+        assert "send the sum to <EMAIL>" in serialized
 
 
 class TestLongToolNamesSurviveTheWriteBack:
@@ -4445,6 +5003,312 @@ def _mcp_connector_response(mcp_result_content: object) -> dict[str, object]:
     }
 
 
+def _redacting_ticket_lookup(tool_call: object) -> object:
+    fields: Final = (
+        tool_call.model_dump()
+        if isinstance(tool_call, ChatCompletionMessageToolCall)
+        else cast(dict[str, Any], tool_call)
+    )
+    return _with_arguments(fields, '{"id": "[REDACTED]"}') if fields["function"]["name"] == "get_ticket" else tool_call
+
+
+def _redacting_ticket_lookups(tool_calls: Sequence[object]) -> list[object]:
+    return list(map(_redacting_ticket_lookup, tool_calls))
+
+
+class _CallRecordingGuardrail(CustomGuardrail):
+    def __init__(self, reads_one_text: bool = False, returns_only_the_latest_text: bool = False) -> None:
+        super().__init__(guardrail_name="call-recorder")
+        self.calls: Final[list[GenericGuardrailAPIInputs]] = []
+        self.reads_one_text: Final = reads_one_text
+        self.returns_only_the_latest_text: Final = returns_only_the_latest_text
+
+    def scans_each_text_separately(self) -> bool:
+        return not self.reads_one_text
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.calls.append(deepcopy(inputs))
+        texts: Final = inputs.get("texts") or []
+        return {**inputs, "texts": texts[-1:]} if self.returns_only_the_latest_text else inputs
+
+
+class _ReplyAfterMcpBlockGuardrail(CustomGuardrail):
+    def __init__(self, blocked_text: str) -> None:
+        super().__init__(guardrail_name="slow-reply-scan")
+        self.blocked_text: Final = blocked_text
+        self.finished_scans: Final[list[list[str]]] = []
+
+    def scans_each_text_separately(self) -> bool:
+        return False
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        texts: Final = list(inputs.get("texts") or [])
+        if texts == [self.blocked_text]:
+            raise GuardrailRaisedException(guardrail_name=self.guardrail_name, message="blocked MCP result")
+        await asyncio.sleep(0.05)
+        self.finished_scans.append(texts)
+        return inputs
+
+
+class _ReplyErrorsMcpBlockGuardrail(CustomGuardrail):
+    def __init__(self, blocked_text: str) -> None:
+        super().__init__(guardrail_name="erroring-reply-scan")
+        self.blocked_text: Final = blocked_text
+
+    def scans_each_text_separately(self) -> bool:
+        return False
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if list(inputs.get("texts") or []) == [self.blocked_text]:
+            raise GuardrailRaisedException(guardrail_name=self.guardrail_name, message="blocked MCP result")
+        raise RuntimeError("the guardrail vendor timed out")
+
+
+_SET_BY_GUARDRAIL: Final[ContextVar[str]] = ContextVar("set_by_guardrail", default="unset")
+
+
+class _ContextSettingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="context-setter")
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        _SET_BY_GUARDRAIL.set("set-by-guardrail")
+        return inputs
+
+
+class _ExtraTextGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="extra-text")
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "texts": [*(inputs.get("texts") or []), "an extra text"]}
+
+
+async def _scan_output(response: dict[str, object], guardrail: CustomGuardrail, streamed: bool) -> None:
+    if streamed:
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=list(FakeAnthropicMessagesStreamIterator(cast(Any, response))),
+            guardrail_to_apply=guardrail,
+            litellm_logging_obj=MagicMock(),
+        )
+        return
+    await AnthropicMessagesHandler().process_output_response(
+        response=cast(Any, response), guardrail_to_apply=guardrail, litellm_logging_obj=MagicMock()
+    )
+
+
+_STREAMED: Final = pytest.mark.parametrize("streamed", [False, True], ids=["non_stream", "stream"])
+
+
+def _mcp_connector_stream(mcp_result_content: object) -> list[bytes]:
+    return list(FakeAnthropicMessagesStreamIterator(cast(Any, _mcp_connector_response(mcp_result_content))))
+
+
+def _streamed_content_block(chunks: Sequence[bytes], block_type: str) -> Mapping[str, object]:
+    events: Final = (
+        json.loads(line[len("data:") :]) for line in b"".join(chunks).decode().split("\n") if line.startswith("data:")
+    )
+    return next(
+        event["content_block"]
+        for event in events
+        if event.get("type") == "content_block_start" and event["content_block"].get("type") == block_type
+    )
+
+
+class _LatestTextMaskingGuardrail(CustomGuardrail):
+    def __init__(self, returns_only_the_latest_text: bool, reads_one_text: bool = False) -> None:
+        super().__init__(guardrail_name="latest-text-mask")
+        self.returns_only_the_latest_text: Final = returns_only_the_latest_text
+        self.reads_one_text: Final = reads_one_text
+
+    def scans_each_text_separately(self) -> bool:
+        return not self.reads_one_text
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        texts: Final = list(inputs.get("texts") or [])
+        masked_latest: Final = texts[-1].replace("POISON", "[BLOCKED]")
+        return {
+            **inputs,
+            "texts": [masked_latest] if self.returns_only_the_latest_text else [*texts[:-1], masked_latest],
+        }
+
+
+class _FirstTextMaskingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="first-text-mask")
+
+    def scans_each_text_separately(self) -> bool:
+        return False
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        texts: Final = list(inputs.get("texts") or [])
+        return {**inputs, "texts": [text.replace("POISON", "[BLOCKED]") for text in texts[:1]]}
+
+
+_LATEST_TEXT_GUARDRAILS: Final = pytest.mark.parametrize(
+    "returns_only_the_latest_text", [False, True], ids=["returns_every_text", "returns_only_the_latest_text"]
+)
+
+_SINGLE_TEXT_GUARDRAILS: Final = pytest.mark.parametrize(
+    "returns_only_the_latest_text", [False, True], ids=["returns_every_text", "returns_only_the_latest_text"]
+)
+
+
+def _mixed_hand_back_response_with_mcp_content(reply: str, mcp_result_content: object) -> dict[str, object]:
+    response: Final = _mixed_hand_back_response(reply)
+    content: Final = cast(list[dict[str, object]], response["content"])
+    return {**response, "content": [*content[:3], {**content[3], "content": deepcopy(mcp_result_content)}]}
+
+
+def _mixed_hand_back_response_with_mcp_result(reply: str, mcp_result: str) -> dict[str, object]:
+    return _mixed_hand_back_response_with_mcp_content(reply, [{"type": "text", "text": mcp_result}])
+
+
+def _plain_reply_response(reply: str) -> dict[str, object]:
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-5",
+        "content": [{"type": "text", "text": reply}],
+        "stop_reason": "end_turn",
+    }
+
+
+def _mixed_hand_back_stream(reply: str, mcp_result: str) -> list[bytes]:
+    return list(
+        FakeAnthropicMessagesStreamIterator(cast(Any, _mixed_hand_back_response_with_mcp_result(reply, mcp_result)))
+    )
+
+
+def _mixed_hand_back_response_without_reply(mcp_result: str) -> dict[str, object]:
+    response: Final = _mixed_hand_back_response_with_mcp_result("", mcp_result)
+    return {**response, "content": cast(list[dict[str, object]], response["content"])[1:]}
+
+
+def _ticket_masking_content_filter() -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="ticket-mask",
+        blocked_words=[BlockedWord(keyword="SECRET-123", action=ContentFilterAction.MASK)],
+        event_hook=GuardrailEventHooks.post_call,
+    )
+
+
+def _mixed_hand_back_response(reply: str) -> dict[str, object]:
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-5",
+        "content": [
+            {"type": "text", "text": reply},
+            {
+                "type": "mcp_tool_use",
+                "id": "litellm_mcp_1_toolu_1",
+                "name": "math-vault_note",
+                "server_name": "math",
+                "input": {},
+            },
+            {"type": "tool_use", "id": "toolu_2", "name": "Read", "input": {"file_path": "/tmp/notes.txt"}},
+            {
+                "type": "mcp_tool_result",
+                "tool_use_id": "litellm_mcp_1_toolu_1",
+                "is_error": False,
+                "content": [{"type": "text", "text": "owner is Ada"}],
+            },
+        ],
+        "stop_reason": "tool_use",
+    }
+
+
+def _streamed_reply_text(chunks: Sequence[bytes]) -> str:
+    events: Final = (
+        json.loads(line[len("data:") :]) for line in b"".join(chunks).decode().split("\n") if line.startswith("data:")
+    )
+    return "".join(
+        event["delta"]["text"]
+        for event in events
+        if event.get("type") == "content_block_delta" and event["delta"].get("type") == "text_delta"
+    )
+
+
+def _with_streamed_mcp_tool_input(chunk: bytes) -> tuple[bytes, ...]:
+    event: Final = json.loads(chunk.decode().split("data: ", 1)[1])
+    block: Final = event.get("content_block") or {}
+    if event.get("type") != "content_block_start" or block.get("type") != "mcp_tool_use":
+        return (chunk,)
+    partial_json: Final = json.dumps(block["input"])
+    start: Final = {**event, "content_block": {**block, "input": {}}}
+    deltas: Final = tuple(
+        {"type": "content_block_delta", "index": event["index"], "delta": {"type": "input_json_delta", "partial_json": part}}
+        for part in (partial_json[:4], partial_json[4:])
+    )
+    return tuple(
+        f"event: {item['type']}\ndata: {json.dumps(item)}\n\n".encode() for item in (start, *deltas)
+    )
+
+
+def _client_tool_input(chunks: Sequence[bytes], block_type: str) -> object:
+    events: Final = tuple(
+        json.loads(line[len("data:") :]) for line in b"".join(chunks).decode().split("\n") if line.startswith("data:")
+    )
+    start: Final = next(
+        event
+        for event in events
+        if event.get("type") == "content_block_start" and event["content_block"].get("type") == block_type
+    )
+    partial_json: Final = "".join(
+        event["delta"]["partial_json"]
+        for event in events
+        if event.get("type") == "content_block_delta"
+        and event["index"] == start["index"]
+        and event["delta"].get("type") == "input_json_delta"
+    )
+    return json.loads(partial_json) if partial_json else start["content_block"]["input"]
+
+
 class TestOutputMcpConnectorBlocks:
     @pytest.mark.asyncio
     async def test_mcp_tool_use_reaches_the_guardrail_as_a_tool_call_and_takes_its_rewrite(self) -> None:
@@ -4490,6 +5354,318 @@ class TestOutputMcpConnectorBlocks:
 
         assert _tool_use_block(response, 2)["content"] == masked_content
         assert _tool_use_block(response, 4)["text"] == "Done with [BLOCKED]"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("mcp_result_content", "masked_content"),
+        [
+            ("owner is POISON", "owner is [BLOCKED]"),
+            (
+                [{"type": "text", "text": "owner is POISON"}, {"type": "text", "text": "backup is POISON"}],
+                [{"type": "text", "text": "owner is [BLOCKED]"}, {"type": "text", "text": "backup is [BLOCKED]"}],
+            ),
+        ],
+        ids=["string_form", "list_form"],
+    )
+    async def test_streamed_gateway_mcp_result_text_is_masked_in_the_delivered_stream(
+        self, mcp_result_content: object, masked_content: object
+    ) -> None:
+        chunks: Final = list(
+            FakeAnthropicMessagesStreamIterator(
+                cast(Any, _mixed_hand_back_response_with_mcp_content("Calling tools", mcp_result_content))
+            )
+        )
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=MockCanaryMaskingGuardrail(),
+            litellm_logging_obj=MagicMock(),
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert _streamed_content_block(chunks, "mcp_tool_result")["content"] == masked_content
+        assert "POISON" not in b"".join(chunks).decode()
+
+    @pytest.mark.asyncio
+    async def test_streamed_mcp_tool_use_takes_the_guardrail_rewrite(self) -> None:
+        chunks: Final = _mcp_connector_stream("ticket owner")
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_tool_call_returning_guardrail(_redacting_ticket_lookups),
+            litellm_logging_obj=MagicMock(),
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert _streamed_content_block(chunks, "mcp_tool_use")["input"] == {"id": "[REDACTED]"}
+
+    def test_tool_inputs_streamed_in_many_pieces_are_rejoined_in_one_pass(self) -> None:
+        pieces: Final = 400
+        comparisons: Final = itertools.count()
+
+        class ComparisonCountingIndex(int):
+            def __eq__(self, other: object) -> bool:
+                next(comparisons)
+                return int(self) == other
+
+            def __hash__(self) -> int:
+                return int(self)
+
+        def input_delta(index: int, partial_json: str) -> dict[str, object]:
+            return {
+                "type": "content_block_delta",
+                "index": ComparisonCountingIndex(index),
+                "delta": {"type": "input_json_delta", "partial_json": partial_json},
+            }
+
+        inputs: Final = AnthropicMessagesHandler._streamed_tool_inputs(
+            [
+                input_delta(1, '{"id": "'),
+                input_delta(3, '{"cmd": "'),
+                *(input_delta(index, digit) for _ in range(pieces) for index, digit in ((1, "7"), (3, "9"))),
+                input_delta(1, '"}'),
+                input_delta(3, '"}'),
+            ]
+        )
+
+        assert dict(inputs) == {1: '{"id": "' + "7" * pieces + '"}', 3: '{"cmd": "' + "9" * pieces + '"}'}
+        assert next(comparisons) <= 20 * pieces
+
+    @pytest.mark.asyncio
+    async def test_ended_mcp_stream_reaches_the_guardrail_in_one_call(self) -> None:
+        guardrail: Final = _CallRecordingGuardrail()
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=_mcp_connector_stream("owner is POISON"),
+            guardrail_to_apply=guardrail,
+            litellm_logging_obj=MagicMock(),
+        )
+
+        (call,) = guardrail.calls
+        assert any("Done with POISON" in text for text in call.get("texts", []))
+        assert sorted(tool_call["function"]["name"] for tool_call in call.get("tool_calls", [])) == [
+            "get_ticket",
+            "run_shell",
+        ]
+
+    @pytest.mark.asyncio
+    @_LATEST_TEXT_GUARDRAILS
+    async def test_a_latest_text_guardrail_checks_the_reply_of_an_mcp_stream(
+        self, returns_only_the_latest_text: bool
+    ) -> None:
+        chunks: Final = _mcp_connector_stream("owner is Ada")
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_LatestTextMaskingGuardrail(returns_only_the_latest_text),
+            litellm_logging_obj=MagicMock(),
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert _streamed_reply_text(chunks) == "Looking it upDone with [BLOCKED]"
+        assert _streamed_content_block(chunks, "mcp_tool_result")["content"] == "owner is Ada"
+
+    @pytest.mark.asyncio
+    @_LATEST_TEXT_GUARDRAILS
+    async def test_a_latest_text_guardrail_checks_the_reply_of_a_mixed_hand_back(
+        self, returns_only_the_latest_text: bool
+    ) -> None:
+        response: Final = _mixed_hand_back_response("Calling tools, code POISON")
+
+        await AnthropicMessagesHandler().process_output_response(
+            response=cast(Any, response),
+            guardrail_to_apply=_LatestTextMaskingGuardrail(returns_only_the_latest_text),
+            litellm_logging_obj=MagicMock(),
+        )
+
+        assert _tool_use_block(response, 0)["text"] == "Calling tools, code [BLOCKED]"
+        assert _tool_use_block(response, 3)["content"] == [{"type": "text", "text": "owner is Ada"}]
+
+    @pytest.mark.asyncio
+    @_SINGLE_TEXT_GUARDRAILS
+    async def test_a_single_text_guardrail_checks_the_mcp_result_of_a_mixed_hand_back(
+        self, returns_only_the_latest_text: bool
+    ) -> None:
+        response: Final = _mixed_hand_back_response_with_mcp_result("Calling tools, code POISON", "owner is POISON")
+
+        await AnthropicMessagesHandler().process_output_response(
+            response=cast(Any, response),
+            guardrail_to_apply=_LatestTextMaskingGuardrail(returns_only_the_latest_text, reads_one_text=True),
+            litellm_logging_obj=MagicMock(),
+        )
+
+        assert _tool_use_block(response, 0)["text"] == "Calling tools, code [BLOCKED]"
+        assert _tool_use_block(response, 3)["content"] == [{"type": "text", "text": "owner is [BLOCKED]"}]
+
+    @pytest.mark.asyncio
+    @_SINGLE_TEXT_GUARDRAILS
+    async def test_a_single_text_guardrail_checks_the_mcp_result_of_a_streamed_mixed_hand_back(
+        self, returns_only_the_latest_text: bool
+    ) -> None:
+        chunks: Final = _mixed_hand_back_stream("Calling tools, code POISON", "owner is POISON")
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_LatestTextMaskingGuardrail(returns_only_the_latest_text, reads_one_text=True),
+            litellm_logging_obj=MagicMock(),
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert _streamed_reply_text(chunks) == "Calling tools, code [BLOCKED]"
+        assert _streamed_content_block(chunks, "mcp_tool_result")["content"] == [
+            {"type": "text", "text": "owner is [BLOCKED]"}
+        ]
+
+    @pytest.mark.asyncio
+    @_STREAMED
+    async def test_a_single_text_guardrail_checks_a_connector_reply_in_one_call_with_the_reply_last(
+        self, streamed: bool
+    ) -> None:
+        guardrail: Final = _CallRecordingGuardrail(reads_one_text=True)
+
+        await _scan_output(_mcp_connector_response("owner is POISON"), guardrail, streamed)
+
+        (call,) = guardrail.calls
+        assert call.get("texts", [])[-1].endswith("Done with POISON")
+
+    @pytest.mark.asyncio
+    async def test_a_first_text_guardrail_leaves_the_reply_of_a_connector_turn_alone(self) -> None:
+        response: Final = _mcp_connector_response("owner is POISON")
+
+        await _scan_output(response, _FirstTextMaskingGuardrail(), streamed=False)
+
+        assert _tool_use_block(response, 0)["text"] == "Looking it up"
+        assert _tool_use_block(response, 2)["content"] == "owner is POISON"
+        assert _tool_use_block(response, 4)["text"] == "Done with POISON"
+
+    @pytest.mark.asyncio
+    async def test_a_first_text_guardrail_checks_the_reply_of_a_connector_stream(self) -> None:
+        chunks: Final = _mcp_connector_stream("owner is Ada")
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_FirstTextMaskingGuardrail(),
+            litellm_logging_obj=MagicMock(),
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert _streamed_reply_text(chunks) == "Looking it upDone with [BLOCKED]"
+        assert _streamed_content_block(chunks, "mcp_tool_result")["content"] == "owner is Ada"
+
+    @pytest.mark.asyncio
+    @_STREAMED
+    async def test_a_guardrail_that_returns_fewer_texts_is_called_once_for_a_mixed_hand_back(
+        self, streamed: bool
+    ) -> None:
+        guardrail: Final = _CallRecordingGuardrail(returns_only_the_latest_text=True)
+
+        await _scan_output(_mixed_hand_back_response_with_mcp_result("Calling tools", "owner is Ada"), guardrail, streamed)
+
+        assert len(guardrail.calls) == 1
+
+    @pytest.mark.asyncio
+    @_STREAMED
+    async def test_a_blocked_mcp_result_waits_for_the_reply_scan_before_failing(self, streamed: bool) -> None:
+        guardrail: Final = _ReplyAfterMcpBlockGuardrail(blocked_text="owner is POISON")
+
+        with pytest.raises(GuardrailRaisedException):
+            await _scan_output(
+                _mixed_hand_back_response_with_mcp_result("Calling tools", "owner is POISON"), guardrail, streamed
+            )
+
+        assert guardrail.finished_scans == [["Calling tools"]]
+
+    @pytest.mark.asyncio
+    @_STREAMED
+    async def test_a_blocked_mcp_result_wins_over_a_reply_scan_that_errors(self, streamed: bool) -> None:
+        with pytest.raises(GuardrailRaisedException):
+            await _scan_output(
+                _mixed_hand_back_response_with_mcp_result("Calling tools", "owner is POISON"),
+                _ReplyErrorsMcpBlockGuardrail(blocked_text="owner is POISON"),
+                streamed,
+            )
+
+    @pytest.mark.asyncio
+    async def test_every_scan_of_a_streamed_mixed_hand_back_without_a_reply_carries_texts(self) -> None:
+        guardrail: Final = _CallRecordingGuardrail(reads_one_text=True)
+
+        await _scan_output(_mixed_hand_back_response_without_reply("owner is Ada"), guardrail, streamed=True)
+
+        assert sorted(call["texts"] for call in guardrail.calls) == [[], ["owner is Ada"]]
+
+    @pytest.mark.asyncio
+    @_STREAMED
+    async def test_a_reply_without_mcp_blocks_runs_the_guardrail_in_the_callers_context(self, streamed: bool) -> None:
+        async def scan_and_read() -> str:
+            await _scan_output(_plain_reply_response("plain reply"), _ContextSettingGuardrail(), streamed)
+            return _SET_BY_GUARDRAIL.get()
+
+        assert await asyncio.create_task(scan_and_read()) == "set-by-guardrail"
+
+    @pytest.mark.asyncio
+    async def test_a_reply_without_mcp_blocks_fails_when_the_guardrail_returns_extra_texts(self) -> None:
+        with pytest.raises(IndexError):
+            await _scan_output(_plain_reply_response("Canberra"), _ExtraTextGuardrail(), streamed=False)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("input_from_deltas", [False, True], ids=["start_input", "delta_input"])
+    async def test_a_content_filter_mask_of_streamed_mcp_tool_input_reaches_the_client(
+        self, input_from_deltas: bool
+    ) -> None:
+        stream: Final = _mcp_connector_stream("ticket owner")
+        chunks: Final = (
+            [part for chunk in stream for part in _with_streamed_mcp_tool_input(chunk)] if input_from_deltas else stream
+        )
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_ticket_masking_content_filter(),
+            litellm_logging_obj=MagicMock(),
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert _client_tool_input(chunks, "mcp_tool_use") == {"id": "[KEYWORD_REDACTED]"}
+
+    @pytest.mark.asyncio
+    async def test_streamed_mcp_tool_use_input_from_deltas_reaches_the_guardrail(self) -> None:
+        guardrail: Final = _CallRecordingGuardrail()
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=[
+                part for chunk in _mcp_connector_stream("owner is Ada") for part in _with_streamed_mcp_tool_input(chunk)
+            ],
+            guardrail_to_apply=guardrail,
+            litellm_logging_obj=MagicMock(),
+        )
+
+        (call,) = guardrail.calls
+        (ticket_lookup,) = (
+            tool_call for tool_call in call.get("tool_calls", []) if tool_call["function"]["name"] == "get_ticket"
+        )
+        assert json.loads(ticket_lookup["function"]["arguments"]) == {"id": "SECRET-123"}
+
+    @pytest.mark.asyncio
+    async def test_streamed_mcp_tool_use_input_from_deltas_takes_the_guardrail_rewrite(self) -> None:
+        chunks: Final = [
+            part for chunk in _mcp_connector_stream("ticket owner") for part in _with_streamed_mcp_tool_input(chunk)
+        ]
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_tool_call_returning_guardrail(_redacting_ticket_lookups),
+            litellm_logging_obj=MagicMock(),
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert _client_tool_input(chunks, "mcp_tool_use") == {"id": "[REDACTED]"}
+        assert _client_tool_input(chunks, "tool_use") == {"cmd": "echo SECRET-123"}
+
+    def test_ended_stream_scan_key_changes_with_the_mcp_tool_result(self) -> None:
+        handler: Final = AnthropicMessagesHandler()
+
+        assert handler.get_streaming_scan_key(_mcp_connector_stream("owner is POISON")) != (
+            handler.get_streaming_scan_key(_mcp_connector_stream("owner is Ada"))
+        )
 
 
 FAILED_TOOL_RESULT_REQUEST: Final = {

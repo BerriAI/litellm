@@ -18,11 +18,12 @@ ATTEMPT_SETTLEMENT_GRACE_SECONDS: Final = 5.0
 
 
 class RoutedAttempt:
-    __slots__ = ("answered", "attempt_id")
+    __slots__ = ("answered", "answered_call_ids", "attempt_id")
 
     def __init__(self) -> None:
         self.attempt_id: Final = uuid.uuid4().hex
         self.answered: bool = False
+        self.answered_call_ids: frozenset[str] = frozenset()
 
 
 _ATTEMPT: Final[ContextVar[RoutedAttempt | None]] = ContextVar("routed_attempt", default=None)
@@ -34,11 +35,18 @@ def current_attempt_id() -> str | None:
     return None if attempt is None else attempt.attempt_id
 
 
-def mark_attempt_answered() -> None:
+def current_attempt_answered(call_id: object) -> bool:
+    """Whether the provider answered ``call_id`` itself, not another call made inside the same routed attempt."""
+    attempt: Final = _ATTEMPT.get()
+    return attempt is not None and call_id in attempt.answered_call_ids
+
+
+def mark_attempt_answered(call_id: str) -> None:
     """The provider answered the current routed attempt: what it reserved was spent, not just held."""
     attempt: Final = _ATTEMPT.get()
     if attempt is not None:
         attempt.answered = True
+        attempt.answered_call_ids = attempt.answered_call_ids | {call_id}
 
 
 @contextlib.contextmanager

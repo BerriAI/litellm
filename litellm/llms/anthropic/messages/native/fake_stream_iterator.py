@@ -27,6 +27,91 @@ def _citations_of(block: Mapping[str, object]) -> tuple[object, ...]:
     return _CITATIONS.validate_python(citations) if isinstance(citations, list) else ()
 
 
+def _content_block_body_chunks(block_dict: Mapping[str, object], index: int) -> tuple[bytes, ...]:
+    block_type: Final = block_dict.get("type")
+    if block_type == "text":
+        citations: Final = _citations_of(block_dict)
+        text_block_start: Final = {
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {"type": "text", "text": "", "citations": ()}
+            if citations
+            else {"type": "text", "text": ""},
+        }
+        citation_chunks: Final = tuple(
+            f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': index, 'delta': {'type': 'citations_delta', 'citation': citation}})}\n\n".encode()
+            for citation in citations
+        )
+        text_block_delta: Final = {
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "text_delta", "text": block_dict.get("text", "")},
+        }
+        return (
+            f"event: content_block_start\ndata: {json.dumps(text_block_start)}\n\n".encode(),
+            *citation_chunks,
+            f"event: content_block_delta\ndata: {json.dumps(text_block_delta)}\n\n".encode(),
+        )
+    if block_type == "thinking":
+        thinking_block_start: Final = {
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+        }
+        thinking_text: Final = block_dict.get("thinking", "")
+        thinking_delta_chunks: Final = (
+            (
+                f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': index, 'delta': {'type': 'thinking_delta', 'thinking': thinking_text}})}\n\n".encode(),
+            )
+            if thinking_text
+            else ()
+        )
+        signature_delta: Final = {
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "signature_delta", "signature": block_dict.get("signature") or ""},
+        }
+        return (
+            f"event: content_block_start\ndata: {json.dumps(thinking_block_start)}\n\n".encode(),
+            *thinking_delta_chunks,
+            f"event: content_block_delta\ndata: {json.dumps(signature_delta)}\n\n".encode(),
+        )
+    if block_type in ("tool_use", "server_tool_use"):
+        empty_input: Final[Mapping[str, object]] = {}
+        tool_use_start: Final = {
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {**block_dict, "input": empty_input},
+        }
+        tool_use_delta: Final = {
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {
+                "type": "input_json_delta",
+                "partial_json": json.dumps(block_dict.get("input", {})),
+            },
+        }
+        return (
+            f"event: content_block_start\ndata: {json.dumps(tool_use_start)}\n\n".encode(),
+            f"event: content_block_delta\ndata: {json.dumps(tool_use_delta)}\n\n".encode(),
+        )
+    passthrough_start: Final = {
+        "type": "content_block_start",
+        "index": index,
+        "content_block": block_dict,
+    }
+    return (f"event: content_block_start\ndata: {json.dumps(passthrough_start)}\n\n".encode(),)
+
+
+def content_block_sse_chunks(block_dict: Mapping[str, object], index: int) -> tuple[bytes, ...]:
+    """Build SSE chunks for a single Anthropic Messages content block."""
+    content_block_stop: Final = {"type": "content_block_stop", "index": index}
+    return (
+        *_content_block_body_chunks(block_dict, index),
+        f"event: content_block_stop\ndata: {json.dumps(content_block_stop)}\n\n".encode(),
+    )
+
+
 class FakeAnthropicMessagesStreamIterator:
     """
     Fake streaming iterator for Anthropic Messages responses.
@@ -54,91 +139,9 @@ class FakeAnthropicMessagesStreamIterator:
         self.chunks = self._create_streaming_chunks()
         self.current_index = 0
 
-    def _create_content_block_chunks(self, block_dict: Mapping[str, object], index: int) -> list[bytes]:
+    def _create_content_block_chunks(self, block_dict: Mapping[str, object], index: int) -> tuple[bytes, ...]:
         """Build SSE chunks for a single content block."""
-        chunks: Final = list[bytes]()
-        block_type: Final = block_dict.get("type")
-
-        if block_type == "text":
-            citations: Final = _citations_of(block_dict)
-            content_block_start = {
-                "type": "content_block_start",
-                "index": index,
-                "content_block": {"type": "text", "text": "", "citations": ()}
-                if citations
-                else {"type": "text", "text": ""},
-            }
-            chunks.append(f"event: content_block_start\ndata: {json.dumps(content_block_start)}\n\n".encode())
-            citation_deltas: Final = (
-                {
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": {"type": "citations_delta", "citation": citation},
-                }
-                for citation in citations
-            )
-            chunks.extend(
-                f"event: content_block_delta\ndata: {json.dumps(delta)}\n\n".encode() for delta in citation_deltas
-            )
-            text: Final = block_dict.get("text", "")
-            content_block_delta = {
-                "type": "content_block_delta",
-                "index": index,
-                "delta": {"type": "text_delta", "text": text},
-            }
-            chunks.append(f"event: content_block_delta\ndata: {json.dumps(content_block_delta)}\n\n".encode())
-
-        elif block_type == "thinking":
-            content_block_start = {
-                "type": "content_block_start",
-                "index": index,
-                "content_block": {"type": "thinking", "thinking": "", "signature": ""},
-            }
-            chunks.append(f"event: content_block_start\ndata: {json.dumps(content_block_start)}\n\n".encode())
-            thinking_text: Final = block_dict.get("thinking", "")
-            if thinking_text:
-                content_block_delta = {
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": {"type": "thinking_delta", "thinking": thinking_text},
-                }
-                chunks.append(f"event: content_block_delta\ndata: {json.dumps(content_block_delta)}\n\n".encode())
-            signature_delta: Final = {
-                "type": "content_block_delta",
-                "index": index,
-                "delta": {"type": "signature_delta", "signature": block_dict.get("signature") or ""},
-            }
-            chunks.append(f"event: content_block_delta\ndata: {json.dumps(signature_delta)}\n\n".encode())
-
-        elif block_type in ("tool_use", "server_tool_use"):
-            empty_input: Final[Mapping[str, object]] = {}
-            tool_use_start: Final = {
-                "type": "content_block_start",
-                "index": index,
-                "content_block": {**block_dict, "input": empty_input},
-            }
-            chunks.append(f"event: content_block_start\ndata: {json.dumps(tool_use_start)}\n\n".encode())
-            tool_use_delta: Final = {
-                "type": "content_block_delta",
-                "index": index,
-                "delta": {
-                    "type": "input_json_delta",
-                    "partial_json": json.dumps(block_dict.get("input", {})),
-                },
-            }
-            chunks.append(f"event: content_block_delta\ndata: {json.dumps(tool_use_delta)}\n\n".encode())
-
-        else:
-            passthrough_start: Final = {
-                "type": "content_block_start",
-                "index": index,
-                "content_block": block_dict,
-            }
-            chunks.append(f"event: content_block_start\ndata: {json.dumps(passthrough_start)}\n\n".encode())
-
-        content_block_stop: Final = {"type": "content_block_stop", "index": index}
-        chunks.append(f"event: content_block_stop\ndata: {json.dumps(content_block_stop)}\n\n".encode())
-        return chunks
+        return content_block_sse_chunks(block_dict, index)
 
     def _create_streaming_chunks(self) -> list[bytes]:
         """Convert the non-streaming response to streaming chunks"""

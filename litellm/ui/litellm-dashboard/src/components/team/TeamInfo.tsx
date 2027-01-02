@@ -117,6 +117,7 @@ import {
   mcpServersForIdentifier,
   resolveEffectiveMcpServers,
   type EffectiveMcpServer,
+  mcpNamedAccessGroups,
 } from "../mcp_server_management/effectiveMcpServers";
 import type { MCPServer } from "../mcp_tools/types";
 import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
@@ -161,6 +162,8 @@ import ResetMemberBudgetsDialog from "./ResetMemberBudgetsDialog";
 import { customBudgetMemberUserIds, shouldPromptMemberBudgetReset } from "./memberBudgetReset";
 import { useMemberBudgetReset } from "./useMemberBudgetReset";
 import { fetchClient } from "@/lib/http/api";
+import { extractProxyErrorMessage } from "@/lib/http/client";
+import { teamSaveRequest } from "./teamSavePatch";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import { BudgetPeriodTooltip } from "@/components/shared/BudgetPeriodTooltip";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
@@ -1054,10 +1057,33 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
     setMemberToDelete(null);
   };
 
-  const persistTeamUpdate = async (token: string, updateData: Record<string, unknown>) => {
-    await teamUpdateCall(token, updateData);
+  const persistTeamUpdate = async (token: string, updateData: Record<string, unknown>): Promise<boolean> => {
+    // PATCH /team/{team_id} turns team admins away, so their saves stay on POST /team/update
+    const request =
+      teamEditAccess.kind === "team_admin"
+        ? { kind: "update" as const }
+        : teamSaveRequest(teamData?.team_info.metadata, updateData);
+    if (request.kind === "refused") {
+      toast.error(
+        request.reason === "null_value"
+          ? t("teams.teamInfo.toasts.nullMetadataValue")
+          : t("teams.teamInfo.toasts.reenterMaskedSecret"),
+      );
+      return false;
+    }
+    if (request.kind === "update") {
+      await teamUpdateCall(token, updateData);
+    } else {
+      try {
+        await fetchClient.PATCH("/team/{team_id}", { params: { path: { team_id: teamId } }, body: request.body });
+      } catch (error) {
+        toast.fromError(t("networking.teamUpdateFailed", { error: extractProxyErrorMessage(error) }));
+        throw error;
+      }
+    }
     void queryClient.invalidateQueries({ queryKey: organizationKeys.all });
     void invalidateTeamQueries(queryClient);
+    return true;
   };
 
   const memberBudgetReset = useMemberBudgetReset({
@@ -1065,7 +1091,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
       if (!accessToken) return;
       setIsTeamSaving(true);
       try {
-        await persistTeamUpdate(accessToken, updateData);
+        if (!(await persistTeamUpdate(accessToken, updateData))) throw new Error("Team settings were not saved");
         setMemberDefaultsEditorTeamId(null);
       } finally {
         setIsTeamSaving(false);
@@ -1090,7 +1116,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
     if (!accessToken) return;
     setIsTeamSaving(true);
     try {
-      await persistTeamUpdate(accessToken, { team_id: teamId, ...changes });
+      if (!(await persistTeamUpdate(accessToken, { team_id: teamId, ...changes }))) return;
       closeEditor();
       toast.success(t("teams.teamInfo.toasts.settingsUpdated"));
       await fetchTeamInfo();
@@ -1150,7 +1176,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
 
     setIsTeamSaving(true);
     try {
-      await persistTeamUpdate(accessToken, updateData);
+      if (!(await persistTeamUpdate(accessToken, updateData))) return;
       setMemberDefaultsEditorTeamId(null);
       toast.success(t("teams.teamInfo.toasts.settingsUpdated"));
       await fetchTeamInfo();
@@ -1421,7 +1447,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         }
       }
 
-      await persistTeamUpdate(accessToken, updateData);
+      if (!(await persistTeamUpdate(accessToken, updateData))) return;
       setIsEditing(false);
       toast.success(t("teams.teamInfo.toasts.settingsUpdated"));
       await fetchTeamInfo();
@@ -1558,6 +1584,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
     info.access_group_details,
     (grant) => grant.mcp_server_ids,
   );
+  const toolGrantingAccessGroups = mcpNamedAccessGroups(info.access_group_ids ?? [], allAccessGroups);
   const inheritedAgents = computeInheritedGrants(
     info.access_group_agent_ids,
     info.access_group_details,
@@ -1902,6 +1929,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           <ObjectPermissionsView
             objectPermission={info.object_permission}
             inheritedMcpServers={inheritedMcpServers}
+            toolGrantingAccessGroups={toolGrantingAccessGroups}
             inheritedAgents={inheritedAgents}
             inheritedSkills={inheritedSkills}
             inheritedVectorStores={inheritedVectorStores}
@@ -2986,6 +3014,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
               <ObjectPermissionsView
                 objectPermission={info.object_permission}
                 inheritedMcpServers={inheritedMcpServers}
+                toolGrantingAccessGroups={toolGrantingAccessGroups}
                 inheritedAgents={inheritedAgents}
                 inheritedSkills={inheritedSkills}
                 inheritedVectorStores={inheritedVectorStores}
@@ -3199,7 +3228,10 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                 </span>
               ),
               type: "multi-select" as const,
-              options: (info.models || []).map((m: string) => ({ label: m, value: m })),
+              options: [...new Set([...(info.models ?? []), ...(info.access_group_models ?? [])])].map((model) => ({
+                label: model,
+                value: model,
+              })),
               placeholder: t("teams.teamInfo.editMember.allowedModelsPlaceholder"),
               description:
                 canEditAsProxyAdmin && selectedEditMember?.user_id && !selectedEditMember.allowed_models?.length ? (

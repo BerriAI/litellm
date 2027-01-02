@@ -51,8 +51,7 @@ resolve their name, component label and selector through these.
 {{- end -}}
 
 {{- define "litellm.proxy.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "litellm.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+{{ include "litellm.releaseLabels" . }}
 app.kubernetes.io/component: proxy
 {{- end -}}
 
@@ -66,6 +65,20 @@ app.kubernetes.io/component: proxy
 {{- else -}}
 {{- include "litellm.gateway.fullname" . -}}
 {{- end -}}
+{{- end -}}
+
+{{- define "litellm.suffixedName" -}}
+{{- $full := printf "%s%s" .name .suffix -}}
+{{- if le (len $full) 63 -}}
+{{- $full -}}
+{{- else -}}
+{{- $keep := sub 54 (len .suffix) | int -}}
+{{- printf "%s-%s%s" (.name | trunc $keep | trimSuffix "-") (.name | sha256sum | trunc 8) .suffix -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "litellm.metricsServiceName" -}}
+{{- include "litellm.suffixedName" (dict "name" . "suffix" "-metrics") -}}
 {{- end -}}
 
 {{- define "litellm.workload.selectorLabels" -}}
@@ -164,9 +177,30 @@ Secret the chart generates when `masterKey.generate` is true.
 {{- $origin -}}
 {{- end -}}
 
+{{/*
+Quotes only text that YAML would read as a boolean or a number, or cannot load
+(.inf). All of those fail to install unquoted. Everything else stays as written,
+so values that install today render the same on upgrade.
+*/}}
+{{- define "litellm.stringScalar" -}}
+{{- $doc := dict -}}
+{{- if kindIs "string" . -}}
+{{- $doc = fromYaml (printf "value: %s" .) -}}
+{{- end -}}
+{{- if or (hasKey $doc "Error") (has (kindOf $doc.value) (list "bool" "float64")) -}}
+{{- quote . -}}
+{{- else -}}
+{{- . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "litellm.releaseLabels" -}}
+app.kubernetes.io/name: {{ include "litellm.name" . | include "litellm.stringScalar" }}
+app.kubernetes.io/instance: {{ include "litellm.stringScalar" .Release.Name }}
+{{- end -}}
+
 {{- define "litellm.commonLabels" -}}
-app.kubernetes.io/name: {{ include "litellm.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+{{ include "litellm.releaseLabels" . }}
 {{ include "litellm.chartLabels" . }}
 {{- end -}}
 
@@ -183,12 +217,12 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 - name: LITELLM_BILLING_METRICS_CLIENT_ID
   valueFrom:
     secretKeyRef:
-      name: {{ required "billingMetrics.secretName is required when billingMetrics.enabled is true" .Values.billingMetrics.secretName }}
+      name: {{ required "billingMetrics.secretName is required when billingMetrics.enabled is true" .Values.billingMetrics.secretName | include "litellm.stringScalar" }}
       key: client-id
 - name: LITELLM_BILLING_METRICS_CLIENT_SECRET
   valueFrom:
     secretKeyRef:
-      name: {{ required "billingMetrics.secretName is required when billingMetrics.enabled is true" .Values.billingMetrics.secretName }}
+      name: {{ required "billingMetrics.secretName is required when billingMetrics.enabled is true" .Values.billingMetrics.secretName | include "litellm.stringScalar" }}
       key: client-secret
 {{- with .Values.billingMetrics.exportIntervalMs }}
 - name: LITELLM_BILLING_METRICS_EXPORT_INTERVAL_MS
@@ -201,30 +235,23 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 Per-component selector labels — used in both Service selectors and Deployment matchLabels.
 */}}
 {{- define "litellm.gateway.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "litellm.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+{{ include "litellm.releaseLabels" . }}
 app.kubernetes.io/component: gateway
 {{- end -}}
 
 {{- define "litellm.backend.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "litellm.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+{{ include "litellm.releaseLabels" . }}
 app.kubernetes.io/component: backend
 {{- end -}}
 
 {{- define "litellm.ui.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "litellm.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+{{ include "litellm.releaseLabels" . }}
 app.kubernetes.io/component: ui
 {{- end -}}
 
-{{- define "litellm.quotedReleaseLabels" -}}
-app.kubernetes.io/name: {{ include "litellm.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name | quote }}
-{{- end -}}
-
 {{- define "litellm.controlPlane.selectorLabels" -}}
-{{ include "litellm.quotedReleaseLabels" . }}
+app.kubernetes.io/name: {{ include "litellm.name" . | include "litellm.stringScalar" }}
+app.kubernetes.io/instance: {{ .Release.Name | quote }}
 app.kubernetes.io/component: control-plane
 {{- end -}}
 
@@ -338,8 +365,8 @@ litellm/runtime/migrations/run.py never reads the key, so the Job must not refer
 - name: {{ . }}
   valueFrom:
     secretKeyRef:
-      name: {{ include "litellm.masterKey.secretName" $ }}
-      key: {{ $.Values.masterKey.secretKey | default "master-key" }}
+      name: {{ include "litellm.masterKey.secretName" $ | include "litellm.stringScalar" }}
+      key: {{ $.Values.masterKey.secretKey | default "master-key" | include "litellm.stringScalar" }}
 {{- end }}
 {{- end -}}
 
@@ -426,13 +453,13 @@ IAM_TOKEN_DB_AUTH / AZURE_POSTGRESQL_AUTH toggle that only the writer sets.
 - name: DATABASE_USER
   valueFrom:
     secretKeyRef:
-      name: {{ required "database.writer.passwordSecret.name is required" .passwordSecret.name }}
-      key: {{ .passwordSecret.usernameKey | default "username" }}
+      name: {{ required "database.writer.passwordSecret.name is required" .passwordSecret.name | include "litellm.stringScalar" }}
+      key: {{ .passwordSecret.usernameKey | default "username" | include "litellm.stringScalar" }}
 - name: DATABASE_USERNAME
   valueFrom:
     secretKeyRef:
-      name: {{ .passwordSecret.name }}
-      key: {{ .passwordSecret.usernameKey | default "username" }}
+      name: {{ include "litellm.stringScalar" .passwordSecret.name }}
+      key: {{ .passwordSecret.usernameKey | default "username" | include "litellm.stringScalar" }}
 - name: DATABASE_NAME
   value: {{ required "database.writer.dbname is required" .dbname | quote }}
 {{- if .schema }}
@@ -460,8 +487,8 @@ IAM_TOKEN_DB_AUTH / AZURE_POSTGRESQL_AUTH toggle that only the writer sets.
 - name: DATABASE_PASSWORD
   valueFrom:
     secretKeyRef:
-      name: {{ .passwordSecret.name }}
-      key: {{ .passwordSecret.passwordKey | default "password" }}
+      name: {{ include "litellm.stringScalar" .passwordSecret.name }}
+      key: {{ .passwordSecret.passwordKey | default "password" | include "litellm.stringScalar" }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -515,8 +542,8 @@ IAM_TOKEN_DB_AUTH / AZURE_POSTGRESQL_AUTH toggle that only the writer sets.
 - name: DATABASE_USER_READ_REPLICA
   valueFrom:
     secretKeyRef:
-      name: {{ .passwordSecret.name }}
-      key: {{ .passwordSecret.usernameKey | default "username" }}
+      name: {{ include "litellm.stringScalar" .passwordSecret.name }}
+      key: {{ .passwordSecret.usernameKey | default "username" | include "litellm.stringScalar" }}
 {{- end }}
 {{- else }}
 {{- if not .passwordSecret.name }}
@@ -525,13 +552,13 @@ IAM_TOKEN_DB_AUTH / AZURE_POSTGRESQL_AUTH toggle that only the writer sets.
 - name: DATABASE_USER_READ_REPLICA
   valueFrom:
     secretKeyRef:
-      name: {{ .passwordSecret.name }}
-      key: {{ .passwordSecret.usernameKey | default "username" }}
+      name: {{ include "litellm.stringScalar" .passwordSecret.name }}
+      key: {{ .passwordSecret.usernameKey | default "username" | include "litellm.stringScalar" }}
 - name: DATABASE_PASSWORD_READ_REPLICA
   valueFrom:
     secretKeyRef:
-      name: {{ .passwordSecret.name }}
-      key: {{ .passwordSecret.passwordKey | default "password" }}
+      name: {{ include "litellm.stringScalar" .passwordSecret.name }}
+      key: {{ .passwordSecret.passwordKey | default "password" | include "litellm.stringScalar" }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -586,8 +613,8 @@ harmless no-op for the Job and authoritative for the app pods.
 - name: REDIS_PASSWORD
   valueFrom:
     secretKeyRef:
-      name: {{ $root.Values.redis.passwordSecret.name }}
-      key: {{ $root.Values.redis.passwordSecret.passwordKey | default "password" }}
+      name: {{ include "litellm.stringScalar" $root.Values.redis.passwordSecret.name }}
+      key: {{ $root.Values.redis.passwordSecret.passwordKey | default "password" | include "litellm.stringScalar" }}
 {{- end }}
 {{- if $root.Values.redis.cluster }}
 {{/* The proxy falls back to REDIS_CLUSTER_NODES (JSON) to build a cluster-mode
@@ -629,6 +656,16 @@ harmless no-op for the Job and authoritative for the app pods.
 {{- end }}
 {{- end -}}
 
+{{- define "litellm.envValue" -}}
+{{- $rendered := toString . -}}
+{{- if kindIs "float64" . -}}
+{{- if and (eq . (floor .)) (lt . 9007199254740992.0) (gt . -9007199254740992.0) -}}
+{{- $rendered = printf "%.0f" . -}}
+{{- end -}}
+{{- end -}}
+{{- $rendered -}}
+{{- end -}}
+
 {{- define "litellm.extraEnv" -}}
 {{- $envMap := .extraEnvMap | default dict -}}
 {{- $listEntries := list -}}
@@ -645,7 +682,7 @@ harmless no-op for the Job and authoritative for the app pods.
 {{- $lines = append $lines (toYaml $listEntries) -}}
 {{- $listEntries = list -}}
 {{- end -}}
-{{- $lines = append $lines (printf "- name: %s\n  value: %s" (.name | quote) ($value | toString | quote)) -}}
+{{- $lines = append $lines (printf "- name: %s\n  value: %s" (.name | quote) (include "litellm.envValue" $value | quote)) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -654,7 +691,7 @@ harmless no-op for the Job and authoritative for the app pods.
 {{- end -}}
 {{- range $name, $value := $envMap -}}
 {{- if and (ne $value nil) (not (hasKey $replaced $name)) -}}
-{{- $lines = append $lines (printf "- name: %s\n  value: %s" ($name | quote) ($value | toString | quote)) -}}
+{{- $lines = append $lines (printf "- name: %s\n  value: %s" ($name | quote) (include "litellm.envValue" $value | quote)) -}}
 {{- end -}}
 {{- end -}}
 {{- join "\n" $lines -}}
@@ -739,7 +776,7 @@ than silently replaced by the fallback.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ .fullname }}
+  name: {{ include "litellm.stringScalar" .fullname }}
   labels:
     {{- include "litellm.commonLabels" $root | nindent 4 }}
     app.kubernetes.io/component: {{ .componentName }}
@@ -771,11 +808,11 @@ when both lists are empty so the container spec stays clean.
 envFrom:
 {{- range $component.envConfigMaps }}
   - configMapRef:
-      name: {{ . }}
+      name: {{ include "litellm.stringScalar" . }}
 {{- end }}
 {{- range $component.envSecrets }}
   - secretRef:
-      name: {{ . }}
+      name: {{ include "litellm.stringScalar" . }}
 {{- end }}
 {{- end }}
 {{- end -}}
@@ -870,7 +907,7 @@ shutdown drain window.
 - name: ADMIN_AGENT_SERVICE_TOKEN
   valueFrom:
     secretKeyRef:
-      name: {{ required "liteadmin.existingSecret is required" .existingSecret }}
+      name: {{ required "liteadmin.existingSecret is required" .existingSecret | include "litellm.stringScalar" }}
       key: ADMIN_AGENT_SERVICE_TOKEN
 {{- $envMap := $.component.extraEnvMap | default dict }}
 {{- $hasProxyBaseUrl := ne (index $envMap "PROXY_BASE_URL") nil }}

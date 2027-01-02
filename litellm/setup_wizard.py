@@ -7,7 +7,6 @@ Guides users through selecting LLM providers, entering API keys,
 and generating a proxy config file — mirroring the Claude Code onboarding UX.
 """
 
-import importlib.metadata
 import os
 import re
 import secrets
@@ -31,6 +30,7 @@ from typing import Final
 
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
+from litellm._version import version as litellm_version
 from litellm.utils import check_valid_key
 
 
@@ -279,13 +279,9 @@ class SetupWizard:
 
     @staticmethod
     def _print_welcome() -> None:
-        try:
-            version = importlib.metadata.version("litellm")
-        except Exception:
-            version = "unknown"
         print()
         print(orange(LITELLM_ASCII.rstrip("\n")))
-        print(f"  {orange('Welcome')} to {bold('LiteLLM')} {grey('v' + version)}")
+        print(f"  {orange('Welcome')} to {bold('LiteLLM')} {grey('v' + litellm_version)}")
         print()
         print(_divider())
         print()

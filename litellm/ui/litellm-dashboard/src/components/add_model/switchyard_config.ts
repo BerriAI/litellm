@@ -1,8 +1,15 @@
 import { z } from "zod";
 import i18n from "@/i18n/i18n";
+import { isDecisionEntry } from "@/lib/decisionModels";
 
-const threshold = z.number().min(0).max(1);
-const positiveInteger = z.number().int().positive();
+const threshold = z
+  .number({ error: () => i18n.t("addModel.switchyardConfigFields.validation.thresholdRange") })
+  .min(0, { error: () => i18n.t("addModel.switchyardConfigFields.validation.thresholdRange") })
+  .max(1, { error: () => i18n.t("addModel.switchyardConfigFields.validation.thresholdRange") });
+const positiveInteger = z
+  .number({ error: () => i18n.t("addModel.switchyardConfigFields.validation.positiveInteger") })
+  .int({ error: () => i18n.t("addModel.switchyardConfigFields.validation.positiveInteger") })
+  .positive({ error: () => i18n.t("addModel.switchyardConfigFields.validation.positiveInteger") });
 const modelName = z
   .string()
   .trim()
@@ -53,7 +60,26 @@ export const switchyardConfigSchema = z
 
 export type SwitchyardConfig = z.infer<typeof switchyardConfigSchema>;
 export type ClassifierKind = NonNullable<SwitchyardConfig["classifier"]>["kind"];
-export const isDecisionModelMode = (mode: string | undefined): boolean => mode === "decisions" || mode === "evaluation";
+export const isDecisionModelMode = (mode: string | undefined): boolean => mode === "decisions";
+
+interface RoutableModel {
+  model_group: string;
+  mode?: string;
+  supported_endpoints?: string[];
+}
+
+export const switchyardModelChoices = (
+  available: readonly RoutableModel[],
+  routerName: string,
+): { models: string[]; decisionModels: string[] } => {
+  const routable = available.filter(
+    (model) => model.model_group !== routerName && !model.model_group.startsWith("auto_router/"),
+  );
+  return {
+    models: routable.filter((model) => !isDecisionModelMode(model.mode)).map((model) => model.model_group),
+    decisionModels: routable.filter(isDecisionEntry).map((model) => model.model_group),
+  };
+};
 export const defaultClassifier = (kind: ClassifierKind = "llm"): NonNullable<SwitchyardConfig["classifier"]> =>
   kind === "decision"
     ? { kind: "decision", cutoff: 0.6 }

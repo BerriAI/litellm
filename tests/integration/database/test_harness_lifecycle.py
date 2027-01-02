@@ -33,6 +33,13 @@ from tests.integration._support import process as process_support
 from tests.integration._support.async_server import LoopbackServer
 from tests.integration._support.budget import case_timeout_seconds
 from tests.integration._support.client import Gateway, eventually
+from tests.integration._support.database import (
+    PUSH_SCHEMA,
+    SCHEMA_TEMPLATE_VARIABLE,
+    read_rows,
+    scratch_database,
+    schema_template,
+)
 from tests.integration._support.database_relay import (
     DatabaseRelay,
     DroppedConnectionRelay,
@@ -80,6 +87,7 @@ def _nested_pytest_environment(environment: Mapping[str, str]) -> dict[str, str]
             "INTEGRATION_CASE_SHARDS",
             "INTEGRATION_CASE_SHARD_INDEX",
             "INTEGRATION_SHARD_FILES",
+            "INTEGRATION_DEADLINE",
             "PYTEST_XDIST_WORKER",
             "PYTEST_XDIST_WORKER_COUNT",
             "PYTEST_XDIST_TESTRUNUID",
@@ -222,6 +230,29 @@ async def _echo_protocol(reader: asyncio.StreamReader, writer: asyncio.StreamWri
     while chunk := await reader.read(65536):
         writer.write(chunk)
         await writer.drain()
+
+
+def test_relay_outage_closes_all_clients_when_the_trigger_spans_reads() -> None:
+    upstream_port: Final = allocate_port()
+    upstream: Final = LoopbackServer(upstream_port, _echo_protocol)
+    relay: Final = DatabaseRelay("127.0.0.1", upstream_port, b"key-lookup", outage_seconds=None)
+    address: Final = ("127.0.0.1", relay.port)
+    with ExitStack() as cleanup:
+        upstream.start()
+        cleanup.callback(upstream.stop)
+        relay.start()
+        cleanup.callback(relay.stop)
+        client: Final = cleanup.enter_context(socket.create_connection(address, timeout=5))
+        replies: Final = cleanup.enter_context(client.makefile("rb"))
+        relay.arm()
+        client.sendall(b"key-")
+        assert replies.read(4) == b"key-"
+        peers: Final = tuple(cleanup.enter_context(socket.create_connection(address, timeout=5)) for _ in range(8))
+        client.sendall(b"lookup")
+        assert replies.read(1) == b""
+        assert relay.tripped.is_set()
+        for peer in peers:
+            assert peer.recv(1) == b""
 
 
 def _protocol_message(kind: bytes, payload: bytes) -> bytes:
@@ -823,6 +854,129 @@ def test_worker_crash_keeps_the_original_junit_identity_and_an_incomplete_execut
         cases: Final = ElementTree.parse(tmp_path / "junit.xml").findall(".//testcase")
         assert tuple(case.attrib.get("name") for case in cases) == ("test_worker_crash",)
         assert cases[0].find("error") is not None
+
+
+def _nested_probe_command(probe: Path, junit: Path) -> tuple[str, ...]:
+    return (
+        sys.executable,
+        "-P",
+        "-m",
+        "pytest",
+        str(probe),
+        "--noconftest",
+        "-p",
+        "tests.integration.conftest",
+        "-o",
+        "addopts=",
+        "-n",
+        "2",
+        "--dist=loadgroup",
+        f"--junitxml={junit}",
+        "-q",
+    )
+
+
+def test_a_failure_is_readable_on_disk_while_the_run_is_still_going_and_survives_its_kill(tmp_path: Path) -> None:
+    root: Final = Path(__file__).resolve().parents[3]
+    with TemporaryDirectory(prefix="killed-run-", dir=Path(__file__).parent) as directory:
+        probe: Final = Path(directory) / "test_fixture_probe.py"
+        probe.write_text(
+            "import time\n"
+            "def test_fails_first():\n"
+            "    assert 'observed' == 'expected', 'probe failure detail'\n"
+            "def test_outlives_the_step():\n"
+            "    time.sleep(600)\n"
+        )
+        with subprocess.Popen(
+            _nested_probe_command(probe.relative_to(root), tmp_path / "junit.xml"),
+            cwd=root,
+            env={**_nested_pytest_environment(os.environ), "INTEGRATION_RESULTS_DIR": str(tmp_path)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        ) as run:
+            try:
+                failures: Final = eventually(
+                    lambda: (tmp_path / "failures.txt").read_text() if (tmp_path / "failures.txt").exists() else "",
+                    bool,
+                    seconds=NESTED_RUN_SECONDS,
+                )
+                assert run.poll() is None, "the probe run ended before it could be killed"
+            finally:
+                process_support.kill_run(run)
+            printed, _ = run.communicate(timeout=30)
+        assert not (tmp_path / "junit.xml").exists()
+        assert f"=== FAILED {probe.relative_to(root)}::test_fails_first (call) ===" in failures, failures
+        assert "probe failure detail" in failures, failures
+        assert "probe failure detail" in printed, printed
+
+
+def test_a_database_copied_from_the_schema_template_already_has_the_pushed_schema_and_its_triggers() -> None:
+    root: Final = Path(__file__).resolve().parents[3]
+    tables: Final = "SELECT count(*) AS total FROM information_schema.tables WHERE table_schema='public' AND 'x'=%s"
+    triggers: Final = "SELECT count(*) AS total FROM pg_trigger WHERE NOT tgisinternal AND 'x'=%s"
+    with scratch_database("pushed") as pushed, schema_template(root, os.environ) as template:
+        subprocess.run(
+            (sys.executable, "-P", "-c", PUSH_SCHEMA),
+            cwd=root,
+            env={**os.environ, "DATABASE_URL": pushed},
+            check=True,
+            timeout=NESTED_RUN_SECONDS,
+        )
+        with scratch_database("copied", template=template) as copied:
+            expected: Final = [read_rows(query, ("x",), database_url=pushed) for query in (tables, triggers)]
+            assert [read_rows(query, ("x",), database_url=copied) for query in (tables, triggers)] == expected
+            assert all(int(str(rows[0]["total"])) > 0 for rows in expected), expected
+    assert process_support.pushed_schema_template(
+        process_support.DB_PUSH, {SCHEMA_TEMPLATE_VARIABLE: template}
+    ) == template
+    assert process_support.pushed_schema_template(
+        process_support.MIGRATE_DEPLOY, {SCHEMA_TEMPLATE_VARIABLE: template}
+    ) is None
+
+
+def test_a_run_past_its_deadline_stops_between_cases_and_still_writes_junit_and_the_unfinished_cases(
+    tmp_path: Path,
+) -> None:
+    root: Final = Path(__file__).resolve().parents[3]
+    with TemporaryDirectory(prefix="deadline-", dir=Path(__file__).parent) as directory:
+        probe: Final = Path(directory) / "test_fixture_probe.py"
+        probe.write_text(
+            "import pytest\n"
+            "@pytest.fixture(scope='module')\n"
+            "def shared():\n"
+            "    yield 'shared'\n"
+            "@pytest.mark.parametrize('case', range(4))\n"
+            "def test_case(shared, case):\n"
+            "    assert case != 0, 'first case failure detail'\n"
+        )
+        result: Final = subprocess.run(
+            _nested_probe_command(probe.relative_to(root), tmp_path / "junit.xml"),
+            cwd=root,
+            env={
+                **_nested_pytest_environment(os.environ),
+                "INTEGRATION_RESULTS_DIR": str(tmp_path),
+                "INTEGRATION_DEADLINE": str(time.time() - 1),
+            },
+            capture_output=True,
+            text=True,
+            timeout=NESTED_RUN_SECONDS,
+            check=False,
+        )
+        output: Final = result.stdout + result.stderr
+        name: Final = str(probe.relative_to(root))
+        assert result.returncode == pytest.ExitCode.INTERRUPTED, output
+        execution: Final = ShardExecution.model_validate_json((tmp_path / "execution.json").read_text())
+        assert not execution.complete
+        assert execution.passed == ()
+        cases: Final = ElementTree.parse(tmp_path / "junit.xml").findall(".//testcase")
+        assert [case.attrib.get("name") for case in cases] == ["test_case[0]"], output
+        assert "first case failure detail" in ElementTree.tostring(cases[0], encoding="unicode")
+        assert (tmp_path / "unfinished.txt").read_text().splitlines() == [
+            f"{name}::test_case[{case}]" for case in (1, 2, 3)
+        ]
+        assert "Integration deadline reached: 3 of 4 collected cases never ran" in output, output
 
 
 @pytest.mark.parametrize(

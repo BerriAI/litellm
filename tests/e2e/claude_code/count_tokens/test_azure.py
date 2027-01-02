@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import pytest
 
+from e2e_http import AZURE_FOUNDRY_RATE_LIMIT_MARKER, tolerate_provider_rate_limit
 from e2e_metadata import Domain, Mode, Provider, Route, Subject, meta
 from claude_code._env import require_proxy_client
 from claude_code.http_probe import (
@@ -49,8 +50,8 @@ from claude_code.http_probe import (
 
 AZURE_MODELS = [
     "claude-haiku-5-5-azure",
-    "claude-sonnet-5-5-azure",
-    "claude-opus-5-5-azure",
+    "claude-sonnet-5-6-azure",
+    "claude-opus-5-6-azure",
     "claude-fable-5-2-azure",
 ]
 
@@ -72,8 +73,10 @@ def test_count_tokens_azure(compat_result):
 
     failures = []
     for model in AZURE_MODELS:
-        result = probe_count_tokens(
-            client=client, api_key=api_key, model=model
+        # The tier's token quota is shared with the CLI rows, so Azure's own 429 is waited out, not failed on.
+        result = tolerate_provider_rate_limit(
+            lambda model=model: probe_count_tokens(client=client, api_key=api_key, model=model),
+            marker=AZURE_FOUNDRY_RATE_LIMIT_MARKER,
         )
         shape_error = assert_count_tokens_shape(result)
         if shape_error is not None:

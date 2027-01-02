@@ -3,7 +3,7 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { parseToolsFromLog, hasTools } from "./utils";
+import { parseToolsFromLog } from "./utils";
 import { LogEntry } from "../../../types";
 
 describe("ToolsSection utils", () => {
@@ -547,36 +547,37 @@ describe("ToolsSection utils", () => {
       expect(result[0].called).toBe(true);
       expect(result[0].callData?.arguments).toEqual({ location: "Tokyo" });
     });
-  });
 
-  describe("hasTools", () => {
-    it("should return false when no tools in request", () => {
+    it("should parse tool calls from a Responses API response output", () => {
       const log: Partial<LogEntry> = {
-        request_id: "test-9",
-        messages: [],
-        response: {},
-      };
-
-      expect(hasTools(log as LogEntry)).toBe(false);
-    });
-
-    it("should return true when tools present in request", () => {
-      const log: Partial<LogEntry> = {
-        request_id: "test-10",
+        request_id: "test-responses-1",
         proxy_server_request: {
           tools: [
+            { type: "function", function: { name: "get_weather", description: "Get current weather" } },
+            { type: "function", function: { name: "get_time", description: "Get current time" } },
+          ],
+        },
+        response: {
+          object: "response",
+          output: [
+            { type: "reasoning", summary: [] },
             {
-              type: "function",
-              function: {
-                name: "test_tool",
-              },
+              type: "function_call",
+              call_id: "call_abc",
+              name: "get_weather",
+              arguments: '{"location": "Paris"}',
             },
           ],
         },
-        response: {},
       } as any;
 
-      expect(hasTools(log as LogEntry)).toBe(true);
+      const result = parseToolsFromLog(log as LogEntry);
+
+      expect(result.map((tool) => [tool.name, tool.called])).toEqual([
+        ["get_weather", true],
+        ["get_time", false],
+      ]);
+      expect(result[0].callData).toEqual({ id: "call_abc", name: "get_weather", arguments: { location: "Paris" } });
     });
   });
 });

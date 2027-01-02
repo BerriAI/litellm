@@ -1,6 +1,6 @@
 import asyncio
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final
 
@@ -127,6 +127,32 @@ def _hermetic_server_root_path():
             os.environ["SERVER_ROOT_PATH"] = saved
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_public_dns_for_mcp_tests(monkeypatch):
+    import ipaddress
+    import socket
+
+    from litellm.litellm_core_utils import url_utils
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def _getaddrinfo(host, port, *args, **kwargs):
+        if isinstance(host, str):
+            normalized = host.lower().rstrip(".")
+            if normalized in ("localhost", "localhost.localdomain"):
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port or 80))]
+            try:
+                ip = ipaddress.ip_address(normalized)
+            except ValueError:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 80))]
+            family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+            sockaddr = (str(ip), port or 80, 0, 0) if ip.version == 6 else (str(ip), port or 80)
+            return [(family, socket.SOCK_STREAM, 6, "", sockaddr)]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(url_utils.socket, "getaddrinfo", _getaddrinfo)
+
+
 @pytest.fixture
 def _mcp_request_ctx():
     def _mcp_request_ctx(**overrides):
@@ -205,3 +231,28 @@ def grants_database(monkeypatch: pytest.MonkeyPatch) -> dict[str, "LiteLLM_Objec
     from tests._support.mcp_auth_profiles import install_grants_database
 
     return install_grants_database(monkeypatch)
+
+
+@pytest.fixture
+def listing_reader(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Load a customer's own pre-call hook, so tools/list remembers what it served."""
+    from litellm.caching import DualCache
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.types.utils import CallTypesLiteral
+
+    class ReadsToolMetadata(CustomLogger):
+        async def async_pre_call_hook(
+            self,
+            user_api_key_dict: UserAPIKeyAuth,
+            cache: DualCache,
+            data: dict[str, object],
+            call_type: CallTypesLiteral,
+        ) -> dict[str, object]:
+            return data
+
+    monkeypatch.setattr(litellm, "callbacks", [ReadsToolMetadata()])
+    ProxyLogging._callback_capabilities_cache.clear()
+    yield
+    ProxyLogging._callback_capabilities_cache.clear()

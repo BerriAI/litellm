@@ -1,14 +1,16 @@
 import base64
 import binascii
+import json
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from itertools import groupby
+from itertools import chain, groupby
 from typing import Final, cast  # noqa: TID251  # Existing casts retained unchanged in this pure move
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.reasoning_effort_utils import persistent_reasoning_items
 from litellm.types.llms.openai import (
     ChatCompletionReasoningItem,
     ChatCompletionReasoningSummaryTextBlock,
@@ -66,18 +68,37 @@ def reasoning_content_from_thinking_blocks(
 
 
 ENCRYPTED_REASONING_SIGNATURE_PREFIX: Final = "litellm_encrypted_reasoning:"
+REASONING_ORIGIN_PREFIX: Final = "litellm_reasoning_origin:"
 TURN_SETTINGS_MARKER: Final = "litellm_turn_settings:"
 TURN_SETTINGS_END: Final = ";"
 
 
-def encrypted_reasoning_signature(encrypted_content: str) -> str:
+class _TurnSettings(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    persistent_reasoning_items: tuple[Mapping[str, object], ...] = ()
+
+
+def _turn_settings_segment(carried: Sequence[Mapping[str, object]]) -> str:
+    if not carried:
+        return ""
+    settings: Final = json.dumps(
+        {"persistent_reasoning_items": [dict(item) for item in carried]}, separators=(",", ":")
+    )
+    encoded: Final = base64.urlsafe_b64encode(settings.encode()).decode().rstrip("=")
+    return f"{TURN_SETTINGS_MARKER}{encoded}{TURN_SETTINGS_END}"
+
+
+def encrypted_reasoning_signature(encrypted_content: str, carried: Sequence[Mapping[str, object]] = ()) -> str:
     """The opaque value a Responses API reasoning item's `encrypted_content` travels in.
 
     Anthropic clients echo a thinking block's `signature` and a redacted block's `data`
     back verbatim, so either field can carry the encrypted reasoning across turns; the
-    prefix tells the two apart from a signature Anthropic minted.
+    prefix tells the two apart from a signature Anthropic minted. `carried` holds the
+    persistent reasoning timing items OpenAI emitted ahead of this reasoning item, which
+    a stateless continuation must replay in place.
     """
-    return f"{ENCRYPTED_REASONING_SIGNATURE_PREFIX}{encrypted_content}"
+    return f"{ENCRYPTED_REASONING_SIGNATURE_PREFIX}{_turn_settings_segment(carried)}{encrypted_content}"
 
 
 def _carries_encrypted_reasoning(signature: object) -> bool:
@@ -110,6 +131,26 @@ def _encrypted_reasoning_field(block: Mapping[str, object]) -> object:
 
 def encrypted_content_of_block(block: Mapping[str, object]) -> str | None:
     return encrypted_content_from_signature(_encrypted_reasoning_field(block))
+
+
+def _turn_settings_of_block(block: Mapping[str, object]) -> _TurnSettings | None:
+    signature: Final = _encrypted_reasoning_field(block)
+    if not isinstance(signature, str) or not _carries_encrypted_reasoning(signature):
+        return None
+    payload: Final = signature.removeprefix(ENCRYPTED_REASONING_SIGNATURE_PREFIX)
+    if not payload.startswith(TURN_SETTINGS_MARKER):
+        return None
+    encoded: Final = payload.removeprefix(TURN_SETTINGS_MARKER).partition(TURN_SETTINGS_END)[0]
+    try:
+        decoded: Final = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+        return _TurnSettings.model_validate_json(decoded)
+    except (binascii.Error, ValueError, ValidationError):
+        return None
+
+
+def persistent_reasoning_items_of_block(block: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    settings: Final = _turn_settings_of_block(block)
+    return persistent_reasoning_items(settings.persistent_reasoning_items) if settings is not None else ()
 
 
 _UNVERIFIED_ENCRYPTED_CONTENT: Final = re.compile(r"encrypted content \S+ could not be verified", re.IGNORECASE)
@@ -295,6 +336,87 @@ def native_redacted_thinking_data(data: str) -> str:
     return _converse_wrapped_payload(data) or data
 
 
+_SIGNED_REASONING_TAG: Final = "rsn_"
+_COMPACT_JWS: Final = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+
+
+class _SignedReasoningHeader(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    certificate: str
+
+
+class _SignerCertificateClaims(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    providers: tuple[str, ...]
+
+
+def is_converse_signed_redacted_reasoning(data: str) -> bool:
+    """Whether a redacted_thinking block's `data` is the signed `redactedContent` a non-Claude model returned on Converse."""
+    return _signed_reasoning_token(data) is not None
+
+
+def converse_redacted_reasoning_signers(data: str) -> frozenset[str]:
+    """Who signed the `redactedContent` a non-Claude model returned on Converse.
+
+    It is base64 of `rsn_` and a compact JWS whose header carries the signer's certificate, itself a compact JWS whose
+    payload lists `providers`: `oai` on OpenAI GPT, `amazon` on Ergo and `xai` on Grok (us-east-1, 2026-12-03 and
+    2026-12-04). Anything that does not parse that way has no signer.
+    """
+    token: Final = _signed_reasoning_token(data)
+    return frozenset() if token is None else _signers(token)
+
+
+def is_converse_reasoning_signature(signature: str) -> bool:
+    """Whether a `reasoningText.signature` is the `rsn_`-signed kind a non-Claude model returned on Converse."""
+    return signature.startswith(_SIGNED_REASONING_TAG)
+
+
+def converse_reasoning_signature_signers(signature: str) -> frozenset[str] | None:
+    """Who signed a `reasoningText.signature` a non-Claude model returned on Converse, or None for any other signature.
+
+    Grok 4.6 signs its reasoning text with `rsn_` and the same JWS its `redactedContent` carries, unwrapped
+    (us-east-1, 2026-12-04). Claude's signatures never start with `rsn_`.
+    """
+    if not is_converse_reasoning_signature(signature):
+        return None
+    return _signers(signature.removeprefix(_SIGNED_REASONING_TAG))
+
+
+def _signers(token: str) -> frozenset[str]:
+    providers: Final = _certificate_providers(token) if _COMPACT_JWS.fullmatch(token) else None
+    if providers is None:
+        verbose_logger.warning(
+            "Dropped Bedrock Converse signed reasoning whose signer could not be read. A signature cut short, like one"
+            " stored past MAX_STRING_LENGTH_PROMPT_IN_DB, reads this way"
+        )
+        return frozenset()
+    return providers
+
+
+def _certificate_providers(token: str) -> frozenset[str] | None:
+    try:
+        header: Final = _SignedReasoningHeader.model_validate_json(_jws_segment(token, 0))
+        claims: Final = _SignerCertificateClaims.model_validate_json(_jws_segment(header.certificate, 1))
+    except (ValueError, IndexError):
+        return None
+    return frozenset(claims.providers)
+
+
+def _signed_reasoning_token(data: str) -> str | None:
+    try:
+        raw: Final = base64.b64decode(data, validate=True).decode("ascii")
+    except ValueError:
+        return None
+    return raw.removeprefix(_SIGNED_REASONING_TAG) if raw.startswith(_SIGNED_REASONING_TAG) else None
+
+
+def _jws_segment(token: str, index: int) -> bytes:
+    segment: Final = token.split(".")[index]
+    return base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
+
+
 def converse_redacted_content(data: str) -> str:
     """The `redactedContent` Bedrock Converse expects for a redacted_thinking block's `data`."""
     return base64.b64encode(native_redacted_thinking_data(data).encode()).decode()
@@ -391,6 +513,28 @@ def responses_reasoning_items_from_thinking_blocks(
         for _, group in groupby(enumerate(thinking_blocks), key=_reasoning_replay_group_key)
         if (item := _reasoning_item_from_block_group(tuple(block for _, block in group))) is not None
     )
+
+
+def responses_input_items_from_thinking_blocks(
+    thinking_blocks: Iterable[Mapping[str, object]],
+) -> tuple[Mapping[str, object], ...]:
+    """Reasoning tagged with an origin was minted on the chat bridge by one provider and model, and no
+    other backend can decrypt it, so this path, which never serves that origin, leaves it out."""
+    replayable: Final = (
+        block
+        for block in thinking_blocks
+        if not (encrypted_content_of_block(block) or "").startswith(REASONING_ORIGIN_PREFIX)
+    )
+    groups: Final = (
+        tuple(block for _, block in group)
+        for _, group in groupby(enumerate(replayable), key=_reasoning_replay_group_key)
+    )
+    return tuple(chain.from_iterable(_input_items_of_block_group(group) for group in groups))
+
+
+def _input_items_of_block_group(group: tuple[Mapping[str, object], ...]) -> tuple[Mapping[str, object], ...]:
+    item: Final = _reasoning_item_from_block_group(group)
+    return (*persistent_reasoning_items_of_block(group[0]), *((item,) if item is not None else ()))
 
 
 def parse_content_for_reasoning(

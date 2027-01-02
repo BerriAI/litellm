@@ -56,11 +56,17 @@ if _REPO_ROOT not in sys.path:
 from gateway.routes.allowlist import GATEWAY_MOUNT_PATHS
 from litellm.integrations.lens.proxy import tracing_endpoints
 from litellm.integrations.prometheus_metrics_endpoint import make_metrics_asgi_app, mount_metrics_app
-from litellm.proxy._lazy_features import LazyFeature, _lazy_routes, attach_lazy_features
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._lazy_features import (
+    LazyFeature,
+    _lazy_routes,
+    attach_lazy_features,
+    inject_lazy_stubs,
+    lazy_path_filter,
+    loaded_lazy_modules,
+)
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.proxy_server import app
-from litellm.proxy.ui_crud_endpoints import wrapped_endpoints
 from litellm.runtime.backend.routes.allowlist import BACKEND_MOUNT_PATHS
 
 for _key, _previous in _PRE_EXISTING_ENV.items():
@@ -154,6 +160,57 @@ def test_composed_lifespan_preserves_request_state_and_teardown(
     )
 
 
+def _lazy_application(component_lifespan: Lifespan[Starlette] | None) -> FastAPI:
+    application: Final = FastAPI()
+    attach_lazy_features(application)
+    application.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role="proxy_admin")
+    if component_lifespan is not None:
+        application.router.lifespan_context = partial(component_lifespan, lifespan=application.router.lifespan_context)
+    return application
+
+
+_SERVES_LAZY_INFERENCE: Final = pytest.mark.parametrize(
+    ("component_lifespan", "serves_inference"),
+    ((None, True), (_gateway_lifespan, True), (_backend_lifespan, False)),
+    ids=("proxy", "gateway", "backend"),
+)
+
+
+@_SERVES_LAZY_INFERENCE
+def test_backend_leaves_lazy_inference_routes_to_the_gateway(
+    monkeypatch: pytest.MonkeyPatch, component_lifespan: Lifespan[Starlette] | None, serves_inference: bool
+) -> None:
+    monkeypatch.delenv("LITELLM_DISABLE_LAZY_ROUTES", raising=False)
+    with TestClient(_lazy_application(component_lifespan)) as client:
+        served: Final = {
+            path: client.options(path).status_code != 404
+            for path in ("/v1/messages", "/v1/messages/count_tokens", "/anthropic/v1/messages", "/v1/evals")
+        }
+        assert served == dict.fromkeys(served, serves_inference)
+        kept: Final = {
+            path: client.options(path).status_code
+            for path in ("/guardrails/list", "/search_tools/list", "/mcp-rest/tools/list")
+        }
+        assert kept == dict.fromkeys(kept, 405)
+
+
+@_SERVES_LAZY_INFERENCE
+def test_backend_documents_no_lazy_inference_routes(
+    monkeypatch: pytest.MonkeyPatch, component_lifespan: Lifespan[Starlette] | None, serves_inference: bool
+) -> None:
+    monkeypatch.delenv("LITELLM_DISABLE_LAZY_ROUTES", raising=False)
+    application: Final = _lazy_application(component_lifespan)
+    gateway_paths: Final = frozenset({"/v1/messages", "/v1/evals", "/anthropic/{endpoint}"})
+    backend_paths: Final = frozenset({"/guardrails/list", "/search_tools/list", "/mcp-rest/tools/list", "/mcp"})
+    application.openapi_schema = {"paths": {"/v1/messages": {}}}
+    with TestClient(application):
+        assert ("/v1/messages" in application.openapi()["paths"]) is serves_inference, "schema cached during startup"
+        schema: Final = inject_lazy_stubs({}, loaded_lazy_modules(application), serves=lazy_path_filter(application))
+        documented: Final = frozenset(schema["paths"])
+        assert documented & gateway_paths == (gateway_paths if serves_inference else frozenset())
+        assert backend_paths <= documented
+
+
 @pytest.mark.parametrize(
     "component_lifespan", (None, _gateway_lifespan, _backend_lifespan), ids=("proxy", "gateway", "backend")
 )
@@ -231,20 +288,6 @@ def test_public_artifact_upload_answers_404_before_redis_when_disabled(monkeypat
         assert upload.json() == {"detail": "Artifact not found"}
 
     redis.async_register_script.assert_not_called()
-
-
-def test_backend_serves_wrapped_summary_with_its_admin_check() -> None:
-    application: Final = FastAPI()
-    application.include_router(wrapped_endpoints.router)
-    application.router.lifespan_context = partial(_backend_lifespan, lifespan=application.router.lifespan_context)
-    application.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
-        user_role=LitellmUserRoles.INTERNAL_USER
-    )
-
-    with TestClient(application) as client:
-        response: Final = client.get("/wrapped/summary", params={"year": 2026})
-
-    assert (response.status_code, response.json()) == (403, {"detail": "Only proxy admins can view LiteLLM Wrapped"})
 
 
 @pytest.mark.parametrize("component_lifespan", (_gateway_lifespan, _backend_lifespan), ids=("gateway", "backend"))

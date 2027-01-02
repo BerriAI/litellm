@@ -1,5 +1,10 @@
 """Model identity survives Claude Code presentation, filtering and configured alias precedence."""
 
+import asyncio
+from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Final
+
 import pytest
 
 import litellm
@@ -12,7 +17,12 @@ from litellm.proxy.common_utils.model_listing_utils import (
     caller_alias_maps,
     claude_code_requested_group,
     claude_code_view_ids,
+    configured_descriptions,
+    configured_descriptions_in_batches,
 )
+from litellm.router_api import ChangeSet
+from litellm.types.router import Deployment, LiteLLM_Params
+from litellm.types.router import ModelInfo as RouterModelInfo
 
 
 def _encoded(name):
@@ -240,3 +250,227 @@ def test_team_public_name_uses_the_same_scope_at_list_and_request():
     )["shared"]
     assert claude_code_requested_group(shown, router, "team-a") == "shared"
     assert claude_code_requested_group(shown, router, "team-b") is None
+
+
+def test_a_wildcard_route_keeps_its_description_and_the_names_it_expands_to_do_not_repeat_it() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*"},
+                "model_info": {"description": "Any OpenAI model through the gateway"},
+            },
+            {
+                "model_name": "in-house-coder",
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {"description": "Fast default for code review"},
+            },
+        ]
+    )
+
+    assert dict(
+        configured_descriptions(
+            (("openai/*", "openai/*"), ("openai/gpt-5.4-nano", "openai/gpt-5.4-nano"), ("in-house-coder", "in-house-coder")),
+            router,
+            team_id=None,
+        )
+    ) == {"openai/*": "Any OpenAI model through the gateway", "in-house-coder": "Fast default for code review"}
+
+
+def test_a_teams_own_wildcard_route_keeps_its_description_off_the_models_it_expands_to() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-1_route",
+                "litellm_params": {"model": "anthropic/*"},
+                "model_info": {
+                    "team_id": "team-1",
+                    "team_public_model_name": "anthropic/*",
+                    "description": "Team Anthropic route",
+                },
+            },
+        ]
+    )
+
+    assert (
+        dict(
+            configured_descriptions(
+                (("anthropic/claude-opus-4-7", "anthropic/claude-opus-4-7"),), router, team_id="team-1"
+            )
+        )
+        == {}
+    )
+
+
+def test_a_paused_deployments_description_is_not_shown_for_its_model_name() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "balanced",
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {"blocked": True, "description": "Old paused text"},
+            },
+            {
+                "model_name": "balanced",
+                "litellm_params": {"model": "openai/gpt-5.4-nano"},
+                "model_info": {"description": "Live text"},
+            },
+        ]
+    )
+
+    assert dict(configured_descriptions((("balanced", "balanced"),), router, team_id=None)) == {
+        "balanced": "Live text"
+    }
+
+
+def _db_deployment(model_id: str, model: str, description: str, blocked: bool) -> Deployment:
+    return Deployment(
+        model_name="balanced",
+        litellm_params=LiteLLM_Params(model=model),
+        model_info=RouterModelInfo(id=model_id, db_model=True, blocked=blocked, description=description),
+    )
+
+
+def test_a_deployment_paused_after_the_router_was_built_loses_its_description_while_listed_first() -> None:
+    paused: Final = ("paused-copy", "openai/gpt-5.4-mini", "Old paused text")
+    live: Final = ("live-copy", "openai/gpt-5.4-nano", "Live text")
+    router: Final = Router(
+        model_list=[
+            _db_deployment(*paused, blocked=False).to_json(exclude_none=True),
+            _db_deployment(*live, blocked=False).to_json(exclude_none=True),
+        ]
+    )
+    for change in (
+        _db_deployment(*paused, blocked=True),
+        _db_deployment(*live, blocked=True),
+        _db_deployment(*live, blocked=False),
+    ):
+        _ = router.apply(ChangeSet(upsert=[change]))
+
+    assert dict(configured_descriptions((("balanced", "balanced"),), router, team_id=None)) == {
+        "balanced": "Live text"
+    }
+
+
+def test_a_team_keys_descriptions_come_from_its_own_rows_when_a_model_group_alias_is_configured() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "in-house-coder",
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {"description": "Shared coder"},
+            },
+            {
+                "model_name": "model_name_team-1_copy",
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {
+                    "team_id": "team-1",
+                    "team_public_model_name": "in-house-coder",
+                    "description": "Team copy of the coder",
+                },
+            },
+            {
+                "model_name": "model_name_team-1_sql",
+                "litellm_params": {"model": "openai/gpt-5.4-nano"},
+                "model_info": {
+                    "team_id": "team-1",
+                    "team_public_model_name": "team-sql-helper",
+                    "description": "Team SQL helper",
+                },
+            },
+            {
+                "model_name": "model_name_team-1_fast",
+                "litellm_params": {"model": "openai/gpt-5.4-nano"},
+                "model_info": {
+                    "team_id": "team-1",
+                    "team_public_model_name": "fast",
+                    "description": "Team row the alias hides",
+                },
+            },
+        ],
+        model_group_alias={"fast": "in-house-coder"},
+    )
+
+    assert dict(
+        configured_descriptions(
+            (("in-house-coder", "in-house-coder"), ("team-sql-helper", "team-sql-helper"), ("fast", "fast")),
+            router,
+            team_id="team-1",
+        )
+    ) == {
+        "in-house-coder": "Team copy of the coder",
+        "team-sql-helper": "Team SQL helper",
+        "fast": "Team copy of the coder",
+    }
+    assert dict(configured_descriptions((("fast", "fast"),), router, team_id="team-2")) == {"fast": "Shared coder"}
+
+
+@pytest.mark.parametrize(
+    "team_copy_info",
+    [
+        pytest.param({}, id="no_description"),
+        pytest.param({"description": ""}, id="cleared_description"),
+        pytest.param({"blocked": True, "description": "Paused team copy"}, id="only_copy_paused"),
+    ],
+)
+def test_a_team_copy_that_describes_nothing_hides_the_shared_description_its_requests_never_reach(
+    team_copy_info: dict[str, object],
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "in-house-coder",
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {"description": "Shared coder"},
+            },
+            {
+                "model_name": "model_name_team-1_copy",
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {"team_id": "team-1", "team_public_model_name": "in-house-coder", **team_copy_info},
+            },
+        ]
+    )
+    entries: Final = (("in-house-coder", "in-house-coder"),)
+
+    assert dict(configured_descriptions(entries, router, team_id="team-1")) == {}
+    assert dict(configured_descriptions(entries, router, team_id="team-2")) == {"in-house-coder": "Shared coder"}
+
+
+
+class _NoWorkerThreads(ThreadPoolExecutor):
+    def submit(self, fn: Callable[..., object], /, *args: object, **kwargs: object) -> Future[object]:
+        raise AssertionError("descriptions were read on a worker thread")
+
+
+async def _turns(count: int) -> None:
+    for _ in range(count):
+        await asyncio.sleep(0)
+
+
+def test_a_large_listing_reads_descriptions_on_the_event_loop_and_lets_other_tasks_run_between_batches() -> None:
+    names: Final = tuple(f"model-{index}" for index in range(600))
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {"description": f"About {name}"},
+            }
+            for name in names
+        ]
+    )
+    entries: Final = tuple((name, name) for name in names)
+
+    async def read() -> tuple[Mapping[str, str], bool]:
+        asyncio.get_running_loop().set_default_executor(_NoWorkerThreads())
+        other: Final = asyncio.create_task(_turns(2))
+        descriptions: Final = await configured_descriptions_in_batches(entries, router, team_id=None)
+        finished_first: Final = other.done()
+        await other
+        return descriptions, finished_first
+
+    descriptions, other_task_finished_first = asyncio.run(read())
+
+    assert dict(descriptions) == dict(configured_descriptions(entries, router, team_id=None))
+    assert len(descriptions) == len(names)
+    assert other_task_finished_first

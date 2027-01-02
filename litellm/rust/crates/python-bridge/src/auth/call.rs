@@ -5,7 +5,7 @@ use litellm_gateway_auth_core::{
     self as core, AgentIdentityFailure, BudgetExceeded, Error, Identity, JsonFetch, JwtDenial,
     KeyHash, Model, Outcome, PublicDenial, Refreshed, Request, Token, VerifyDenial,
     authn::{
-        jwt::{self, Expected, KeyMappingWrite, KeyOrigin, MappedJwt, MappedKey},
+        jwt::{self, AcceptedIssuer, Expected, KeyMappingWrite, KeyOrigin, MappedJwt, MappedKey},
         key::{KeyRecord, Keyed},
     },
     identity::{
@@ -821,6 +821,7 @@ pub(crate) enum DenialView {
         status: u16,
         detail: String,
         internal_message: String,
+        error_type: String,
     },
     Plain {
         message: String,
@@ -868,10 +869,12 @@ impl From<PublicDenial> for DenialView {
                 status,
                 detail,
                 internal_message,
+                error_type,
             } => Self::ModelAccess {
                 status,
                 detail,
                 internal_message,
+                error_type: <&'static str>::from(error_type).to_owned(),
             },
             PublicDenial::Plain { message } => Self::Plain { message },
             PublicDenial::BudgetExceeded(budget) => Self::BudgetExceeded {
@@ -1461,18 +1464,25 @@ impl AuthCall {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (token, now, settings, *, audience, required_claims))]
+    #[pyo3(signature = (token, now, settings, *, audience, required_claims, issuers=None))]
     fn verify_jwt_assertion(
         token: String,
         now: f64,
         settings: &AuthSettings,
         audience: Vec<String>,
         required_claims: Vec<String>,
+        issuers: Option<Vec<(String, Option<String>)>>,
     ) -> AuthCall {
         let (jwt, token) = (settings.0.jwt.clone(), Token::new(token));
         let expected = Expected {
             audience,
             required_claims,
+            issuers: issuers.map(|issuers| {
+                issuers
+                    .into_iter()
+                    .map(|(issuer, jwks_url)| AcceptedIssuer { issuer, jwks_url })
+                    .collect()
+            }),
         };
         call(move |host| async move {
             to_outcome(

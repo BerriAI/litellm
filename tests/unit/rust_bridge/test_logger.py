@@ -8,10 +8,12 @@ from litellm._logging import (
     DiagnosticProcessingFilter,
     _python_process_diagnostic,
     redact_secrets,
+    routed_request_correlation,
     session_id_var,
     trace_id_var,
     verbose_logger,
 )
+from litellm._logging_facilities import hold_to_proxy_filters
 from litellm.constants import MINIMUM_CUSTOM_KEY_LENGTH
 from litellm.litellm_core_utils.secret_redaction import (
     _python_redact_internal_details,
@@ -66,6 +68,13 @@ def test_native_context_is_scoped_and_respects_correlation_setting(
     assert (session_id_var.get(), trace_id_var.get()) == context_before
 
 
+def test_native_context_carries_the_routed_request_ids_between_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "request_correlation_in_logs", True)
+
+    with routed_request_correlation({"litellm_session_id": "session", "litellm_trace_id": "trace"}):
+        assert logger.context(("LiteLLM Router",))[0] == ("session", "trace")
+
+
 def test_native_logging_observes_level_changes(caplog: pytest.LogCaptureFixture) -> None:
     loggers: Final = ("LiteLLM", "LiteLLM Proxy")
     with caplog.at_level(logging.ERROR, logger="LiteLLM"), caplog.at_level(logging.DEBUG, logger="LiteLLM Proxy"):
@@ -91,6 +100,27 @@ def test_native_records_reach_the_logger_rust_names(caplog: pytest.LogCaptureFix
 
     assert [(record.name, record.levelno, record.getMessage()) for record in caplog.records] == [
         ("LiteLLM Proxy", logging.DEBUG, "limiter")
+    ]
+
+
+def test_native_database_lines_stay_on_the_sdk_logger_until_the_database_facility_has_a_level(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    database: Final = ("LiteLLM Proxy.database",)
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"), caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        assert logger.context(database)[1] == (logging.WARNING,)
+        logger.emit(database[0], logging.WARNING, "unset", "writer.rs", 1, "litellm_spend_log_writer", {}, ("", ""))
+        hold_to_proxy_filters(logging.getLogger(database[0]), shown_as_proxy=False)
+        try:
+            with caplog.at_level(logging.DEBUG, logger=database[0]):
+                assert logger.context(database)[1] == (logging.DEBUG,)
+                logger.emit(database[0], logging.DEBUG, "set", "writer.rs", 2, "litellm_spend_log_writer", {}, ("", ""))
+        finally:
+            hold_to_proxy_filters(logging.getLogger(database[0]), shown_as_proxy=True)
+
+    assert [(record.name, record.getMessage()) for record in caplog.records] == [
+        ("LiteLLM", "unset"),
+        ("LiteLLM Proxy.database", "set"),
     ]
 
 

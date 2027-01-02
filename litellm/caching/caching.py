@@ -31,10 +31,12 @@ from litellm._internal_context import current_service_target, service_target
 from litellm._logging import verbose_logger
 from litellm.constants import (
     CACHE_ENTRY_PROMPT_FOLLOWS_KEY,
+    CACHE_ENTRY_STREAM_LOGPROBS_KEY,
     CACHED_STREAMING_CHUNK_DELAY,
     CALLER_MESSAGE_COUNT_KEY,
     EXACT_CACHE_NO_PARTITION,
     EXACT_CACHE_PARTITION_METADATA_KEY,
+    JWT_SESSION_KEY_PREFIX,
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     SEMANTIC_CACHE_POLICY_KEY,
 )
@@ -46,12 +48,19 @@ from litellm.litellm_core_utils.model_param_helper import (
     embeds_thought_signature_in_tool_call_id,
     peek_reasoning_summary_aliases,
 )
+from litellm.litellm_core_utils.per_call_pricing import unmarked_model_info
 from litellm.llms.base_llm.embedding.transformation import extra_body_for_inputs, has_request_items
 from litellm.types.caching import *
 from litellm.types.caching import CallerMessageCount
 from litellm.types.litellm_params import prompt_management_applied
 from litellm.types.semantic_cache import response_cache_policy_ttl, semantic_cache_policy
-from litellm.types.utils import EmbeddingResponse, Usage, is_litellm_owned_kwarg
+from litellm.types.utils import (
+    EmbeddingResponse,
+    ModelResponse,
+    RebuiltStreamLogprobs,
+    Usage,
+    is_litellm_owned_kwarg,
+)
 
 from .azure_blob_cache import AzureBlobCache
 from .base_cache import BaseCache, response_cache_entry_is_fresh
@@ -65,6 +74,7 @@ from .redis_semantic_cache import RedisSemanticCache
 from .s3_cache import S3Cache
 
 RESPONSE_CACHE_TARGET: Final = "llm_response"
+_SHARED_DEFAULT_CALL_TYPES: Final = list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
 _IN_MEMORY_TIER_CACHE_TYPES: Final = (LiteLLMCacheType.LOCAL, LiteLLMCacheType.REDIS)
 _REQUEST_TTL_TYPES: Final = (int, float, str)
 _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
@@ -390,20 +400,53 @@ _PER_INPUT_EXTRA_BODY_PROVIDERS: Final = frozenset(("gemini", "vertex_ai", "vert
 class SerializedResponse:
     response: str | Mapping[str, object]
     model_prefix: str | None
+    stream_logprobs: Sequence[Mapping[str, object] | None] | None = None
+
+
+def _rebuilt_logprobs(choice: object) -> RebuiltStreamLogprobs | None:
+    logprobs: Final = getattr(choice, "logprobs", None)
+    return logprobs if isinstance(logprobs, RebuiltStreamLogprobs) else None
+
+
+def _serialized_whole(result: BaseModel) -> SerializedResponse:
+    return SerializedResponse(
+        response=result.model_dump_json(exclude_unset=True), model_prefix=recorded_model_prefix(result)
+    )
 
 
 def serialized_response(result: BaseModel) -> SerializedResponse:
+    """Logprobs rebuilt from a stream are stored beside the response, where a proxy older than them does not look:
+    it would send them all on its first chunk, ahead of a guardrail that stops the stream."""
+    if not isinstance(result, ModelResponse):
+        return _serialized_whole(result)
+    rebuilt: Final = tuple(map(_rebuilt_logprobs, result.choices))
+    if not any(rebuilt):
+        return _serialized_whole(result)
+    without_logprobs: Final = result.model_copy(
+        update={
+            "choices": [
+                choice if logprobs is None else choice.model_copy(update={"logprobs": None})
+                for choice, logprobs in zip(result.choices, rebuilt, strict=True)
+            ]
+        }
+    )
     return SerializedResponse(
-        response=result.model_dump_json(exclude_unset=True), model_prefix=recorded_model_prefix(result)
+        response=without_logprobs.model_dump_json(exclude_unset=True),
+        model_prefix=recorded_model_prefix(result),
+        stream_logprobs=[
+            None if logprobs is None else logprobs.model_dump(mode="json", exclude_unset=True) for logprobs in rebuilt
+        ],
     )
 
 
 def _stored_response_fields(result: object) -> Mapping[str, object]:
     if not isinstance(result, SerializedResponse):
         return {"response": result}
-    if result.model_prefix is None:
-        return {"response": result.response}
-    return {"response": result.response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM: result.model_prefix}
+    return {
+        "response": result.response,
+        **({} if result.model_prefix is None else {LITELLM_MODEL_PREFIX_HIDDEN_PARAM: result.model_prefix}),
+        **({} if result.stream_logprobs is None else {CACHE_ENTRY_STREAM_LOGPROBS_KEY: result.stream_logprobs}),
+    }
 
 
 def _stored_entry_fields(entry: Mapping[str, object]) -> Mapping[str, object]:
@@ -414,12 +457,35 @@ def _stored_entry_fields(entry: Mapping[str, object]) -> Mapping[str, object]:
     }
 
 
+_STORED_CHOICES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_STORED_STREAM_LOGPROBS: Final = TypeAdapter(tuple[Mapping[str, object] | None, ...])
+
+
+def _with_stream_logprobs(response: Mapping[str, object], entry: Mapping[str, object]) -> Mapping[str, object]:
+    try:
+        choices: Final = _STORED_CHOICES.validate_python(response.get("choices"))
+        stream_logprobs: Final = _STORED_STREAM_LOGPROBS.validate_python(entry.get(CACHE_ENTRY_STREAM_LOGPROBS_KEY))
+    except ValidationError:
+        return response
+    if len(choices) != len(stream_logprobs):
+        return response
+    return {
+        **response,
+        "choices": [
+            choice if logprobs is None else {**choice, "logprobs": logprobs}
+            for choice, logprobs in zip(choices, stream_logprobs, strict=True)
+        ],
+    }
+
+
 def _with_stored_entry_fields(response: object, entry: Mapping[str, object]) -> object:
     fields: Final = as_str_mapping(response)
-    stored: Final = _stored_entry_fields(entry)
-    if fields is None or not stored:
+    if fields is None:
         return response
-    return {**fields, **stored}
+    stored: Final = _stored_entry_fields(entry)
+    if not stored and CACHE_ENTRY_STREAM_LOGPROBS_KEY not in entry:
+        return response
+    return {**_with_stream_logprobs(fields, entry), **stored}
 
 
 _REQUEST_TOOLS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
@@ -468,9 +534,15 @@ def kwargs_for_input(
 ) -> dict[str, object]:  # mutable-ok: spread as the cache key kwargs
     """The call kwargs narrowed to one input and the ``extra_body`` item written for it, so a cached embedding is only
     reused for the same input under the same item."""
+    litellm_params: Final = as_str_mapping(kwargs.get("litellm_params"))
     return {
         **kwargs,
         "input": input,
+        **(
+            {"litellm_params": {k: v for k, v in litellm_params.items() if k != "preset_cache_key"}}
+            if litellm_params is not None
+            else {}
+        ),
         **(
             {"extra_body": extra_body_for_inputs(kwargs["extra_body"], (input_index,))}
             if has_per_input_extra_body(kwargs)
@@ -511,7 +583,7 @@ class Cache:
         default_in_memory_ttl: float | None = None,
         default_in_redis_ttl: float | None = None,
         similarity_threshold: float | None = None,
-        supported_call_types: list[CachingSupportedCallTypes] | None = list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES),
+        supported_call_types: list[CachingSupportedCallTypes] | None = _SHARED_DEFAULT_CALL_TYPES,
         # s3 Bucket, boto3 configuration
         azure_account_url: str | None = None,
         azure_blob_container: str | None = None,
@@ -683,7 +755,7 @@ class Cache:
                 embedding_timeout=semantic_cache_embedding_timeout,
             )
         elif type == LiteLLMCacheType.LOCAL:
-            self.cache = InMemoryCache()
+            self.cache = InMemoryCache.for_responses()
         elif type == LiteLLMCacheType.S3:
             self.cache = S3Cache(
                 s3_bucket_name=s3_bucket_name,
@@ -721,10 +793,15 @@ class Cache:
             litellm.logging_callback_manager.add_litellm_success_callback("cache")
         if "cache" not in litellm._async_success_callback:
             litellm.logging_callback_manager.add_litellm_async_success_callback("cache")
+        own_call_types: Final = (
+            list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
+            if supported_call_types is _SHARED_DEFAULT_CALL_TYPES
+            else supported_call_types
+        )
         self.supported_call_types = (
-            supported_call_types
-            if supported_call_types is None or not excluded_call_types
-            else [call_type for call_type in supported_call_types if call_type not in excluded_call_types]
+            own_call_types
+            if own_call_types is None or not excluded_call_types
+            else [call_type for call_type in own_call_types if call_type not in excluded_call_types]
         )
         self.type = type
         self.namespace = namespace
@@ -758,6 +835,7 @@ class Cache:
         "user_api_key_org_id",
     )
     _SEMANTIC_CACHE_END_USER_SCOPE_FIELD: Final = "user_api_key_end_user_id"
+    _PROXY_IDENTITY_STAMP_FIELD: Final = "user_api_key_hash"
 
     def _is_semantic_cache(self) -> bool:
         return self.type in (
@@ -803,16 +881,43 @@ class Cache:
         litellm_params: Final = cast(  # cast-ok: the request's untyped litellm_params dict, or empty
             Mapping[str, object], kwargs.get("litellm_params") or {}
         )
-        metadata_sources: Final = tuple(
-            cast(Mapping[str, object], source.get(key) or {})  # cast-ok: an untyped request metadata dict, or empty
-            for source in (kwargs, litellm_params)
-            for key in ("metadata", "litellm_metadata")
+        request_metadata: Final = self._metadata_buckets(kwargs)
+        metadata_sources: Final = (*request_metadata, *self._metadata_buckets(litellm_params))
+        proxy_stamp: Final = next(
+            (source for source in metadata_sources if self._PROXY_IDENTITY_STAMP_FIELD in source), None
         )
         scope_values: Final = (
-            (field, next((source[field] for source in metadata_sources if source.get(field) is not None), None))
+            (
+                field,
+                proxy_stamp[field]
+                if proxy_stamp is not None and field in proxy_stamp
+                else self._first_set_value(field, metadata_sources if proxy_stamp is None else request_metadata),
+            )
             for field in self._semantic_cache_scope_fields()
         )
-        return "".join(f"{field}: {value}" for field, value in scope_values if value is not None)
+        return "".join(
+            f"{field}: {self._semantic_cache_scope_value(field, value)}"
+            for field, value in scope_values
+            if value is not None
+        )
+
+    @staticmethod
+    def _semantic_cache_scope_value(field: str, value: object) -> object:
+        """A session key ends in a user id of any text, so it is quoted to keep it inside its own field."""
+        if field == "user_api_key" and isinstance(value, str) and value.startswith(f"{JWT_SESSION_KEY_PREFIX}-"):
+            return json.dumps(value)
+        return value
+
+    @staticmethod
+    def _metadata_buckets(source: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+        return tuple(
+            cast(Mapping[str, object], source.get(key) or {})  # cast-ok: an untyped request metadata dict, or empty
+            for key in ("metadata", "litellm_metadata")
+        )
+
+    @staticmethod
+    def _first_set_value(field: str, sources: Sequence[Mapping[str, object]]) -> object:
+        return next((source[field] for source in sources if source.get(field) is not None), None)
 
     def scoped_cache_key(self, cache_key: str, kwargs: Mapping[str, object]) -> str:
         """Place ``cache_key`` inside the exact-cache partition stamped on ``kwargs``.
@@ -940,7 +1045,7 @@ class Cache:
             ),
         )
         metadata, litellm_metadata, params_metadata, params_litellm_metadata = metadata_sources
-        call_model_info: Final[object] = kwargs.get("model_info")
+        call_model_info: Final[object] = unmarked_model_info(kwargs.get("model_info"))
         routed_source: Final = next(
             (
                 source
@@ -1017,21 +1122,6 @@ class Cache:
             if "litellm_params" in kwargs:
                 kwargs["litellm_params"]["preset_cache_key"] = preset_cache_key
 
-    @staticmethod
-    def _get_hashed_cache_key(cache_key: str) -> str:
-        """
-        Get the hashed cache key for the given cache key.
-
-        Use hashlib to create a sha256 hash of the cache key
-
-        Args:
-            cache_key (str): The cache key to hash.
-
-        Returns:
-            str: The hashed cache key.
-        """
-        return _hash_cache_key_fragments((cache_key,))
-
     def _add_namespace_to_cache_key(self, hash_hex: str, **kwargs) -> str:
         """
         If a redis namespace is provided, add it to the cache key
@@ -1043,7 +1133,7 @@ class Cache:
         Returns:
             str: The final hashed cache key with the redis namespace.
         """
-        dynamic_cache_control: Final[DynamicCacheControl] = kwargs.get("cache", {})
+        dynamic_cache_control: Final[Mapping[str, object]] = {} if kwargs.get("cache") is None else kwargs["cache"]
         metadata: Final = kwargs.get("metadata") or {}
         namespace: Final = dynamic_cache_control.get("namespace") or metadata.get("redis_namespace") or self.namespace
         if namespace:
@@ -1229,12 +1319,17 @@ class Cache:
                             kwargs["ttl"] = v
 
                 ttl: Final = response_cache_policy_ttl(kwargs)
-                cached_data: Final = {
+                entry: Final = {
                     "timestamp": time.time(),
                     **_stored_response_fields(result),
                     **self._prompt_follows_cache_key(cache_key, kwargs),
                     **({"response_cache_ttl": ttl} if ttl is not None and not self._is_semantic_cache() else {}),
                 }
+                cached_data: Final = (
+                    {name: value for name, value in entry.items() if name != CACHE_ENTRY_STREAM_LOGPROBS_KEY}
+                    if self._stream_logprobs_pass_memory_limit(entry)
+                    else entry
+                )
                 if ttl is not None:
                     if self.type == LiteLLMCacheType.LOCAL:
                         return cache_key, cached_data, {**kwargs, "ttl": ttl, "replace_ttl": True}
@@ -1246,6 +1341,13 @@ class Cache:
                 raise Exception("cache key is None")
         except Exception as e:
             raise e
+
+    def _stream_logprobs_pass_memory_limit(self, entry: Mapping[str, object]) -> bool:
+        return (
+            CACHE_ENTRY_STREAM_LOGPROBS_KEY in entry
+            and isinstance(self.cache, InMemoryCache)
+            and not self.cache.check_value_size(entry)
+        )
 
     def _request_ttl_replaces_live_expiry(
         self, write_kwargs: Mapping[str, object], cache_controls: Mapping[str, object] | None
@@ -1564,7 +1666,7 @@ def enable_cache(
     host: str | None = None,
     port: str | None = None,
     password: str | None = None,
-    supported_call_types: list[CachingSupportedCallTypes] | None = list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES),
+    supported_call_types: list[CachingSupportedCallTypes] | None = _SHARED_DEFAULT_CALL_TYPES,
     excluded_call_types: Sequence[CachingSupportedCallTypes] | None = None,
     **kwargs,
 ):
@@ -1614,7 +1716,7 @@ def update_cache(
     host: str | None = None,
     port: str | None = None,
     password: str | None = None,
-    supported_call_types: list[CachingSupportedCallTypes] | None = list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES),
+    supported_call_types: list[CachingSupportedCallTypes] | None = _SHARED_DEFAULT_CALL_TYPES,
     excluded_call_types: Sequence[CachingSupportedCallTypes] | None = None,
     **kwargs,
 ):

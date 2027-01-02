@@ -16,7 +16,14 @@ from litellm.integrations.braintrust_mock_client import (
     should_use_braintrust_mock,
 )
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import json_contains, require_attributes, require_get, set_item
+from litellm.litellm_core_utils.core_helpers import (
+    json_contains,
+    require_attributes,
+    require_get,
+    set_item,
+    str_param,
+)
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
     get_async_httpx_client,
@@ -50,6 +57,11 @@ def get_utc_datetime():
 
 def _dict_or_none(value: object) -> Mapping[object, object] | None:
     return value if isinstance(value, dict) else None
+
+
+def _event_metadata(payload: object, caller_version: str | None) -> object:
+    fields: Final = _dict_or_none(payload)
+    return payload if fields is None or caller_version is None else {**fields, "litellm_version": caller_version}
 
 
 class BraintrustLogger(CustomLogger):
@@ -145,7 +157,7 @@ class BraintrustLogger(CustomLogger):
         try:
             litellm_call_id: Final = kwargs.get("litellm_call_id")
             standard_logging_object: Final = kwargs.get("standard_logging_object", {})
-            prompt: Final = {"messages": kwargs.get("messages")}
+            prompt: Final = {"messages": logged_request_messages(kwargs.get("messages"))}
 
             output = None
             choices = []
@@ -232,7 +244,7 @@ class BraintrustLogger(CustomLogger):
             request_data: Final = {
                 "id": litellm_call_id,
                 "input": prompt["messages"],
-                "metadata": standard_logging_object,
+                "metadata": _event_metadata(standard_logging_object, str_param(dynamic_metadata, "litellm_version")),
                 "span_attributes": {"name": span_name, "type": "llm"},
             }
 
@@ -276,7 +288,7 @@ class BraintrustLogger(CustomLogger):
         try:
             litellm_call_id: Final = kwargs.get("litellm_call_id")
             standard_logging_object: Final = kwargs.get("standard_logging_object", {})
-            prompt: Final = {"messages": kwargs.get("messages")}
+            prompt: Final = {"messages": logged_request_messages(kwargs.get("messages"))}
             output = None
             choices = []
             if response_obj is not None and (
@@ -371,7 +383,7 @@ class BraintrustLogger(CustomLogger):
                 "id": litellm_call_id,
                 "input": prompt["messages"],
                 "output": output,
-                "metadata": standard_logging_object,
+                "metadata": _event_metadata(standard_logging_object, str_param(dynamic_metadata, "litellm_version")),
                 "span_attributes": {"name": span_name, "type": "llm"},
             }
 

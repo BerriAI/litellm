@@ -46,6 +46,7 @@ from litellm.proxy._types import (
     LiteLLM_TagTable,
     LiteLLM_TeamMembership,
     LiteLLM_TeamTable,
+    LiteLLM_TeamTableCachedObj,
     LiteLLM_UserTable,
     LiteLLM_VerificationTokenView,
     LitellmUserRoles,
@@ -61,6 +62,7 @@ from litellm.proxy.auth import auth_checks
 from litellm.repositories import rust_database
 from litellm.rust_bridge._rust import (
     RustDatabaseFailure,
+    RustJwtKeyMappingRepository,
     RustObjectPermissionRepository,
     RustTagRepository,
     RustTeamMembershipRepository,
@@ -114,6 +116,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.utils import get_utc_datetime
 from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 from tests._master_key import MASTER_KEY
 from tests._support.clock_loops import AutojumpClockLoop
 from pydantic import BaseModel
@@ -122,6 +125,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from tests.unit.proxy.auth._user_table import UserTable, prisma_over, user_row
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.proxy.utils import ProxyLogging
 from tests.unit.proxy.rust_auth_stores import FakeBudgetStore, FakeEndUserStore, FakeUserStore
 from litellm.redis.stores.connection import connect
@@ -435,12 +439,20 @@ def test_session_tokens_are_header_safe_and_never_look_like_virtual_keys(valid_s
         assert ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(token) is not None
 
 
+def _configured_langfuse_pass_through() -> None:
+    return None
+
+
+setattr(_configured_langfuse_pass_through, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+
+
 @pytest.mark.asyncio
 async def test_session_token_survives_langfuse_basic_auth_parsing(valid_sso_user_defined_values):
     session_token = ExperimentalUIJWTToken.get_cli_jwt_auth_token(valid_sso_user_defined_values)
     basic_credentials = base64.b64encode(f"{session_token}:sk-lf-secret".encode()).decode()
     request = MagicMock()
     request.headers = {}
+    request.scope = {"type": "http", "endpoint": _configured_langfuse_pass_through}
 
     api_key = pass_through_key(
         request,
@@ -1187,6 +1199,74 @@ async def test_a_stalled_rust_repository_read_fails_at_the_db_lookup_deadline(
         with pytest.raises(DBLookupDeadlineExceeded):
             await read()
         assert time.monotonic() - started < 2
+
+
+class _StalledTeamStore:
+    async def find_with_model_aliases(self, team_id: str, *, use_writer: bool = False) -> str | None:
+        await asyncio.Event().wait()
+        return None
+
+
+class _StalledJWTKeyMappingStore:
+    async def mapped_token(self, claim_name: str, claim_value: str, jwt_issuer: str | None = None) -> str | None:
+        await asyncio.Event().wait()
+        return None
+
+
+async def _stalled_key_read() -> object:
+    return await load_key_object("stalled", MagicMock(), None, None, user_api_key_cache=UserApiKeyCache())
+
+
+async def _stalled_key_read_behind_get_key_object() -> object:
+    return await get_key_object("stalled", MagicMock(), UserApiKeyCache())
+
+
+async def _stalled_team_read() -> object:
+    return await _get_team_db_check(team_id="stalled", prisma_client=MagicMock())
+
+
+async def _stalled_jwt_key_mapping_read() -> object:
+    return await auth_checks.get_jwt_key_mapping_object("sub", "stalled", MagicMock())
+
+
+@pytest.mark.parametrize(
+    ("read", "function_name"),
+    [
+        pytest.param(_stalled_key_read, "get_key_object", id="key"),
+        pytest.param(_stalled_key_read_behind_get_key_object, "get_key_object", id="key-behind-get_key_object"),
+        pytest.param(_stalled_team_read, "_get_team_db_check", id="team"),
+        pytest.param(_stalled_user_read, "get_user_object", id="user"),
+        pytest.param(_stalled_jwt_key_mapping_read, "get_jwt_key_mapping_object", id="jwt-key-mapping"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_auth_read_that_passes_the_db_lookup_deadline_is_reported_as_one_db_failure(
+    read: Callable[[], Awaitable[object]],
+    function_name: str,
+    _clear_db_lookup_stall: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
+
+    install_rust_auth_stores(monkeypatch, RustAuthStores(key=_StalledKeyStore(), user=_StalledUserStore()))
+    answer: Final = rust_database.repository
+    stalled: Final = MappingProxyType(
+        {RustTeamRepository: _StalledTeamStore(), RustJwtKeyMappingRepository: _StalledJWTKeyMappingStore()}
+    )
+    monkeypatch.setattr(rust_database, "repository", lambda kind: stalled[kind] if kind in stalled else answer(kind))
+    failure_hook: Final = AsyncMock()
+    monkeypatch.setattr(proxy_server.proxy_logging_obj.service_logging_obj, "async_service_failure_hook", failure_hook)
+    with (
+        patch(  # test-quality-ok: lowers the module-level lookup deadline so the stalled-read test finishes fast
+            "litellm.proxy.db.db_lookup_gate.PROXY_DB_LOOKUP_DEADLINE_SECONDS", 0.05
+        ),
+        pytest.raises(DBLookupDeadlineExceeded),
+    ):
+        await read()
+
+    assert [(event.kwargs["call_type"], type(event.kwargs["error"])) for event in failure_hook.await_args_list] == [
+        (function_name, DBLookupDeadlineExceeded)
+    ]
 
 
 @pytest.mark.asyncio
@@ -2251,6 +2331,249 @@ async def test_get_team_db_check_does_not_call_new_team_if_exists(mock_new_team,
 
     # Verify that `new_team` was NEVER called, because the team was found.
     mock_new_team.assert_not_called()
+
+
+def _lost_create_race() -> Exception:
+    from prisma.errors import UniqueViolationError
+
+    return UniqueViolationError(
+        data={"user_facing_error": {"message": "Unique constraint failed on the fields: (`team_id`)"}}
+    )
+
+
+def _create_refused(detail: str) -> Exception:
+    from fastapi import HTTPException
+
+    return HTTPException(status_code=400, detail={"error": detail})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "create_error",
+    [_lost_create_race(), _create_refused("Team id = race-team already exists. Please use a different team id.")],
+    ids=["unique-violation", "already-exists"],
+)
+async def test_an_upserted_team_the_replica_has_not_received_yet_is_read_from_the_writer_when_its_create_fails(
+    monkeypatch: pytest.MonkeyPatch, create_error: Exception
+):
+    _install_store(
+        monkeypatch,
+        RustTeamRepository,
+        AsyncMock(return_value=None),
+        AsyncMock(return_value=_team_json(team_id="race-team")),
+    )
+
+    with patch(
+        "litellm.proxy.management_endpoints.team_endpoints.new_team", AsyncMock(side_effect=create_error)
+    ) as create:
+        team: Final = await _get_team_db_check(team_id="race-team", prisma_client=MagicMock(), team_id_upsert=True)
+
+    create.assert_awaited_once()
+    assert team is not None and team.team_id == "race-team"
+
+
+@pytest.mark.asyncio
+async def test_an_upserted_team_that_cannot_be_created_and_is_not_on_the_writer_keeps_its_create_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    _install_store(monkeypatch, RustTeamRepository, AsyncMock(return_value=None), AsyncMock(return_value=None))
+    refused: Final = _create_refused("Default organization org-default-missing not found")
+
+    with patch("litellm.proxy.management_endpoints.team_endpoints.new_team", AsyncMock(side_effect=refused)):
+        with caplog.at_level("WARNING", logger="LiteLLM Proxy"), pytest.raises(type(refused)) as raised:
+            await _get_team_db_check(team_id="new-team", prisma_client=MagicMock(), team_id_upsert=True)
+
+    assert raised.value is refused
+    assert [
+        record.levelname
+        for record in caplog.records
+        if "new-team" in record.getMessage() and "org-default-missing not found" in record.getMessage()
+    ] == ["WARNING"]
+
+
+@pytest.mark.asyncio
+async def test_an_upserted_team_that_cannot_be_created_keeps_its_create_error_while_the_writer_is_down(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    writer_down: Final = native_database_failure("unreachable")
+    _install_store(monkeypatch, RustTeamRepository, AsyncMock(return_value=None), AsyncMock(side_effect=writer_down))
+    refused: Final = _create_refused("Team max_budget exceeds the organization's max_budget")
+
+    with patch("litellm.proxy.management_endpoints.team_endpoints.new_team", AsyncMock(side_effect=refused)):
+        with caplog.at_level("WARNING", logger="LiteLLM Proxy"), pytest.raises(type(refused)) as raised:
+            await _get_team_db_check(
+                team_id="team-refused-while-the-writer-is-down", prisma_client=MagicMock(), team_id_upsert=True
+            )
+
+    assert raised.value is refused
+    assert [
+        record.levelname
+        for record in caplog.records
+        if all(
+            part in record.getMessage()
+            for part in ("team-refused-while-the-writer-is-down", "exceeds the organization", str(writer_down))
+        )
+    ] == ["WARNING"]
+
+
+def _prisma_client_with_a_read_replica() -> MagicMock:
+    return MagicMock(db=RoutingPrismaWrapper(writer=MagicMock(), reader=MagicMock()))
+
+
+async def _look_up_team_for_auth(team_id: str, prisma_client: MagicMock) -> LiteLLM_TeamTableCachedObj:
+    return await auth_checks.get_team_object(
+        team_id=team_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=UserApiKeyCache(),
+        for_auth=True,
+        auth_user_id="member",
+    )
+
+
+async def _create_team_on_upsert(team_id: str, prisma_client: MagicMock) -> None:
+    with patch(
+        "litellm.proxy.management_endpoints.team_endpoints.new_team", AsyncMock(return_value={"team_id": team_id})
+    ):
+        await _get_team_db_check(team_id=team_id, prisma_client=prisma_client, team_id_upsert=True)
+
+
+async def _lose_the_create_race_to_another_worker(team_id: str, prisma_client: MagicMock) -> None:
+    with patch(
+        "litellm.proxy.management_endpoints.team_endpoints.new_team", AsyncMock(side_effect=_lost_create_race())
+    ):
+        await _get_team_db_check(team_id=team_id, prisma_client=prisma_client, team_id_upsert=True)
+
+
+async def _read_team_on_the_writer(team_id: str, prisma_client: MagicMock) -> None:
+    await auth_checks.get_team_object(
+        team_id=team_id, prisma_client=prisma_client, user_api_key_cache=UserApiKeyCache(), check_db_only=True
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_id", "see_on_the_writer"),
+    [
+        ("team-this-worker-created", _create_team_on_upsert),
+        ("team-another-worker-created-first", _lose_the_create_race_to_another_worker),
+        ("team-a-member-was-just-added-to", _read_team_on_the_writer),
+    ],
+    ids=["created", "lost-create-race", "writer-read"],
+)
+async def test_a_team_this_worker_saw_on_the_writer_is_found_there_while_the_read_replica_lags(
+    monkeypatch: pytest.MonkeyPatch,
+    team_id: str,
+    see_on_the_writer: Callable[[str, MagicMock], Awaitable[None]],
+):
+    _install_store(
+        monkeypatch,
+        RustTeamRepository,
+        AsyncMock(return_value=None),
+        AsyncMock(return_value=_team_json(team_id=team_id)),
+    )
+    prisma_client: Final = _prisma_client_with_a_read_replica()
+    await see_on_the_writer(team_id, prisma_client)
+
+    team: Final = await _look_up_team_for_auth(team_id, prisma_client)
+
+    assert team.team_id == team_id
+
+
+@pytest.mark.asyncio
+async def test_a_team_an_earlier_read_found_is_found_on_the_writer_once_the_read_replica_misses_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    team_id: Final = "team-read-while-the-replica-was-down"
+    _install_store(
+        monkeypatch,
+        RustTeamRepository,
+        AsyncMock(side_effect=[_team_json(team_id=team_id), None]),
+        AsyncMock(return_value=_team_json(team_id=team_id)),
+    )
+    prisma_client: Final = _prisma_client_with_a_read_replica()
+    await _get_team_db_check(team_id=team_id, prisma_client=prisma_client)
+
+    team: Final = await _look_up_team_for_auth(team_id, prisma_client)
+
+    assert team.team_id == team_id
+
+
+@pytest.mark.asyncio
+async def test_a_writer_miss_that_started_before_another_request_created_the_team_does_not_hide_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    team_id: Final = "team-created-during-a-slower-writer-miss"
+    prisma_client: Final = _prisma_client_with_a_read_replica()
+
+    async def miss_while_another_request_creates_the_team() -> None:
+        await _create_team_on_upsert(team_id, prisma_client)
+
+    async def find_the_team() -> str:
+        return _team_json(team_id=team_id)
+
+    writer_answers: Final = iter((miss_while_another_request_creates_the_team, find_the_team))
+
+    async def read_on_the_writer(*_args: object, **_kwargs: object) -> str | None:
+        return await next(writer_answers)()
+
+    _install_store(
+        monkeypatch, RustTeamRepository, AsyncMock(return_value=None), AsyncMock(side_effect=read_on_the_writer)
+    )
+    with pytest.raises(auth_checks.TeamNotFoundError):
+        await _read_team_on_the_writer(team_id, prisma_client)
+
+    team: Final = await _look_up_team_for_auth(team_id, prisma_client)
+
+    assert team.team_id == team_id
+
+
+@pytest.mark.asyncio
+async def test_a_team_no_database_has_is_looked_up_only_on_the_read_replica(monkeypatch: pytest.MonkeyPatch):
+    reader: Final = AsyncMock(return_value=None)
+    writer: Final = AsyncMock(return_value=None)
+    _install_store(monkeypatch, RustTeamRepository, reader, writer)
+
+    with pytest.raises(auth_checks.TeamNotFoundError):
+        await _look_up_team_for_auth("idp-group-that-is-not-a-team", _prisma_client_with_a_read_replica())
+
+    assert (reader.await_count, writer.await_count) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_team_the_read_replica_does_not_have_is_not_found_while_the_writer_is_down(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _install_store(
+        monkeypatch,
+        RustTeamRepository,
+        AsyncMock(return_value=None),
+        AsyncMock(side_effect=native_database_failure("unreachable")),
+    )
+
+    with pytest.raises(auth_checks.TeamNotFoundError):
+        await _look_up_team_for_auth("idp-group-while-the-writer-is-down", _prisma_client_with_a_read_replica())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_id", "read_replica", "writer_reads_after_the_delete"),
+    [("team-deleted-on-one-database", False, 0), ("team-deleted-behind-a-read-replica", True, 1)],
+    ids=["one-database", "replica"],
+)
+async def test_a_team_deleted_since_this_worker_saw_it_on_the_writer_is_looked_up_there_at_most_once_more(
+    monkeypatch: pytest.MonkeyPatch, team_id: str, read_replica: bool, writer_reads_after_the_delete: int
+):
+    reader: Final = AsyncMock(return_value=None)
+    writer: Final = AsyncMock(side_effect=[_team_json(team_id=team_id), None, None])
+    _install_store(monkeypatch, RustTeamRepository, reader, writer)
+    prisma_client: Final = _prisma_client_with_a_read_replica() if read_replica else MagicMock()
+    await _read_team_on_the_writer(team_id, prisma_client)
+
+    for _ in range(2):
+        with pytest.raises(auth_checks.TeamNotFoundError):
+            await _look_up_team_for_auth(team_id, prisma_client)
+
+    assert (reader.await_count, writer.await_count - 1) == (2, writer_reads_after_the_delete)
 
 
 @pytest.mark.asyncio
@@ -3353,6 +3676,39 @@ async def test_file_search_inside_additional_tools_input_item_needs_a_vector_sto
                         "tools": [{"type": "file_search", "vector_store_ids": ["KBSTOREB"]}],
                     },
                     {"type": "message", "role": "user", "content": "what is in this KB?"},
+                ],
+            },
+        ),
+        denied_by,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deny_by_default", [False, True], ids=["legacy", "deny-by-default"])
+@pytest.mark.parametrize("update_kind", ["add", "replace"])
+@pytest.mark.parametrize(
+    ("key_vector_stores", "denied_by"),
+    [(["KBSTOREA"], _KEY_DENIED), (["KBSTOREB"], None)],
+    ids=["ungranted", "granted"],
+)
+async def test_file_search_inside_configuration_update_input_item_needs_a_vector_store_grant(
+    deny_by_default: bool, update_kind: str, key_vector_stores: list[str], denied_by: ProxyErrorTypes | None
+):
+    await _assert_rag_query_outcome(
+        _common_checks_for_rag_query(
+            {"vector_store_deny_by_default": deny_by_default},
+            _virtual_key(object_permission_id="key-permission"),
+            SimpleNamespace(vector_stores=key_vector_stores),
+            request_body={
+                "model": "gpt-4o-mini",
+                "input": [
+                    {"type": "message", "role": "user", "content": "what is in this KB?"},
+                    {
+                        "type": "configuration_update",
+                        "tools": {
+                            update_kind: [{"definition": {"type": "file_search", "vector_store_ids": ["KBSTOREB"]}}]
+                        },
+                    },
                 ],
             },
         ),
@@ -7658,6 +8014,8 @@ def _validation_cache():
     cache = MagicMock()
     cache.async_get_cache = AsyncMock(return_value=None)
     cache.async_set_cache = AsyncMock()
+    cache.lease = AsyncMock()
+    cache.async_set_leased = AsyncMock(return_value=True)
     return cache
 
 
@@ -7732,10 +8090,8 @@ async def test_resolve_end_user_matches_end_user_table(_validate_flag_on, monkey
         user_api_key_cache=cache,
     )
     assert result == "customer-123"
-    cache.async_set_cache.assert_awaited_once()
-    kwargs = cache.async_set_cache.await_args.kwargs
-    assert kwargs["key"] == AuthObject.end_user_validation("customer-123")
-    assert kwargs["value"] == "valid"
+    cache.lease.assert_awaited_once_with(AuthObject.end_user_validation("customer-123"))
+    cache.async_set_leased.assert_awaited_once_with(cache.lease.return_value, "valid", 300)
 
 
 @pytest.mark.asyncio
@@ -7816,9 +8172,7 @@ async def test_resolve_end_user_drops_codex_opaque_identifier(_validate_flag_on,
         user_api_key_cache=cache,
     )
     assert result is None
-    cache.async_set_cache.assert_awaited_once()
-    kwargs = cache.async_set_cache.await_args.kwargs
-    assert kwargs["value"] == "invalid"
+    cache.async_set_leased.assert_awaited_once_with(cache.lease.return_value, "invalid", 60)
 
 
 @pytest.mark.asyncio
@@ -11288,6 +11642,75 @@ def test_model_has_no_cost_mapping_resolves_model_group_alias():
     assert model_has_no_cost_mapping(model="unpriced-alias", llm_router=router) is True
 
 
+def _flagged_watsonx_router(model_name: str, model: str) -> "Router":
+    from litellm.router import Router
+
+    return Router(
+        model_list=[
+            {
+                "model_name": model_name,
+                "litellm_params": {"model": model, "api_key": "k", "use_in_pass_through": True, "project_id": "p-a"},
+            }
+        ]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_name", "model", "route", "request_body"),
+    [
+        pytest.param(
+            "watsonx/*",
+            "watsonx/*",
+            "/chat/completions",
+            {"model": "watsonx/*", "messages": [{"role": "user", "content": "hi"}]},
+            id="chat-route-sends-the-wildcard-name",
+        ),
+        pytest.param(
+            "watsonx/*",
+            "watsonx/*",
+            "/watsonx/ml/v1/text/generation",
+            {"model_id": "not-a-model/for-pricing-tests", "project_id": "p-a", "input": "hi"},
+            id="watsonx-route-names-a-served-model",
+        ),
+        pytest.param(
+            "internal/*",
+            "watsonx/not-a-model-for-pricing-tests",
+            "/watsonx/ml/v1/foundation_model_specs",
+            {"project_id": "p-a"},
+            id="watsonx-route-wildcard-name-serving-one-fixed-model",
+        ),
+    ],
+)
+async def test_common_checks_blocks_an_unpriced_wildcard_group_outside_a_watsonx_wildcard_pick(
+    monkeypatch, model_name, model, route, request_body
+):
+    monkeypatch.setattr(litellm, "block_requests_for_models_without_pricing", True)
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _run_common_checks(
+            model=None, llm_router=_flagged_watsonx_router(model_name, model), route=route, request_body=request_body
+        )
+
+    assert exc_info.value.type == ProxyErrorTypes.model_cost_map_missing
+
+
+@pytest.mark.asyncio
+async def test_common_checks_lets_a_watsonx_call_without_model_id_through_an_unpriced_wildcard_deployment(monkeypatch):
+    monkeypatch.setattr(litellm, "block_requests_for_models_without_pricing", True)
+
+    assert (
+        await _run_common_checks(
+            model=None,
+            llm_router=_flagged_watsonx_router("watsonx/*", "watsonx/*"),
+            route="/watsonx/ml/v1/foundation_model_specs",
+            request_body={"project_id": "p-a"},
+            valid_token=UserAPIKeyAuth(token="test-token", metadata={"allowed_passthrough_routes": ["/watsonx"]}),
+        )
+        is True
+    )
+
+
 def test_model_has_no_cost_mapping_no_model_or_router_is_false():
     from litellm.proxy.auth.auth_checks import model_has_no_cost_mapping
 
@@ -11386,14 +11809,22 @@ def test_model_has_no_cost_mapping_tiered_pricing_only_is_false():
 
 
 async def _run_common_checks(
-    model: str | None, llm_router: Optional["Router"], route: str = "/chat/completions"
+    model: str | None,
+    llm_router: Optional["Router"],
+    route: str = "/chat/completions",
+    request_body: Mapping[str, object] | None = None,
+    valid_token: UserAPIKeyAuth | None = None,
 ) -> bool:
     from fastapi import Request
 
     from litellm.proxy.auth.auth_checks import common_checks
 
     return await common_checks(
-        request_body={"model": model, "messages": [{"role": "user", "content": "hi"}]},
+        request_body=(
+            dict(request_body)
+            if request_body is not None
+            else {"model": model, "messages": [{"role": "user", "content": "hi"}]}
+        ),
         team_object=None,
         user_object=None,
         end_user_object=None,
@@ -11402,8 +11833,8 @@ async def _run_common_checks(
         route=route,
         llm_router=llm_router,
         proxy_logging_obj=MagicMock(),
-        valid_token=UserAPIKeyAuth(token="test-token"),
-        request=MagicMock(spec=Request),
+        valid_token=valid_token or UserAPIKeyAuth(token="test-token"),
+        request=MagicMock(spec=Request, scope={}),
     )
 
 
@@ -12606,6 +13037,50 @@ async def test_agent_key_acting_for_a_team_is_capped_at_that_teams_models():
     assert asked == ["team:team-a", "team:team-a"]
 
 
+def _router_with_only_team_bs_deployment_in(group: str) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-b_1",
+                "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "k"},
+                "model_info": {"team_id": "team-b", "access_groups": [group]},
+            }
+        ]
+    )
+
+
+async def _check_teamless_user_through_agent(user_role: str) -> list[str]:
+    load_team, load_user, asked = _caller_loaders(
+        None, LiteLLM_UserTable(user_id="u-1", user_role=user_role, models=["team-group"])
+    )
+    await _check_agent_caller_model_access(
+        model="model_name_team-b_1",
+        valid_token=_agent_key_acting_for(user_id="u-1", team_id=None),
+        llm_router=_router_with_only_team_bs_deployment_in("team-group"),
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=MagicMock(),
+        load_team=load_team,
+        load_user=load_user,
+    )
+    return asked
+
+
+@pytest.mark.asyncio
+async def test_agent_key_acting_for_a_teamless_proxy_admin_reaches_another_teams_deployment_through_a_group():
+    asked: Final = await _check_teamless_user_through_agent(LitellmUserRoles.PROXY_ADMIN.value)
+
+    assert asked == ["team:None", "user:u-1"]
+
+
+@pytest.mark.asyncio
+async def test_agent_key_acting_for_a_teamless_internal_user_is_refused_another_teams_deployment():
+    with pytest.raises(ProxyException) as refused:
+        await _check_teamless_user_through_agent(LitellmUserRoles.INTERNAL_USER.value)
+
+    assert refused.value.code == str(status.HTTP_403_FORBIDDEN)
+
+
 @pytest.mark.asyncio
 async def test_agent_key_acting_for_a_team_member_is_capped_at_the_members_scope():
     agent_key: Final = _agent_key_acting_for(user_id="alice", team_id="team-a")
@@ -12854,6 +13329,38 @@ async def test_managed_agent_model_policy_checks_dispatched_model(
         with pytest.raises((HTTPException, ModelAccessDeniedProxyException)) as failure:
             await checks
         assert str(getattr(failure.value, "status_code", getattr(failure.value, "code", None))) == "403"
+
+
+@pytest.mark.asyncio
+async def test_managed_agent_without_model_grants_is_refused_as_a_model_access_denial() -> None:
+    from litellm.proxy.auth.auth_checks import common_checks
+    from litellm.types.agents import AgentResponse
+
+    auth: Final = UserAPIKeyAuth(token="test-token", team_id="team")
+    auth.managed_agent_policy = AgentResponse(
+        agent_id="managed", agent_name="Managed", agent_card_params={}, object_permission={"models": []}
+    )
+
+    with pytest.raises(ModelAccessDeniedProxyException) as failure:
+        await common_checks(
+            request_body={"model": "fast", "messages": [{"role": "user", "content": "hi"}]},
+            team_object=None,
+            user_object=None,
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route="/v1/messages",
+            llm_router=None,
+            proxy_logging_obj=MagicMock(),
+            valid_token=auth,
+            request=MagicMock(spec=Request),
+        )
+
+    assert (failure.value.type, failure.value.code, failure.value.message) == (
+        ProxyErrorTypes.agent_model_access_denied,
+        "403",
+        "This agent has no model grants",
+    )
 
 
 @pytest.mark.asyncio
@@ -13394,3 +13901,37 @@ async def test_one_rows_skipped_email_does_not_hold_back_another_rows_fill() -> 
     third: Final = await _sign_in(table, claim_id="third", email="owner@example.com", cache=third_cache)
 
     assert third is not None and third.user_email == "owner@example.com"
+
+
+@pytest.mark.asyncio
+async def test_resolve_end_user_does_not_remember_unknown_when_the_id_is_registered_during_the_lookup(
+    _validate_flag_on, monkeypatch
+):
+    """A lookup that started before the customer was registered must not put "unknown" back after the
+    registration evicted it, or the new customer stays unbilled and unrestricted for another minute."""
+    from litellm.proxy.auth import auth_checks
+    from litellm.proxy.auth.auth_checks import resolve_and_validate_end_user_id
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    cache = UserApiKeyCache()
+    key = AuthObject.end_user_validation("customer-123")
+    registered = {"done": False}
+
+    async def _end_user_lookup(**_: object) -> object:
+        return MagicMock() if registered["done"] else None
+
+    async def _user_lookup_during_which_the_customer_is_registered(**_: object) -> None:
+        registered["done"] = True
+        await cache.async_delete_cache(key=key.key)
+
+    monkeypatch.setattr(auth_checks, "get_end_user_object", _end_user_lookup)
+    monkeypatch.setattr(auth_checks, "get_user_object", _user_lookup_during_which_the_customer_is_registered)
+
+    async def resolved() -> str | None:
+        return await resolve_and_validate_end_user_id(
+            raw_end_user_id="customer-123", prisma_client=MagicMock(), user_api_key_cache=cache
+        )
+
+    assert await resolved() is None
+    assert await cache.async_get_cache(key=key) is None
+    assert await resolved() == "customer-123"

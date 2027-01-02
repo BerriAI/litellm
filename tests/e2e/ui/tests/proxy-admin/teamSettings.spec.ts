@@ -109,11 +109,11 @@ test.describe("Proxy Admin - Team settings", () => {
     await page.getByRole("combobox", { name: "Select target model" }).click();
     await page.getByRole("option", { name: CHAT_MODEL_A, exact: true }).first().click();
     await page.getByRole("button", { name: "Add Alias" }).click();
+    const save = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith("/team/update"));
     await page.getByRole("button", { name: "Save Changes" }).click();
+    expect((await save).ok(), "saving the alias succeeds").toBe(true);
 
-    await expect
-      .poll(async () => (await teamInfo(page, teamId)).models, { message: "team lost its models", timeout: 20_000 })
-      .toEqual([CHAT_MODEL_A]);
+    expect((await teamInfo(page, teamId)).models, "team kept its models").toEqual([CHAT_MODEL_A]);
 
     const keyRes = await page.request.post("/key/generate", {
       headers: { Authorization: `Bearer ${masterKey()}` },

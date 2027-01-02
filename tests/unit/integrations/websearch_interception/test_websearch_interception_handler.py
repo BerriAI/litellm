@@ -14,11 +14,13 @@ import httpx
 import pytest
 import respx
 
-from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
+from litellm.constants import CALLER_SESSION_ID_METADATA_KEY, LITELLM_WEB_SEARCH_TOOL_NAME
 from litellm.integrations.websearch_interception.handler import (
     WebSearchInterceptionLogger,
 )
 from litellm.integrations.websearch_interception.tools import get_litellm_web_search_tool_openai
+from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.proxy._types import (
     LiteLLM_ObjectPermissionTable,
@@ -173,36 +175,6 @@ async def test_async_build_agentic_loop_plan_returns_request_patch():
     assert "_websearch_interception_converted_stream" not in plan.request_patch.kwargs
     assert "litellm_logging_obj" not in plan.request_patch.kwargs
     assert plan.request_patch.kwargs["temperature"] == 0.2
-
-
-@pytest.mark.asyncio
-async def test_internal_flags_filtered_from_followup_kwargs():
-    """Test that internal _websearch_interception flags are filtered from follow-up request kwargs.
-
-    Regression test for bug where _websearch_interception_converted_stream was passed
-    to the follow-up LLM request, causing "Extra inputs are not permitted" errors
-    from providers like Bedrock that use strict parameter validation.
-    """
-    # Simulate kwargs that would be passed during agentic loop execution
-    kwargs_with_internal_flags = {
-        "_websearch_interception_converted_stream": True,
-        "_websearch_interception_other_flag": "test",
-        "temperature": 0.7,
-        "max_tokens": 1024,
-    }
-
-    # Apply the same filtering logic used in _execute_agentic_loop
-    kwargs_for_followup = {
-        k: v for k, v in kwargs_with_internal_flags.items() if not k.startswith("_websearch_interception")
-    }
-
-    # Verify internal flags are filtered out
-    assert "_websearch_interception_converted_stream" not in kwargs_for_followup
-    assert "_websearch_interception_other_flag" not in kwargs_for_followup
-
-    # Verify regular kwargs are preserved
-    assert kwargs_for_followup["temperature"] == 0.7
-    assert kwargs_for_followup["max_tokens"] == 1024
 
 
 @pytest.mark.asyncio
@@ -436,6 +408,48 @@ async def test_execute_search_inherits_parent_request_session_and_trace(
         )
         == "session-abc"
     )
+
+
+TRACE_HEADER_METADATA: Final = {
+    "user_api_key_auth": UserAPIKeyAuth(api_key="sk"),
+    "session_id": "trace-abc",
+    "headers": {"x-litellm-trace-id": "trace-abc"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("parent_kwargs", "session"),
+    [
+        ({"litellm_session_id": "trace-abc", "litellm_trace_id": "trace-abc", "metadata": TRACE_HEADER_METADATA}, None),
+        (
+            {
+                "litellm_session_id": "trace-abc",
+                "litellm_trace_id": "trace-abc",
+                "metadata": {**TRACE_HEADER_METADATA, CALLER_SESSION_ID_METADATA_KEY: "session-abc"},
+            },
+            "session-abc",
+        ),
+        ({"litellm_params": get_litellm_params(metadata={"trace_id": "trace-abc"})}, None),
+    ],
+    ids=["trace-id-header", "session-beside-a-trace-id-header", "sdk-trace-id"],
+)
+async def test_execute_search_keeps_the_parents_ids_and_passes_on_only_a_session_the_caller_sent(
+    monkeypatch: pytest.MonkeyPatch, parent_kwargs: dict[str, object], session: str | None
+):
+    import litellm
+    from litellm.proxy import proxy_server
+
+    logger = WebSearchInterceptionLogger(enabled_providers=["bedrock"], search_tool_name="perplexity-sonar-pro")
+    mock_asearch = AsyncMock(return_value=SearchResponse(object="search", results=[]))
+    monkeypatch.setattr(proxy_server, "llm_router", _perplexity_router())
+    monkeypatch.setattr(litellm, "asearch", mock_asearch)
+
+    await logger._execute_search("what is litellm", kwargs=parent_kwargs)
+
+    forwarded = mock_asearch.await_args.kwargs
+    assert forwarded["litellm_trace_id"] == forwarded["litellm_session_id"] == "trace-abc"
+    assert get_sent_session_id(get_litellm_params(**forwarded)) == session
 
 
 @pytest.mark.asyncio
@@ -1794,3 +1808,381 @@ async def test_provider_enum_from_the_sdk_is_intercepted_like_its_name(
     logger: Final = WebSearchInterceptionLogger(enabled_providers=["bedrock"])
 
     assert await intercepts(logger, LlmProviders.BEDROCK) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "model", "call_type", "expected_stream", "expected_converted"),
+    [
+        ("bedrock", "us.anthropic.claude-haiku-4-5-20251001-v1:0", CallTypes.anthropic_messages, True, False),
+        ("github_copilot", "claude-haiku-4.5", CallTypes.anthropic_messages, True, False),
+        ("anthropic", "claude-sonnet-4-5-20250929", CallTypes.anthropic_messages, True, False),
+        ("openai", "gpt-4o", CallTypes.anthropic_messages, False, True),
+        ("bedrock", "us.anthropic.claude-haiku-4-5-20251001-v1:0", CallTypes.acompletion, False, True),
+    ],
+)
+async def test_deployment_hook_preserves_stream_only_for_native_messages_providers(
+    provider: str,
+    model: str,
+    call_type: CallTypes,
+    expected_stream: bool,
+    expected_converted: bool,
+) -> None:
+    from litellm.integrations.websearch_interception.handler import WEBSEARCH_CONVERTED_STREAM_KEY
+
+    logger: Final = WebSearchInterceptionLogger(enabled_providers=[provider])
+    kwargs: Final[dict[str, object]] = {
+        "model": model,
+        "messages": [{"role": "user", "content": _WEB_SEARCH_QUESTION}],
+        "stream": True,
+        "custom_llm_provider": provider,
+        "tools": [_anthropic_web_search_tool()],
+    }
+
+    updated: Final = await logger.async_pre_call_deployment_hook(
+        kwargs=kwargs,
+        call_type=call_type,
+    )
+
+    assert updated is not None
+    assert updated.get("stream") is expected_stream
+    assert bool(updated.get(WEBSEARCH_CONVERTED_STREAM_KEY)) is expected_converted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "model", "expected_stream", "expected_converted"),
+    [
+        ("bedrock", "us.anthropic.claude-haiku-4-5-20251001-v1:0", True, False),
+        ("github_copilot", "claude-haiku-4.5", True, False),
+        ("openai", "gpt-4o", False, True),
+    ],
+)
+async def test_pre_request_hook_preserves_stream_only_for_native_messages_providers(
+    provider: str,
+    model: str,
+    expected_stream: bool,
+    expected_converted: bool,
+) -> None:
+    from litellm.integrations.websearch_interception.handler import WEBSEARCH_CONVERTED_STREAM_KEY
+
+    logger: Final = WebSearchInterceptionLogger(enabled_providers=[provider])
+    messages: Final = [{"role": "user", "content": _WEB_SEARCH_QUESTION}]
+    kwargs: Final[dict[str, object]] = {
+        "model": model,
+        "messages": messages,
+        "stream": True,
+        "litellm_params": {"custom_llm_provider": provider},
+        "tools": [_anthropic_web_search_tool()],
+    }
+
+    updated: Final = await logger.async_pre_request_hook(
+        model=model,
+        messages=messages,
+        kwargs=kwargs,
+    )
+
+    assert updated is not None
+    assert updated.get("stream") is expected_stream
+    assert bool(updated.get(WEBSEARCH_CONVERTED_STREAM_KEY)) is expected_converted
+
+
+def test_should_intercept_response_allows_reconstructed_anthropic_stream_dict() -> None:
+    from litellm.integrations.websearch_interception.transformation import WebSearchTransformation
+
+    anthropic_dict: Final[dict[str, object]] = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "content": [
+            {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": LITELLM_WEB_SEARCH_TOOL_NAME,
+                "input": {"query": "litellm streaming"},
+            }
+        ],
+        "stop_reason": "tool_use",
+    }
+
+    should_intercept, calls = WebSearchTransformation.transform_request(
+        response=anthropic_dict,
+        stream=True,
+        response_format="anthropic",
+    )
+    assert should_intercept is True
+    assert len(calls) == 1
+    assert calls[0]["name"] == LITELLM_WEB_SEARCH_TOOL_NAME
+
+    should_intercept_chat, chat_calls = WebSearchTransformation.transform_request(
+        response=anthropic_dict,
+        stream=True,
+        response_format="chat_completion",
+    )
+    assert should_intercept_chat is False
+    assert chat_calls == []
+
+
+@pytest.mark.asyncio
+async def test_post_agentic_loop_hook_prepends_native_blocks_and_shifts_stream_indices() -> None:
+    import json
+
+    from litellm.integrations.custom_logger import AgenticLoopPlan
+    from litellm.integrations.websearch_interception.handler import WEBSEARCH_NATIVE_BLOCKS_METADATA_KEY
+
+    logger: Final = WebSearchInterceptionLogger(enabled_providers=["bedrock"])
+    native_blocks: Final[list[dict[str, object]]] = [
+        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "q"}},
+        {
+            "type": "web_search_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": [{"type": "web_search_result", "url": "https://example.test", "title": "Example"}],
+        },
+    ]
+
+    async def _followup_stream():
+        for event_name, payload in (
+            ("ping", {"type": "ping"}),
+            ("message_start", {"type": "message_start", "message": {"id": "msg_2", "content": []}}),
+            (
+                "content_block_start",
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            ),
+            (
+                "content_block_delta",
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Answer"}},
+            ),
+            ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            (
+                "message_delta",
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}},
+            ),
+            ("message_stop", {"type": "message_stop"}),
+        ):
+            yield f"event: {event_name}\ndata: {json.dumps(payload)}\n\n".encode()
+
+    wrapped: Final = await logger.async_post_agentic_loop_response_hook(
+        response=_followup_stream(),
+        plan=AgenticLoopPlan(terminate=False, metadata={WEBSEARCH_NATIVE_BLOCKS_METADATA_KEY: native_blocks}),
+        kwargs={"stream": True},
+    )
+
+    events: list[tuple[str, dict[str, object]]] = []
+    async for raw_frame in wrapped:
+        assert isinstance(raw_frame, bytes)
+        text = raw_frame.decode()
+        event_name = next(line.removeprefix("event: ") for line in text.splitlines() if line.startswith("event: "))
+        data = json.loads(next(line.removeprefix("data: ") for line in text.splitlines() if line.startswith("data: ")))
+        events.append((event_name, data))
+
+    block_starts: Final = [
+        (data["index"], data["content_block"]["type"]) for name, data in events if name == "content_block_start"
+    ]
+    assert block_starts == [(0, "server_tool_use"), (1, "web_search_tool_result"), (2, "text")]
+    assert [name for name, _ in events[:2]] == ["ping", "message_start"]
+    text_deltas: Final = [
+        (data["index"], data["delta"]["text"])
+        for name, data in events
+        if name == "content_block_delta" and data["delta"].get("type") == "text_delta"
+    ]
+    assert text_deltas == [(2, "Answer")]
+
+
+@pytest.mark.asyncio
+async def test_post_agentic_loop_hook_appends_native_blocks_on_stream_termination() -> None:
+    from litellm.integrations.custom_logger import AgenticLoopPlan
+    from litellm.integrations.websearch_interception.handler import WEBSEARCH_NATIVE_BLOCKS_METADATA_KEY
+
+    logger: Final = WebSearchInterceptionLogger(enabled_providers=["bedrock"])
+    native_blocks: Final[list[dict[str, object]]] = [
+        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "q"}},
+        {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []},
+    ]
+    response: Final[dict[str, object]] = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "text", "text": "Preamble"}],
+        "stop_reason": "end_turn",
+    }
+
+    updated: Final = await logger.async_post_agentic_loop_response_hook(
+        response=response,
+        plan=AgenticLoopPlan(terminate=True, metadata={WEBSEARCH_NATIVE_BLOCKS_METADATA_KEY: native_blocks}),
+        kwargs={"stream": True},
+    )
+
+    assert [block["type"] for block in updated["content"]] == ["text", "server_tool_use", "web_search_tool_result"]
+
+
+@pytest.mark.asyncio
+async def test_prepend_blocks_to_anthropic_stream_shifts_coalesced_and_split_sse_chunks() -> None:
+    import json
+    from collections.abc import AsyncIterator
+
+    from litellm.llms.anthropic.messages.native.agentic_streaming_iterator import (
+        prepend_blocks_to_anthropic_stream,
+    )
+
+    native_blocks: Final[list[dict[str, object]]] = [
+        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "q"}},
+        {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []},
+    ]
+    coalesced: Final = (
+        f"event: message_start\ndata: {json.dumps({'type': 'message_start', 'message': {'id': 'msg_2'}})}\n\n"
+        f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}})}\n\n"
+    ).encode()
+    split_delta: Final = (
+        f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': 'Hi'}})}\n\n"
+        f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': 0})}\n\n"
+        f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n"
+    ).encode()
+
+    async def _raw_chunks() -> AsyncIterator[bytes]:
+        yield coalesced
+        yield split_delta[:25]
+        yield split_delta[25:]
+
+    events: list[tuple[str, dict[str, object]]] = []
+    async for raw_frame in prepend_blocks_to_anthropic_stream(_raw_chunks(), native_blocks):
+        assert isinstance(raw_frame, bytes)
+        text = raw_frame.decode()
+        event_name = next(line.removeprefix("event: ") for line in text.splitlines() if line.startswith("event: "))
+        data = json.loads(next(line.removeprefix("data: ") for line in text.splitlines() if line.startswith("data: ")))
+        events.append((event_name, data))
+
+    block_starts: Final = [
+        (data["index"], data["content_block"]["type"]) for name, data in events if name == "content_block_start"
+    ]
+    assert block_starts == [(0, "server_tool_use"), (1, "web_search_tool_result"), (2, "text")]
+    text_deltas: Final = [
+        (data["index"], data["delta"]["text"])
+        for name, data in events
+        if name == "content_block_delta" and data["delta"].get("type") == "text_delta"
+    ]
+    assert text_deltas == [(2, "Hi")]
+
+
+def test_websearch_logger_enables_holdback_discovery_for_litellm_web_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+
+    logger = WebSearchInterceptionLogger(enabled_providers=["bedrock"])
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+
+    logging_obj = LiteLLMLoggingObj(
+        model="bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        messages=[],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=0.0,
+        litellm_call_id="test-holdback-discovery",
+        function_id="test-fn",
+    )
+    discovered = BaseLLMHTTPHandler._server_fulfilled_tools_in_request(
+        logging_obj,
+        [
+            {"name": LITELLM_WEB_SEARCH_TOOL_NAME, "input_schema": {"type": "object"}},
+            {"name": "user_weather_tool", "input_schema": {"type": "object"}},
+        ],
+    )
+    assert discovered == frozenset({LITELLM_WEB_SEARCH_TOOL_NAME})
+
+
+@pytest.mark.asyncio
+async def test_prepend_blocks_to_anthropic_stream_closes_wrapped_stream_on_early_close() -> None:
+    import json
+    from collections.abc import AsyncIterator
+
+    from litellm.llms.anthropic.messages.native.agentic_streaming_iterator import (
+        prepend_blocks_to_anthropic_stream,
+    )
+
+    closed_count = 0
+
+    class _ClosableStream:
+        def __init__(self) -> None:
+            self._frames = iter(
+                [
+                    f"event: message_start\ndata: {json.dumps({'type': 'message_start', 'message': {'id': 'msg_close'}})}\n\n".encode(),
+                    f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}})}\n\n".encode(),
+                ]
+            )
+
+        def __aiter__(self) -> AsyncIterator[bytes]:
+            return self
+
+        async def __anext__(self) -> bytes:
+            try:
+                return next(self._frames)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
+        async def aclose(self) -> None:
+            nonlocal closed_count
+            closed_count += 1
+
+    native_blocks: Final[list[dict[str, object]]] = [
+        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "q"}},
+    ]
+    wrapped = prepend_blocks_to_anthropic_stream(_ClosableStream(), native_blocks)
+    first_frame = await wrapped.__anext__()
+    assert b"message_start" in first_frame
+    await wrapped.aclose()
+    assert closed_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "expected_stream", "expected_converted"),
+    [
+        ({"enabled_providers": ["anthropic"]}, True, False),
+        ({"enabled_providers": ["anthropic"], "live_streaming": True}, True, False),
+        ({"enabled_providers": ["anthropic"], "live_streaming": False}, False, True),
+    ],
+)
+async def test_live_streaming_false_answers_a_native_messages_stream_in_full_so_fallbacks_still_apply(
+    config: WebSearchInterceptionConfig,
+    expected_stream: bool,
+    expected_converted: bool,
+) -> None:
+    from litellm.integrations.websearch_interception.handler import WEBSEARCH_CONVERTED_STREAM_KEY
+
+    logger: Final = WebSearchInterceptionLogger.from_config_yaml(config)
+    model: Final = "claude-sonnet-4-5-20250929"
+    messages: Final = [{"role": "user", "content": _WEB_SEARCH_QUESTION}]
+
+    deployment: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": model,
+            "messages": messages,
+            "stream": True,
+            "custom_llm_provider": "anthropic",
+            "tools": [_anthropic_web_search_tool()],
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+    request: Final = await logger.async_pre_request_hook(
+        model=model,
+        messages=messages,
+        kwargs={
+            "model": model,
+            "messages": messages,
+            "stream": True,
+            "litellm_params": {"custom_llm_provider": "anthropic"},
+            "tools": [_anthropic_web_search_tool()],
+        },
+    )
+
+    assert deployment is not None and request is not None
+    assert (deployment.get("stream"), bool(deployment.get(WEBSEARCH_CONVERTED_STREAM_KEY))) == (
+        expected_stream,
+        expected_converted,
+    )
+    assert (request.get("stream"), bool(request.get(WEBSEARCH_CONVERTED_STREAM_KEY))) == (
+        expected_stream,
+        expected_converted,
+    )

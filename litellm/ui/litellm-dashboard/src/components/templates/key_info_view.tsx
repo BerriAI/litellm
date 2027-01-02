@@ -5,6 +5,7 @@ import { lensEntityHref } from "@/components/lens/entityLinks";
 import { useUrlTab } from "@/hooks/useUrlTab";
 import ResourceActivity from "@/components/UsagePage/ResourceActivity";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { useRefreshCurrentUser } from "@/app/(dashboard)/hooks/currentUser/useCurrentUser";
 import { useModelAccessGroupNames } from "@/app/(dashboard)/hooks/models/useModels";
 import { useProjects } from "@/app/(dashboard)/hooks/projects/useProjects";
 import { useApplyUserBudgetToTeamKeys } from "@/app/(dashboard)/hooks/uiSettings/useApplyUserBudgetToTeamKeys";
@@ -28,6 +29,7 @@ import { modelOrAccessGroupHref, orgDetailHref, teamDetailHref, userDetailHref }
 import { BadgeLink } from "@/components/shared/BadgeLink";
 import { KeyInfoHeader, type KeyStatus } from "./KeyInfoHeader";
 import { usedUpBudget } from "./key_detail/canStillSpend";
+import { formatMoney } from "./key_detail/formatters";
 import { KeyOverview } from "./key_detail/KeyOverview";
 import { KeyTabsList } from "./key_detail/KeyTabsList";
 import KeySavingsTab from "./KeySavingsTab";
@@ -67,6 +69,8 @@ import { useMCPToolsets } from "@/app/(dashboard)/hooks/mcpServers/useMCPToolset
 import { useTeamMemberBudgets } from "@/app/(dashboard)/hooks/teams/useTeamMemberBudgets";
 import { extractMcpEntitlement } from "../mcp_server_management/mcpEntitlement";
 import ObjectPermissionsView from "../object_permissions_view";
+import { useAccessGroups } from "@/app/(dashboard)/hooks/accessGroups/useAccessGroups";
+import { mcpKeyOwnedAccessGroups } from "../mcp_server_management/effectiveMcpServers";
 import { RegenerateKeyModal } from "../organisms/RegenerateKeyModal";
 import { parseErrorMessage } from "../shared/errorUtils";
 import { appliedBudgets, type AppliedBudget } from "../shared/appliedBudgets";
@@ -125,6 +129,7 @@ export default function KeyInfoView({
   const controlPlane = useControlPlane();
   const enterpriseRegenTooltip = premiumUser ? undefined : t("keyDetail.keyInfoView.header.enterpriseOnly");
   const accessGroupNames = useModelAccessGroupNames();
+  const { data: accessGroups } = useAccessGroups();
   const activityDateRange = useActivityDateRange();
   const [activeTab, setActiveTab] = useUrlTab(
     ["overview", "activity", "lens", "savings", "auto-router-usage", "settings"],
@@ -140,6 +145,10 @@ export default function KeyInfoView({
   const { data: allMcpServers } = useMCPServers();
   const { data: allMcpToolsets } = useMCPToolsets();
   const [isEditing, setIsEditing] = useState(false);
+  const refreshCurrentUser = useRefreshCurrentUser();
+  useEffect(() => {
+    if (isEditing) void refreshCurrentUser();
+  }, [isEditing, refreshCurrentUser]);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [isRegenerateModalOpen, setIsRegenerateModalOpen] = useState(false);
@@ -317,9 +326,11 @@ export default function KeyInfoView({
       }
 
       // Handle object_permission updates
+      // An update refuses the account map a key reads back, and keeps the stored one when it is left out.
+      const { mcp_auth_profiles: _storedAccounts, ...storedPermission } = currentKeyData.object_permission ?? {};
       if (formValues.vector_stores !== undefined) {
         formValues.object_permission = {
-          ...currentKeyData.object_permission,
+          ...storedPermission,
           vector_stores: formValues.vector_stores || [],
         };
         // Remove vector_stores from the top level as it should be in object_permission
@@ -340,7 +351,7 @@ export default function KeyInfoView({
           return;
         }
         formValues.object_permission = {
-          ...(formValues.object_permission ?? currentKeyData.object_permission),
+          ...(formValues.object_permission ?? storedPermission),
           ...mcpEntitlement,
         };
       }
@@ -612,6 +623,11 @@ export default function KeyInfoView({
   );
   const budgetDisplay = (() => {
     if (hasOwnBudget) return `$${formatNumberWithCommas(currentKeyData.max_budget, 2)}`;
+    if (currentKeyData.budget_limits?.length) {
+      return currentKeyData.budget_limits
+        .map((window) => `${formatMoney(window.max_budget)} / ${window.budget_duration}`)
+        .join(", ");
+    }
     if (memberGate)
       return t("keyDetail.keyInfoView.budget.teamMemberBudget", {
         budget: formatNumberWithCommas(memberGate.maxBudget, 2),
@@ -902,6 +918,7 @@ export default function KeyInfoView({
                     userRole={userRole}
                     premiumUser={premiumUser}
                     editingMemberKeyAsTeamAdmin={editingMemberKeyAsTeamAdmin}
+                    isViewOnly={isViewOnly}
                   />
                 ) : (
                   <div className="space-y-4">
@@ -1247,6 +1264,14 @@ export default function KeyInfoView({
                       variant="inline"
                       className="pt-4 border-t border-border"
                       accessToken={accessToken}
+                      toolGrantingAccessGroups={mcpKeyOwnedAccessGroups(
+                        currentKeyData.access_group_ids ?? [],
+                        accessGroups,
+                        {
+                          teamId: currentKeyData.team_id,
+                          keyToken: currentKeyData.token,
+                        },
+                      )}
                     />
 
                     <LoggingSettingsView

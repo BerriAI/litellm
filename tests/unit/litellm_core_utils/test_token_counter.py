@@ -6,18 +6,22 @@ import copy
 import importlib
 import io
 import json
+import struct
 import sys
 import threading
 import time
 import wave
-from collections.abc import Callable, Collection, Mapping, Set
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
+from functools import partial
 from itertools import chain
 from queue import SimpleQueue
 from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch, sentinel
 
 import anyio.to_thread
+import httpx
 import pytest
 import tiktoken
 from PIL import Image
@@ -28,11 +32,14 @@ import litellm.constants
 from litellm import decode, encode, get_modified_max_tokens
 from litellm import token_counter as token_counter_old
 from litellm.constants import (
+    DEFAULT_IMAGE_HEIGHT,
+    DEFAULT_IMAGE_WIDTH,
     HUGGINGFACE_TOKENIZER_LOAD_RETRY_SECONDS,
     PDF_MAX_XOBJECT_DRAWS_PER_PAGE,
     TOKEN_COUNTER_MAX_CONCURRENT_COUNTS,
     TRUNCATED_BASE64_MARKER,
 )
+from litellm.google_genai.adapters.transformation import generate_content_body_to_completion
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.token_counter import (
     PdfDocumentPricing,
@@ -43,9 +50,12 @@ from litellm.litellm_core_utils.token_counter import (
     _get_extrapolating_count_function,
     _get_tiktoken_count_function,
     _resolve_exact_count,
+    _stated_capability,
     calculate_img_tokens,
+    deployment_input_tokens,
     estimate_image_tokens,
     estimate_media_block_tokens,
+    get_image_dimensions,
     has_only_text_content,
     high_detail_image_token_upper_bound,
     inline_pdf_token_delta,
@@ -54,6 +64,7 @@ from litellm.litellm_core_utils.token_counter import (
     messages_reach_token_count,
     offload_token_count,
     openai_tokenizer_encoding,
+    resize_image_high_res,
     split_embedding_input_tokens,
 )
 from litellm.litellm_core_utils.token_counter import token_counter as token_counter_new
@@ -155,14 +166,13 @@ def test_token_counter_counts_with_a_custom_openai_tokenizer_encoding():
 
 
 @pytest.mark.parametrize("model", ["gpt-5.6-luna", "openai/gpt-5.6-luna", "azure/gpt-5.6-luna"])
-def test_a_selected_tokenizer_never_overrides_an_openai_models_own_encoding(model: str):
+def test_a_custom_openai_tokenizer_never_overrides_an_openai_models_own_encoding(model: str):
     japanese: Final = "日本語のテキストを数えます。" * 50
     own_encoding: Final = openai_tokenizer_encoding(model)
-    selected: Final = litellm.utils.select_tokenizer(model)
-    assert selected["type"] == "openai_tokenizer"
-    assert len(own_encoding.encode(japanese)) != len(selected["tokenizer"].encode(japanese))
+    other: Final = {"type": "openai_tokenizer", "tokenizer": tiktoken.get_encoding("cl100k_base")}
+    assert len(own_encoding.encode(japanese)) != len(other["tokenizer"].encode(japanese))
 
-    assert token_counter_new(model=model, custom_tokenizer=selected, text=japanese) == token_counter_new(
+    assert token_counter_new(model=model, custom_tokenizer=other, text=japanese) == token_counter_new(
         model=model, text=japanese
     )
 
@@ -851,6 +861,42 @@ def test_token_counter_counts_a_malformed_schema_keyword_as_absent(malformed: ob
     assert _count_with_property_schema(malformed) == _count_with_property_schema(without_keyword)
 
 
+@pytest.mark.parametrize(
+    ("without_type", "explicit"),
+    [
+        ({"enum": ["red", "green"]}, {"type": "string", "enum": ["red", "green"]}),
+        (
+            {"type": ["string", "null"], "enum": ["red", "green"]},
+            {"type": "string", "enum": ["red", "green"]},
+        ),
+        (
+            {"type": "array", "items": {"enum": ["red", "green"]}},
+            {"type": "array", "items": {"type": "string", "enum": ["red", "green"]}},
+        ),
+        ({"enum": []}, {}),
+    ],
+    ids=["no_type", "type_list", "array_items", "empty_enum"],
+)
+def test_token_counter_counts_an_enum_without_a_single_type(without_type: object, explicit: object) -> None:
+    assert _count_with_property_schema(without_type) == _count_with_property_schema(explicit)
+
+
+@pytest.mark.parametrize(
+    ("literals", "as_strings"),
+    [
+        ([1, 2, 3], ["1", "2", "3"]),
+        ([True, False], ["true", "false"]),
+        (["red", None], ["red", "null"]),
+        ([{(1, 2): 3}], ["{(1, 2): 3}"]),
+    ],
+    ids=["integers", "booleans", "nullable_string", "not_json_serializable"],
+)
+def test_token_counter_counts_typeless_enum_literals_without_quotes(literals: object, as_strings: object) -> None:
+    unconstrained: Final = _count_with_property_schema({})
+    counted: Final = _count_with_property_schema({"enum": literals})
+    assert unconstrained < counted < _count_with_property_schema({"enum": as_strings})
+
+
 def _count_with_property_schema(property_schema: object) -> int:
     tool: Final = {
         "type": "function",
@@ -997,11 +1043,50 @@ def test_token_counter_counts_function_tools_like_chat_completions_tools_for_cha
     ) == token_counter_new(model=model, messages=list(_USER_MESSAGES), tools=[_openai_tool(function)])
 
 
-def test_token_counter_counts_a_gemini_parameters_json_schema_like_parameters():
+@pytest.mark.parametrize("model", ["DeepSeek-V4-Flash-0731", "databricks-qwen35-122b-a10b"])
+@pytest.mark.parametrize("schema_key", ["parametersJsonSchema", "parameters_json_schema", None])
+def test_token_counter_counts_a_gemini_declaration_schema_once_for_chat_template_families(
+    model: str, schema_key: str | None
+):
+    header: Final = {"name": _WEATHER_FUNCTION["name"], "description": _WEATHER_FUNCTION["description"]}
+    declaration: Final = header if schema_key is None else {**header, schema_key: _WEATHER_FUNCTION["parameters"]}
+    chat_function: Final = header if schema_key is None else _WEATHER_FUNCTION
+
+    assert token_counter_new(
+        model=model, messages=list(_USER_MESSAGES), tools=[_gemini_tool(declaration)]
+    ) == token_counter_new(model=model, messages=list(_USER_MESSAGES), tools=[_openai_tool(chat_function)])
+
+
+@pytest.mark.parametrize("model", ["DeepSeek-V4-Flash-0731", "databricks-qwen35-122b-a10b"])
+@pytest.mark.parametrize(
+    "schema_fields",
+    [
+        {"parameters": {}},
+        {"parametersJsonSchema": {}, "parameters": _WEATHER_FUNCTION["parameters"]},
+        {"parameters_json_schema": None, "parameters": _WEATHER_FUNCTION["parameters"]},
+        {"parameters": "not a schema"},
+    ],
+)
+def test_token_counter_counts_the_gemini_declaration_schema_the_generate_content_bridge_sends(
+    model: str, schema_fields: Mapping[str, object]
+):
+    google_tool: Final = _gemini_tool({"name": _WEATHER_FUNCTION["name"], **schema_fields})
+    bridged: Final = generate_content_body_to_completion(
+        {"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "tools": [google_tool]}, model
+    )
+    assert bridged is not None
+
+    assert token_counter_new(model=model, messages=list(_USER_MESSAGES), tools=[google_tool]) == token_counter_new(
+        model=model, messages=list(_USER_MESSAGES), tools=list(bridged["tools"])
+    )
+
+
+@pytest.mark.parametrize("schema_key", ["parametersJsonSchema", "parameters_json_schema"])
+def test_token_counter_counts_a_gemini_parameters_json_schema_like_parameters(schema_key: str):
     json_schema_function: Final = {
         "name": _WEATHER_FUNCTION["name"],
         "description": _WEATHER_FUNCTION["description"],
-        "parametersJsonSchema": _WEATHER_FUNCTION["parameters"],
+        schema_key: _WEATHER_FUNCTION["parameters"],
     }
 
     assert token_counter_new(
@@ -1009,6 +1094,29 @@ def test_token_counter_counts_a_gemini_parameters_json_schema_like_parameters():
     ) == token_counter_new(
         model="gemini-2.5-pro", messages=list(_USER_MESSAGES), tools=[_gemini_tool(_WEATHER_FUNCTION)]
     )
+
+
+@pytest.mark.parametrize("alias_key", ["parametersJsonSchema", "parameters_json_schema"])
+def test_token_counter_counts_a_chat_tools_parameters_not_a_schema_alias_beside_it(alias_key: str):
+    with_alias: Final = {**_WEATHER_FUNCTION, alias_key: {"type": "object"}}
+
+    assert token_counter_new(
+        model="gpt-4o", messages=list(_USER_MESSAGES), tools=[_openai_tool(with_alias)]
+    ) == token_counter_new(model="gpt-4o", messages=list(_USER_MESSAGES), tools=[_openai_tool(_WEATHER_FUNCTION)])
+
+
+@pytest.mark.parametrize("schema_key", ["parametersJsonSchema", "parameters_json_schema"])
+def test_token_counter_counts_the_json_schema_a_gemini_declaration_sends_over_its_parameters(schema_key: str):
+    json_schema_only: Final = {
+        "name": _WEATHER_FUNCTION["name"],
+        "description": _WEATHER_FUNCTION["description"],
+        schema_key: _WEATHER_FUNCTION["parameters"],
+    }
+    both: Final = {**json_schema_only, "parameters": {"type": "object"}}
+
+    assert token_counter_new(
+        model="gemini-2.5-pro", messages=list(_USER_MESSAGES), tools=[_gemini_tool(both)]
+    ) == token_counter_new(model="gemini-2.5-pro", messages=list(_USER_MESSAGES), tools=[_gemini_tool(json_schema_only)])
 
 
 # Azure AI Foundry DeepSeek-V4-Flash-0731 billed 295 prompt tokens for the weather tool with each of
@@ -1386,6 +1494,43 @@ def test_img_url_token_counter(img_url, monkeypatch):
 
     assert width is not None
     assert height is not None
+
+
+def _png_base64(width: int, height: int) -> str:
+    header: Final = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8 + struct.pack(">LL", width, height)
+    return base64.b64encode(header).decode()
+
+
+def test_get_image_dimensions_reads_base64_without_data_url_prefix() -> None:
+    assert get_image_dimensions(data=_png_base64(100, 200)) == (100, 200)
+
+
+def test_get_image_dimensions_raises_a_clear_error_when_url_fetch_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _refuse(client: object, url: str, **kwargs: object) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", _refuse)
+
+    with pytest.raises(ValueError, match="Could not fetch the image URL"):
+        get_image_dimensions(data="http://127.0.0.1:9/x.png")
+
+
+@pytest.mark.parametrize("prefix", ["", "data:image/png;base64,"])
+def test_get_image_dimensions_raises_for_truncated_image(prefix: str) -> None:
+    truncated: Final = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 4).decode()
+
+    with pytest.raises(struct.error):
+        get_image_dimensions(data=prefix + truncated)
+
+
+def test_high_detail_token_count_matches_for_base64_with_and_without_data_url_prefix() -> None:
+    encoded: Final = _png_base64(2000, 1000)
+
+    def _count(url: str) -> int:
+        content: Final = [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]
+        return token_counter_new(model="gpt-4o", messages=[{"role": "user", "content": content}])
+
+    assert _count(encoded) == _count(f"data:image/png;base64,{encoded}")
 
 
 def test_token_encode_disallowed_special():
@@ -2555,6 +2700,151 @@ def test_token_counter_with_tool_reference_block():
     assert tokens_empty >= 0
 
 
+@pytest.mark.parametrize("model", ["gpt-4o", "azure/gpt-4o", "openai/gpt-5.9"])
+@pytest.mark.parametrize("refusal", ["I cannot help with that request.", ""])
+def test_assistant_refusal_part_counts_like_the_same_words_in_a_text_part(refusal: str, model: str) -> None:
+    def history(part: Mapping[str, object]) -> list[dict[str, object]]:
+        return [
+            {"role": "user", "content": "A request"},
+            {"role": "assistant", "content": [part]},
+            {"role": "user", "content": "Please suggest a safe alternative."},
+        ]
+
+    as_refusal: Final = history({"type": "refusal", "refusal": refusal})
+    as_text: Final = token_counter_new(model=model, messages=history({"type": "text", "text": refusal}))
+
+    assert token_counter_new(model=model, messages=as_refusal) == as_text
+    assert messages_reach_token_count(model=model, messages=as_refusal, threshold=as_text)
+    assert not messages_reach_token_count(model=model, messages=as_refusal, threshold=as_text + 1)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "anthropic/claude-sonnet-4-5",
+        "gemini/gemini-2.5-flash",
+        "vertex_ai/gemini-2.5-pro",
+        "bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0",
+        "",
+    ],
+)
+def test_refusal_part_stays_uncountable_for_a_model_whose_provider_is_not_sent_the_refusal_turn(model: str) -> None:
+    history: Final = [
+        {"role": "user", "content": "A request"},
+        {"role": "assistant", "content": [{"type": "refusal", "refusal": "I cannot help with that request."}]},
+        {"role": "user", "content": "Please suggest a safe alternative."},
+    ]
+
+    with pytest.raises(UnsupportedContentTypeError, match="refusal"):
+        token_counter_new(model=model, messages=history)
+    with pytest.raises(UnsupportedContentTypeError, match="refusal"):
+        messages_reach_token_count(model=model, messages=history, threshold=1_000)
+
+
+def _history_with_assistant_parts(*parts: Mapping[str, object]) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "Which option is cheaper?"},
+        {"role": "assistant", "content": [*parts, {"type": "text", "text": "The second one."}]},
+        {"role": "user", "content": "Why?"},
+    ]
+
+
+_REASONING_SUMMARY: Final = "Compare both prices first."
+_REASONING_CONTENT: Final = "The second option costs less per unit."
+
+
+_REASONING_MODELS: Final = (
+    "mistral/mistral-small-latest",
+    "gemini/gemini-2.5-flash",
+    "anthropic/claude-sonnet-4-5",
+    "databricks/databricks-claude-sonnet-4",
+    "gpt-4o",
+    "",
+)
+_REASONING_ENCRYPTED_CONTENT: Final = "gAAAA" + "Q9xZ7bK2" * 2_000
+
+
+@pytest.mark.parametrize("model", _REASONING_MODELS)
+@pytest.mark.parametrize(
+    "unsent_fields",
+    [
+        {"summary": [], "encrypted_content": _REASONING_ENCRYPTED_CONTENT},
+        {"content": [{"type": "reasoning_text", "text": _REASONING_CONTENT}], "status": "completed"},
+        {"text": "", "summary": None, "encrypted_content": _REASONING_CONTENT},
+        {},
+    ],
+)
+def test_reasoning_item_without_text_or_summary_adds_no_tokens(unsent_fields: Mapping[str, object], model: str) -> None:
+    with_reasoning: Final = _history_with_assistant_parts({"type": "reasoning", "id": "rs_1", **unsent_fields})
+    without: Final = token_counter_new(model=model, messages=_history_with_assistant_parts())
+
+    assert token_counter_new(model=model, messages=with_reasoning) == without
+    assert messages_reach_token_count(model=model, messages=with_reasoning, threshold=without)
+    assert not messages_reach_token_count(model=model, messages=with_reasoning, threshold=without + 1)
+
+
+@pytest.mark.parametrize("model", _REASONING_MODELS)
+@pytest.mark.parametrize(
+    ("sent_fields", "carried_texts"),
+    [
+        ({"summary": [{"type": "summary_text", "text": _REASONING_SUMMARY}]}, [_REASONING_SUMMARY]),
+        ({"summary": _REASONING_SUMMARY}, [_REASONING_SUMMARY]),
+        (
+            {"summary": [{"type": "summary_text", "text": "", "signature": _REASONING_CONTENT}]},
+            [_REASONING_CONTENT],
+        ),
+        (
+            {"text": _REASONING_CONTENT, "summary": [{"type": "summary_text", "text": _REASONING_SUMMARY}]},
+            [_REASONING_CONTENT, _REASONING_SUMMARY],
+        ),
+    ],
+)
+def test_reasoning_item_counts_its_text_and_summary_and_nothing_else(
+    sent_fields: Mapping[str, object], carried_texts: Sequence[str], model: str
+) -> None:
+    replayed: Final = _history_with_assistant_parts(
+        {
+            "type": "reasoning",
+            "id": "rs_1",
+            "status": "completed",
+            "encrypted_content": _REASONING_ENCRYPTED_CONTENT,
+            **sent_fields,
+        }
+    )
+    sent_only: Final = token_counter_new(
+        model=model, messages=_history_with_assistant_parts({"type": "reasoning", **sent_fields})
+    )
+    carried: Final = token_counter_new(
+        model=model,
+        messages=_history_with_assistant_parts(*({"type": "text", "text": text} for text in carried_texts)),
+    )
+
+    assert token_counter_new(model=model, messages=replayed) == sent_only
+    assert sent_only >= carried
+    assert messages_reach_token_count(model=model, messages=replayed, threshold=sent_only)
+    assert not messages_reach_token_count(model=model, messages=replayed, threshold=sent_only + 1)
+
+
+@pytest.mark.parametrize("model", _REASONING_MODELS)
+def test_reasoning_item_with_only_a_text_counts_as_that_text(model: str) -> None:
+    with_reasoning: Final = _history_with_assistant_parts({"type": "reasoning", "id": "rs_1", "text": _REASONING_SUMMARY})
+    as_text: Final = _history_with_assistant_parts({"type": "text", "text": _REASONING_SUMMARY})
+
+    assert token_counter_new(model=model, messages=with_reasoning) == token_counter_new(model=model, messages=as_text)
+
+
+def test_reasoning_item_summary_padding_is_never_counted_as_free() -> None:
+    plain: Final = token_counter_new(model="gpt-4o", messages=_history_with_assistant_parts({"type": "reasoning"}))
+    padded: Final = token_counter_new(
+        model="gpt-4o",
+        messages=_history_with_assistant_parts(
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "x"}] * 2_000}
+        ),
+    )
+
+    assert padded - plain >= 2_000
+
+
 def test_count_content_list_rejects_unknown_type():
     """
     An unrecognized content block type must raise, naming the type, so a
@@ -2922,6 +3212,14 @@ def test_anthropic_image_block_with_empty_base64_data():
         ),
         (
             {
+                "type": "mcp_tool_result",
+                "tool_use_id": "mcp_1",
+                "content": {"type": "text", "text": "Streaming added."},
+            },
+            "Streaming added.",
+        ),
+        (
+            {
                 "type": "bash_code_execution_tool_result",
                 "tool_use_id": "srv_1",
                 "content": {
@@ -3005,6 +3303,31 @@ def test_token_counter_counts_server_tool_errors(tool: str) -> None:
         "content": {"type": f"{tool}_tool_result_error", "error_code": "unavailable"},
     }
     assert _count_content_list(len, [block], False, None) == len("unavailable")
+
+
+@pytest.mark.parametrize(
+    ("media", "expected"),
+    (
+        ({"type": "image", "source": {"type": "url", "url": "https://example.invalid/a.png"}}, None),
+        (
+            {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "Streaming added."}},
+            len("Streaming added."),
+        ),
+    ),
+    ids=("image", "document"),
+)
+def test_token_counter_counts_a_single_media_block_in_a_tool_result_like_a_one_item_list(
+    media: Mapping[str, object], expected: int | None
+) -> None:
+    from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
+    from litellm.litellm_core_utils.token_counter import _count_content_list
+
+    def count(content: object) -> int:
+        return _count_content_list(
+            len, [{"type": "mcp_tool_result", "tool_use_id": "mcp_1", "content": content}], True, None
+        )
+
+    assert count(media) == count([media]) == (DEFAULT_IMAGE_TOKEN_COUNT if expected is None else expected)
 
 
 @pytest.mark.parametrize(
@@ -3634,10 +3957,203 @@ def test_openai_fine_tunes_count_like_their_base_model(fine_tune: str, base_mode
     ],
 )
 def test_non_openai_models_keep_pricing_pdf_pages_as_claude_renders_them(model: str):
-    """Only known OpenAI and Azure OpenAI models switch to OpenAI's PDF billing, so an empty or unknown model keeps
-    Claude's text plus rendered page image, 1534 tokens for a blank Letter page."""
+    """Only known OpenAI, Azure OpenAI and Gemini models switch to their provider's PDF billing, so an empty or unknown
+    model keeps Claude's text plus rendered page image, 1534 tokens for a blank Letter page."""
     assert _pdf_cost(model, _pdf_base64(("",))) == 1534
     assert _pdf_cost(model, _pdf_base64((_REVENUE_LINE,))) == _text_cost(model, _REVENUE_LINE) + 1534
+
+
+@pytest.mark.parametrize(
+    "wrap", [_as_pdf_document, _as_pdf_file, _as_pdf_tool_result], ids=["document", "file", "tool_result"]
+)
+@pytest.mark.parametrize(
+    ("model", "page_tokens"),
+    [
+        ("gemini/gemini-3.8-flash", 560),
+        ("vertex_ai/gemini-3-flash-preview", 560),
+        ("gemini/gemini-4-argon", 560),
+        ("gemini/gemini-flash-latest", 560),
+        ("vertex_ai/gemini-2.5-flash", 258),
+        ("gemini/gemini-2.5-pro", 258),
+    ],
+)
+def test_gemini_prices_every_pdf_page_at_one_flat_rate(
+    model: str, page_tokens: int, wrap: Callable[[str], Mapping[str, object]]
+):
+    """Gemini bills a PDF page the same whatever it holds: on 2026-12-22 countTokens billed 560 tokens a page on
+    gemini-3.8-flash, gemini-3-flash-preview, gemini-3.1-flash-lite, gemini-4-argon and gemini-flash-latest, and 258
+    a page on Vertex gemini-2.5-flash and gemini-2.5-pro, for 2 to 110 pages of a text ledger
+    (https://ai.google.dev/gemini-api/docs/media-resolution gives 560 for Gemini 3's default PDF resolution).
+
+    Before the fix Gemini got Claude's text plus rendered page image, 228484 tokens for that 110-page ledger against
+    Gemini's 61600, so /v1/messages compaction fired on the first turn and looped.
+    """
+    text_pages: Final = _pdf_base64((_REVENUE_LINE, _HEADCOUNT_LINE))
+    blank_posters: Final = _pdf_base64(("", ""), 2448, 3168)
+    scanned_pages: Final = _pdf_base64(("", ""), xobjects=(_ONE_PIXEL_IMAGE,), drawing=_DRAW_X0)
+
+    assert _pdf_cost(model, text_pages, wrap) == 2 * page_tokens
+    assert _pdf_cost(model, blank_posters, wrap) == 2 * page_tokens
+    assert _pdf_cost(model, scanned_pages, wrap) == 2 * page_tokens
+
+
+@pytest.mark.parametrize(
+    "wrap", [_as_pdf_document, _as_pdf_file, _as_pdf_tool_result], ids=["document", "file", "tool_result"]
+)
+@pytest.mark.parametrize(
+    ("model", "one_page_tokens"), [("vertex_ai/gemini-2.5-flash", 1290), ("gemini/gemini-3.8-flash", 560)]
+)
+def test_gemini_2_prices_a_one_page_pdf_at_five_pages(
+    model: str, one_page_tokens: int, wrap: Callable[[str], Mapping[str, object]]
+):
+    """On 2026-12-22 Vertex gemini-2.5-flash countTokens billed a lone PDF page at 1290 tokens for every page size from
+    100x100 to A3, and 258 a page from two pages up, while gemini-3.8-flash billed a lone page at its usual 560.
+
+    Pricing the lone page at 258 let a request about 1,000 tokens over a key's ITPM limit through."""
+    letter_page: Final = _pdf_base64((_REVENUE_LINE,))
+    tiny_page: Final = _pdf_base64(("",), 100, 100)
+
+    assert _pdf_cost(model, letter_page, wrap) == one_page_tokens
+    assert _pdf_cost(model, tiny_page, wrap) == one_page_tokens
+    assert inline_pdf_token_delta(
+        "", [{"role": "user", "content": [_document(letter_page)]}], "gemini_2"
+    ) == 1290 - _pdf_cost("", letter_page)
+
+
+def _as_pdf_file_asking(pdf_base64: str, ask: Mapping[str, str], *, on_part: bool) -> Mapping[str, object]:
+    file: Final = {"filename": "report.pdf", "file_data": "data:application/pdf;base64," + pdf_base64}
+    return {"type": "file", **ask, "file": file} if on_part else {"type": "file", "file": {**file, **ask}}
+
+
+@pytest.mark.parametrize(("detail", "page_tokens"), [("low", 560), ("medium", 560), ("high", 1120), ("auto", 560)])
+@pytest.mark.parametrize(
+    ("key", "on_part"),
+    [("detail", False), ("detail", True), ("resolution", False)],
+    ids=["file_detail", "part_detail", "file_resolution"],
+)
+def test_a_file_parts_detail_raises_gemini_3_pdf_pages_to_the_high_rate_and_never_lowers_them(
+    detail: str, page_tokens: int, key: str, on_part: bool
+):
+    """On 2026-12-22 gemini-3.8-flash billed a one-page PDF at 275, 529 and 1111 tokens for detail low, none and high
+    on the native route, and at 528 for all three on Vertex AI's OpenAI-compatible route, which gets the part as an
+    image_url without its detail. A count sees only the model name, so it takes the higher bill: high raises a page to
+    1120 and low keeps 560. Gemini 2 applies a detail to the whole request, so its pages keep their default rate."""
+    two_pages: Final = _pdf_base64((_REVENUE_LINE, _HEADCOUNT_LINE))
+    asking: Final = partial(_as_pdf_file_asking, ask={key: detail}, on_part=on_part)
+
+    assert _pdf_cost("gemini/gemini-3.8-flash", two_pages, asking) == 2 * page_tokens
+    assert _pdf_cost("google/gemini-3.8-flash", two_pages, asking) == 2 * page_tokens
+    assert _pdf_cost("vertex_ai/gemini-2.5-flash", two_pages, asking) == 2 * 258
+    assert _pdf_cost("my-private-model", two_pages, asking) == _pdf_cost("my-private-model", two_pages, _as_pdf_file)
+
+
+_BEDROCK_DEEPSEEK_R1_MODELS: Final = ("bedrock/us.deepseek.r1-v1:0", "bedrock/converse/deepseek.r1-v1:0")
+
+
+@pytest.mark.parametrize(
+    "wrap", [_as_pdf_document, _as_pdf_file, _as_pdf_tool_result], ids=["document", "file", "tool_result"]
+)
+@pytest.mark.parametrize("model", _BEDROCK_DEEPSEEK_R1_MODELS)
+def test_a_text_only_model_that_reads_pdfs_prices_each_page_as_its_text_with_no_page_image(
+    model: str, wrap: Callable[[str], Mapping[str, object]]
+):
+    """Bedrock DeepSeek R1 reads a PDF as its page text and bills no page image: on 2026-12-08 Converse billed
+    us.deepseek.r1-v1:0 125 for one sparse text page and 59 for one scanned page, against 13 for the bare prompt.
+
+    Before the fix R1 got Claude's pricing, about 1600 tokens for the sparse page.
+    """
+    assert _pdf_cost(model, _pdf_base64((_REVENUE_LINE,)), wrap) == _text_cost(model, _REVENUE_LINE)
+    assert _pdf_cost(model, _pdf_base64((_REVENUE_LINE, _HEADCOUNT_LINE)), wrap) == _text_cost(
+        model, _REVENUE_LINE, _HEADCOUNT_LINE
+    )
+    assert _pdf_cost(model, _pdf_base64(("",)), wrap) == 0
+    scanned_page: Final = _pdf_base64(("",), xobjects=(_ONE_PIXEL_IMAGE,), drawing=_DRAW_X0)
+    assert _pdf_cost(model, scanned_page, wrap) == 0
+
+
+@pytest.mark.parametrize("model", _BEDROCK_DEEPSEEK_R1_MODELS)
+def test_a_text_only_model_that_reads_pdfs_adds_the_document_wrapper_once_per_pdf(model: str):
+    """Bedrock wraps each PDF R1 reads in about 46 tokens: on 2026-12-08 Converse billed us.deepseek.r1-v1:0 59 for
+    a prompt with one scanned page and 13 for the same prompt with no document."""
+    prompt: Final = {"type": "text", "text": "Summarize this document in one word."}
+    without_pdf: Final = _count_user_content([prompt], model)
+    blank_pdf: Final = _as_pdf_document(_pdf_base64(("",)))
+
+    assert _count_user_content([prompt, blank_pdf], model) - without_pdf == 46
+    assert _count_user_content([prompt, blank_pdf, blank_pdf], model) - without_pdf == 92
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "blank_page_cost"),
+    [
+        ({"supports_pdf_input": True, "supports_vision": False}, 0),
+        ({"supports_pdf_input": True}, 1534),
+        ({"supports_pdf_input": True, "supports_vision": True}, 1534),
+        ({"supports_vision": False}, 1534),
+        ({"supports_pdf_input": False, "supports_vision": False}, 1534),
+    ],
+    ids=["reads-pdfs-sees-no-images", "reads-pdfs", "reads-pdfs-and-images", "sees-no-images", "reads-neither"],
+)
+def test_only_a_model_stated_to_read_pdfs_but_see_no_images_prices_pages_as_text(
+    monkeypatch: pytest.MonkeyPatch, capabilities: Mapping[str, bool], blank_page_cost: int
+):
+    monkeypatch.setitem(litellm.model_cost, "my-pdf-model", {"litellm_provider": "bedrock", **capabilities})
+
+    assert _pdf_cost("bedrock/my-pdf-model", _pdf_base64(("",))) == blank_page_cost
+
+
+@dataclass(frozen=True, slots=True)
+class _ReadCountingCostMap(Mapping[str, object]):
+    rows: Mapping[str, object]
+    reads: SimpleQueue[str]
+
+    def __getitem__(self, key: str) -> object:
+        self.reads.put(key)
+        return self.rows[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.rows)
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+
+_HI: Final = ({"role": "user", "content": [{"type": "text", "text": "hi"}]},)
+
+
+def _counts_and_cost_map_reads_behind(monkeypatch: pytest.MonkeyPatch, prefix: str) -> tuple[tuple[int, int], int]:
+    reads: Final = SimpleQueue[str]()
+    with monkeypatch.context() as patched:
+        patched.setattr(litellm, "model_cost", _ReadCountingCostMap(litellm.model_cost, reads))
+        counts: Final = (
+            token_counter_new(model=f"{prefix}gpt-4o", messages=list(_HI)),
+            _pdf_cost(prefix + _BEDROCK_DEEPSEEK_R1_MODELS[0], _pdf_base64((_REVENUE_LINE,))),
+        )
+    return counts, reads.qsize()
+
+
+def test_a_model_name_with_thousands_of_leading_segments_reads_no_more_cost_map_rows_than_a_shorter_one(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    expected: Final = (
+        token_counter_new(model="gpt-4o", messages=list(_HI)),
+        _text_cost(_BEDROCK_DEEPSEEK_R1_MODELS[0], _REVENUE_LINE),
+    )
+    shorter_counts, shorter_reads = _counts_and_cost_map_reads_behind(monkeypatch, "a/" * 1_024)
+    longer_counts, longer_reads = _counts_and_cost_map_reads_behind(monkeypatch, "a/" * 32_768)
+
+    assert shorter_counts == longer_counts == expected
+    assert longer_reads <= shorter_reads
+
+
+def test_every_cost_map_row_is_still_found_behind_a_routing_prefix():
+    missed: Final = tuple(
+        key
+        for key, entry in litellm.model_cost.items()
+        if _stated_capability(f"router/{key}", "litellm_provider") != entry.get("litellm_provider")
+    )
+
+    assert missed == ()
 
 
 def test_messages_reach_token_count_prices_pdf_pages_like_token_counter():
@@ -3797,6 +4313,25 @@ def test_repricing_inline_pdfs_for_openai_moves_each_occurrence_by_its_page_pric
     assert inline_pdf_token_delta("", twice, "openai") == 2 * (13 - 2 * 1534)
 
 
+def test_repricing_inline_pdfs_as_text_drops_each_page_image_and_adds_the_document_wrapper():
+    document: Final = _document(_pdf_base64((_REVENUE_LINE, "")))
+    once: Final = [{"role": "user", "content": [document]}]
+    twice: Final = [{"role": "user", "content": [document, document]}]
+
+    assert inline_pdf_token_delta("", once, "text") == 46 - 2 * 1534
+    assert inline_pdf_token_delta("", twice, "text") == 2 * (46 - 2 * 1534)
+    assert inline_pdf_token_delta(_BEDROCK_DEEPSEEK_R1_MODELS[0], once, "claude") == 2 * 1534 - 46
+
+
+@pytest.mark.parametrize(("model", "page_tokens"), [("gemini/gemini-3.8-flash", 560), ("vertex_ai/gemini-2.5-flash", 258)])
+def test_repricing_a_pdf_counted_for_gemini_moves_each_page_from_its_flat_rate(model: str, page_tokens: int):
+    once: Final = [{"role": "user", "content": [_document(_pdf_base64((_REVENUE_LINE, "")))]}]
+
+    assert inline_pdf_token_delta(model, once, "claude") == _text_cost(model, _REVENUE_LINE) + 2 * (1534 - page_tokens)
+    assert inline_pdf_token_delta("", once, "gemini") == 2 * 560 - 2 * 1534 - _text_cost("", _REVENUE_LINE)
+    assert inline_pdf_token_delta("", once, "gemini_2") == 2 * 258 - 2 * 1534 - _text_cost("", _REVENUE_LINE)
+
+
 def _web_fetch_of(document: Mapping[str, object]) -> dict[str, object]:
     return {
         "type": "web_fetch_tool_result",
@@ -3922,7 +4457,17 @@ def test_repricing_leaves_every_prompt_without_a_counted_readable_pdf_alone(
 
 
 @pytest.mark.parametrize(
-    ("width", "height", "expected"), [(256, 256, 262), (512, 512, 262), (768, 768, 772), (1024, 1024, 772)]
+    ("width", "height", "expected"),
+    [
+        (256, 256, 262),
+        (512, 512, 262),
+        (768, 768, 772),
+        (1024, 1024, 772),
+        (1000, 700, 772),
+        (700, 1000, 772),
+        (3000, 700, 772),
+        (2000, 1000, 1112),
+    ],
 )
 @pytest.mark.parametrize("detail", [None, "auto", "high"])
 def test_inline_auto_images_count_high_detail_tiles(width: int, height: int, expected: int, detail: str | None) -> None:
@@ -3932,6 +4477,44 @@ def test_inline_auto_images_count_high_detail_tiles(width: int, height: int, exp
     messages = [{"role": "user", "content": [{"type": "image_url", "image_url": image_url}]}]
 
     assert token_counter_new(model="gpt-4o", messages=messages) == expected
+
+
+def _high_detail_image_tokens(model: str, width: int, height: int) -> int:
+    image_url: Final = {"url": _png_data_url(width, height), "detail": "high"}
+    with_image: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": image_url}]}]
+    return token_counter_new(model=model, messages=with_image) - token_counter_new(
+        model=model, messages=[{"role": "user", "content": []}]
+    )
+
+
+@pytest.mark.parametrize("model", ["gpt-4o-2024-08-06", "gpt-4.1", "openai/gpt-4o", "azure/gpt-4o"])
+@pytest.mark.parametrize(
+    ("width", "height", "expected"),
+    [(1000, 700, 765), (700, 1000, 765), (769, 100, 425), (3000, 700, 765), (2000, 1000, 1105)],
+)
+def test_models_billed_at_native_size_do_not_upscale_small_images(
+    model: str, width: int, height: int, expected: int
+) -> None:
+    assert _high_detail_image_tokens(model, width, height) == expected
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "expected"),
+    [(1000, 700, (1000, 700)), (700, 1000, (700, 1000)), (3000, 700, (2000, 466)), (2000, 1000, (1536, 768))],
+)
+def test_resize_image_high_res_keeps_images_within_the_limits(
+    width: int, height: int, expected: tuple[int, int]
+) -> None:
+    assert resize_image_high_res(width=width, height=height) == expected
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["gpt-4.1-mini", "gpt-4o-mini", "gpt-5", "claude-haiku-4-5", "anthropic/claude-sonnet-4-5", "gemini/gemini-2.5-pro"],
+)
+@pytest.mark.parametrize(("width", "height", "expected"), [(1000, 700, 1105), (700, 1000, 1105), (769, 100, 765)])
+def test_other_models_keep_their_image_estimate(model: str, width: int, height: int, expected: int) -> None:
+    assert _high_detail_image_tokens(model, width, height) == expected
 
 
 @pytest.mark.parametrize("image_format", ["PNG", "JPEG", "GIF", "WEBP"])
@@ -4026,6 +4609,87 @@ def test_image_estimate_uses_model_resolution_and_detail(
     model: str, width: int, height: int, detail: str, expected: int
 ) -> None:
     assert estimate_image_tokens(model, _png_data_url(width, height), detail) == expected
+
+
+# Voyage bills one token per 560 pixels and each image as 50,000 to 2,000,000 pixels, verified 2026-12-12:
+# https://docs.voyageai.com/docs/multimodal-embeddings and https://docs.voyageai.com/docs/pricing
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (_png_data_url(1024, 768), 1405),
+        (_png_data_url(100, 100), 90),
+        (_png_data_url(4000, 4000), 3572),
+        ("https://example.com/photo.png", 90),
+        ("data:image/png;base64,AAAA", 3572),
+    ],
+    ids=["mid_size", "below_billed_minimum", "above_billed_maximum", "remote_url", "unreadable_inline"],
+)
+def test_voyage_image_estimate_follows_voyage_pixel_billing(data: str, expected: int) -> None:
+    assert estimate_image_tokens(("voyage/voyage-multimodal-3.5",), data) == expected
+
+
+def _jpeg_data_url_behind_metadata(width: int, height: int, segments: int, segment_bytes: int = 65_533) -> str:
+    output: Final = io.BytesIO()
+    Image.new("RGB", (width, height)).save(output, format="JPEG")
+    jpeg: Final = output.getvalue()
+    decoy_frame: Final = b"\xff\xc0\x00\x11\x08\x00\x10\x00\x10"
+    payload: Final = (decoy_frame + b"\0" * segment_bytes)[:segment_bytes]
+    metadata: Final = (b"\xff\xe1" + (segment_bytes + 2).to_bytes(2, "big") + payload) * segments
+    return "data:image/jpeg;base64," + base64.b64encode(jpeg[:2] + metadata + jpeg[2:]).decode()
+
+
+@pytest.mark.parametrize("model", ["voyage/voyage-multimodal-3.5", "gpt-6-astra", "claude-haiku-5-5"])
+def test_image_estimate_reads_a_jpeg_size_behind_large_metadata(model: str) -> None:
+    behind_metadata: Final = _jpeg_data_url_behind_metadata(1024, 768, segments=16)
+    assert estimate_image_tokens(model, behind_metadata) == estimate_image_tokens(model, _png_data_url(1024, 768))
+
+
+@pytest.mark.parametrize("model", ["voyage/voyage-multimodal-3.5", "gpt-6-astra", "claude-haiku-5-5"])
+@pytest.mark.parametrize("length", [3, 21], ids=["after_start_marker", "after_second_marker"])
+def test_image_estimate_treats_a_jpeg_cut_off_at_a_marker_as_unreadable(model: str, length: int) -> None:
+    output: Final = io.BytesIO()
+    Image.new("RGB", (1024, 768)).save(output, format="JPEG")
+    truncated: Final = "data:image/jpeg;base64," + base64.b64encode(output.getvalue()[:length]).decode()
+    assert estimate_image_tokens(model, truncated) == estimate_image_tokens(model, "data:image/png;base64,AAAA")
+
+
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        {"model": "voyage/voyage-multimodal-3.5"},
+        {"model": "voyage-multimodal-3.5", "custom_llm_provider": "voyage"},
+    ],
+    ids=["prefixed_model", "bare_model_with_provider"],
+)
+def test_routing_counts_a_voyage_photo_by_its_pixels_however_the_deployment_names_its_provider(
+    litellm_params: dict[str, str],
+) -> None:
+    deployment: Final = {"model_name": "photos", "litellm_params": {**litellm_params, "api_key": "k"}}
+    photo: Final = [{"content": [{"type": "image_base64", "image_base64": _png_data_url(1024, 768)}]}]
+    counted: Final = deployment_input_tokens(None, photo, (deployment,))(deployment)
+    assert 1405 <= counted < 1405 + 50
+
+
+def test_routing_admits_a_remote_voyage_image_under_a_deployment_tpm_main_admitted() -> None:
+    deployment: Final = {
+        "model_name": "photos",
+        "litellm_params": {"model": "voyage/voyage-multimodal-3.5", "api_key": "k", "tpm": 2000},
+    }
+    remote: Final = [{"content": [{"type": "image_url", "image_url": "https://example.com/photo.png"}]}]
+    counted: Final = deployment_input_tokens(None, remote, (deployment,))(deployment)
+    assert 90 <= counted < 90 + 50
+
+
+def test_routing_counts_a_voyage_content_photo_by_its_pixels_beside_a_text_that_starts_with_data() -> None:
+    deployment: Final = {
+        "model_name": "photos",
+        "litellm_params": {"model": "voyage/voyage-multimodal-3.5", "api_key": "k"},
+    }
+    label: Final = "data: a label"
+    photo: Final = {"content": [{"type": "image_base64", "image_base64": _png_data_url(1024, 768)}]}
+    label_only: Final = deployment_input_tokens(None, [label], (deployment,))(deployment)
+    counted: Final = deployment_input_tokens(None, [label, photo], (deployment,))(deployment)
+    assert 1405 <= counted - label_only < 1405 + 50
 
 
 # Billed tokens measured 2026-12-11: api.cohere.com /v2/embed meta.billed_units.image_tokens, Bedrock
@@ -4840,3 +5504,113 @@ def test_trim_messages_drops_an_older_audio_turn_that_no_longer_fits():
     trimmed: Final = litellm.utils.trim_messages(history, model="gpt-audio-1.5", max_tokens=500)
 
     assert trimmed == history[1:]
+
+
+@pytest.mark.parametrize("as_tuple", [False, True], ids=["list", "tuple"])
+def test_token_counter_counts_top_level_thinking_blocks(as_tuple: bool) -> None:
+    thinking_text: Final = "Let me check every single detail carefully before answering the question."
+    blocks: Final = (
+        ({"type": "thinking", "thinking": thinking_text},)
+        if as_tuple
+        else [{"type": "thinking", "thinking": thinking_text}]
+    )
+    base_message: Final = {"role": "assistant", "content": "Done."}
+    with_thinking: Final = {**base_message, "thinking_blocks": blocks}
+    with_both: Final = {**with_thinking, "reasoning_content": thinking_text}
+
+    base_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[base_message])
+    thinking_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_thinking])
+    both_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_both])
+
+    assert thinking_count > base_count
+    assert both_count == thinking_count
+
+
+@pytest.mark.parametrize(
+    "thinking_blocks",
+    [
+        [{"type": "thinking", "thinking": "   ", "signature": "sig"}],
+        [{"type": "thinking", "thinking": "Summary.", "signature": "sig"}],
+    ],
+    ids=["whitespace_block", "shorter_block"],
+)
+def test_token_counter_counts_the_echoed_reasoning_content_once_beside_a_shorter_block(
+    thinking_blocks: list[dict[str, str]],
+) -> None:
+    reasoning: Final = "Let me check every single detail carefully before answering the question."
+    with_reasoning: Final = {"role": "assistant", "content": "Done.", "reasoning_content": reasoning}
+    with_both: Final = {**with_reasoning, "thinking_blocks": thinking_blocks}
+
+    reasoning_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_reasoning])
+    both_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_both])
+
+    assert both_count == reasoning_count
+
+
+def test_token_counter_counts_reasoning_content_once_beside_blocks_with_no_thinking_text() -> None:
+    reasoning: Final = "Let me check every single detail carefully before answering the question."
+    with_reasoning: Final = {"role": "assistant", "content": "Done.", "reasoning_content": reasoning}
+    with_redacted: Final = {
+        **with_reasoning,
+        "thinking_blocks": [{"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIw"}],
+    }
+
+    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_redacted]) == token_counter_new(
+        model="anthropic/kimi-k3", messages=[with_reasoning]
+    )
+
+
+def test_token_counter_never_counts_less_than_the_thinking_blocks() -> None:
+    thinking: Final = "Let me check every single detail carefully before answering the question."
+    with_blocks: Final = {
+        "role": "assistant",
+        "content": "Done.",
+        "thinking_blocks": [{"type": "thinking", "thinking": thinking}],
+    }
+    with_both: Final = {**with_blocks, "reasoning_content": "Checked."}
+
+    blocks_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_blocks])
+    both_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_both])
+
+    assert both_count >= blocks_count
+
+
+def test_token_counter_counts_reasoning_content_concatenated_from_the_blocks_once() -> None:
+    texts: Final = ("The sum checks out, so I am done", "next I write the answer")
+    with_blocks: Final = {
+        "role": "assistant",
+        "content": "391",
+        "thinking_blocks": [{"type": "thinking", "thinking": text, "signature": "sig"} for text in texts],
+    }
+    with_concatenated_reasoning: Final = {**with_blocks, "reasoning_content": "".join(texts)}
+
+    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_concatenated_reasoning]) == token_counter_new(
+        model="anthropic/kimi-k3", messages=[with_blocks]
+    )
+
+
+def test_token_counter_never_counts_less_than_reasoning_content_joined_from_the_blocks_with_newlines() -> None:
+    texts: Final = tuple(f"Step {step}: verify the partial sum" for step in range(1, 9))
+    reasoning: Final = "\n".join(texts)
+    with_reasoning: Final = {"role": "assistant", "content": "391", "reasoning_content": reasoning}
+    with_both: Final = {
+        **with_reasoning,
+        "thinking_blocks": [{"type": "thinking", "thinking": text, "signature": "sig"} for text in texts],
+    }
+
+    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_both]) >= token_counter_new(
+        model="anthropic/kimi-k3", messages=[with_reasoning]
+    )
+
+
+@pytest.mark.parametrize("blank", ["   ", "\n" * 200], ids=["spaces", "newlines"])
+def test_token_counter_counts_whitespace_only_thinking_text(blank: str) -> None:
+    base_message: Final = {"role": "assistant", "content": "Done."}
+    with_blank_block: Final = {
+        **base_message,
+        "thinking_blocks": [{"type": "thinking", "thinking": blank, "signature": "sig"}],
+    }
+
+    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_blank_block]) > token_counter_new(
+        model="anthropic/kimi-k3", messages=[base_message]
+    )

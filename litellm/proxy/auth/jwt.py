@@ -101,10 +101,14 @@ async def verify(settings: RustAuthSettings, token: str, *, audience: Sequence[s
 
 
 async def verify_assertion(
-    settings: RustAuthSettings, token: str, audience: Sequence[str], required_claims: Sequence[str]
+    settings: RustAuthSettings,
+    token: str,
+    audience: Sequence[str],
+    required_claims: Sequence[str],
+    issuers: Sequence[tuple[str, str | None]] | None = None,
 ) -> Mapping[str, object] | AssertionRejection:
     """`decode_trusted_assertion`: the verified claims or a rejection. A JWKS outage raises the 503 so
-    the caller does not call the assertion bad."""
+    the caller does not call the assertion bad. `issuers`, as (issuer, jwks_url), replace the trusted ones."""
     outcome: Final = await _drive(
         RustAuth.verify_jwt_assertion(
             token,
@@ -112,6 +116,7 @@ async def verify_assertion(
             settings,
             audience=list(audience),
             required_claims=list(required_claims),
+            issuers=None if issuers is None else list(issuers),
         ),
         token,
     )
@@ -200,6 +205,7 @@ def auth_from_result(result: JWTAuthBuilderResult, parent_otel_span: Span | None
         agent_id=result.get("agent_id"),
         user_tpm_limit=user.tpm_limit if user is not None and not admin else None,
         user_rpm_limit=user.rpm_limit if user is not None and not admin else None,
+        user_max_parallel_requests=user.max_parallel_requests if user is not None and not admin else None,
         user_model_max_budget=user.model_max_budget if user is not None and not admin else None,
         **team_grants(
             team_object=result["team_object"],
@@ -208,6 +214,8 @@ def auth_from_result(result: JWTAuthBuilderResult, parent_otel_span: Span | None
         ),
     )
     auth.managed_agent_context = result.get("managed_agent_context")
+    if auth.managed_agent_context is None:
+        auth.jwt_agent_id = auth.agent_id
     auth._managed_delegation_verified = (  # pyright: ignore[reportPrivateUsage]  # JWT admission produces the one-shot proof consumed by managed authorization
         auth.managed_agent_context is not None and auth.managed_agent_context.mode == "delegated"
     )

@@ -14,7 +14,7 @@ and args come from the litellm.workload.* helpers.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ $fullname }}
+  name: {{ include "litellm.stringScalar" $fullname }}
   labels:
     {{- include "litellm.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: {{ $component }}
@@ -55,7 +55,7 @@ spec:
         {{- include "litellm.podLabels" (dict "podLabels" . "componentName" "gateway") | nindent 8 }}
         {{- end }}
     spec:
-      serviceAccountName: {{ include "litellm.gateway.serviceAccountName" . }}
+      serviceAccountName: {{ include "litellm.gateway.serviceAccountName" . | include "litellm.stringScalar" }}
       automountServiceAccountToken: {{ .Values.serviceAccounts.gateway.automount }}
       {{- with .Values.gateway.podSecurityContext }}
       securityContext:
@@ -288,7 +288,7 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "litellm.workload.fullname" . }}
+  name: {{ include "litellm.workload.fullname" . | include "litellm.stringScalar" }}
   labels:
     {{- include "litellm.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: {{ $component }}
@@ -315,7 +315,7 @@ spec:
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
-  name: {{ include "litellm.workload.fullname" . }}
+  name: {{ include "litellm.workload.fullname" . | include "litellm.stringScalar" }}
   labels:
     {{- include "litellm.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: {{ $component }}
@@ -323,7 +323,7 @@ spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
-    name: {{ include "litellm.workload.fullname" . }}
+    name: {{ include "litellm.workload.fullname" . | include "litellm.stringScalar" }}
   minReplicas: {{ .Values.gateway.hpa.minReplicas }}
   maxReplicas: {{ .Values.gateway.hpa.maxReplicas }}
   metrics:
@@ -406,11 +406,11 @@ ServiceMonitor gives every scrape.
 {{- if and $wantsPrometheus (not .metricsServerEnabled) }}
 {{- fail (printf "%s.metricsServer.enabled is required when %s.keda.prometheus.targetRequestsPerSecond or targetTokensPerSecond is set" .valuesKey .valuesKey) }}
 {{- end }}
-{{- $selector := printf "namespace=%q,job=%q" $root.Release.Namespace (printf "%s-metrics" .name) -}}
+{{- $selector := printf "namespace=%q,job=%q" $root.Release.Namespace (include "litellm.metricsServiceName" .name) -}}
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:
-  name: {{ .name }}
+  name: {{ include "litellm.stringScalar" .name }}
   labels:
     {{- include "litellm.commonLabels" $root | nindent 4 }}
     app.kubernetes.io/component: {{ .component }}
@@ -422,7 +422,7 @@ spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
-    name: {{ .name }}
+    name: {{ include "litellm.stringScalar" .name }}
   minReplicaCount: {{ $keda.minReplicaCount }}
   maxReplicaCount: {{ $keda.maxReplicaCount }}
   pollingInterval: {{ $keda.pollingInterval }}
@@ -469,7 +469,7 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "litellm.workload.fullname" . }}-metrics
+  name: {{ include "litellm.metricsServiceName" (include "litellm.workload.fullname" .) }}
   labels:
     {{- include "litellm.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: {{ $component }}
@@ -492,7 +492,7 @@ spec:
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: {{ include "litellm.workload.fullname" . }}
+  name: {{ include "litellm.workload.fullname" . | include "litellm.stringScalar" }}
   labels:
     {{- include "litellm.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: {{ $component }}

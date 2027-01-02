@@ -2,6 +2,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
+from litellm._version import version
 from litellm.constants import GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS
 from litellm.proxy.rust_forward.mode import RUST_HOP, Supervised, supervised_environment
 from litellm.proxy.rust_forward.platform import Platform, PlatformListener, SpawnOptions
@@ -44,6 +45,7 @@ def rust_spec(platform: Platform, binary: str, upstream_port: int, server: Pytho
                     server.graceful_timeout_seconds + GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS
                 ),
                 "LITELLM_FORWARD_CONFIG": server.config_path or "",
+                "LITELLM_FORWARD_VERSION": version,
             }
         ),
         spawn=platform.spawn_options(()),

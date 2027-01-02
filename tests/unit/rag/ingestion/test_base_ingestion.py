@@ -1,3 +1,4 @@
+import hashlib
 from collections import UserString
 from types import SimpleNamespace
 from typing import Final
@@ -5,6 +6,7 @@ from typing import Final
 import httpx
 import pytest
 import respx
+from botocore.exceptions import ClientError
 
 import litellm
 from litellm.rag.ingestion.base_ingestion import BaseRAGIngestion
@@ -155,6 +157,31 @@ async def test_ingest_response_preserves_integer_exception_status_code(
     assert response["error_status_code"] == expected_status_code
 
 
+async def test_a_failed_ingest_keeps_the_aws_signing_details_out_of_its_error() -> None:
+    session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+    canonical_request: Final = (
+        "POST\n/knowledgebases/KB1/datasources/DS1/ingestionjobs/\n\nhost:bedrock-agent.us-west-2.amazonaws.com\n"
+        f"x-amz-security-token:{session_token}\n\nhost;x-amz-security-token\n{hashlib.sha256(b'{}').hexdigest()}"
+    )
+    rejection: Final = ClientError(
+        {
+            "Error": {
+                "Code": "InvalidSignatureException",
+                "Message": "The request signature we calculated does not match the signature you provided."
+                f"\n\nThe Canonical String for this request should have been\n'{canonical_request}'\n",
+            }
+        },
+        "StartIngestionJob",
+    )
+
+    response: Final = await _FailingStoreIngestion(rejection).ingest(file_data=_TEXT_FILE)
+
+    assert response["status"] == "failed"
+    assert response["error"].startswith("An error occurred (InvalidSignatureException)")
+    assert "should have been\nREDACTED" in response["error"]
+    assert session_token not in response["error"]
+
+
 async def test_an_existing_file_id_on_a_store_that_cannot_take_one_fails_as_a_bad_request() -> None:
     response: Final = await _FailingStoreIngestion(RuntimeError("store must not run")).ingest(file_id="file-abc")
 
@@ -263,3 +290,14 @@ async def test_an_invalid_s3_vectors_bucket_name_fails_as_a_bad_request(vector_b
 
     assert response["status"] == "failed"
     assert response["error_status_code"] == 400
+
+
+@pytest.mark.parametrize("separators", [None, ["\n\n"]])
+def test_a_chunk_size_below_the_default_overlap_still_splits_the_text(separators: list[str] | None) -> None:
+    ingestion: Final = OpenAIRAGIngestion(
+        ingest_options={"vector_store": {}, "chunking_strategy": {"chunk_size": 100, "separators": separators}}
+    )
+
+    chunks: Final = ingestion.chunk(text="x" * 260, file_content=None, ocr_was_used=False)
+
+    assert chunks == ["x" * 100, "x" * 100, "x" * 100]

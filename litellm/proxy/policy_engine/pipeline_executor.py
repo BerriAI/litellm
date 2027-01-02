@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_or_create_metadata_bucket,
     independent_snapshot,
 )
+from litellm.litellm_core_utils.guardrail_token_map import RefusedTokenMap
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
@@ -662,7 +663,9 @@ class PipelineExecutor:
             return ("error", None, f"Guardrail '{step.guardrail}' not found", None)
 
         hook_data: Final[Mapping[str, object]] = cast(Mapping[str, object], data)  # cast-ok: payload
-        if not _pipeline_stream_scope_allows(callback, hook_data, mode, streaming_chunks):
+        if not callback.team_scope_allows(hook_data) or not _pipeline_stream_scope_allows(
+            callback, hook_data, mode, streaming_chunks
+        ):
             return ("skip", None, None, None)
 
         hook_input, scans_raw_request = _prepare_hook_input(step, callback, data, raw_request_snapshot)
@@ -907,10 +910,10 @@ def _record_step_metrics(
 def _pipeline_action_for_step(step: PipelineStep, outcome: str, original_exception: Exception | None) -> str:
     """
     The action a step takes: block when its guardrail returned a rewrite the endpoint
-    cannot apply, whatever on_fail and on_error say, else the action configured for
-    the outcome.
+    cannot apply or a token_map the reply cannot use, whatever on_fail and on_error say,
+    else the action configured for the outcome.
     """
-    if isinstance(original_exception, UnappliableRequestRewrite):
+    if isinstance(original_exception, (UnappliableRequestRewrite, RefusedTokenMap)):
         return "block"
     return _pipeline_action_for_outcome(step, outcome)
 

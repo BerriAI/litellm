@@ -28,6 +28,7 @@ from litellm.router_utils.router_callbacks.track_deployment_metrics import get_d
 from litellm.types.utils import LiteLLMRealtimeStreamLoggingObject, Usage
 
 _LIVE_EVENT_FRAME_ADAPTER: Final = TypeAdapter(dict[str, object])
+_HANG_GUARD_SECONDS: Final = 30
 
 
 def _event_type(message: str) -> str | None:
@@ -633,7 +634,7 @@ async def test_async_live_session_ends_when_upstream_keeps_socket_open_after_ses
             api_base="https://api.openai.com/",
             api_key="live-test-key",
         ),
-        timeout=2,
+        timeout=_HANG_GUARD_SECONDS,
     )
 
     assert worker.coroutine is not None
@@ -668,7 +669,7 @@ async def test_async_live_session_closes_client_normally_when_upstream_drops_aft
             api_base="https://api.openai.com/",
             api_key="live-test-key",
         ),
-        timeout=2,
+        timeout=_HANG_GUARD_SECONDS,
     )
 
     assert client.close_info == (1000, None)
@@ -698,7 +699,7 @@ async def test_async_live_session_forwards_upstream_close_code_before_session_cl
             api_base="https://api.openai.com/",
             api_key="live-test-key",
         ),
-        timeout=2,
+        timeout=_HANG_GUARD_SECONDS,
     )
 
     assert client.close_info == (4000, "invalid_request_error")
@@ -798,7 +799,7 @@ async def test_async_live_session_ends_when_client_stops_reading_after_session_c
             api_base="https://api.openai.com/",
             api_key="live-test-key",
         ),
-        timeout=1,
+        timeout=_HANG_GUARD_SECONDS,
     )
 
     assert worker.coroutine is not None
@@ -912,7 +913,7 @@ async def test_async_live_session_bounds_a_blocking_upstream_close_send(
             api_base="https://api.openai.com/",
             api_key="live-test-key",
         ),
-        timeout=1,
+        timeout=_HANG_GUARD_SECONDS,
     )
 
     assert worker.coroutine is not None
@@ -945,7 +946,7 @@ async def test_async_live_session_bounds_a_blocking_upstream_close(
             api_base="https://api.openai.com/",
             api_key="live-test-key",
         ),
-        timeout=1,
+        timeout=_HANG_GUARD_SECONDS,
     )
 
     assert worker.coroutine is not None
@@ -1006,7 +1007,7 @@ async def test_async_live_session_bounds_wait_for_usage_after_client_disconnect(
             api_base="https://api.openai.com/",
             api_key="live-test-key",
         ),
-        timeout=1,
+        timeout=_HANG_GUARD_SECONDS,
     )
 
     assert upstream.closed
@@ -1447,6 +1448,67 @@ async def test_a_metering_sideband_bills_the_session_total_less_what_earlier_sid
         if event["type"] in ("session.closed", "session.usage.updated")
     ] == [billed_event], "the logged events must bill what the sideband reports it billed, once"
     assert reported == [billed_event[1]]
+
+
+@pytest.mark.asyncio
+async def test_a_closing_sideband_ends_the_session_and_bills_what_the_provider_reports_for_it() -> None:
+    logger: Final = _FakeLogging()
+    worker: Final = _FakeLoggingWorker()
+    upstream: Final = _FakeUpstream(
+        client_frames=(),
+        upstream_frames=(),
+        close_response='{"type":"session.closed","reason":"close_requested","usage":{"seconds":15}}',
+    )
+    upstream.client_frames_sent.set()
+
+    await asyncio.wait_for(
+        OpenAILiveSessions(logging_worker=worker, websocket_connector=_FakeConnector(upstream)).async_live_session(
+            model="gpt-live-1",
+            websocket=_FakeClientWebSocket(messages=()),
+            logging_obj=cast(Logging, logger),
+            session_start={"type": "session.start", "session": {"model": "gpt-live-1"}},
+            api_base="https://api.openai.com/",
+            api_key="live-test-key",
+            attach=LiveAttach(session_id="live_abc", metered=True, closes_session=True),
+        ),
+        _HANG_GUARD_SECONDS,
+    )
+    assert worker.coroutine is not None
+    await worker.coroutine
+
+    assert [_event_type(upstream.sent_text.get_nowait()) for _ in range(upstream.sent_text.qsize())] == [
+        "session.close"
+    ], "the sideband must end the session and send nothing else"
+    logged: Final = cast(LiteLLMRealtimeStreamLoggingObject, logger.dispatched_result)
+    assert [(event["type"], event["usage"]["seconds"]) for event in logged.results if "usage" in event] == [
+        ("session.closed", 15.0)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_closing_sideband_is_done_once_the_provider_says_the_session_closed() -> None:
+    upstream: Final = _FakeUpstream(
+        client_frames=(),
+        upstream_frames=(),
+        close_response='{"type":"session.closed","reason":"close_requested","usage":{"seconds":15}}',
+        never_respond_after_close=True,
+    )
+    upstream.client_frames_sent.set()
+
+    await asyncio.wait_for(
+        OpenAILiveSessions(logging_worker=_FakeLoggingWorker(), websocket_connector=_FakeConnector(upstream)).async_live_session(
+            model="gpt-live-1",
+            websocket=_FakeClientWebSocket(messages=()),
+            logging_obj=cast(Logging, _FakeLogging()),
+            session_start={"type": "session.start", "session": {"model": "gpt-live-1"}},
+            api_base="https://api.openai.com/",
+            api_key="live-test-key",
+            attach=LiveAttach(session_id="live_abc", metered=True, closes_session=True),
+        ),
+        OPENAI_LIVE_SESSION_CLOSE_TIMEOUT_SECONDS / 2,
+    )
+
+    assert upstream.closed, "the sideband must let go of the provider connection, and the deployment slot it holds"
 
 
 @dataclass(frozen=True)

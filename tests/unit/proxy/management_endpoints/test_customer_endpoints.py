@@ -1444,6 +1444,38 @@ def _published_keys(mock_publish) -> list[str]:
     return [call.kwargs["cache_key"] for call in mock_publish.call_args_list]
 
 
+def _validation_key(user_id: str) -> str:
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    return AuthObject.end_user_validation(user_id).key
+
+
+@pytest.mark.asyncio
+async def test_customer_new_forgets_that_the_id_was_unknown(mock_prisma_client, mock_user_api_key_auth, monkeypatch):
+    """
+    With validate_end_user_id_in_db on, an id sent before it was registered is remembered as unknown for a
+    minute. Registering it must drop that answer, or its next requests still carry no end user, so the new
+    row's model list is skipped on a fallback and its spend is billed to nobody.
+    """
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    cache = UserApiKeyCache()
+    await cache.async_set_cache(key=AuthObject.end_user_validation("c1"), value="invalid")
+    await cache.async_set_cache(key=AuthObject.end_user_validation("other"), value="invalid")
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
+    monkeypatch.setattr("litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation", AsyncMock())
+    mock_prisma_client.db.litellm_endusertable.create = AsyncMock(return_value=_row(_FULL_DB_ROW))
+
+    response = await asyncio.to_thread(
+        client.post, "/customer/new", json={"user_id": "c1"}, headers={"Authorization": "Bearer k"}
+    )
+
+    assert response.status_code == 200, response.text
+    assert await cache.async_get_cache(key=AuthObject.end_user_validation("c1")) is None
+    assert await cache.async_get_cache(key=AuthObject.end_user_validation("other")) == "invalid"
+
+
 def test_customer_new_invalidates_end_user_and_registry_caches(mock_prisma_client, mock_user_api_key_auth):
     """
     A customer created on one worker must be visible to every worker's auth path immediately.
@@ -1462,8 +1494,16 @@ def test_customer_new_invalidates_end_user_and_registry_caches(mock_prisma_clien
         )
 
     assert response.status_code == 200, response.text
-    assert recording_cache.deleted == ["end_user_id:c1", "end_user_restricted_registry"]
-    assert _published_keys(mock_publish) == ["end_user_id:c1", "end_user_restricted_registry"]
+    assert recording_cache.deleted == [
+        "end_user_id:c1",
+        _validation_key("c1"),
+        "end_user_restricted_registry",
+    ]
+    assert _published_keys(mock_publish) == [
+        "end_user_id:c1",
+        _validation_key("c1"),
+        "end_user_restricted_registry",
+    ]
 
 
 def test_customer_update_invalidates_end_user_and_registry_caches(mock_prisma_client, mock_user_api_key_auth):
@@ -1481,8 +1521,16 @@ def test_customer_update_invalidates_end_user_and_registry_caches(mock_prisma_cl
         )
 
     assert response.status_code == 200, response.text
-    assert recording_cache.deleted == ["end_user_id:c1", "end_user_restricted_registry"]
-    assert _published_keys(mock_publish) == ["end_user_id:c1", "end_user_restricted_registry"]
+    assert recording_cache.deleted == [
+        "end_user_id:c1",
+        _validation_key("c1"),
+        "end_user_restricted_registry",
+    ]
+    assert _published_keys(mock_publish) == [
+        "end_user_id:c1",
+        _validation_key("c1"),
+        "end_user_restricted_registry",
+    ]
 
 
 def test_customer_block_invalidates_end_user_and_registry_caches(mock_prisma_client, mock_user_api_key_auth):
@@ -1502,11 +1550,15 @@ def test_customer_block_invalidates_end_user_and_registry_caches(mock_prisma_cli
     assert recording_cache.deleted == [
         "end_user_id:c1",
         "end_user_id:c2",
+        _validation_key("c1"),
+        _validation_key("c2"),
         "end_user_restricted_registry",
     ]
     assert _published_keys(mock_publish) == [
         "end_user_id:c1",
         "end_user_id:c2",
+        _validation_key("c1"),
+        _validation_key("c2"),
         "end_user_restricted_registry",
     ]
 
@@ -1555,10 +1607,98 @@ def test_customer_delete_invalidates_end_user_and_registry_caches(mock_prisma_cl
     assert recording_cache.deleted == [
         "end_user_id:c1",
         "end_user_id:c2",
+        _validation_key("c1"),
+        _validation_key("c2"),
         "end_user_restricted_registry",
     ]
     assert _published_keys(mock_publish) == [
         "end_user_id:c1",
         "end_user_id:c2",
+        _validation_key("c1"),
+        _validation_key("c2"),
         "end_user_restricted_registry",
     ]
+
+
+@pytest.mark.asyncio
+async def test_new_customer_writes_model_max_budget_as_one_json_string() -> None:
+    """model_max_budget uses keys like openai/gpt-4o-mini, which aren't GraphQL names, so it goes in as JSON text."""
+    import json
+
+    from litellm.proxy._types import NewCustomerRequest
+    from litellm.proxy.management_endpoints.customer_endpoints import new_end_user
+
+    budgets: Final = {"openai/gpt-4o-mini": {"max_budget": 1.0, "budget_duration": "1d"}}
+    with (
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        patch("litellm.proxy.proxy_server.prisma_client") as prisma_client,
+        patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
+    ):
+        prisma_client.db.litellm_budgettable.create = AsyncMock(return_value=MagicMock(budget_id="b1"))
+        prisma_client.db.litellm_endusertable.create = AsyncMock(side_effect=RuntimeError("stop after the budget row"))
+        with pytest.raises(ProxyException, match="stop after the budget row"):
+            await new_end_user(
+                NewCustomerRequest(user_id="c1", model_max_budget=budgets),
+                UserAPIKeyAuth(user_id="admin"),
+            )
+
+    written: Final = prisma_client.db.litellm_budgettable.create.await_args.kwargs["data"]
+    assert isinstance(written["model_max_budget"], str)
+    assert json.loads(written["model_max_budget"])["openai/gpt-4o-mini"]["max_budget"] == 1.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit_field", ("model_tpm_limit", "model_rpm_limit"))
+async def test_new_customer_writes_per_model_limits_as_one_json_string(limit_field: str) -> None:
+    """Model names like gpt-4o-mini aren't GraphQL names, so a per-model limit map goes in as JSON text."""
+    import json
+
+    from litellm.proxy._types import NewCustomerRequest
+    from litellm.proxy.management_endpoints.customer_endpoints import new_end_user
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client") as prisma_client,
+        patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
+    ):
+        prisma_client.db.litellm_budgettable.create = AsyncMock(return_value=MagicMock(budget_id="b1"))
+        prisma_client.db.litellm_endusertable.create = AsyncMock(side_effect=RuntimeError("stop after the budget row"))
+        with pytest.raises(ProxyException, match="stop after the budget row"):
+            await new_end_user(
+                NewCustomerRequest.model_validate({"user_id": "c1", limit_field: {"gpt-4o-mini": 7}}),
+                UserAPIKeyAuth(user_id="admin"),
+            )
+
+    written: Final = prisma_client.db.litellm_budgettable.create.await_args.kwargs["data"]
+    assert isinstance(written[limit_field], str)
+    assert json.loads(written[limit_field]) == {"gpt-4o-mini": 7}
+
+
+@pytest.mark.asyncio
+async def test_new_customer_with_null_model_max_budget_leaves_it_out_of_the_budget_row() -> None:
+    """An explicit null is not written at all; only a real mapping is turned into JSON text."""
+    from litellm.proxy._types import NewCustomerRequest
+    from litellm.proxy.management_endpoints.customer_endpoints import new_end_user
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client") as prisma_client,
+        patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
+    ):
+        prisma_client.db.litellm_budgettable.create = AsyncMock(return_value=MagicMock(budget_id="b1"))
+        prisma_client.db.litellm_endusertable.create = AsyncMock(side_effect=RuntimeError("stop after the budget row"))
+        with pytest.raises(ProxyException, match="stop after the budget row"):
+            await new_end_user(
+                NewCustomerRequest(user_id="c1", max_budget=1.0, model_max_budget=None), UserAPIKeyAuth(user_id="admin")
+            )
+
+    written: Final = prisma_client.db.litellm_budgettable.create.await_args.kwargs["data"]
+    assert "model_max_budget" not in written
+    assert written["max_budget"] == 1.0
+
+
+def test_customer_new_keeps_a_shared_budget(mock_prisma_client, mock_user_api_key_auth):
+    mock_prisma_client.db.litellm_endusertable.create = AsyncMock(return_value=_row(_FULL_DB_ROW))
+    response = client.post(
+        "/customer/new", json={"user_id": "c1", "budget_id": "shared"}, headers={"Authorization": "Bearer k"}
+    )
+    assert response.status_code == 200, response.text
+    assert mock_prisma_client.db.litellm_endusertable.create.await_args.kwargs["data"]["budget_id"] == "shared"

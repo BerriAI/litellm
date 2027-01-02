@@ -7,8 +7,10 @@ surface and the server-span + shared-provider behavior it produces.
 
 import asyncio
 import contextvars
+import sys
 from contextlib import nullcontext
 from datetime import datetime, timezone
+from types import ModuleType
 from typing import Final
 
 import pytest
@@ -19,7 +21,7 @@ pytest.importorskip("opentelemetry.instrumentation.fastapi")
 fastapi = pytest.importorskip("fastapi")
 
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
-from fastapi import FastAPI, HTTPException, Request, Response  # noqa: E402  # optional dependencies are skipped first
+from fastapi import APIRouter, FastAPI, HTTPException, Request, Response  # noqa: E402  # optional dependencies are skipped first
 from fastapi.responses import StreamingResponse  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from starlette.routing import Route  # noqa: E402
@@ -55,6 +57,7 @@ from litellm.integrations.otel.mount import (  # noqa: E402
     trace_response_expose_headers,
     trace_response_headers,
 )
+from litellm.proxy._lazy_features import LazyFeature, attach_lazy_features  # noqa: E402  # optional dependencies are skipped first
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: E402
     HttpPassThroughEndpointHelpers,
 )
@@ -786,3 +789,102 @@ def test_url_exclusions_cover_unhandled_error_handlers_after_repeated_mount(
     assert tuple(span.name for span in exporter.get_finished_spans()) == (
         () if path == "/excluded" else ("auth", "error SDK span", "error handler", "GET /included")
     )
+
+
+class _HoldUntilRouted:
+    """Keeps a request that asks for it out of the inner stack until another request finished, as a queue would."""
+
+    def __init__(self, app: ASGIApp, routed: asyncio.Event) -> None:
+        self.app: Final = app
+        self.routed: Final = routed
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("query_string") == b"held":
+            await self.routed.wait()
+        await self.app(scope, receive, send)
+        self.routed.set()
+
+
+def _lazy_app(
+    monkeypatch: pytest.MonkeyPatch, provider: TracerProvider, routed: asyncio.Event | None = None
+) -> FastAPI:
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.delenv("LITELLM_DISABLE_LAZY_ROUTES", raising=False)
+    router: Final = APIRouter()
+
+    @router.get("/late/{item}")
+    async def answer(item: str) -> dict[str, str]:
+        return {"item": item}
+
+    @router.websocket("/late/{item}")
+    async def answer_websocket(websocket: fastapi.WebSocket) -> None:
+        await websocket.accept()
+        await websocket.close()
+
+    module: Final = ModuleType("tests.unit.integrations.otel.lazy_fixture_late")
+    module.router = router  # pyright: ignore[reportAttributeAccessIssue]  # fixture module built at test time
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    app: Final = FastAPI()
+    instrument_fastapi_app(app, tracer_provider=provider)
+    attach_lazy_features(app, (LazyFeature(name="late", module_path=module.__name__, path_prefixes=("/late",)),))
+    if routed is not None:
+        app.add_middleware(_HoldUntilRouted, routed=routed)
+    return app
+
+
+def _named_server_spans(exporter: InMemorySpanExporter) -> list[tuple[str, object]]:
+    return [
+        (span.name, (span.attributes or {}).get("http.route"))
+        for span in exporter.get_finished_spans()
+        if span.kind is SpanKind.SERVER
+    ]
+
+
+def test_the_first_request_to_a_lazy_route_names_its_server_span_like_the_second(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider, exporter = _exporting_provider()
+    client: Final = TestClient(_lazy_app(monkeypatch, provider))
+
+    assert [client.get(f"/late/{item}").json() for item in ("a", "b")] == [{"item": "a"}, {"item": "b"}]
+
+    assert _named_server_spans(exporter) == [("GET /late/{item}", "/late/{item}")] * 2
+
+
+def test_the_first_websocket_to_a_lazy_route_names_its_server_span_like_the_second(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider, exporter = _exporting_provider()
+    client: Final = TestClient(_lazy_app(monkeypatch, provider))
+
+    for item in ("a", "b"):
+        with client.websocket_connect(f"/late/{item}"):
+            pass
+
+    first, second = _named_server_spans(exporter)
+    assert first == second
+    assert first[1] == "/late/{item}"
+
+
+async def test_a_request_queued_while_another_one_loads_its_lazy_route_still_names_its_server_span(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider, exporter = _exporting_provider()
+    app: Final = _lazy_app(monkeypatch, provider, routed=asyncio.Event())
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy") as client:
+        held: Final = asyncio.create_task(client.get("/late/a?held"))
+        await asyncio.sleep(0)
+        answers: Final = (await client.get("/late/b"), await asyncio.wait_for(held, timeout=10))
+
+    assert [answer.status_code for answer in answers] == [200, 200]
+    assert _named_server_spans(exporter) == [("GET /late/{item}", "/late/{item}")] * 2
+
+
+def test_a_request_no_lazy_route_answers_keeps_its_server_span_without_a_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider, exporter = _exporting_provider()
+    client: Final = TestClient(_lazy_app(monkeypatch, provider))
+
+    assert client.get("/late/a/missing").status_code == 404
+
+    assert _named_server_spans(exporter) == [("GET", None)]

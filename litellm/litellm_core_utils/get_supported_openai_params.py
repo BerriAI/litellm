@@ -4,6 +4,7 @@ import litellm
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
+from litellm.llms.openai.chat.gpt_reasoning_transformation import refuses_tool_choice_when_listed_without_it
 from litellm.types.utils import LlmProviders, LlmProvidersSet
 
 
@@ -29,6 +30,8 @@ def get_supported_openai_params(
             add capabilities, never strip ones the real model already supports.
             The exception is a gpt-5-family base_model on a custom-named azure_ai
             deployment, which sets the request shape, so its params are the whole answer.
+            Any other base_model on an azure_ai deployment adds only the params that
+            deployment's request carries.
 
     Returns:
     - List if custom_llm_provider is mapped
@@ -65,7 +68,11 @@ def get_supported_openai_params(
         )
         supported_params = provider_config.get_supported_openai_params(model=azure_ai_gpt_5_base_model or model)
         if azure_ai_gpt_5_base_model is None and base_model and base_model != model:
-            base_model_params: Final = provider_config.get_supported_openai_params(model=base_model)
+            base_model_params: Final = (
+                provider_config.params_from_base_model(model, base_model)
+                if isinstance(provider_config, litellm.AzureAIStudioConfig)
+                else provider_config.get_supported_openai_params(model=base_model)
+            )
             supported_params = list(dict.fromkeys([*supported_params, *base_model_params]))
         return supported_params
 
@@ -134,7 +141,11 @@ def get_supported_openai_params(
                 return transcription_provider_config.get_supported_openai_params(model=model)
             else:
                 raise ValueError(f"Unsupported provider config: {transcription_provider_config} for model: {model}")
-        return litellm.OpenAIConfig().get_supported_openai_params(model=model)
+        return list(
+            litellm.OpenAIConfig().supported_openai_params(
+                model, gpt_5_refuses_tool_choice=refuses_tool_choice_when_listed_without_it
+            )
+        )
     elif custom_llm_provider == "sap":
         if request_type == "chat_completion":
             return litellm.GenAIHubOrchestrationConfig().get_supported_openai_params(model=model)

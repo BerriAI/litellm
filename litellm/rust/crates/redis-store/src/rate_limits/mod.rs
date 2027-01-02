@@ -6,13 +6,14 @@ mod types;
 
 use std::{sync::Arc, time::Duration};
 
-use litellm_redis_client::{Declared, RedisBatch, RedisClient, Slot};
+use litellm_redis_client::{Declared, RedisBatch, RedisClient, Slot, Timeouts};
 
 pub use self::enqueued::EnqueuedReply;
 pub use self::keys::{Counter, Entry, Kind, Scope};
+use self::types::Settlement;
 pub use self::types::{
     AcquireReply, Applied, AtomicCounter, AtomicReply, Gauge, GuardedIncrement, GuardedReply,
-    Increment, Local, WindowCount,
+    Increment, Local, Settled, WindowCount,
 };
 use crate::{
     Error, Number, Pending, RequestRedis, Send,
@@ -164,10 +165,26 @@ impl RateLimits {
         send: Send<'_>,
         increment: &GuardedIncrement,
     ) -> Option<Pending<GuardedReply>> {
-        Some(pending(scripts::guarded_increment(
-            &self.batch(send)?,
+        Some(pending(self.declare_guarded_increment(
+            send,
             increment,
-        )))
+            &Settlement::once(),
+        )?))
+    }
+
+    /// `guarded_increment` sent now, and once more when Redis may have run it without answering.
+    /// `None` without Redis.
+    pub async fn guarded_increment_now(&self, increment: &GuardedIncrement) -> Option<Settled> {
+        let settlement = self.retryable_settlement();
+        let first =
+            pending(self.declare_guarded_increment(Send::Now, increment, &settlement)?).await;
+        Some(
+            settle(GUARDED, first, settlement.resend_within, || {
+                self.declare_guarded_increment(Send::Now, increment, &settlement)
+                    .map(pending)
+            })
+            .await,
+        )
     }
 
     pub fn parallel_acquire(
@@ -212,30 +229,69 @@ impl RateLimits {
         send: Send<'_>,
         increments: &[Increment],
     ) -> Option<Pending<Vec<f64>>> {
-        Some(pending(self.declare_token_increment(send, increments)?))
+        Some(pending(self.declare_token_increment(
+            send,
+            increments,
+            &Settlement::once(),
+        )?))
     }
 
-    /// `TOKEN_INCREMENT_SCRIPT` on the request's post-call batch. A failed script falls back to
-    /// `increment_many` for these increments once the batch has gone out. `false` without Redis.
+    /// `token_increment` sent now, and once more when Redis may have run it without answering.
+    /// `None` without Redis.
+    pub async fn token_increment_now(&self, increments: &[Increment]) -> Option<Settled> {
+        let settlement = self.retryable_settlement();
+        let first =
+            pending(self.declare_token_increment(Send::Now, increments, &settlement)?).await;
+        Some(
+            settle(TOKEN, first, settlement.resend_within, || {
+                self.declare_token_increment(Send::Now, increments, &settlement)
+                    .map(pending)
+            })
+            .await,
+        )
+    }
+
+    /// `TOKEN_INCREMENT_SCRIPT` on the request's post-call batch, sent once more on its own when
+    /// Redis may have run it without answering. A script Redis did not run falls back to
+    /// `increment_many`, and one it may have run that never answered counts in memory alone.
+    /// `false` without Redis.
     pub fn token_increment_post_call(
         self: &Arc<Self>,
         request: &RequestRedis,
         increments: Vec<Increment>,
     ) -> bool {
-        let Some(declared) = self.declare_token_increment(Send::PostCall(request), &increments)
+        let settlement = self.retryable_settlement();
+        let Some(declared) =
+            self.declare_token_increment(Send::PostCall(request), &increments, &settlement)
         else {
             return false;
         };
         let store = Arc::clone(self);
         request.spawn(async move {
-            let Err(error) = declared.await_reply().await else {
-                return;
-            };
-            crate::failure_log::redis_failure!(
-                &error,
-                "TTL preservation failed, falling back to regular pipeline"
-            );
-            store.increment_many(&increments).await;
+            let first = declared.await_reply().await.map_err(Error::from);
+            let settled = settle(TOKEN, first, settlement.resend_within, || {
+                store
+                    .declare_token_increment(Send::Now, &increments, &settlement)
+                    .map(pending)
+            })
+            .await;
+            match settled {
+                Settled::Applied => {}
+                Settled::NotApplied(error) => {
+                    crate::failure_log::redis_failure!(
+                        &error,
+                        "TTL preservation failed, falling back to regular pipeline"
+                    );
+                    store.increment_many(&increments).await;
+                }
+                Settled::MayHaveApplied(error) => {
+                    crate::failure_log::redis_failure!(
+                        &error,
+                        "TTL preservation may have applied in Redis, so the tokens are counted in memory only"
+                    );
+                    store.increment_many_local(&increments);
+                }
+            }
         });
         true
     }
@@ -244,26 +300,51 @@ impl RateLimits {
         self: &Arc<Self>,
         request: &RequestRedis,
         increment: GuardedIncrement,
-        failed: String,
+        counter: String,
     ) -> bool {
-        let Some(batch) = self.batch(Send::PostCall(request)) else {
+        let settlement = self.retryable_settlement();
+        let Some(declared) =
+            self.declare_guarded_increment(Send::PostCall(request), &increment, &settlement)
+        else {
             return false;
         };
-        let declared = scripts::guarded_increment(&batch, &increment);
         let store = Arc::clone(self);
         request.spawn(async move {
-            let Err(error) = declared.await_reply().await else {
-                return;
-            };
-            crate::failure_log::redis_failure!(&error, failed);
-            if increment.amount.as_f64() > 0.0 {
+            let first = declared.await_reply().await.map_err(Error::from);
+            let settled = settle(GUARDED, first, settlement.resend_within, || {
                 store
-                    .increment(&Increment {
-                        counter: increment.counter,
-                        amount: increment.amount,
-                        ttl: increment.ttl,
-                    })
-                    .await;
+                    .declare_guarded_increment(Send::Now, &increment, &settlement)
+                    .map(pending)
+            })
+            .await;
+            let plain = Increment {
+                counter: increment.counter,
+                amount: increment.amount,
+                ttl: increment.ttl,
+            };
+            let positive = plain.amount.as_f64() > 0.0;
+            match settled {
+                Settled::Applied => {}
+                Settled::NotApplied(error) => {
+                    crate::failure_log::redis_failure!(
+                        &error,
+                        format!("Window-guarded token adjustment failed for {counter}")
+                    );
+                    if positive {
+                        store.increment(&plain).await;
+                    }
+                }
+                Settled::MayHaveApplied(error) => {
+                    crate::failure_log::redis_failure!(
+                        &error,
+                        format!(
+                            "Window-guarded token adjustment for {counter} may have applied in Redis, so it is counted in memory only"
+                        )
+                    );
+                    if positive {
+                        store.increment_many_local(std::slice::from_ref(&plain));
+                    }
+                }
             }
         });
         true
@@ -304,6 +385,12 @@ impl RateLimits {
         self.cache.increment_pipeline(&pipeline(increments)).await;
     }
 
+    pub fn increment_many_local(&self, increments: &[Increment]) {
+        if let Err(error) = self.cache.increment_pipeline_local(&pipeline(increments)) {
+            crate::failure_log::redis_failure!(&error, "in-memory increment failed");
+        }
+    }
+
     /// `DualCache.async_increment_cache_pipeline_post_call`: memory now, the Redis increments on
     /// the request's post-call batch.
     pub fn increment_many_post_call(&self, request: &RequestRedis, increments: &[Increment]) {
@@ -328,17 +415,101 @@ impl RateLimits {
         &self,
         send: Send<'_>,
         increments: &[Increment],
+        settlement: &Settlement,
     ) -> Option<Declared<Vec<f64>>> {
-        Some(scripts::token_increment(&self.batch(send)?, increments))
+        Some(scripts::token_increment(
+            &self.batch(send)?,
+            increments,
+            settlement,
+        ))
+    }
+
+    fn declare_guarded_increment(
+        &self,
+        send: Send<'_>,
+        increment: &GuardedIncrement,
+        settlement: &Settlement,
+    ) -> Option<Declared<GuardedReply>> {
+        Some(scripts::guarded_increment(
+            &self.batch(send)?,
+            increment,
+            settlement,
+        ))
     }
 
     fn batch(&self, send: Send<'_>) -> Option<RedisBatch> {
         self.cache.redis().batch(send)
     }
 
+    /// The first send ran at most one reply timeout before it failed, and a resend gets one connect
+    /// and one reply timeout after that to finish or is dropped, so the key outlives twice that.
+    fn retryable_settlement(&self) -> Settlement {
+        let (ttl, resend_within) =
+            self.cache
+                .redis()
+                .client()
+                .map_or((Duration::ZERO, Duration::ZERO), |client| {
+                    let Timeouts { response, connect } = client.timeouts();
+                    let resend_within = response + connect;
+                    ((response + resend_within) * 2, resend_within)
+                });
+        Settlement {
+            id: settlement_id(),
+            ttl,
+            resend_within,
+        }
+    }
+
     /// Drops everything this process holds in memory and leaves Redis alone.
     pub fn flush_local(&self) -> Result<(), Error> {
         Ok(self.cache.memory().flush()?)
+    }
+}
+
+const TOKEN: &str = "token_increment_script";
+const GUARDED: &str = "window_guarded_token_increment_script";
+
+fn settlement_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+impl Settlement {
+    fn once() -> Self {
+        Self {
+            id: settlement_id(),
+            ttl: Duration::ZERO,
+            resend_within: Duration::ZERO,
+        }
+    }
+}
+
+/// A send that may have run without answering goes out once more under the same settlement id,
+/// which the script applies at most once while its key lives. A resend still unfinished after
+/// `resend_within` is dropped, since it could reach Redis after the key expired.
+async fn settle<T>(
+    script: &str,
+    first: Result<T, Error>,
+    resend_within: Duration,
+    retry: impl FnOnce() -> Option<Pending<T>>,
+) -> Settled {
+    let error = match first {
+        Ok(_) => return Settled::Applied,
+        Err(error) => error,
+    };
+    if !error.may_have_applied() {
+        return Settled::NotApplied(error);
+    }
+    crate::failure_log::redis_failure!(
+        &error,
+        format!("{script} may have run without answering, sending it once more")
+    );
+    let Some(retried) = retry() else {
+        return Settled::MayHaveApplied(error);
+    };
+    match tokio::time::timeout(resend_within, retried).await {
+        Ok(Ok(_)) => Settled::Applied,
+        Ok(Err(resent)) => Settled::MayHaveApplied(resent),
+        Err(_) => Settled::MayHaveApplied(error),
     }
 }
 
@@ -351,4 +522,38 @@ fn pipeline(increments: &[Increment]) -> Vec<PipelineIncrement> {
             ttl: increment.ttl,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::FutureExt;
+
+    use super::*;
+    use crate::DecodeError;
+
+    #[rstest::rstest]
+    #[case::finished_in_time(Duration::ZERO, "applied")]
+    #[case::finished_after_its_window(Duration::from_millis(300), "may have applied")]
+    #[tokio::test]
+    async fn a_resend_counts_as_applied_only_when_it_finishes_within_its_window(
+        #[case] resend_takes: Duration,
+        #[case] expected: &str,
+    ) {
+        let unreadable_reply = Error::Decode(DecodeError::Shape("reply cut short"));
+
+        let settled = settle::<()>(
+            TOKEN,
+            Err(unreadable_reply),
+            Duration::from_millis(100),
+            || Some(tokio::time::sleep(resend_takes).map(Ok).boxed()),
+        )
+        .await;
+
+        let outcome = match settled {
+            Settled::Applied => "applied",
+            Settled::MayHaveApplied(_) => "may have applied",
+            Settled::NotApplied(_) => "not applied",
+        };
+        assert_eq!(outcome, expected);
+    }
 }

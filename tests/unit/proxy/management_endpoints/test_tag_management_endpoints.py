@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -12,6 +13,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from prisma.actions import LiteLLM_VerificationTokenActions
 
+from litellm import constants
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.proxy_server import app
 from litellm.proxy.utils import PrismaClient
@@ -33,6 +35,115 @@ class _BudgetState:
 
     def row(self) -> SimpleNamespace:
         return SimpleNamespace(**self._values)
+
+
+def _tx_yielding(db: object):
+    @asynccontextmanager
+    async def tx(**_: object) -> AsyncIterator[object]:
+        yield db
+
+    return tx
+
+
+class _ModelRows:
+    def __init__(
+        self, params_by_model_id: Mapping[str, Mapping[str, object]], unwritable: frozenset[str] = frozenset()
+    ) -> None:
+        self.params_by_model_id = dict(params_by_model_id)
+        self.unwritable = unwritable
+
+    def _row(self, model_id: str) -> SimpleNamespace:
+        return SimpleNamespace(model_id=model_id, model_name=model_id, litellm_params=self.params_by_model_id[model_id])
+
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
+        return self._row(where["model_id"]) if where["model_id"] in self.params_by_model_id else None
+
+    async def find_many(self, where: Mapping[str, Mapping[str, Sequence[str]]]) -> list[SimpleNamespace]:
+        return [self._row(model_id) for model_id in where["model_id"]["in"] if model_id in self.params_by_model_id]
+
+    async def update(self, where: Mapping[str, str], data: Mapping[str, str]) -> SimpleNamespace:
+        if where["model_id"] in self.unwritable:
+            raise ConnectionError("database connection lost")
+        self.params_by_model_id[where["model_id"]] = json.loads(data["litellm_params"])
+        return self._row(where["model_id"])
+
+
+class _TagRows:
+    def __init__(self, rows_by_name: Mapping[str, SimpleNamespace]) -> None:
+        self.rows_by_name = dict(rows_by_name)
+
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
+        return self.rows_by_name.get(where["tag_name"])
+
+    async def create(self, data: Mapping[str, object]) -> SimpleNamespace:
+        row: Final = SimpleNamespace(**data, created_at=datetime(2024, 1, 1), updated_at=datetime(2024, 1, 1))
+        self.rows_by_name[row.tag_name] = row
+        return row
+
+
+class _BudgetRows:
+    def __init__(self) -> None:
+        self.rows: list[Mapping[str, object]] = []
+
+    async def create(self, data: Mapping[str, object]) -> SimpleNamespace:
+        self.rows.append(data)
+        return SimpleNamespace(budget_id=f"budget-{len(self.rows)}")
+
+
+class _TxModelRows(_ModelRows):
+    """Reads see what other transactions committed, as Postgres READ COMMITTED does. Writes stay local until commit."""
+
+    def __init__(self, committed: _ModelRows) -> None:
+        super().__init__({}, committed.unwritable)
+        self._committed: Final = committed
+
+    def _row(self, model_id: str) -> SimpleNamespace:
+        params: Final = {**self._committed.params_by_model_id, **self.params_by_model_id}[model_id]
+        return SimpleNamespace(model_id=model_id, model_name=model_id, litellm_params=params)
+
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
+        row: Final = self._row(where["model_id"]) if where["model_id"] in self._committed.params_by_model_id else None
+        await asyncio.sleep(0)
+        return row
+
+
+class _RollbackDb:
+    """Tag and model tables whose ``tx`` keeps its writes only when the block exits cleanly.
+
+    ``query_raw`` inside a transaction takes the row locks of the model ids it is given and holds them until
+    the transaction ends, so a second transaction asking for the same rows waits for the first to finish.
+    """
+
+    def __init__(
+        self, params_by_model_id: Mapping[str, Mapping[str, object]], unwritable: frozenset[str] = frozenset()
+    ) -> None:
+        self.litellm_proxymodeltable = _ModelRows(params_by_model_id, unwritable)
+        self.litellm_tagtable = _TagRows({})
+        self.litellm_budgettable = _BudgetRows()
+        self._row_locks: Final = {model_id: asyncio.Lock() for model_id in params_by_model_id}
+        self._held_locks: Final[list[asyncio.Lock]] = []
+
+    async def query_raw(self, _query: str, model_ids: Sequence[str]) -> list[SimpleNamespace]:
+        for model_id in sorted(model_ids):
+            await self._row_locks[model_id].acquire()
+            self._held_locks.append(self._row_locks[model_id])
+        return []
+
+    @asynccontextmanager
+    async def tx(self, **_: object) -> AsyncIterator["_RollbackDb"]:
+        transaction: Final = _RollbackDb({})
+        transaction.litellm_proxymodeltable = _TxModelRows(self.litellm_proxymodeltable)
+        transaction.litellm_tagtable = _TagRows(self.litellm_tagtable.rows_by_name)
+        transaction._row_locks.update(self._row_locks)
+        try:
+            yield transaction
+            self.litellm_proxymodeltable.params_by_model_id.update(
+                transaction.litellm_proxymodeltable.params_by_model_id
+            )
+            self.litellm_tagtable.rows_by_name.update(transaction.litellm_tagtable.rows_by_name)
+        finally:
+            for lock in transaction._held_locks:
+                lock.release()
 
 
 class FakeVerificationTokenTable:
@@ -83,6 +194,7 @@ async def test_create_and_get_tag():
             # Setup prisma mocks
             mock_db = Mock()
             mock_prisma.db = mock_db
+            mock_prisma.tx = _tx_yielding(mock_db)
 
             # Mock find_unique to return None (tag doesn't exist)
             mock_db.litellm_tagtable.find_unique = AsyncMock(return_value=None)
@@ -451,7 +563,7 @@ async def test_new_tag_persists_a_budget():
         created_by="admin",
     )
     mock_db = Mock()
-    mock_prisma = SimpleNamespace(db=mock_db, jsonify_object=lambda data: dict(data))
+    mock_prisma = SimpleNamespace(db=mock_db, tx=_tx_yielding(mock_db), jsonify_object=lambda data: dict(data))
     mock_db.litellm_tagtable.find_unique = AsyncMock(return_value=None)
     mock_db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
 
@@ -522,7 +634,7 @@ async def test_new_tag_budget_reads_the_row_spend_not_spend_from_before_the_tag_
     with (
         patch(  # test-quality-ok: endpoint resolves the fake database through proxy_server
             "litellm.proxy.proxy_server.prisma_client",
-            SimpleNamespace(db=mock_db, jsonify_object=lambda data: dict(data)),
+            SimpleNamespace(db=mock_db, tx=_tx_yielding(mock_db), jsonify_object=lambda data: dict(data)),
         ),
         patch(  # test-quality-ok: endpoint reads the audit actor from proxy_server
             "litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"
@@ -632,6 +744,7 @@ async def test_update_tag_clears_or_sets_only_provided_budget_fields(
 @pytest.mark.asyncio
 async def test_update_tag_explicit_null_clears_budget_duration():
     from datetime import datetime
+
     from prisma.models import LiteLLM_BudgetTable
 
     from litellm.proxy.management_endpoints.tag_management_endpoints import update_tag
@@ -804,6 +917,7 @@ async def test_new_tag_invalidates_tag_and_registry_caches():
         ):
             mock_db = Mock()
             mock_prisma.db = mock_db
+            mock_prisma.tx = _tx_yielding(mock_db)
             mock_db.litellm_tagtable.find_unique = AsyncMock(return_value=None)
             mock_db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
             mock_get_deployments.return_value = []
@@ -831,6 +945,100 @@ async def test_new_tag_invalidates_tag_and_registry_caches():
             assert _published_keys(mock_publish) == ["tag:cache-tag", "tag_registry"]
     finally:
         app.dependency_overrides.clear()
+
+
+@contextmanager
+def _new_tag_doubles(db: _RollbackDb):
+    from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+    async def deployments_of(model: str, _router: object) -> list[Deployment]:
+        return [
+            Deployment(model_name=model, litellm_params=LiteLLM_Params(model="gpt-4"), model_info=ModelInfo(id=model))
+        ]
+
+    lagging_replica: Final = _RollbackDb({})
+    lagging_replica.litellm_budgettable = db.litellm_budgettable
+    with (
+        patch(  # test-quality-ok: endpoint resolves the fake database through proxy_server
+            "litellm.proxy.proxy_server.prisma_client",
+            SimpleNamespace(db=lagging_replica, writer_db=db, tx=db.tx, jsonify_object=lambda data: dict(data)),
+        ),
+        patch(  # test-quality-ok: endpoint reads the audit actor from proxy_server
+            "litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"
+        ),
+        patch(  # test-quality-ok: endpoint requires a router before any write
+            "litellm.proxy.proxy_server.llm_router", object()
+        ),
+        patch(  # test-quality-ok: the router's deployment lookup is outside this write contract
+            "litellm.proxy.management_endpoints.tag_management_endpoints.get_deployments_by_model", deployments_of
+        ),
+        _tag_cache_doubles(),
+    ):
+        yield
+
+
+@pytest.mark.asyncio
+async def test_new_tag_naming_a_model_without_a_database_row_leaves_nothing_behind_so_the_retry_succeeds():
+    from litellm.proxy.management_endpoints.tag_management_endpoints import new_tag
+
+    db: Final = _RollbackDb({"db-model": {"model": "gpt-4"}})
+    admin: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    with _new_tag_doubles(db):
+        with pytest.raises(HTTPException, match="config-only-model not found in database"):
+            await new_tag(
+                tag=TagNewRequest(name="retry-tag", models=["db-model", "config-only-model"], max_budget=10.0),
+                user_api_key_dict=admin,
+            )
+        after_failed_create: Final = (
+            dict(db.litellm_tagtable.rows_by_name),
+            dict(db.litellm_proxymodeltable.params_by_model_id),
+            len(db.litellm_budgettable.rows),
+        )
+
+        await new_tag(
+            tag=TagNewRequest(name="retry-tag", models=["db-model"], max_budget=10.0), user_api_key_dict=admin
+        )
+
+    assert after_failed_create == ({}, {"db-model": {"model": "gpt-4"}}, 0)
+    assert list(db.litellm_tagtable.rows_by_name) == ["retry-tag"]
+    assert json.loads(db.litellm_tagtable.rows_by_name["retry-tag"].model_info) == {"db-model": "db-model"}
+    assert db.litellm_proxymodeltable.params_by_model_id == {"db-model": {"model": "gpt-4", "tags": ["retry-tag"]}}
+    assert len(db.litellm_budgettable.rows) == 1
+
+
+@pytest.mark.asyncio
+async def test_new_tag_whose_model_write_fails_keeps_neither_the_tag_nor_the_models_already_tagged():
+    from litellm.proxy.management_endpoints.tag_management_endpoints import new_tag
+
+    untagged: Final = {"first-model": {"model": "gpt-4"}, "second-model": {"model": "gpt-4"}}
+    db: Final = _RollbackDb(untagged, unwritable=frozenset({"second-model"}))
+    admin: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    with _new_tag_doubles(db), pytest.raises(HTTPException, match="database connection lost"):
+        await new_tag(
+            tag=TagNewRequest(name="retry-tag", models=["first-model", "second-model"]), user_api_key_dict=admin
+        )
+
+    assert db.litellm_tagtable.rows_by_name == {}
+    assert db.litellm_proxymodeltable.params_by_model_id == untagged
+
+
+@pytest.mark.asyncio
+async def test_two_tags_created_on_one_model_at_the_same_time_both_land_on_the_model():
+    from litellm.proxy.management_endpoints.tag_management_endpoints import new_tag
+
+    db: Final = _RollbackDb({"db-model": {"model": "gpt-4"}})
+    admin: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    with _new_tag_doubles(db):
+        await asyncio.gather(
+            new_tag(tag=TagNewRequest(name="tag-a", models=["db-model"]), user_api_key_dict=admin),
+            new_tag(tag=TagNewRequest(name="tag-b", models=["db-model"]), user_api_key_dict=admin),
+        )
+
+    assert sorted(db.litellm_tagtable.rows_by_name) == ["tag-a", "tag-b"]
+    assert db.litellm_proxymodeltable.params_by_model_id == {"db-model": {"model": "gpt-4", "tags": ["tag-a", "tag-b"]}}
 
 
 @pytest.mark.asyncio
@@ -1083,17 +1291,13 @@ async def test_internal_user_list_tags_only_returns_tags_used_by_their_keys():
             mock_db.litellm_dailytagspend.group_by = AsyncMock(
                 return_value=[
                     {
-                        "tag": "stored-owned-tag",
-                        "_min": {"created_at": "2025-02-01T00:00:00Z"},
-                        "_max": {"updated_at": "2025-03-01T00:00:00Z"},
-                    },
-                    {
                         "tag": "dynamic-owned-tag",
                         "_min": {"created_at": "2025-02-02T00:00:00Z"},
                         "_max": {"updated_at": "2025-03-02T00:00:00Z"},
                     },
                 ]
             )
+            mock_db.query_raw = AsyncMock(return_value=[{"tag_name": "stored-owned-tag"}])
 
             stored_tag = Mock()
             stored_tag.tag_name = "stored-owned-tag"
@@ -1119,19 +1323,15 @@ async def test_internal_user_list_tags_only_returns_tags_used_by_their_keys():
                 "dynamic-owned-tag",
             ]
             assert fake_token_table.calls == [{"where": {"user_id": "internal-user-123"}}]
-            mock_db.litellm_dailytagspend.group_by.assert_awaited_once_with(
-                by=["tag"],
-                where={
-                    "tag": {"not": None},
-                    "api_key": {"in": ["current-owned-key", "owned-key"]},
-                },
-                min={"created_at": True},
-                max={"updated_at": True},
-            )
-            mock_db.litellm_tagtable.find_many.assert_awaited_once_with(
-                where={"tag_name": {"in": ["stored-owned-tag", "dynamic-owned-tag"]}},
-                include={"litellm_budget_table": True},
-            )
+            owned_keys = ["current-owned-key", "owned-key"]
+            assert mock_db.litellm_dailytagspend.group_by.await_args.kwargs["where"] == {
+                "tag": {"not": None},
+                "api_key": {"in": owned_keys},
+            }
+            assert mock_db.query_raw.await_args.args[1:] == (owned_keys, None, None)
+            assert mock_db.litellm_tagtable.find_many.await_args.kwargs["where"] == {
+                "tag_name": {"in": ["stored-owned-tag"]}
+            }
 
     finally:
         app.dependency_overrides.clear()
@@ -1171,6 +1371,7 @@ async def test_internal_user_list_tags_does_not_500_on_unsupported_prisma_kwarg(
 
             mock_db.litellm_dailytagspend.group_by = AsyncMock(return_value=[])
             mock_db.litellm_tagtable.find_many = AsyncMock(return_value=[])
+            mock_db.query_raw = AsyncMock(return_value=[])
 
             response = client.get("/tag/list", headers={"Authorization": "Bearer new-user-key"})
 
@@ -1425,6 +1626,46 @@ async def test_get_tag_daily_activity_requires_database_connection():
     assert exc_info.value.detail == "Database not connected"
 
 
+@pytest.mark.parametrize(
+    ("query", "expected_take"),
+    [("", None), ("?limit=25", 25)],
+)
+def test_list_tags_caps_the_dynamic_tags_only_when_a_limit_is_passed(query: str, expected_take: int | None) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="test-user-123", user_role=LitellmUserRoles.PROXY_ADMIN
+    )
+    try:
+        with patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma:
+            mock_prisma.db = Mock()
+            mock_prisma.db.litellm_tagtable.find_many = AsyncMock(return_value=[])
+            group_by_mock: Final = AsyncMock(return_value=[])
+            mock_prisma.db.litellm_dailytagspend.group_by = group_by_mock
+
+            response: Final = client.get(f"/tag/list{query}")
+
+            assert response.status_code == 200
+            assert group_by_mock.await_args.kwargs["take"] == expected_take
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_list_tags_rejects_a_limit_above_the_maximum() -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="test-user-123", user_role=LitellmUserRoles.PROXY_ADMIN
+    )
+    try:
+        response: Final = client.get(f"/tag/list?limit={constants.USAGE_TOP_TAGS_MAX + 1}")
+        assert response.status_code == 422
+    finally:
+        app.dependency_overrides.clear()
+
+
 @pytest.mark.asyncio
 async def test_list_tags_without_date_range_omits_date_filter():
     """When no date range is passed, the WHERE clause must not carry a date key."""
@@ -1587,14 +1828,14 @@ async def test_get_deployments_by_model_not_found():
 
 
 @pytest.mark.asyncio
-async def test_add_tag_to_deployment_preserves_encrypted_fields():
+async def test_add_tag_to_model_preserves_encrypted_fields():
     """
-    Test that _add_tag_to_deployment preserves encrypted fields when adding tags
+    Test that _add_tag_to_model preserves encrypted fields when adding tags
     """
     from unittest.mock import AsyncMock, Mock
 
     from litellm.proxy.management_endpoints.tag_management_endpoints import (
-        _add_tag_to_deployment,
+        _add_tag_to_model,
     )
     from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 
@@ -1627,7 +1868,7 @@ async def test_add_tag_to_deployment_preserves_encrypted_fields():
         )
 
         # Call the function
-        await _add_tag_to_deployment(deployment, "test-tag")
+        await _add_tag_to_model(mock_db, deployment.model_info.id, "test-tag")
 
         # Verify find_unique was called
         mock_db.litellm_proxymodeltable.find_unique.assert_called_once_with(where={"model_id": "model-123"})
@@ -1651,14 +1892,14 @@ async def test_add_tag_to_deployment_preserves_encrypted_fields():
 
 
 @pytest.mark.asyncio
-async def test_add_tag_to_deployment_with_string_params():
+async def test_add_tag_to_model_with_string_params():
     """
-    Test that _add_tag_to_deployment handles string litellm_params correctly
+    Test that _add_tag_to_model handles string litellm_params correctly
     """
     from unittest.mock import AsyncMock, Mock
 
     from litellm.proxy.management_endpoints.tag_management_endpoints import (
-        _add_tag_to_deployment,
+        _add_tag_to_model,
     )
     from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 
@@ -1691,7 +1932,7 @@ async def test_add_tag_to_deployment_with_string_params():
         )
 
         # Call the function
-        await _add_tag_to_deployment(deployment, "test-tag-2")
+        await _add_tag_to_model(mock_db, deployment.model_info.id, "test-tag-2")
 
         # Verify update was called
         update_call = mock_db.litellm_proxymodeltable.update.call_args
@@ -1704,14 +1945,14 @@ async def test_add_tag_to_deployment_with_string_params():
 
 
 @pytest.mark.asyncio
-async def test_add_tag_to_deployment_no_duplicate_tags():
+async def test_add_tag_to_model_no_duplicate_tags():
     """
-    Test that _add_tag_to_deployment doesn't add duplicate tags
+    Test that _add_tag_to_model doesn't add duplicate tags
     """
     from unittest.mock import AsyncMock, Mock
 
     from litellm.proxy.management_endpoints.tag_management_endpoints import (
-        _add_tag_to_deployment,
+        _add_tag_to_model,
     )
     from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 
@@ -1743,7 +1984,7 @@ async def test_add_tag_to_deployment_no_duplicate_tags():
         )
 
         # Try to add an existing tag
-        await _add_tag_to_deployment(deployment, "existing-tag")
+        await _add_tag_to_model(mock_db, deployment.model_info.id, "existing-tag")
 
         # Verify update was called
         update_call = mock_db.litellm_proxymodeltable.update.call_args
@@ -1756,14 +1997,14 @@ async def test_add_tag_to_deployment_no_duplicate_tags():
 
 
 @pytest.mark.asyncio
-async def test_add_tag_to_deployment_model_not_found():
+async def test_add_tag_to_model_model_not_found():
     """
-    Test that _add_tag_to_deployment raises HTTPException when model not found
+    Test that _add_tag_to_model raises HTTPException when model not found
     """
     from unittest.mock import AsyncMock, Mock
 
     from litellm.proxy.management_endpoints.tag_management_endpoints import (
-        _add_tag_to_deployment,
+        _add_tag_to_model,
     )
     from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 
@@ -1782,11 +2023,10 @@ async def test_add_tag_to_deployment_model_not_found():
             model_info=ModelInfo(id="model-999"),
         )
 
-        # Call should raise HTTPException (wrapped as 500 by the exception handler)
         with pytest.raises(HTTPException) as exc_info:
-            await _add_tag_to_deployment(deployment, "test-tag")
+            await _add_tag_to_model(mock_db, deployment.model_info.id, "test-tag")
 
-        assert exc_info.value.status_code == 500
+        assert exc_info.value.status_code == 404
         assert "not found in database" in str(exc_info.value.detail)
 
 
@@ -1811,7 +2051,9 @@ class _StoredTagTable:
 
 
 class _NoDynamicTagSpend:
-    async def group_by(self, by: object, where: object, min: object, max: object) -> list[object]:
+    async def group_by(
+        self, by: object, where: object, min: object, max: object, order: object, take: object
+    ) -> list[object]:
         return []
 
 
@@ -1852,6 +2094,44 @@ def test_tag_info_and_tag_list_return_the_stored_model_info_decoded(
     assert info_response.json()["routed-tag"]["model_info"] == returned_model_info
     assert list_response.status_code == 200
     assert [tag["model_info"] for tag in list_response.json()] == [returned_model_info]
+
+
+class _OnlyExistingTagTable:
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
+        return SimpleNamespace(tag_name="existing-tag") if where["tag_name"] == "existing-tag" else None
+
+    async def find_many(self, **_: object) -> list[SimpleNamespace]:
+        return []
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "status_code", "detail"),
+    [
+        ("/tag/info", {"names": ["missing-tag"]}, 404, "Tags not found: ['missing-tag']"),
+        ("/tag/update", {"name": "missing-tag", "max_budget": 5}, 404, "Tag missing-tag not found"),
+        ("/tag/delete", {"name": "missing-tag"}, 404, "Tag missing-tag not found"),
+        ("/tag/new", {"name": "existing-tag"}, 400, "Tag existing-tag already exists"),
+    ],
+)
+def test_tag_endpoints_answer_a_missing_or_duplicate_tag_with_its_own_status_not_500(
+    monkeypatch: pytest.MonkeyPatch, path: str, body: Mapping[str, object], status_code: int, detail: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    monkeypatch.setattr(
+        proxy_server, "prisma_client", SimpleNamespace(db=SimpleNamespace(litellm_tagtable=_OnlyExistingTagTable()))
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", object())
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="test-user-123", user_role=LitellmUserRoles.PROXY_ADMIN
+    )
+    try:
+        response: Final = client.post(path, json=body)
+    finally:
+        app.dependency_overrides.clear()
+
+    assert (response.status_code, response.json()) == (status_code, {"detail": detail}), response.text
 
 
 @pytest.mark.asyncio

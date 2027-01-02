@@ -363,11 +363,15 @@ class _MCPHTTPClient(httpx2.AsyncClient):
         follow_redirects: bool | UseClientDefault = httpx2.USE_CLIENT_DEFAULT,
     ) -> httpx2.Response:
         try:
+            from litellm.integrations.otel.model.config import ignores_context_propagation
             from litellm.integrations.otel.plumbing.context import mcp_trace_headers
         except ImportError:
             pass
         else:
-            request.headers.update(mcp_trace_headers(request.headers))
+            trace_headers: Final = mcp_trace_headers(request.headers)
+            if trace_headers and ignores_context_propagation():
+                request.headers.pop("tracestate", None)
+            request.headers.update(trace_headers)
         if request.method == "DELETE" and self.cleanup_scope is not None:
 
             async def terminate() -> httpx2.Response:
@@ -1099,8 +1103,7 @@ class MCPClient:
             auth: httpx2.Auth | None = None,
         ) -> httpx2.AsyncClient:
             """Create an httpx2.AsyncClient with LiteLLM's SSL configuration."""
-            # Get unified SSL configuration using the same logic as http_handler.py
-            ssl_config: Final = get_ssl_configuration(self.ssl_verify)
+            ssl_config: Final = True if transport is not None else get_ssl_configuration(self.ssl_verify)
             verbose_logger.debug("MCP client using SSL configuration: %s", type(ssl_config).__name__)
             # The MCP SDK's sse_client and streamable_http_client call this factory without
             # passing auth=, so the fallback is used: a v2-resolved auth if present, else the

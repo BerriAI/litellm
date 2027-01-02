@@ -78,6 +78,8 @@ class CostMapSource:
     def remote(url: str, *, local_only: bool, offline: bool, use_http_settings: bool) -> CostMapSource | None: ...
     @property
     def shown_url(self) -> str: ...
+    @property
+    def reads_a_local_file(self) -> bool: ...
     def fetch_blocking(self, policy: FetchPolicy) -> RustFetched | RustFetchFailed: ...
 
 @final
@@ -182,6 +184,7 @@ class RustCallContext:
         data_residency: str | None,
         vertex_location: str | None,
         at: datetime,
+        completion_window: str | None = None,
     ) -> RustCallContext: ...
 
 @final
@@ -1297,18 +1300,25 @@ class RustDenial:
 
     @final
     class ModelAccess(RustDenial):
-        __match_args__: tuple[Literal["status"], Literal["detail"], Literal["internal_message"]] = (
+        __match_args__: tuple[
+            Literal["status"], Literal["detail"], Literal["internal_message"], Literal["error_type"]
+        ] = (
             "status",
             "detail",
             "internal_message",
+            "error_type",
         )
-        def __new__(cls, status: int, detail: str, internal_message: str) -> RustDenial.ModelAccess: ...
+        def __new__(
+            cls, status: int, detail: str, internal_message: str, error_type: str
+        ) -> RustDenial.ModelAccess: ...
         @property
         def status(self) -> int: ...
         @property
         def detail(self) -> str: ...
         @property
         def internal_message(self) -> str: ...
+        @property
+        def error_type(self) -> str: ...
 
     @final
     class Plain(RustDenial):
@@ -2006,7 +2016,13 @@ class RustAuth:
     ) -> RustAuth: ...
     @staticmethod
     def verify_jwt_assertion(
-        token: str, now: float, settings: RustAuthSettings, *, audience: list[str], required_claims: list[str]
+        token: str,
+        now: float,
+        settings: RustAuthSettings,
+        *,
+        audience: list[str],
+        required_claims: list[str],
+        issuers: list[tuple[str, str | None]] | None = None,
     ) -> RustAuth: ...
     def resume(self) -> RustAuthStep: ...
     def fail(self) -> None: ...
@@ -2049,6 +2065,7 @@ class RustAuth:
     def agent_failure(self, failure: _AgentFailure | None = None) -> None: ...
     def registered_agent(self, agent: _RegisteredAgent | None = None) -> None: ...
 
+__version__: Final[str]
 JWT_ID_JAG_TYP: Final[str]
 BOUND_DEFAULT_MAX_OUTPUT_TOKENS: Final[int]
 
@@ -2063,6 +2080,7 @@ def auth_managed_route(route: str) -> Literal["discovery", "realtime", "live", "
 def auth_managed_agent_route_allowed(route: str, method: str | None = None) -> bool: ...
 def auth_route_matches_prefix(route: str, allowed_route: str) -> bool: ...
 def classify_billable_route(path: str, method: str) -> tuple[Literal["llm", "mcp", "a2a"], str] | None: ...
+def billable_route_management_call_prefix(path: str, method: str) -> str | None: ...
 def billable_route_passthrough_prefixes() -> list[str]: ...
 def claude_code_listed_id(name: str, max_input_tokens: float | None, routes: Container[str]) -> str: ...
 def claude_code_read_back(id: str, routes: Container[str]) -> str | None: ...
@@ -2277,6 +2295,9 @@ class Budgets:
     ) -> Execution: ...
 
 def billable_service_tier(requested: str | None, served: str | None) -> str | None: ...
+def cost_per_second(
+    model: str, custom_llm_provider: str | None, duration: float = 0.0, row: Mapping[str, object] | None = None
+) -> tuple[float, float]: ...
 def budget_check_decision(check: BudgetCheck) -> JsonValue: ...
 
 @final
@@ -2943,6 +2964,7 @@ __all__ = [
     "auth_route_matches_denied",
     "auth_route_matches_prefix",
     "auth_route_matches_wildcard",
+    "billable_route_management_call_prefix",
     "billable_route_passthrough_prefixes",
     "billable_service_tier",
     "budget_check_decision",
@@ -2953,6 +2975,7 @@ __all__ = [
     "claude_code_picker_accepts",
     "claude_code_read_back",
     "completion",
+    "cost_per_second",
     "drain_post_call_redis_batches",
     "embedding",
     "fips_build",
@@ -3107,6 +3130,10 @@ class _AttemptStep(_Step):
     max_retries: int
     model_group_size: int
     shape: AttemptShape
+    refused_ids: list[str]
+    provider_refused_window: bool
+    # The targets the fallback chain tried on the way here, this attempt's own included.
+    attempted_targets: list[str | dict[str, JsonValue]]
 
 class _SleepStep(_Step):
     kind: Literal["sleep"]
@@ -3300,7 +3327,8 @@ class _HealthyStep(_Step):
 class _ReportedStep(_Step):
     kind: Literal["done"]
     cooled: bool
-    # The cooldown applied, in seconds; None when the deployment was not cooled down.
+    cooled_pod: str | None
+    # The cooldown applied, in seconds; None when neither the deployment nor a pod was cooled down.
     cooldown_time: float | None
 
 # The end of a `RouterCoreHandle.report_success`.
@@ -3549,8 +3577,8 @@ class RouterCoreHandle:
     def routing_context(self, model: str, routing_strategy: str | None = None) -> SelectorKey: ...
     def retire(self) -> None: ...
     # A stream that failed before content: what may still take over it, and the retry budget for
-    # a failure of `kind`: {"can_retry", "can_fall_back", "refusal_fallback", "context_window_fallback": bool,
-    # "retry_budget": int | None, "policy_applies": bool}.
+    # a failure of `kind`: {"can_retry", "can_fall_back", "refusal_fallback", "content_filter_fallback",
+    # "context_window_fallback", "context_window_takeover": bool, "retry_budget": int | None, "policy_applies": bool}.
     def stream_policy(
         self, request: _Document, origin: _Document, kind: str | None = None
     ) -> dict[str, bool | int | None]: ...
@@ -3671,6 +3699,8 @@ class ParallelRequestLimiter:
         min_configured_tpm_limit: int | None,
         configured_output_tokens: int | None,
     ) -> int | None: ...
+    def lend_parallel_slot(self, state: ParallelRequestLimiterState) -> bool: ...
+    def return_borrowed_slot(self, state: ParallelRequestLimiterState) -> Future[None]: ...
     def take_parallel_slot(
         self, state: ParallelRequestLimiterState
     ) -> Future[tuple[str, list[tuple[str, str]]] | None]: ...

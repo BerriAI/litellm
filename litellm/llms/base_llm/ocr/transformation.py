@@ -6,7 +6,7 @@ import builtins
 from collections.abc import Mapping
 from typing import Final, Literal
 
-from pydantic import PrivateAttr
+from pydantic import Field, PrivateAttr
 
 from litellm.types.llms.base import LiteLLMPydanticObjectBase
 
@@ -61,11 +61,17 @@ class OCRPage(LiteLLMPydanticObjectBase):
     model_config = {"extra": "allow"}
 
 
+def _is_none(value: object) -> bool:
+    return value is None
+
+
 class OCRUsageInfo(LiteLLMPydanticObjectBase):
     """Usage information from OCR response."""
 
     pages_processed: int | None = None
     pages_processed_annotation: int | None = None
+    pages_processed_add_on: int | None = Field(default=None, exclude_if=_is_none)
+    pages_processed_query_fields: int | None = Field(default=None, exclude_if=_is_none)
     credits: float | None = None
     doc_size_bytes: int | None = None
 

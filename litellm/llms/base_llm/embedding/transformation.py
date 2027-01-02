@@ -163,6 +163,19 @@ class BaseEmbeddingConfig(BaseConfig, ABC):
     ) -> dict[str, object]:
         return {}
 
+    def transform_embedding_request_for_call(
+        self,
+        model: str,
+        input: AllEmbeddingInputValues,
+        optional_params: dict[str, object],  # mutable-ok: forwarded to transform_embedding_request's contract
+        headers: dict[str, object],  # mutable-ok: forwarded to transform_embedding_request's contract
+        api_base: str | None,
+        extra_body: Mapping[str, object] | None,
+    ) -> dict[str, object]:  # mutable-ok: the embedding handler merges extra_body into the returned body
+        return self.transform_embedding_request(  # pyright: ignore[reportUnknownMemberType]  # base types headers as bare dict
+            model=model, input=input, optional_params=optional_params, headers=headers
+        )
+
     @abstractmethod
     def transform_embedding_response(
         self,

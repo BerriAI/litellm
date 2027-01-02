@@ -247,15 +247,18 @@ async function sampleStatuses(probe: () => Promise<number>): Promise<readonly nu
 test.describe("Router Settings - Loadbalancing", () => {
   test.use({ storageState: ADMIN_STORAGE_PATH });
 
+  const SEEDED_RETRIES = 3;
+  const FEWER_RETRIES = 2;
+
   // Pin num_retries and an empty routing_groups so the assertions are deterministic.
   // Empty already reproduces LIT-4057: the old tab serialized [] to the string "[]"
   // and the save 422'd.
   test.beforeEach(async ({ request }) => {
-    await patchRouterSettings(request, { num_retries: 3, routing_groups: [] });
+    await patchRouterSettings(request, { num_retries: SEEDED_RETRIES, routing_groups: [] });
   });
 
   test.afterEach(async ({ request }) => {
-    await patchRouterSettings(request, { num_retries: 3 });
+    await patchRouterSettings(request, { num_retries: SEEDED_RETRIES });
   });
 
   test("saves the Loadbalancing tab without a 422 when routing_groups is present, and persists", async ({
@@ -266,11 +269,11 @@ test.describe("Router Settings - Loadbalancing", () => {
     await page.getByRole("tab", { name: "Loadbalancing" }).click();
 
     const numRetries = page.locator('input[name="num_retries"]');
-    await expect(numRetries).toHaveValue("3", { timeout: 15_000 });
+    await expect(numRetries).toHaveValue(String(SEEDED_RETRIES), { timeout: 15_000 });
     // routing_groups belongs to its own tab and must not leak into this form.
     await expect(page.locator('input[name="routing_groups"]')).toHaveCount(0);
 
-    await numRetries.fill("5");
+    await numRetries.fill(String(FEWER_RETRIES));
 
     // LIT-4057: the tab used to serialize routing_groups as the string "[]",
     // which the backend rejects with 422 while the UI still claimed success.
@@ -287,7 +290,7 @@ test.describe("Router Settings - Loadbalancing", () => {
     // The ticket's core symptom was that a refresh showed the old value.
     await navigateToPage(page, Page.RouterSettings);
     await page.getByRole("tab", { name: "Loadbalancing" }).click();
-    await expect(page.locator('input[name="num_retries"]')).toHaveValue("5", {
+    await expect(page.locator('input[name="num_retries"]')).toHaveValue(String(FEWER_RETRIES), {
       timeout: 15_000,
     });
 
@@ -303,7 +306,7 @@ test.describe("Router Settings - Loadbalancing", () => {
         },
         { timeout: 10_000 },
       )
-      .toBe(5);
+      .toBe(FEWER_RETRIES);
   });
 });
 

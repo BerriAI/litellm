@@ -1,11 +1,12 @@
-from typing import Literal
+from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from litellm.types.decisions import MAX_DECISION_QUESTIONS
 from litellm.types.llms.base import LiteLLMBaseModel
 
 from .base import GuardrailConfigModel
+
+DEFAULT_DECISION_MODEL_THRESHOLD: Final = 0.7
 
 
 class DecisionModelCheck(LiteLLMBaseModel):
@@ -13,7 +14,7 @@ class DecisionModelCheck(LiteLLMBaseModel):
 
     name: str = Field(min_length=1)
     instructions: str = Field(min_length=1)
-    threshold: float = Field(default=0.7, ge=0.0, le=1.0)
+    threshold: float = Field(default=DEFAULT_DECISION_MODEL_THRESHOLD, ge=0.0, le=1.0)
     action: Literal["block", "log"] = "block"
 
     @field_validator("instructions")
@@ -32,7 +33,6 @@ class DecisionModelGuardrailConfigModel(GuardrailConfigModel[BaseModel]):
     )
     checks: tuple[DecisionModelCheck, ...] = Field(
         min_length=1,
-        max_length=MAX_DECISION_QUESTIONS,
         description=(
             "Predicates the decision model answers about each request or response. A check flagged at or "
             "above its threshold blocks (action 'block') or is recorded (action 'log')."

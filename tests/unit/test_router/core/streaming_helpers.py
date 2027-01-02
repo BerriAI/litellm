@@ -163,6 +163,7 @@ def chat_stream(
     error: BaseException | None = None,
     fail_after: int | None = None,
     finish: bool = True,
+    finish_reason: str = "stop",
     leading_role_chunk: bool = False,
     model: str = "d1",
     hidden_params: Mapping[str, object] | None = None,
@@ -192,7 +193,7 @@ def chat_stream(
             if error is not None:
                 raise error
             if finish:
-                yield finish_chunk(usage=usage)
+                yield finish_chunk(finish_reason, usage=usage)
 
         async def achunks() -> AsyncIterator[ModelResponseStream]:
             for chunk in items():
@@ -281,9 +282,11 @@ class ByteStream:
         hidden_params: Mapping[str, object] | None,
         logged: bool = False,
         total_tokens: int = 0,
+        stream_failure: Exception | None = None,
     ) -> None:
         self._frames: Final = list(frames)
         self._error: Final = error
+        self.stream_failure: Final = stream_failure
         self._index = 0
         self.closed = False
         self._end: Final = _EndLogged("d1", "anthropic_messages", logged, total_tokens)
@@ -315,9 +318,10 @@ def anthropic_stream(
     opened: list[ByteStream] | None = None,
     logged: bool = False,
     total_tokens: int = 0,
+    stream_failure: Exception | None = None,
 ) -> Callable[..., ByteStream]:
     def answer(**_request: object) -> ByteStream:  # kwargs-ok: the host passes the request kwargs
-        stream: Final = ByteStream(frames, error, hidden_params, logged, total_tokens)
+        stream: Final = ByteStream(frames, error, hidden_params, logged, total_tokens, stream_failure)
         if opened is not None:
             opened.append(stream)
         return stream

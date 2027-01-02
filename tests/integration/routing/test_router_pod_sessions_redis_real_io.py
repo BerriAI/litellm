@@ -40,7 +40,7 @@ def _reserved(result: PodReservation | PodReservationFailure) -> PodReservation:
 
 
 @pytest.mark.asyncio
-async def test_redis_pin_is_shared_and_its_ttl_slides_without_moving_on_retry(
+async def test_redis_pin_is_shared_its_ttl_slides_and_it_follows_the_retry(
     caches: tuple[RedisCache, RedisCache],
 ) -> None:
     first_cache, second_cache = caches
@@ -51,14 +51,112 @@ async def test_redis_pin_is_shared_and_its_ttl_slides_without_moving_on_retry(
     assert first_cache.redis_client.expire(pin, KUBERNETES_POD_SESSION_TTL_SECONDS // 2)
 
     retry: Final = _reserved(await second.async_reserve("pool", "session", _PODS, 1, "retry", second_cache))
-    followup: Final = _reserved(await second.async_reserve("pool", "session", ("b", "a"), 0, "next", second_cache))
+    followup: Final = _reserved(await first.async_reserve("pool", "session", _PODS, 0, "next", first_cache))
+    second_retry: Final = _reserved(await second.async_reserve("pool", "session", _PODS, 1, "again", second_cache))
 
-    assert (original.ip, retry.ip, followup.ip) == ("a", "b", "a")
+    assert (original.ip, retry.ip, followup.ip, second_retry.ip) == ("a", "b", "b", "a")
     assert (
         KUBERNETES_POD_SESSION_TTL_SECONDS // 2
         < first_cache.redis_client.ttl(pin)
         <= (KUBERNETES_POD_SESSION_TTL_SECONDS)
     )
+
+
+@pytest.mark.asyncio
+async def test_redis_overlapping_calls_that_failed_on_the_pinned_pod_all_retry_on_the_pod_the_first_retry_moved_to(
+    caches: tuple[RedisCache, RedisCache],
+) -> None:
+    first_cache, second_cache = caches
+    workers: Final = ((RouterPodSessionStore(), first_cache), (RouterPodSessionStore(), second_cache))
+    first_attempts: Final = tuple(
+        [
+            _reserved(await store.async_reserve("pool", "session", _PODS, 0, f"first-{call}", cache)).ip
+            for call, (store, cache) in enumerate((*workers, workers[0]))
+        ]
+    )
+    retries: Final = tuple(
+        [
+            _reserved(await store.async_reserve("pool", "session", _PODS, 1, f"retry-{call}", cache, failed_ip="a")).ip
+            for call, (store, cache) in enumerate((*workers, workers[0]))
+        ]
+    )
+    second_retry: Final = _reserved(
+        workers[1][0].reserve("pool", "session", _PODS, 2, "again", second_cache, failed_ip="b")
+    )
+
+    assert (first_attempts, retries, second_retry.ip) == (("a", "a", "a"), ("b", "b", "b"), "a")
+
+
+@pytest.mark.asyncio
+async def test_redis_retry_after_the_pinned_pod_left_the_candidates_lands_on_the_new_pin(
+    caches: tuple[RedisCache, RedisCache],
+) -> None:
+    first_cache, second_cache = caches
+    first: Final = RouterPodSessionStore()
+    second: Final = RouterPodSessionStore()
+    _ = _reserved(first.reserve("pool", "session", ("a", "b", "c"), 0, "first", first_cache))
+
+    retry: Final = _reserved(await second.async_reserve("pool", "session", ("b", "c"), 1, "retry", second_cache))
+    followup: Final = _reserved(await first.async_reserve("pool", "session", ("b", "c"), 0, "next", first_cache))
+
+    assert followup.ip == retry.ip
+
+
+@pytest.mark.asyncio
+async def test_redis_retry_whose_pinned_pod_cooled_tries_the_untried_pod_even_when_it_is_the_busiest(
+    caches: tuple[RedisCache, RedisCache],
+) -> None:
+    first_cache, second_cache = caches
+    store: Final = RouterPodSessionStore()
+    ranked: Final = ("a", "b", "c")
+    for busy in range(3):
+        assert _reserved(store.reserve("pool", f"busy-{busy}", ("c",), 0, f"busy-{busy}", first_cache)).ip == "c"
+    cooled_before_each_attempt: Final = (frozenset[str](), frozenset[str](), frozenset({"b"}))
+
+    tried: Final = [
+        _reserved(
+            await store.async_reserve(
+                "pool",
+                "session",
+                ranked,
+                retry,
+                f"retry-{retry}",
+                (first_cache, second_cache)[retry % 2],
+                cooled,
+            )
+        ).ip
+        for retry, cooled in enumerate(cooled_before_each_attempt)
+    ]
+
+    assert tried == ["a", "b", "c"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", ["a", "b", "c"])
+@pytest.mark.parametrize(
+    "cools", ["first", "second"], ids=["first failure cools its pod", "second failure cools its pod"]
+)
+async def test_redis_pinned_sessions_retries_try_all_three_pods_wherever_the_pin_sits(
+    caches: tuple[RedisCache, RedisCache], pinned: str, cools: str
+) -> None:
+    first_cache, second_cache = caches
+    store: Final = RouterPodSessionStore()
+    ranked: Final = ("a", "b", "c")
+    for busy, pod in enumerate(pod for pod in ranked if pod != pinned):
+        assert _reserved(store.reserve("pool", f"busy-{busy}", (pod,), 0, f"busy-{busy}", first_cache)).ip == pod
+    assert _reserved(store.reserve("pool", "session", ranked, 0, "earlier request", first_cache)).ip == pinned
+
+    first: Final = _reserved(await store.async_reserve("pool", "session", ranked, 0, "attempt", second_cache)).ip
+    cooled_after_first: Final = frozenset({first}) if cools == "first" else frozenset[str]()
+    second: Final = _reserved(
+        await store.async_reserve("pool", "session", ranked, 1, "retry-1", first_cache, cooled_after_first)
+    ).ip
+    cooled_after_second: Final = cooled_after_first if cools == "first" else frozenset({second})
+    third: Final = _reserved(
+        await store.async_reserve("pool", "session", ranked, 2, "retry-2", second_cache, cooled_after_second)
+    ).ip
+
+    assert (first, sorted((first, second, third))) == (pinned, ["a", "b", "c"])
 
 
 @pytest.mark.asyncio

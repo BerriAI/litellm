@@ -1,6 +1,8 @@
 import importlib.metadata
 from typing import Final
 
+from litellm._release import version as _wheel_version
+
 
 def _installed_version(distribution: str) -> str | None:
     try:
@@ -18,4 +20,6 @@ if _legacy_version is not None and _core_version is not None:
         "Install them in separate environments."
     )
 
-version = _legacy_version or _core_version or "unknown"
+UNKNOWN: Final = "unknown"
+
+version = _wheel_version or _legacy_version or _core_version or UNKNOWN

@@ -13,7 +13,7 @@ import sys
 import threading
 import traceback
 import weakref
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Generator, Iterator, Mapping
 from datetime import datetime
 from logging import Formatter
 from types import FrameType, MappingProxyType, TracebackType
@@ -24,6 +24,13 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
+from litellm._logging_facilities import (
+    ACCESS_LOGGER_NAME,
+    DATABASE_LOGGER_NAME,
+    LiteLLMStreamHandler,
+    facility_of,
+    hold_to_proxy_filters,
+)
 from litellm.constants import (
     CREDENTIAL_FIELD_NAME_FRAGMENTS,
     CREDENTIAL_FIELD_NAME_WORDS,
@@ -47,6 +54,15 @@ from litellm.litellm_core_utils.secret_redaction import (
     redact_structured_value,
 )
 from litellm.litellm_core_utils.secret_redaction import (
+    client_message_status_text as _client_message_status_text,
+)
+from litellm.litellm_core_utils.secret_redaction import (
+    redact_aws_sigv4_echoes as _redact_aws_sigv4_echoes,
+)
+from litellm.litellm_core_utils.secret_redaction import (
+    redact_aws_sigv4_echoes_in_body as _redact_aws_sigv4_echoes_in_body,
+)
+from litellm.litellm_core_utils.secret_redaction import (
     redact_string as redact_secret_string,
 )
 from litellm.rust_bridge import diagnostics
@@ -55,6 +71,9 @@ set_verbose = False
 
 session_id_var: Final[contextvars.ContextVar[str]] = contextvars.ContextVar("session_id", default="")
 trace_id_var: Final[contextvars.ContextVar[str]] = contextvars.ContextVar("trace_id", default="")
+_routed_request_ids: Final[contextvars.ContextVar[tuple[str, str]]] = contextvars.ContextVar(
+    "routed_request_ids", default=("", "")
+)
 
 _MAX_CORRELATION_ID_LENGTH: Final = 256
 
@@ -84,6 +103,32 @@ def set_trace_id(trace_id: str) -> "contextvars.Token[str]":
     return trace_id_var.set(_sanitize_correlation_id(trace_id))
 
 
+def current_correlation_ids() -> tuple[str, str]:
+    """The (session_id, trace_id) of the LLM call in progress, or of the routed request between its attempts."""
+    call_ids: Final = (session_id_var.get(), trace_id_var.get())
+    return call_ids if any(call_ids) else _routed_request_ids.get()
+
+
+@contextlib.contextmanager
+def routed_request_correlation(request: Mapping[str, object]) -> Generator[None]:
+    """Correlate the lines the router logs inside this block, outside any one attempt, with ``request``.
+
+    Kept apart from ``trace_id_var``/``session_id_var``: each attempt restores those to their own earlier values.
+    """
+    if not litellm.request_correlation_in_logs:
+        yield
+        return
+    session_id, trace_id = (
+        _sanitize_correlation_id(str(request.get(field) or "")) for field in ("litellm_session_id", "litellm_trace_id")
+    )
+    token: Final = _routed_request_ids.set((session_id, trace_id))
+    try:
+        yield
+    finally:
+        with contextlib.suppress(ValueError):
+            _routed_request_ids.reset(token)
+
+
 if set_verbose is True:
     logging.warning(
         "`litellm.set_verbose` is deprecated. Please set `os.environ['LITELLM_LOG'] = 'DEBUG'` for debug logs."
@@ -98,12 +143,53 @@ def redact_string(value: str) -> str:
     return redact_secret_string(value)
 
 
+def redact_aws_sigv4_echoes(value: str) -> str:
+    if not _ENABLE_SECRET_REDACTION:
+        return value
+    return _redact_aws_sigv4_echoes(value)
+
+
+def redact_aws_sigv4_echoes_in_body(body: bytes) -> bytes:
+    if not _ENABLE_SECRET_REDACTION:
+        return body
+    return _redact_aws_sigv4_echoes_in_body(body)
+
+
+_ECHO_FIELDS: Final = TypeAdapter(dict[object, object])
+_ECHO_ITEMS: Final = TypeAdapter(list[object])
+
+
+def _without_aws_sigv4_echoes(value: object, depth: int = 0) -> object:
+    if isinstance(value, str):
+        return _redact_aws_sigv4_echoes(value)
+    if isinstance(value, (dict, list, tuple)) and depth > DEFAULT_MAX_RECURSE_DEPTH:
+        return REDACTED
+    if isinstance(value, dict):
+        return {
+            key: _without_aws_sigv4_echoes(child, depth + 1)
+            for key, child in _ECHO_FIELDS.validate_python(value).items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_without_aws_sigv4_echoes(child, depth + 1) for child in _ECHO_ITEMS.validate_python(value)]
+    return value
+
+
+def redact_aws_sigv4_echoes_in_fields(
+    fields: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: error replies carry their provider_specific_fields as a dict
+    if not _ENABLE_SECRET_REDACTION:
+        return dict(fields)
+    return {key: _without_aws_sigv4_echoes(value) for key, value in fields.items()}
+
+
 _redact_string = redact_string
 
 
 _REDACTED_RECORDS: Final[weakref.WeakValueDictionary[int, logging.LogRecord]] = weakref.WeakValueDictionary()
 _CALLER_ERROR_RECORD_ATTR: Final = "litellm_caller_error"
 CALLER_ERROR_LOG_EXTRA: Final = MappingProxyType({_CALLER_ERROR_RECORD_ATTR: True})
+_SCRUBBED_ACCESS_RECORD_ATTR: Final = "litellm_scrubbed_access_record"
+SCRUBBED_ACCESS_RECORD_LOG_EXTRA: Final = MappingProxyType({_SCRUBBED_ACCESS_RECORD_ATTR: True})
 _DECODED_LOG_PAYLOAD: Final = TypeAdapter(object)
 _UNREDACTED_SCALAR_TYPES: Final = (bool, int, float, type(None))
 
@@ -153,6 +239,10 @@ def redact_internal_details_from_client_message(value: str) -> str:
     if not _ENABLE_SECRET_REDACTION:
         return value
     return redact_internal_details(value)
+
+
+def client_message_status_text(value: str) -> str:
+    return _client_message_status_text(value) if _ENABLE_SECRET_REDACTION else value
 
 
 _CLIENT_FIELDS: Final = TypeAdapter(dict[str, object])
@@ -267,6 +357,7 @@ _secret_filter: Final = SecretRedactionFilter()
 
 
 _MAX_SCRUBBED_ACCESS_ARG: Final = 512
+_MAX_SCANNED_ACCESS_VALUE: Final = 8 * _MAX_SCRUBBED_ACCESS_ARG
 
 _REDACTION_PLACEHOLDER: Final = "REDACTED"
 
@@ -309,6 +400,38 @@ def _scrub_access_arg(value: str) -> str:
     return f"{scrubbed}... ({len(value) - len(kept)} more chars truncated) ..."
 
 
+def scrub_access_values(values: tuple[str, ...]) -> tuple[str, ...]:
+    """Redact the caller-supplied values of one structured access record through one redaction backend call.
+
+    Each value is scanned whole before it is shortened, since a credential cut first can be too short to match its
+    pattern, and a value too long to scan cheaply is logged only as its length."""
+    if not _ENABLE_SECRET_REDACTION:
+        return values
+    return diagnostics.run(
+        lambda native: tuple(_scrub_then_bound(value, native.redact_text) for value in values),
+        lambda: tuple(_scrub_then_bound(value, python_redact_string) for value in values),
+    )
+
+
+def _decodes_to_a_credential(value: str, scrub: Callable[[str], str]) -> bool:
+    if "%" not in value:
+        return False
+    decoded: Final = unquote(value)
+    return scrub(decoded) != decoded
+
+
+def _scrub_then_bound(value: str, scrub: Callable[[str], str]) -> str:
+    if len(value) > _MAX_SCANNED_ACCESS_VALUE:
+        return f"... ({len(value)} chars not logged) ..."
+    scrubbed: Final = scrub(value)
+    if _decodes_to_a_credential(scrubbed, scrub):
+        return _REDACTION_PLACEHOLDER
+    if len(scrubbed) <= _MAX_SCRUBBED_ACCESS_ARG:
+        return scrubbed
+    cut: Final = len(scrubbed) - _MAX_SCRUBBED_ACCESS_ARG
+    return f"{scrubbed[:_MAX_SCRUBBED_ACCESS_ARG]}... ({cut} more chars truncated) ..."
+
+
 class AccessLogRedactionFilter(logging.Filter):
     """Scrubs known secret/credential patterns from HTTP access-log records.
 
@@ -346,7 +469,7 @@ def _parse_disabled_access_log_paths(raw: str) -> frozenset[str]:
     return frozenset(stripped for path in raw.split(",") if (stripped := path.strip()))
 
 
-def _disabled_access_log_paths() -> frozenset[str]:
+def disabled_access_log_paths() -> frozenset[str]:
     """Read the variable per record so a value loaded later via proxy config
     environment_variables or dotenv is honored."""
     return _parse_disabled_access_log_paths(os.getenv("LITELLM_DISABLE_ACCESS_LOG_PATHS", ""))
@@ -364,7 +487,7 @@ class AccessLogPathFilter(logging.Filter):
         full_path: Final = record.args[2]
         if not isinstance(full_path, str):
             return True
-        return full_path.partition("?")[0] not in _disabled_access_log_paths()
+        return full_path.partition("?")[0] not in disabled_access_log_paths()
 
 
 _access_log_path_filter: Final = AccessLogPathFilter()
@@ -666,6 +789,18 @@ class DiagnosticProcessingFilter(StdoutLogTruncationFilter):
 _diagnostic_filter: Final = DiagnosticProcessingFilter()
 
 
+class AccessRecordFilter(StdoutLogTruncationFilter):
+    """Bounds and passes an access record whose caller-supplied values the access log middleware already ran through
+    ``scrub_access_values``, since the generic pass would scan its message and every field again on every request."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.__dict__.get(_SCRUBBED_ACCESS_RECORD_ATTR) is not True:
+            return _diagnostic_filter.filter(record)
+        super().filter(record)
+        _REDACTED_RECORDS[id(record)] = record
+        return True
+
+
 class CorrelationContextFilter(logging.Filter):
     """Stamps each log record with the current request's trace_id and session_id from contextvars.
 
@@ -676,10 +811,9 @@ class CorrelationContextFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if not litellm.request_correlation_in_logs:
             return True
-        trace_id: Final = trace_id_var.get()
+        session_id, trace_id = current_correlation_ids()
         if trace_id:
             record.trace_id = trace_id  # rebind-ok: stamping the LogRecord is the Filter interface's contract
-        session_id: Final = session_id_var.get()
         if session_id:
             record.session_id = session_id  # rebind-ok: stamping the LogRecord is the Filter interface's contract
         return True
@@ -731,7 +865,7 @@ def _plain_log_format(stdout: TextIO | None, stderr: TextIO | None) -> str:
     return _COLOR_LOG_FORMAT if _terminal_colors(stdout, stderr) else _PLAIN_LOG_FORMAT
 
 
-class LevelRoutingStreamHandler(logging.StreamHandler):
+class LevelRoutingStreamHandler(LiteLLMStreamHandler):
     """Writes records below WARNING and caller-error warnings to stdout, others to stderr.
 
     Collectors that derive severity from the stream report every stderr line as an error.
@@ -849,12 +983,13 @@ def _get_standard_record_attrs() -> frozenset[str]:
 
 
 _STANDARD_RECORD_ATTRS: Final = _get_standard_record_attrs()
-_NON_EXTRA_RECORD_ATTRS: Final = _STANDARD_RECORD_ATTRS | {_CALLER_ERROR_RECORD_ATTR}
+_NON_EXTRA_RECORD_ATTRS: Final = _STANDARD_RECORD_ATTRS | {_CALLER_ERROR_RECORD_ATTR, _SCRUBBED_ACCESS_RECORD_ATTR}
 
 # CorrelationContextFilter is the only legitimate source for these two JSON fields;
 # see JsonFormatter.format() for why they're excluded from the generic message-content
 # and extra-attribute promotion paths.
 _RESERVED_CORRELATION_FIELDS: Final = frozenset(("trace_id", "session_id"))
+FACILITY_FIELD: Final = "facility"
 
 
 class JsonFormatter(Formatter):
@@ -871,6 +1006,7 @@ class JsonFormatter(Formatter):
         json_record: Final[dict[str, object]] = {
             "message": message_str,
             "level": record.levelname,
+            "severity": record.levelname,
             "timestamp": self.formatTime(record),
         }
 
@@ -904,6 +1040,10 @@ class JsonFormatter(Formatter):
             value = getattr(record, reserved_key, None)
             if value:
                 json_record[reserved_key] = value
+
+        facility: Final = facility_of(record.name)
+        if facility is not None:
+            json_record[FACILITY_FIELD] = facility.value
 
         # Set component/logger only if not already supplied via extra={...}
         if "component" not in json_record:
@@ -1117,6 +1257,8 @@ class WarningLogger(Protocol):
 
 verbose_proxy_logger = logging.getLogger("LiteLLM Proxy")
 verbose_proxy_stdout_logger: Final = verbose_proxy_logger.getChild("stdout")
+verbose_db_logger: Final = logging.getLogger(DATABASE_LOGGER_NAME)
+verbose_access_logger: Final = logging.getLogger(ACCESS_LOGGER_NAME)
 verbose_router_logger = logging.getLogger("LiteLLM Router")
 verbose_logger = logging.getLogger("LiteLLM")
 
@@ -1130,10 +1272,13 @@ verbose_logger.addHandler(handler)
 verbose_router_logger.addFilter(_diagnostic_filter)
 verbose_proxy_logger.addFilter(_diagnostic_filter)
 verbose_proxy_stdout_logger.addFilter(_diagnostic_filter)
+verbose_db_logger.addFilter(_diagnostic_filter)
+hold_to_proxy_filters(verbose_db_logger, shown_as_proxy=True)
+verbose_access_logger.addFilter(AccessRecordFilter())
 verbose_logger.addFilter(_diagnostic_filter)
 
 
-def print_startup_message(message: str) -> None:
+def print_startup_message(message: str, *, unencodable_fallback: str | None = None) -> None:
     """Write a boot-time message meant for the operator's terminal.
 
     LITELLM_SUPPRESS_STARTUP_OUTPUT or litellm_settings.suppress_startup_output turns every one of them
@@ -1145,11 +1290,15 @@ def print_startup_message(message: str) -> None:
     config gave that logger, with the ANSI color codes and surrounding blank lines removed, located at
     the caller and emitted at any log level, whole and unredacted as the print showed it; a blank
     spacer produces no record.
+    A plain-mode message the terminal's encoding cannot write is replaced by unencodable_fallback when
+    one is given, and any character still unwritable becomes "?".
     """
     if litellm.suppress_startup_output is True:
         return
     frame: Final = inspect.currentframe()
-    _write_startup_message(message, frame.f_back if frame is not None else None, logging.INFO)
+    _write_startup_message(
+        message, frame.f_back if frame is not None else None, logging.INFO, unencodable_fallback=unencodable_fallback
+    )
 
 
 def print_startup_warning(message: str) -> None:
@@ -1160,11 +1309,18 @@ def print_startup_warning(message: str) -> None:
     _write_startup_message(message, frame.f_back if frame is not None else None, logging.WARNING)
 
 
-def _write_startup_message(message: str, caller: FrameType | None, level: int) -> None:
+def _write_startup_message(
+    message: str, caller: FrameType | None, level: int, *, unencodable_fallback: str | None = None
+) -> None:
     if not litellm.json_logs:
         import click
 
-        click.echo(terminal_text(message))
+        try:
+            click.echo(terminal_text(message))
+        except UnicodeEncodeError:
+            encoding: Final = getattr(sys.stdout, "encoding", None) or "ascii"
+            fallback: Final = terminal_text(message if unencodable_fallback is None else unencodable_fallback)
+            click.echo(fallback.encode(encoding, errors="replace").decode(encoding))
         return
     text: Final = _ANSI_ESCAPE.sub("", message).strip("\n")
     if not text:
@@ -1368,21 +1524,6 @@ def turn_on_debug() -> None:
 
 
 _turn_on_debug = turn_on_debug
-
-
-def _disable_debugging():
-    """Disable the package, router, and proxy verbose loggers."""
-    verbose_logger.disabled = True
-    verbose_router_logger.disabled = True
-    verbose_proxy_logger.disabled = True
-    verbose_proxy_stdout_logger.disabled = True
-
-
-def _enable_debugging():
-    verbose_logger.disabled = False
-    verbose_router_logger.disabled = False
-    verbose_proxy_logger.disabled = False
-    verbose_proxy_stdout_logger.disabled = False
 
 
 def print_verbose(print_statement: object, *args: object) -> None:

@@ -31,12 +31,6 @@ export const PromptInput = ({ className, onSubmit, children, ...props }: PromptI
   );
 };
 
-export type PromptInputBodyProps = HTMLAttributes<HTMLDivElement>;
-
-export const PromptInputBody = ({ className, ...props }: PromptInputBodyProps) => (
-  <div className={cn("contents", className)} {...props} />
-);
-
 export type PromptInputTextareaProps = ComponentProps<typeof InputGroupTextarea>;
 
 export const PromptInputTextarea = ({ className, onKeyDown, ...props }: PromptInputTextareaProps) => {

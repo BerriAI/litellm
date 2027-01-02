@@ -7,7 +7,7 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ include "litellm.fullname" . }}-migrations
+  name: {{ include "litellm.suffixedName" (dict "name" (include "litellm.fullname" .) "suffix" "-migrations") }}
   labels:
     {{- include "litellm.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: migrations
@@ -53,7 +53,7 @@ spec:
       {{- end }}
     spec:
       restartPolicy: Never
-      serviceAccountName: {{ include "litellm.migrations.serviceAccountName" . }}
+      serviceAccountName: {{ include "litellm.migrations.serviceAccountName" . | include "litellm.stringScalar" }}
       automountServiceAccountToken: {{ .Values.migrationJob.automountServiceAccountToken }}
       {{- with .Values.migrationJob.podSecurityContext }}
       securityContext:

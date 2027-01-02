@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     model_group_from_metadata,
     resolve_chat_reasoning,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import requests_persistent_reasoning
 from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.azure_ai.chat.transformation import AzureAIGPT5Config, AzureAIStudioConfig
 from litellm.llms.azure_ai.common_utils import (
@@ -30,6 +31,7 @@ from litellm.llms.azure_ai.common_utils import (
     is_foundry_project_agent,
 )
 from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
+from litellm.llms.perplexity.responses.transformation import is_perplexity_agent_api_model
 from litellm.llms.vertex_ai.common_utils import VertexAIModelRoute, get_vertex_ai_model_route
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
@@ -43,6 +45,9 @@ _OPENAI_DEFAULT_API_BASE: Final = "https://api.openai.com/v1"
 _REASONING_OBJECT_KEYS: Final = ("reasoning_effort", "reasoning")
 _SDK_MERGED_REASONING_KEYS: Final = ("reasoning",)
 RESPONSES_ONLY_PROVIDERS: Final = frozenset({"chatgpt", "github_copilot"})
+RESPONSES_PIN_READ_BY_NAME_PROVIDERS: Final = frozenset(
+    {LlmProviders.BEDROCK_MANTLE.value, LlmProviders.PERPLEXITY.value}
+)
 ROUTABLE_MODES: Final = frozenset({"chat", "responses"})
 
 
@@ -61,27 +66,28 @@ def keep_registered_mode(backend_key: str, shared_model_info: Mapping[str, objec
     routing mode registered for its shared backend row, which the SDK and every sibling deployment route by,
     and no other mode replaces a registered ``responses`` mode either.
 
-    A ``responses`` pin still marks a row that has no routing mode, since that is how a model missing from
-    the cost map opts into the Responses API. A mode the row inherits from the built-in entry its registration
-    falls back to counts as registered, since the first registration writes it whichever deployment that is. A ``chatgpt`` or ``github_copilot`` row takes any mode until it
-    is ``responses``, since those providers read it by name to pick their endpoint. Elsewhere a ``chat`` pin
-    never marks a row, so the outcome does not depend on which deployment registers first. A ``mode`` that
-    is not a string names no mode, so it never reaches the row."""
+    A ``responses`` pin marks a row with no routing mode only on Bedrock Mantle and Perplexity, which read a model's
+    Responses API support off that row by name, so elsewhere an unpinned sibling of a model missing from the cost map
+    stays on chat completions. A mode the row inherits from the built-in entry its registration falls back to counts as registered.
+    A ``chatgpt`` or ``github_copilot`` row takes any mode until it is ``responses``, since those providers read it by
+    name to pick their endpoint. Other modes, such as ``audio_transcription``, still reach the row, since their readers
+    look the model up by name. A ``mode`` that is not a string names no mode, so it never reaches the row."""
     deployment_mode: Final = shared_model_info.get("mode")
     without_mode: Final = {key: value for key, value in shared_model_info.items() if key != "mode"}
     if not isinstance(deployment_mode, str):
         return without_mode
+    provider: Final = backend_key.split("/", 1)[0]
     registered_mode: Final = model_cost_registration_row(
         backend_key, shared_model_info.get("litellm_provider", "")
     ).get("mode")
     if registered_mode != "responses" and (
-        deployment_mode not in ROUTABLE_MODES or backend_key.split("/", 1)[0] in RESPONSES_ONLY_PROVIDERS
+        deployment_mode not in ROUTABLE_MODES or provider in RESPONSES_ONLY_PROVIDERS
     ):
         return shared_model_info
-    if registered_mode is None and deployment_mode == "chat":
-        return without_mode
-    if registered_mode is None:
+    if registered_mode is None and deployment_mode == "responses" and provider in RESPONSES_PIN_READ_BY_NAME_PROVIDERS:
         return shared_model_info
+    if registered_mode is None:
+        return without_mode
     return {**shared_model_info, "mode": registered_mode}
 
 
@@ -151,6 +157,11 @@ def bridge_reasoning_effort(
     reaches_openai: Final = _reaches_openai(custom_llm_provider, api_base)
     nested: Final = _extra_body_reasoning_effort(nested_body, reaches_openai=reaches_openai)
     return nested if nested is not None and (reasoning_effort is None or reaches_openai) else reasoning_effort
+
+
+def resolved_openai_api_host(api_base: str | None) -> str | None:
+    resolved_api_base: Final = _resolve_openai_api_base(api_base).strip()
+    return urlsplit(resolved_api_base if "://" in resolved_api_base else f"https://{resolved_api_base}").hostname
 
 
 def _targets_openai_api(api_base: str | None) -> bool:
@@ -493,7 +504,10 @@ def responses_api_bridge_check(
     api_base: str | None = None,
     deployment_model_info: Mapping[str, object] | None = None,
     base_model: str | None = None,
+    model_is_provider_local: bool = False,
 ) -> tuple[dict[str, object], str]:
+    """``model_is_provider_local`` says the provider prefix is already stripped. On Perplexity's API,
+    ``perplexity/sonar`` is then an Agent API model and ``sonar`` a chat one."""
     model_info: dict[str, object] = {}
 
     # Global flag: route ALL OpenAI chat completions through Responses API.
@@ -520,6 +534,17 @@ def responses_api_bridge_check(
         model_info["mode"] = "responses"
     elif pinned_mode == "chat" and backend_serves_chat_completions(model_info):
         model_info["mode"] = "chat"
+
+    # get_llm_provider resolves PERPLEXITY_API_BASE. Custom gateways can use namespaced
+    # chat IDs, so leave their routing to the deployment pin and cost map above.
+    is_perplexity_agent_api_id: Final = (
+        model_is_provider_local
+        and custom_llm_provider == LlmProviders.PERPLEXITY.value
+        and is_perplexity_agent_api_model(model)
+        and (not api_base or urlsplit(api_base).hostname == "api.perplexity.ai")
+    )
+    if is_perplexity_agent_api_id and pinned_mode != "chat":
+        model_info["mode"] = "responses"
 
     if custom_llm_provider == LlmProviders.AZURE_AI.value and is_foundry_project_agent(model):
         model_info["mode"] = "responses"
@@ -611,6 +636,13 @@ def responses_api_bridge_check(
         and not isinstance(supported_endpoints, str)
         and "/v1/responses" in supported_endpoints
     )
+    chat_rejects_persistent_reasoning: Final = requests_persistent_reasoning(reasoning_effort) and (
+        (deployment_model_info or {}).get("supports_persistent_reasoning") is True
+        or (
+            (on_constraint_enforcing_endpoint or on_foundry_openai_endpoint)
+            and series_row.get("supports_persistent_reasoning") is True
+        )
+    )
     if (
         (custom_llm_provider in ("openai", "azure") or on_foundry_openai_endpoint or on_mantle_responses_endpoint)
         and model_info.get("mode") != "responses"
@@ -624,6 +656,7 @@ def responses_api_bridge_check(
             (reasoning_effort is not None and summary_requested)
             or chat_rejects_function_tools
             or chat_rejects_max_effort
+            or chat_rejects_persistent_reasoning
             or (carries_tool_search and on_constraint_enforcing_endpoint)
             or (web_search_options is not None and on_mantle_responses_endpoint)
         )
@@ -642,6 +675,7 @@ def chat_completion_ends_in_responses_api(
     tools: Sequence[Mapping[str, object]] | None = None,
     reasoning_effort: str | Mapping[str, object] | None = None,
     reasoning_summary: object | None = None,
+    web_search_options: OpenAIWebSearchOptions | None = None,
     api_base: str | None = None,
     base_model: str | None = None,
 ) -> bool:
@@ -663,6 +697,7 @@ def chat_completion_ends_in_responses_api(
     model_info, _resolved = responses_api_bridge_check(
         model=resolved_model,
         custom_llm_provider=provider,
+        web_search_options=web_search_options,
         tools=tools,
         reasoning_effort=reasoning_effort,
         reasoning_summary=reasoning_summary,
@@ -727,6 +762,7 @@ def chat_request_ends_in_responses_api(chat_kwargs: Mapping[str, object]) -> boo
             resolved_effort, chat_kwargs.get("extra_body"), custom_llm_provider=provider, api_base=api_base
         ),
         reasoning_summary=peek_reasoning_summary_aliases(chat_kwargs),
+        web_search_options=None if chat_kwargs.get("web_search_options") is None else OpenAIWebSearchOptions(),
         api_base=api_base,
         base_model=base_model,
     )

@@ -113,6 +113,38 @@ tests:
           value: {name: BAR, value: "false"}
       - notExists:
           path: spec.template.spec.containers[0].env[?(@.name == "UNSET")]
+  - it: renders whole numbers from the map as plain digits and leaves other values unchanged
+    set:
+      gateway.extraEnv:
+        - name: MAX_FILE_BYTES
+          value: "5"
+      gateway.extraEnvMap:
+        MAX_FILE_BYTES: 1048576
+        SPEND_LOG_QUEUE_MAX_BYTES: 1000000
+        NEGATIVE: -1000000
+        FRACTION: 0.25
+        ROUNDED_BY_HELM: 9007199254740993
+        LITERAL: "1e+06"
+    template: gateway/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "MAX_FILE_BYTES")].value
+          value: "1048576"
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "SPEND_LOG_QUEUE_MAX_BYTES")].value
+          value: "1000000"
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "NEGATIVE")].value
+          value: "-1000000"
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "FRACTION")].value
+          value: "0.25"
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "ROUNDED_BY_HELM")].value
+          value: "9.007199254740992e+15"
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "LITERAL")].value
+          value: "1e+06"
   - it: renders the migration map in control plane mode
     set:
       migrationJob.mode: control-plane

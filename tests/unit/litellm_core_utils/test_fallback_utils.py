@@ -23,6 +23,7 @@ from litellm.litellm_core_utils import litellm_logging, streaming_handler
 from litellm.litellm_core_utils.core_helpers import process_response_headers
 from litellm.litellm_core_utils.fallback_utils import (
     async_completion_with_fallbacks,
+    completion_with_fallbacks,
 )
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.chatgpt.common_utils import CHATGPT_DEVICE_CODE_URL
@@ -142,6 +143,122 @@ async def test_async_completion_with_fallbacks_header_is_zero_when_primary_succe
     headers = hidden_params.get("additional_headers") or {}
     assert headers.get("x-litellm-attempted-fallbacks") == 0
     assert response.choices[0].message.content == "primary-resp"
+
+
+def _failing_primary_request() -> dict[str, object]:
+    return {
+        "model": "openai/primary-llm",
+        "messages": [{"role": "user", "content": "hi"}],
+        "mock_response": Exception("forced failure"),
+    }
+
+
+def _answer_and_attempted_fallbacks(response: object) -> tuple[str | None, object]:
+    assert isinstance(response, ModelResponse)
+    choice: Final = response.choices[0]
+    assert isinstance(choice, Choices)
+    return choice.message.content, response._hidden_params["additional_headers"]["x-litellm-attempted-fallbacks"]
+
+
+@pytest.mark.asyncio
+async def test_async_completion_with_fallbacks_uses_a_top_level_fallbacks_argument():
+    response: Final = await async_completion_with_fallbacks(
+        **_failing_primary_request(),
+        fallbacks=[{"model": "openai/backup-llm", "mock_response": "backup-resp"}],
+    )
+
+    assert _answer_and_attempted_fallbacks(response) == ("backup-resp", 1)
+
+
+def test_completion_with_fallbacks_uses_a_top_level_fallbacks_argument():
+    response: Final = completion_with_fallbacks(
+        **_failing_primary_request(),
+        fallbacks=[{"model": "openai/backup-llm", "mock_response": "backup-resp"}],
+    )
+
+    assert _answer_and_attempted_fallbacks(response) == ("backup-resp", 1)
+
+
+@pytest.mark.asyncio
+async def test_async_completion_with_fallbacks_prefers_nested_fallbacks_over_top_level_ones():
+    response: Final = await async_completion_with_fallbacks(
+        **_failing_primary_request(),
+        fallbacks=[{"model": "openai/top-level-llm", "mock_response": "top-level-resp"}],
+        kwargs={"fallbacks": [{"model": "openai/nested-llm", "mock_response": "nested-resp"}]},
+    )
+
+    assert _answer_and_attempted_fallbacks(response) == ("nested-resp", 1)
+
+
+@pytest.mark.asyncio
+async def test_async_completion_with_fallbacks_tries_no_fallback_when_the_nested_list_is_empty():
+    with pytest.raises(Exception, match="forced failure"):
+        await async_completion_with_fallbacks(
+            **_failing_primary_request(),
+            fallbacks=[{"model": "openai/top-level-llm", "mock_response": "top-level-resp"}],
+            kwargs={"fallbacks": []},
+        )
+
+
+@pytest.mark.asyncio
+async def test_async_completion_with_fallbacks_uses_top_level_fallbacks_when_the_nested_value_is_none():
+    response: Final = await async_completion_with_fallbacks(
+        **_failing_primary_request(),
+        fallbacks=[{"model": "openai/backup-llm", "mock_response": "backup-resp"}],
+        kwargs={"fallbacks": None},
+    )
+
+    assert _answer_and_attempted_fallbacks(response) == ("backup-resp", 1)
+
+
+@pytest.mark.asyncio
+async def test_async_completion_with_fallbacks_ignores_a_malformed_top_level_fallbacks_value_when_the_primary_answers():
+    response: Final = await async_completion_with_fallbacks(
+        model="openai/primary-llm",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="primary-resp",
+        fallbacks="openai/backup-llm",
+    )
+
+    assert _answer_and_attempted_fallbacks(response) == ("primary-resp", 0)
+
+
+def test_completion_with_fallbacks_ignores_a_malformed_top_level_fallbacks_value_when_the_primary_answers():
+    response: Final = completion_with_fallbacks(
+        model="openai/primary-llm",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="primary-resp",
+        fallbacks="openai/backup-llm",
+    )
+
+    assert _answer_and_attempted_fallbacks(response) == ("primary-resp", 0)
+
+
+@pytest.mark.asyncio
+async def test_async_completion_with_fallbacks_raises_the_primary_error_when_the_top_level_fallbacks_value_is_malformed():
+    with pytest.raises(Exception, match=r"forced failure\. All fallback attempts failed") as raised:
+        await async_completion_with_fallbacks(**_failing_primary_request(), fallbacks="openai/backup-llm")
+
+    assert isinstance(raised.value.__cause__, litellm.InternalServerError)
+
+
+def test_completion_with_fallbacks_raises_the_primary_error_when_the_top_level_fallbacks_value_is_malformed():
+    with pytest.raises(Exception, match=r"forced failure\. All fallback attempts failed") as raised:
+        completion_with_fallbacks(**_failing_primary_request(), fallbacks="openai/backup-llm")
+
+    assert isinstance(raised.value.__cause__, litellm.InternalServerError)
+
+
+def test_completion_with_fallbacks_keeps_a_malformed_top_level_fallbacks_value_out_of_the_logs(
+    caplog: pytest.LogCaptureFixture,
+):
+    provider_key: Final = "-".join(("malformed", "fallbacks", "provider", "key"))
+    with caplog.at_level("WARNING", logger="LiteLLM"), pytest.raises(Exception, match="All fallback attempts failed"):
+        completion_with_fallbacks(
+            **_failing_primary_request(), fallbacks={"model": "openai/backup-llm", "api_key": provider_key}
+        )
+
+    assert "Ignoring malformed top-level fallbacks" in caplog.text and provider_key[-8:] not in caplog.text
 
 
 def test_process_response_headers_preserves_x_litellm_headers_when_internal():
@@ -1326,6 +1443,67 @@ STREAMED_ANSWER: Final = (
     )
     + "data: [DONE]\n\n"
 )
+
+
+def _mock_a_rejecting_gemini_and_a_streaming_fallback(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, object]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _ = respx_mock.post(url__regex=r"https://gemini\.test/.*:streamGenerateContent.*").mock(
+        return_value=httpx.Response(
+            503, json={"error": {"code": 503, "status": "UNAVAILABLE", "message": "overloaded"}}
+        )
+    )
+    _ = respx_mock.post("https://fallback.test/v1/chat/completions").mock(
+        return_value=httpx.Response(200, text=STREAMED_ANSWER, headers={"content-type": "text/event-stream"})
+    )
+    return {
+        "model": "gemini/gemini-2.5-flash",
+        "messages": [{"role": "user", "content": "hello"}],
+        "api_base": "https://gemini.test",
+        "api_key": "<API_KEY>",
+        "stream": True,
+        "fallbacks": [{"model": "openai/second", "api_base": "https://fallback.test/v1", "api_key": "<API_KEY>"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_acompletion_streams_the_fallback_when_the_provider_rejects_a_stream_it_opens_lazily(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request: Final = _mock_a_rejecting_gemini_and_a_streaming_fallback(respx_mock, monkeypatch)
+
+    stream: Final = await python_acompletion(**request)
+
+    assert "".join([chunk.choices[0].delta.content or "" async for chunk in stream]) == "streamed answer"
+    assert [call.request.url.host for call in respx_mock.calls] == ["gemini.test", "fallback.test"]
+
+
+@pytest.mark.asyncio
+async def test_acompletion_streams_the_fallback_when_the_provider_rejects_every_retry_of_a_stream_it_opens_lazily(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request: Final = _mock_a_rejecting_gemini_and_a_streaming_fallback(respx_mock, monkeypatch)
+
+    stream: Final = await python_acompletion(**request, num_retries=1)
+
+    assert "".join([chunk.choices[0].delta.content or "" async for chunk in stream]) == "streamed answer"
+    hosts: Final = [call.request.url.host for call in respx_mock.calls]
+    assert hosts[-1] == "fallback.test"
+    assert set(hosts[:-1]) == {"gemini.test"}
+    assert len(hosts) > 2
+
+
+@pytest.mark.timeout(30, method="thread")
+def test_completion_streams_the_fallback_when_the_provider_rejects_a_stream_it_opens_lazily(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request: Final = _mock_a_rejecting_gemini_and_a_streaming_fallback(respx_mock, monkeypatch)
+
+    stream: Final = python_completion(**request)
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in stream) == "streamed answer"
+    assert [call.request.url.host for call in respx_mock.calls] == ["gemini.test", "fallback.test"]
 
 
 @pytest.mark.timeout(30, method="thread")

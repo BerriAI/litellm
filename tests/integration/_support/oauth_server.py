@@ -18,6 +18,14 @@ from integration._support.wire import Reply, Request, Wire, wire_server
 TOKEN_EXCHANGE: Final = "urn:ietf:params:oauth:grant-type:token-exchange"
 
 
+@dataclass(frozen=True, slots=True)
+class Consent:
+    client_id: str
+    redirect_uri: str
+    subject: str
+    secret: str = field(default="test-client-secret", repr=False)
+
+
 @dataclass(slots=True)
 class AuthorizationServer:
     wire: Wire
@@ -118,6 +126,7 @@ def _client_credentials(request: Request, form: dict[str, str]) -> tuple[str, st
 @contextmanager
 def oauth_server(
     *,
+    consent: Consent | None = None,
     scopes: tuple[str, ...] = ("tools.read", "tools.call"),
     mint: Callable[[str], str] | None = None,
     granted_scope: Callable[[str], str] | None = None,
@@ -172,12 +181,29 @@ def oauth_server(
                     "token_endpoint_auth_method": metadata.get("token_endpoint_auth_method", "client_secret_post"),
                 },
             )
-        if path == "/authorize" and request.method == "GET":
+        if path == "/authorize" and (request.method == "GET" or (consent and request.method == "POST")):
             missing: Final = tuple(
                 name for name in ("client_id", "redirect_uri", "code_challenge", "state") if name not in query
             )
             if missing or query.get("code_challenge_method", "S256") != "S256" or query.get("response_type") != "code":
                 return _json(400, {"error": "invalid_request", "missing": list(missing), "received": query})
+            if consent:
+                if query["client_id"] != consent.client_id or query["redirect_uri"] != consent.redirect_uri:
+                    return _json(400, {"error": "invalid_request"})
+                if request.method == "GET":
+                    return Reply(
+                        content_type="text/html",
+                        body=(
+                            b'<form method="post"><h1>Allow tool access?</h1>'
+                            b'<button name="decision" value="approve">Approve</button>'
+                            b'<button name="decision" value="deny">Deny</button></form>'
+                        ),
+                    )
+                if form.get("decision") == "deny":
+                    denial: Final = urlencode({"state": query["state"], "error": "access_denied"})
+                    return Reply(status=303, headers={"location": f"{consent.redirect_uri}?{denial}"})
+                if form.get("decision") != "approve":
+                    return _json(400, {"error": "invalid_request"})
             code: Final = f"code-{secrets.token_urlsafe(8)}"
             with server.lock:
                 server.codes[code] = {
@@ -204,7 +230,15 @@ def oauth_server(
                     return _json(400, {"error": "invalid_client", "error_description": "code issued to another client"})
                 if not _pkce_matches(issued["code_challenge"], form.get("code_verifier", "")):
                     return _json(400, {"error": "invalid_grant", "error_description": "pkce verifier mismatch"})
-                return _json(200, server.issue("authorization_code", client_id, "integration-user", issued["scope"]))
+                if consent and (
+                    client_id != consent.client_id
+                    or client_secret != consent.secret
+                    or "authorization" in request.headers
+                    or form.get("redirect_uri") != consent.redirect_uri
+                ):
+                    return _json(400, {"error": "invalid_client"})
+                subject_id: Final = consent.subject if consent else "integration-user"
+                return _json(200, server.issue("authorization_code", client_id, subject_id, issued["scope"]))
             if grant == "refresh_token":
                 with server.lock:
                     expected_refresh_secret: Final = server.rotated_secrets.get(client_id)

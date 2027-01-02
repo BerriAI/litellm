@@ -1,16 +1,18 @@
 import asyncio
 import base64
 import copy
+import functools
+import hashlib
 import io
 import json
 import logging
 import os
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -19,7 +21,7 @@ import jwt
 import pytest
 import respx
 from botocore.credentials import Credentials
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.routing import APIRoute
 from openai import AsyncOpenAI
 from opentelemetry.trace import INVALID_SPAN, NonRecordingSpan, SpanContext
@@ -44,6 +46,7 @@ from litellm.constants import (
     USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
 )
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
+from litellm.litellm_core_utils.clientside_credential_handler import FALLBACK_ENTRY_CREDENTIALS_KWARG
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.ecb_reference_rates import EcbReferenceRates
 from litellm.litellm_core_utils.get_provider_specific_headers import (
@@ -51,14 +54,16 @@ from litellm.litellm_core_utils.get_provider_specific_headers import (
 )
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     TRUSTED_CALLBACK_VARS_FIELD,
+    initialize_standard_callback_dynamic_params,
 )
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
-from litellm.litellm_core_utils.redact_messages import _get_turn_off_message_logging_from_dynamic_params
+from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.fireworks_ai.common_utils import get_fireworks_session_id
 from litellm.proxy._types import AddTeamCallback, LitellmUserRoles, ProxyException, TeamCallbackMetadata, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.route_llm_request import route_request, user_config_routers
 from litellm.proxy.litellm_pre_call_utils import (
     UNTRUSTED_REQUEST_HEADER_CONTROL_FIELDS,
     KeyAndTeamLoggingSettings,
@@ -77,11 +82,15 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_provider_specific_headers_to_request,
     check_if_token_is_service_account,
     clean_headers,
+    drop_client_set_user_api_key_metadata_fields,
     forwarded_anthropic_oauth_token,
     get_dynamic_logging_metadata,
     get_metadata_variable_name,
     move_guardrails_to_metadata,
+    normalized_metadata_slot,
     resolve_tenant_otel_destinations,
+    strip_caller_system_tags,
+    with_masked_user_config,
 )
 from litellm.proxy.pricing_currency import ReferenceRateLookup
 from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting, get_logging_payload
@@ -394,6 +403,61 @@ async def test_stamped_auth_object_reflects_header_derived_identity():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header_user", "key_metadata", "proxy_default_budget_id", "expected_end_user_id"),
+    [
+        ("unknown-end-user", {}, None, None),
+        ("known-end-user", {}, None, "known-end-user"),
+        ("unknown-end-user", {"end_user_budget_id": "key-default-budget"}, None, "unknown-end-user"),
+        ("unknown-end-user", {}, "proxy-default-budget", "unknown-end-user"),
+        ('{"device_id": "d1"}', {"end_user_budget_id": "key-default-budget"}, None, None),
+    ],
+)
+async def test_user_header_end_user_is_validated_when_validation_is_on(
+    monkeypatch, header_user, key_metadata, proxy_default_budget_id, expected_end_user_id
+):
+    """With validate_end_user_id_in_db on, an end user that auth found unknown in the DB must not come back
+    through user_header_name and get billed, while a known one, or one the key's default end-user budget
+    covers or the proxy-wide default end-user budget covers, still does. A JSON-shaped header value is never
+    an end user, as auth already treats it."""
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+    from litellm.redis.stores.auth_cache import AuthObject
+    from litellm.utils import get_end_user_id_for_cost_tracking
+
+    cache = UserApiKeyCache()
+    await cache.async_set_cache(key=AuthObject.end_user_validation("unknown-end-user"), value="invalid")
+    await cache.async_set_cache(key=AuthObject.end_user_validation("known-end-user"), value="valid")
+    monkeypatch.setattr(litellm, "validate_end_user_id_in_db", True)
+    monkeypatch.setattr(litellm, "max_end_user_budget_id", proxy_default_budget_id)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
+
+    request_mock = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.path = "/v1/responses"
+    request_mock.url.__str__.return_value = "http://localhost/v1/responses"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json", "x-end-user": header_user}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+    user_api_key_dict = UserAPIKeyAuth(api_key="hashed-key", metadata=key_metadata, team_metadata={})
+
+    updated_data = await add_litellm_data_to_request(
+        data={"model": "gpt-5.4-mini"},
+        request=request_mock,
+        user_api_key_dict=user_api_key_dict,
+        proxy_config=MagicMock(),
+        general_settings={"user_header_name": "x-end-user"},
+        version="test-version",
+    )
+
+    assert user_api_key_dict.end_user_id == expected_end_user_id
+    assert get_end_user_id_for_cost_tracking(updated_data) == expected_end_user_id
+
+
+@pytest.mark.asyncio
 async def test_arrival_time_prefers_litellm_received_at_over_time_time():
     """LIT-6012: by the time this function runs, auth has already completed, so
     time.time() here would silently exclude the whole auth phase from the
@@ -626,6 +690,32 @@ async def test_add_litellm_data_to_request_strips_all_user_api_key_prefix_keys()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("auth_end_user", [None, "alice"])
+async def test_batch_create_body_key_never_sets_the_cost_tracked_end_user(auth_end_user: str | None) -> None:
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+    from litellm.utils import get_end_user_id_for_cost_tracking
+
+    updated: Final = await add_litellm_data_to_request(
+        data={
+            "input_file_id": "file-abc",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "user_api_key_end_user_id": "body-end-user",
+            "user_api_key_team_id": "body-team",
+        },
+        request=_batches_request_mock(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", team_id="real-team", end_user_id=auth_end_user),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert get_end_user_id_for_cost_tracking(updated) == auth_end_user
+    assert updated["litellm_metadata"]["user_api_key_team_id"] == "real-team"
+    assert [key for key in updated["proxy_server_request"]["body"] if key.startswith("user_api_key_")] == []
+
+
+@pytest.mark.asyncio
 async def test_add_litellm_data_to_request_string_metadata_does_not_crash():
     """Regression: pre-strip code that pre-populated data['metadata'][k]=v
     before the string-to-dict parse would crash on JSON-string metadata.
@@ -785,6 +875,152 @@ async def test_add_litellm_data_to_request_removes_every_invalid_metadata_field_
     assert exc_info.value.param == "metadata"
     assert "metadata" not in data
     assert "litellm_metadata" not in data
+
+
+_JSON_STRING_NESTED_3000_LEVELS: Final = '{"a":' * 3000 + "1" + "}" * 3000
+_JSON_STRING_HOLDING_A_5000_DIGIT_NUMBER: Final = '{"n":' + "7" * 5000 + "}"
+_JSON_STRING_WITH_A_SYSTEM_TAG_BESIDE_1100_LEVELS: Final = (
+    '{"tags":["litellm:probe","ok"],"a":' + '{"a":' * 1099 + "1" + "}" * 1099 + "}"
+)
+
+
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+def test_metadata_string_nested_too_deep_answers_400_at_the_auth_tag_strip(field):
+    data = {"model": "gpt-4o", "input": "hi", field: _JSON_STRING_WITH_A_SYSTEM_TAG_BESIDE_1100_LEVELS}
+
+    with pytest.raises(ProxyException) as exc_info:
+        strip_caller_system_tags(data)
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.param == field
+    assert exc_info.value.message == f"Invalid '{field}': nested deeper than 1024 levels"
+
+
+def _stdlib_parser_out_of_stack(_text: str) -> object:
+    raise RecursionError("maximum recursion depth exceeded while decoding a JSON object from a unicode string")
+
+
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+def test_metadata_string_within_the_limit_that_the_stdlib_parser_cannot_decode_is_refused_without_naming_the_limit(
+    field, monkeypatch
+):
+    """Before Python 3.12 ``json.loads`` runs out of stack at about 994 levels, under the 1024-level limit. Whether
+    it does depends on the stack depth at the call, so the string is refused wherever that happens: a string the
+    tag strip skipped could still decode later, with its system tags and banned fields intact."""
+    within_limit: Final = '{"a":' * 1000 + "1" + "}" * 1000
+    monkeypatch.setattr(json, "loads", _stdlib_parser_out_of_stack)
+
+    with pytest.raises(ProxyException) as refused:
+        strip_caller_system_tags({"model": "gpt-4o", "input": "hi", field: within_limit})
+
+    assert (refused.value.code, refused.value.message) == (
+        "400",
+        f"Invalid '{field}': nested too deep for this Python version to decode",
+    )
+
+
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+def test_client_set_user_api_key_fields_are_dropped_from_a_metadata_json_string(field):
+    data: Final[dict[str, object]] = {field: json.dumps({"user_api_key_team_id": "forged", "kept": 1})}
+
+    drop_client_set_user_api_key_metadata_fields(data)
+
+    assert data[field] == {"kept": 1}
+
+
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+def test_metadata_string_nested_too_deep_answers_400_where_client_set_user_api_key_fields_are_dropped(field):
+    with pytest.raises(ProxyException) as exc_info:
+        drop_client_set_user_api_key_metadata_fields({field: _JSON_STRING_WITH_A_SYSTEM_TAG_BESIDE_1100_LEVELS})
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.param == field
+
+
+def test_spend_logs_metadata_header_nested_too_deep_answers_400():
+    headers = {"x-litellm-spend-logs-metadata": _JSON_STRING_NESTED_3000_LEVELS}
+
+    with pytest.raises(ProxyException) as exc_info:
+        LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(
+            headers=headers, data={"metadata": {}}, _metadata_variable_name="metadata"
+        )
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.param == "x-litellm-spend-logs-metadata"
+    assert exc_info.value.message == "Invalid 'x-litellm-spend-logs-metadata': nested deeper than 1024 levels"
+
+
+def test_spend_logs_metadata_header_python_cannot_decode_is_left_out_of_the_request():
+    headers = {"x-litellm-spend-logs-metadata": _JSON_STRING_HOLDING_A_5000_DIGIT_NUMBER}
+
+    data = LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(
+        headers=headers, data={"metadata": {}}, _metadata_variable_name="metadata"
+    )
+
+    assert "spend_logs_metadata" not in data["metadata"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+async def test_metadata_string_nested_too_deep_answers_400_in_request_setup(field):
+    data = {"model": "gpt-4o", "input": "hi", field: _JSON_STRING_NESTED_3000_LEVELS}
+
+    with pytest.raises(ProxyException) as exc_info:
+        await add_litellm_data_to_request(
+            data=data,
+            request=_batches_request_mock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+            proxy_config=MagicMock(),
+            general_settings={},
+            version="test-version",
+        )
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.param == field
+    assert exc_info.value.message == f"Invalid '{field}': nested deeper than 1024 levels"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+async def test_metadata_string_holding_a_number_python_cannot_convert_answers_the_invalid_type_400(field):
+    data = {"model": "gpt-4o", "input": "hi", field: _JSON_STRING_HOLDING_A_5000_DIGIT_NUMBER}
+    strip_caller_system_tags(data)
+
+    with pytest.raises(ProxyException) as exc_info:
+        await add_litellm_data_to_request(
+            data=data,
+            request=_batches_request_mock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+            proxy_config=MagicMock(),
+            general_settings={},
+            version="test-version",
+        )
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.param == field
+    assert exc_info.value.message == f"Invalid type for '{field}': expected an object, but got a string instead."
+
+
+_UNUSABLE_METADATA_STRINGS: Final = (
+    pytest.param(_JSON_STRING_NESTED_3000_LEVELS, id="nested-too-deep"),
+    pytest.param(_JSON_STRING_HOLDING_A_5000_DIGIT_NUMBER, id="number-python-cannot-convert"),
+)
+
+
+@pytest.mark.parametrize("value", _UNUSABLE_METADATA_STRINGS)
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+def test_unusable_metadata_string_normalizes_to_an_empty_object(field, value):
+    data: dict[str, object] = {field: value}
+
+    assert normalized_metadata_slot(data, field) == {}
+    assert data[field] == {}
+
+
+@pytest.mark.parametrize("value", _UNUSABLE_METADATA_STRINGS)
+def test_unusable_spend_logs_metadata_header_is_ignored(value):
+    headers = {"x-litellm-spend-logs-metadata": value}
+
+    assert LiteLLMProxyRequestSetup.get_spend_logs_metadata_from_request_headers(headers) is None
 
 
 @pytest.mark.asyncio
@@ -990,6 +1226,197 @@ async def test_chat_completions_body_field_named_request_headers_stays_in_the_lo
 
 
 @pytest.mark.asyncio
+async def test_logged_body_masks_the_provider_keys_in_user_config_while_routing_keeps_them() -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    secrets: Final = {
+        name: f"caller-{name}-{uuid.uuid4().hex}"
+        for name in ("deployment", "defaults", "search", "url_query", "url_token", "url_password")
+    }
+    user_config: Final = {
+        "model_list": [
+            {
+                "model_name": "my-own-openai",
+                "litellm_params": {
+                    "model": "openai/gpt-6-luna",
+                    "api_key": secrets["deployment"],
+                    "api_base": "https://api.openai.com/v1",
+                },
+                "model_info": {"access_groups": ["beta-users"]},
+            },
+            {
+                "model_name": "my-gateway",
+                "litellm_params": {
+                    "model": "openai/gpt-6-luna",
+                    "api_base": f"https://caller:{secrets['url_password']}@gw.example/v1?access_token={secrets['url_token']}",
+                },
+            },
+        ],
+        "default_litellm_params": {
+            "api_key": secrets["defaults"],
+            "api_base": f"https://generativelanguage.example/v1?monkey=banana&key={secrets['url_query']}&region=us",
+            "prompt_cache_key": "session-7",
+        },
+        "search_tools": [
+            {"search_tool_name": "web", "litellm_params": {"search_provider": "tavily", "api_key": secrets["search"]}}
+        ],
+    }
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/chat/completions",
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "query_string": b"",
+            "headers": [(b"authorization", b"Bearer sk-litellm-key")],
+        }
+    )
+
+    enriched: Final = await add_litellm_data_to_request(
+        data={
+            "model": "my-own-openai",
+            "messages": [{"role": "user", "content": "hello"}],
+            "user_config": user_config,
+            "prompt_cache_key": "session-1",
+        },
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=ProxyConfig(),
+        general_settings={"allow_client_side_credentials": True},
+    )
+
+    logged: Final = enriched["proxy_server_request"]["body"]
+    logged_text: Final = json.dumps(logged, default=str)
+    assert sorted(name for name, value in secrets.items() if value in logged_text) == []
+    logged_deployment: Final = logged["user_config"]["model_list"][0]["litellm_params"]
+    assert logged_deployment["model"] == "openai/gpt-6-luna"
+    assert logged_deployment["api_base"] == "https://api.openai.com/v1"
+    assert logged_deployment["api_key"], "a masked credential must stay non-blank so logs still show one was sent"
+    assert logged["user_config"]["model_list"][0]["model_info"]["access_groups"] == ["beta-users"]
+    logged_defaults: Final = logged["user_config"]["default_litellm_params"]
+    assert logged_defaults["prompt_cache_key"] == "session-7"
+    assert logged_defaults["api_base"].startswith("https://generativelanguage.example/v1?monkey=banana&key=")
+    assert logged_defaults["api_base"].endswith("&region=us")
+    assert logged["prompt_cache_key"] == "session-1"
+    assert enriched["user_config"] == user_config
+
+
+@pytest.mark.parametrize(
+    "url_template",
+    [
+        "https://gw.example/v1?scope=a:b@c&q=a%20b&flag&apikey={secret}&region=us-east/1",
+        "https://gw.example/v1?key={secret}",
+        "https://acct.blob.example/c?sv=2024&sig={secret}",
+        "https://fn.example/api/run?code={secret}",
+        "https://caller:{secret}@gw.example/v1",
+        "https://{secret}@git.example/org/repo",
+        "https://bucket.s3.example/obj?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature={secret}",
+        "https://idp.example/callback#access_token={secret}&state=xyz",
+        "https://gw.example/v1?region=us;token={secret};mode=fast",
+    ],
+    ids=[
+        "apikey_beside_other_params",
+        "key",
+        "sas_sig",
+        "functions_code",
+        "url_password",
+        "token_as_user",
+        "presigned_signature",
+        "fragment_token",
+        "semicolon_separated",
+    ],
+)
+def test_logged_user_config_masks_a_credential_inside_any_url_and_keeps_the_rest_as_sent(url_template: str) -> None:
+    secret: Final = uuid.uuid4().hex
+    logged: Final = with_masked_user_config(
+        {
+            "user_config": {
+                "model_list": [
+                    {
+                        "model_name": "my-bedrock",
+                        "litellm_params": {
+                            "model": "bedrock/my-model",
+                            "aws_bedrock_runtime_endpoint": url_template.format(secret=secret),
+                        },
+                    }
+                ]
+            }
+        }
+    )
+    logged_url: Final = logged["user_config"]["model_list"][0]["litellm_params"]["aws_bedrock_runtime_endpoint"]
+    before_secret, after_secret = url_template.split("{secret}")
+    assert secret not in logged_url
+    assert logged_url.startswith(before_secret)
+    assert logged_url.endswith(after_secret)
+
+
+def test_logged_user_config_sent_as_text_masks_the_key_inside_it() -> None:
+    secret: Final = uuid.uuid4().hex
+    user_config: Final = {
+        "model_list": [
+            {"model_name": "my-own-openai", "litellm_params": {"model": "openai/gpt-6-luna", "api_key": secret}}
+        ]
+    }
+
+    logged_json: Final = with_masked_user_config({"user_config": json.dumps(user_config)})["user_config"]
+    logged_text: Final = with_masked_user_config({"user_config": f"not json {secret}"})["user_config"]
+
+    assert secret not in logged_json
+    assert json.loads(logged_json)["model_list"][0]["litellm_params"]["model"] == "openai/gpt-6-luna"
+    assert secret not in logged_text
+
+
+def test_logged_user_config_sent_as_bracketed_form_fields_masks_each_key() -> None:
+    secrets: Final = {
+        name: uuid.uuid4().hex for name in ("api_key", "url_query", "list_value", "indexed_value")
+    }
+    logged: Final = with_masked_user_config(
+        {
+            "model": "whisper-1",
+            "user_config[model_list][][model_name]": "my-own-whisper",
+            "user_config[model_list][][litellm_params][model]": "openai/whisper-1",
+            "user_config[model_list][][litellm_params][api_key]": secrets["api_key"],
+            "user_config[model_list][][litellm_params][api_base]": f"https://gw.example/v1?key={secrets['url_query']}",
+            "user_config[model_list][][litellm_params][extra_headers][Authorization][]": secrets["list_value"],
+            "user_config[model_list][0][litellm_params][extra_headers][Authorization][0]": secrets["indexed_value"],
+        }
+    )
+
+    assert sorted(name for name, value in secrets.items() if value in json.dumps(logged)) == []
+    assert logged["user_config[model_list][][litellm_params][model]"] == "openai/whisper-1"
+    assert logged["user_config[model_list][][litellm_params][api_base]"].startswith("https://gw.example/v1?key=")
+    assert logged["model"] == "whisper-1"
+
+
+def test_logged_user_config_masks_keys_under_apikey_and_camel_case_names_and_keeps_nested_schemas() -> None:
+    secrets: Final = {name: uuid.uuid4().hex for name in ("apikey", "apiKey", "accessToken")}
+    schema: Final = {
+        "type": "object",
+        "properties": {"address": {"type": "object", "properties": {"city": {"type": "string"}}}},
+    }
+    litellm_params: Final = {
+        "model": "watsonx/my-model",
+        "apikey": secrets["apikey"],
+        "extra_headers": {"apiKey": secrets["apiKey"]},
+        "watsonx_credentials": {"accessToken": secrets["accessToken"]},
+        "promptCacheKey": "session-7",
+        "accessMode": "read-only",
+        "bos_token": "<s>",
+        "extra_body": {"response_format": {"type": "json_schema", "json_schema": {"name": "address", "schema": schema}}},
+    }
+    logged: Final = with_masked_user_config(
+        {"user_config": {"model_list": [{"model_name": "my-watsonx", "litellm_params": litellm_params}]}}
+    )
+    logged_params: Final = logged["user_config"]["model_list"][0]["litellm_params"]
+    assert sorted(name for name, value in secrets.items() if value in json.dumps(logged)) == []
+    assert logged_params["promptCacheKey"] == "session-7"
+    assert logged_params["accessMode"] == "read-only"
+    assert logged_params["bos_token"] == "<s>"
+    assert logged_params["extra_body"]["response_format"]["json_schema"]["schema"] == schema
+
+
+@pytest.mark.asyncio
 async def test_add_litellm_data_to_request_body_snapshot_excludes_proxy_server_request():
     """Regression: the body snapshot used to include the proxy_server_request
     key itself, producing the path
@@ -1169,6 +1596,32 @@ async def test_caller_credential_fields_name_every_field_that_carries_a_caller_h
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_caller_credential_fields_leave_out_a_blank_api_key_or_organization(blank: str | None) -> None:
+    updated: Final = await _request_data_added_by_the_proxy({"api_key": blank, "organization": blank}, {}, {})
+
+    assert updated["proxy_server_request"]["caller_credential_fields"] == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sent,expected",
+    [
+        ({}, ()),
+        ({"aws_region_name": "us-west-2", "aws_access_key_id": None}, ("aws_access_key_id", "aws_region_name")),
+        ({"extra_body": {"aws_session_token": None}}, ("extra_body.aws_session_token",)),
+    ],
+    ids=["no-aws-field", "root-fields", "extra-body-field"],
+)
+async def test_caller_aws_fields_name_every_aws_field_the_caller_sent(
+    sent: dict[str, object], expected: tuple[str, ...]
+) -> None:
+    updated: Final = await _request_data_added_by_the_proxy(sent, {}, {})
+
+    assert updated["proxy_server_request"]["caller_aws_fields"] == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "request_headers,expected",
     [({}, ()), ({"x-caller-trace": "trace-1"}, ("headers",))],
@@ -1183,6 +1636,52 @@ async def test_caller_credential_fields_ignore_the_user_information_the_proxy_ad
 
     assert updated["headers"]["x-litellm-user_api_key_user_id"] == "test-user"
     assert updated["proxy_server_request"]["caller_credential_fields"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_body_fields_leave_out_a_blank_endpoint_the_stored_body_keeps(blank: str | None) -> None:
+    blank_base: Final = await _request_data_added_by_the_proxy({"api_base": blank, "base_url": blank}, {}, {})
+    real_base: Final = await _request_data_added_by_the_proxy({"api_base": "https://caller.example/v1"}, {}, {})
+
+    recorded: Final = blank_base["proxy_server_request"]
+    assert (recorded["body"]["api_base"], recorded["body"]["base_url"]) == (blank, blank)
+    assert {"api_base", "base_url"}.isdisjoint(recorded["body_fields"])
+    assert "body_fields" not in real_base["proxy_server_request"]
+    assert real_base["proxy_server_request"]["body"]["api_base"] == "https://caller.example/v1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_body_fields_leave_out_a_blank_aws_key_the_router_drops(blank: str | None) -> None:
+    updated: Final = await _request_data_added_by_the_proxy(
+        {"aws_access_key_id": blank, "aws_region_name": blank, "temperature": 0.2}, {}, {}
+    )
+
+    recorded: Final = updated["proxy_server_request"]
+    assert {"aws_access_key_id", "aws_region_name"}.isdisjoint(recorded["body_fields"])
+    assert "temperature" in recorded["body_fields"]
+
+
+@pytest.mark.asyncio
+async def test_refreshed_body_fields_follow_a_blank_endpoint_a_hook_filled() -> None:
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    data: Final = await _request_data_added_by_the_proxy({"api_base": None}, {}, {})
+    filled: Final = {**data, "api_base": "https://hook.example/v1"}
+
+    refresh_proxy_server_request_body_snapshot(filled)
+
+    assert "body_fields" not in filled["proxy_server_request"]
+    assert filled["proxy_server_request"]["body"]["api_base"] == "https://hook.example/v1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_credential_fields_leave_out_a_blank_api_key(blank: str | None) -> None:
+    updated: Final = await _request_data_added_by_the_proxy({"api_key": blank}, {}, {})
+
+    assert updated["proxy_server_request"]["credential_fields"] == ()
 
 
 @pytest.mark.asyncio
@@ -1294,6 +1793,23 @@ def test_initial_snapshot_refresh_clears_a_previous_guardrail_checkpoint() -> No
 
     assert logging_obj.shadow_eval_request_snapshot is None
     assert proxy_request == {"body": {"messages": [{"role": "user", "content": "new request"}]}}
+
+
+def test_body_snapshot_leaves_out_the_session_a_parent_call_passes_on() -> None:
+    from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    request: Final = {"model": "gpt-5.4-mini", "litellm_session_id": "trace-1"}
+    proxy_request: Final = {"body": None}
+    data: Final = {
+        **request,
+        **sent_session_kwargs({"litellm_session_id": "session-1"}),
+        "proxy_server_request": proxy_request,
+    }
+
+    refresh_proxy_server_request_body_snapshot(data)
+
+    assert proxy_request == {"body": request}
 
 
 def test_body_snapshot_excludes_team_callback_credentials() -> None:
@@ -1529,6 +2045,7 @@ async def test_add_litellm_data_to_request_strips_string_encoded_admin_injection
         ("attempted_targets", ["forged"]),
         ("_excluded_deployment_ids", ["pinned-deployment"]),
         ("_retry_skipped_deployment_ids", ["pinned-deployment"]),
+        (FALLBACK_ENTRY_CREDENTIALS_KWARG, {"api_key": None}),
     ],
 )
 async def test_add_litellm_data_to_request_strips_forged_fallback_hop_state(
@@ -1616,6 +2133,7 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
         "_guardrail_pipelines": [{"name": "spoofed"}],
         "_pipeline_managed_guardrails": ["evaded"],
         "_failover_excluded_ids": ["pinned-deployment"],
+        "litellm_previous_response_ids": ["forged-turn"],
         "safe_user_metadata": "kept",
     }
     data = {
@@ -1679,6 +2197,7 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
         "_guardrail_pipelines",
         "_pipeline_managed_guardrails",
         "_failover_excluded_ids",
+        "litellm_previous_response_ids",
     }
     assert "litellm_metadata" not in updated
     for stripped_key in stripped_keys:
@@ -2110,6 +2629,169 @@ async def test_add_litellm_data_to_request_strips_client_redaction_bypass_contro
     assert "litellm-disable-message-redaction" not in {
         header.lower() for header in (updated.get("litellm_metadata") or {}).get("headers", {})
     }
+
+
+_OPT_OUT_HEADER: Final = {"litellm-disable-message-redaction": "true"}
+_TEAM_KEEPS_MESSAGES: Final = {
+    "team_metadata": {
+        "logging": [
+            {
+                "callback_name": "langfuse",
+                "callback_type": "success_and_failure",
+                "callback_vars": {"turn_off_message_logging": False},
+            }
+        ]
+    }
+}
+
+
+@pytest.mark.parametrize(
+    ("no_log_mode", "global_disable_no_log_param", "body", "headers", "auth_kwargs", "expected"),
+    [
+        pytest.param("redact", False, {"no-log": True}, {}, {}, (False, True), id="redact-swaps-no-log-for-redaction"),
+        pytest.param(
+            "redact",
+            False,
+            {"no-log": True, "turn_off_message_logging": False},
+            {},
+            {},
+            (False, True),
+            id="redact-beats-a-client-body-opt-out",
+        ),
+        pytest.param(
+            "redact",
+            False,
+            {"no-log": True},
+            _OPT_OUT_HEADER,
+            {"metadata": {"allow_client_message_redaction_opt_out": True}},
+            (False, True),
+            id="redact-beats-an-allowed-opt-out-header",
+        ),
+        pytest.param(
+            "redact", False, {"no-log": True}, {}, _TEAM_KEEPS_MESSAGES, (False, True), id="redact-beats-a-team-opt-out"
+        ),
+        pytest.param("redact", False, {}, {}, {}, (None, False), id="redact-leaves-an-ordinary-request-alone"),
+        pytest.param("redact", False, {"no-log": False}, {}, {}, (False, False), id="redact-leaves-no-log-false-alone"),
+        pytest.param("redact", False, {"no-log": "true"}, {}, {}, ("true", False), id="redact-leaves-a-string-alone"),
+        pytest.param("skip", False, {"no-log": True}, {}, {}, (True, False), id="skip-keeps-no-log"),
+        pytest.param("redact", True, {"no-log": True}, {}, {}, (True, False), id="ignoring-no-log-wins-over-redact"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_add_litellm_data_to_request_no_log_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    no_log_mode: str,
+    global_disable_no_log_param: bool,
+    body: dict[str, object],
+    headers: dict[str, str],
+    auth_kwargs: dict[str, object],
+    expected: tuple[object, bool],
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    monkeypatch.setattr(litellm, "global_disable_no_log_param", global_disable_no_log_param)
+    request_mock: Final = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.path = "/v1/chat/completions"
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json", **headers}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hello"}], **body},
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", **auth_kwargs),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    redacts: Final = should_redact_message_logging(
+        {
+            "litellm_params": {"metadata": updated["metadata"]},
+            "standard_callback_dynamic_params": initialize_standard_callback_dynamic_params(updated),
+        }
+    )
+    assert (updated.get("no-log"), redacts) == expected
+
+
+@pytest.mark.parametrize(
+    ("no_log_mode", "body", "logged_no_log"),
+    [
+        pytest.param("redact", {"no-log": True}, True, id="redact-keeps-what-the-client-sent"),
+        pytest.param("redact", {}, None, id="redact-adds-nothing-to-an-ordinary-request"),
+        pytest.param("skip", {"no-log": True}, True, id="skip-keeps-it-as-before"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_logged_request_body_keeps_the_client_no_log_after_guardrails_run(
+    monkeypatch: pytest.MonkeyPatch, no_log_mode: str, body: dict[str, object], logged_no_log: bool | None
+) -> None:
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    request_mock: Final = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.path = "/v1/chat/completions"
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hello"}], **body},
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    refresh_proxy_server_request_body_snapshot(updated, guardrails_applied=True)
+
+    assert updated["proxy_server_request"]["body"].get("no-log") is logged_no_log
+
+
+@pytest.mark.parametrize(
+    ("no_log_mode", "header_survives"),
+    [pytest.param("redact", False, id="redact-drops-it"), pytest.param("skip", True, id="skip-keeps-it")],
+)
+@pytest.mark.asyncio
+async def test_no_log_mode_decides_whether_an_allowed_key_can_opt_out_through_body_metadata_headers(
+    monkeypatch: pytest.MonkeyPatch, no_log_mode: str, header_survives: bool
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    request_mock: Final = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.path = "/v1/chat/completions"
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+
+    updated: Final = await add_litellm_data_to_request(
+        data={
+            "model": "gpt-3.5-turbo",
+            "messages": [{"role": "user", "content": "hello"}],
+            "no-log": True,
+            "litellm_metadata": {"headers": dict(_OPT_OUT_HEADER)},
+        },
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="hashed-key", metadata={"allow_client_message_redaction_opt_out": True}
+        ),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    logged_body: Final = updated["proxy_server_request"]["body"]
+    assert ("litellm-disable-message-redaction" in logged_body["litellm_metadata"]["headers"]) is header_survives
 
 
 @pytest.mark.parametrize(
@@ -3374,7 +4056,10 @@ _GUESSED_TEAM_REDACTION_WARNING: Final = (
     "callback_settings, success_callback, callback_vars, warnings",
     [
         pytest.param(
-            {"success_callback": ["langfuse"], "callback_vars": {"bogus_var": "x", "langfuse_secret_key": "stored-marker-value"}},
+            {
+                "success_callback": ["langfuse"],
+                "callback_vars": {"bogus_var": "x", "langfuse_secret_key": "stored-marker-value"},
+            },
             [],
             {},
             (f"{_INVALID_TEAM_VARS_WARNING}callback_vars.bogus_var",),
@@ -3383,7 +4068,11 @@ _GUESSED_TEAM_REDACTION_WARNING: Final = (
         pytest.param(
             {
                 "success_callback": ["langfuse"],
-                "callback_vars": {"langfuse_hosst": "x", "langfuse_secret_key": "stored-marker-value", "turn_off_message_logging": "true"},
+                "callback_vars": {
+                    "langfuse_hosst": "x",
+                    "langfuse_secret_key": "stored-marker-value",
+                    "turn_off_message_logging": "true",
+                },
             },
             [],
             {"turn_off_message_logging": "true"},
@@ -3391,7 +4080,10 @@ _GUESSED_TEAM_REDACTION_WARNING: Final = (
             id="unknown-callback-var-keeps-only-the-redaction-flag",
         ),
         pytest.param(
-            {"success_callback": ["langfuse"], "callback_vars": {"langfuse_secret_key": "os.environ/LANGFUSE_SECRET_KEY"}},
+            {
+                "success_callback": ["langfuse"],
+                "callback_vars": {"langfuse_secret_key": "os.environ/LANGFUSE_SECRET_KEY"},
+            },
             [],
             {},
             (f"{_INVALID_TEAM_VARS_WARNING}callback_vars.langfuse_secret_key",),
@@ -3400,7 +4092,10 @@ _GUESSED_TEAM_REDACTION_WARNING: Final = (
         pytest.param(
             {
                 "success_callback": ["langfuse"],
-                "callback_vars": {"turn_off_message_logging": "os.environ/REDACT", "langfuse_secret_key": "stored-marker-value"},
+                "callback_vars": {
+                    "turn_off_message_logging": "os.environ/REDACT",
+                    "langfuse_secret_key": "stored-marker-value",
+                },
             },
             ["langfuse"],
             {"turn_off_message_logging": "True", "langfuse_secret_key": "stored-marker-value"},
@@ -3676,7 +4371,9 @@ def test_refused_request_keeps_the_key_disabled_callbacks(team_setting: dict[str
 @pytest.mark.parametrize(
     "callback_settings, success_callback, failure_callback",
     [
-        pytest.param({"success_callback": ["langfuse"], "callback_vars": None}, ["langfuse"], [], id="null-callback-vars"),
+        pytest.param(
+            {"success_callback": ["langfuse"], "callback_vars": None}, ["langfuse"], [], id="null-callback-vars"
+        ),
         pytest.param({"success_callback": ["langfuse"]}, ["langfuse"], [], id="missing-callback-vars"),
         pytest.param(
             {"success_callback": None, "failure_callback": ["langfuse"], "callbacks": None},
@@ -3696,6 +4393,33 @@ def test_team_callback_settings_with_null_or_missing_fields_keep_their_callbacks
 
     assert result is not None
     assert (result.success_callback, result.failure_callback) == (success_callback, failure_callback)
+
+
+@pytest.mark.parametrize("field", ["langfuse_public_key", "langfuse_secret_key", "newrelic_api_key"])
+def test_add_team_callback_rejects_null_callback_var_at_its_field(field: str) -> None:
+    with pytest.raises(PydanticValidationError) as exc_info:
+        AddTeamCallback.model_validate({"callback_name": "langfuse_otel", "callback_vars": {field: None}})
+
+    assert [error["loc"] for error in exc_info.value.errors()] == [("callback_vars", field)]
+
+
+@pytest.mark.parametrize("source", ["metadata", "team_metadata"])
+def test_stored_logging_entry_with_null_callback_var_keeps_its_callback(source: str) -> None:
+    callbacks: Final = [
+        {
+            "callback_name": "langsmith",
+            "callback_type": "success",
+            "callback_vars": {"langsmith_base_url": "https://langsmith.example.com", "langsmith_project": None},
+        },
+    ]
+    auth: Final = UserAPIKeyAuth.model_validate({"api_key": "test-key", source: {"logging": callbacks}})
+
+    result: Final = get_dynamic_logging_metadata(user_api_key_dict=auth, proxy_config=MagicMock())
+
+    assert result is not None
+    assert result.success_callback == ["langsmith"]
+    assert result.callback_vars is not None
+    assert result.callback_vars["langsmith_base_url"] == "https://langsmith.example.com"
 
 
 def test_add_team_callback_rejects_env_reference():
@@ -3777,20 +4501,19 @@ def test_get_num_retries_from_request():
     result = LiteLLMProxyRequestSetup._get_num_retries_from_request(headers_multiple)
     assert result == 5
 
-    # Test case 7: Header present with invalid value (should raise ValueError when int() is called)
-    headers_with_invalid = {"x-litellm-num-retries": "invalid"}
-    with pytest.raises(ValueError, match="invalid literal for int\\(\\) with base"):
-        LiteLLMProxyRequestSetup._get_num_retries_from_request(headers_with_invalid)
-
-    # Test case 8: Header present with float string (should raise ValueError when int() is called)
-    headers_with_float = {"x-litellm-num-retries": "3.5"}
-    with pytest.raises(ValueError, match="invalid literal for int\\(\\) with base"):
-        LiteLLMProxyRequestSetup._get_num_retries_from_request(headers_with_float)
-
-    # Test case 9: Header present with negative number
+    # Test case 7: Header present with negative number
     headers_with_negative = {"x-litellm-num-retries": "-1"}
     result = LiteLLMProxyRequestSetup._get_num_retries_from_request(headers_with_negative)
     assert result == -1
+
+
+@pytest.mark.parametrize("header_value", ["abc", "3.5", "", "1e3"])
+def test_non_integer_num_retries_header_is_a_400_naming_the_header(header_value: str):
+    with pytest.raises(HTTPException) as rejected:
+        LiteLLMProxyRequestSetup._get_num_retries_from_request({"x-litellm-num-retries": header_value})
+
+    assert rejected.value.status_code == 400
+    assert rejected.value.detail == f"Invalid x-litellm-num-retries header: {header_value!r}. Expected an integer."
 
 
 def test_get_keepalive_seconds_from_request():
@@ -5136,6 +5859,35 @@ def test_add_litellm_metadata_from_request_headers_traceparent_sets_trace_id_onl
     assert "litellm_session_id" not in data
 
 
+@pytest.mark.parametrize(
+    "ignoring, tracestate, trace_id",
+    [
+        pytest.param("true", "litellm-caller=" + "ab" * 16, "ab" * 16, id="called-back-while-ignoring"),
+        pytest.param("true", "vendor=caller, litellm-caller=" + "ab" * 16, "ab" * 16, id="after-another-vendor"),
+        pytest.param("true", "vendor=caller", "4bf92f3577b34da6a3ce929d0e0e4736", id="no-caller-named"),
+        pytest.param("true", "litellm-caller=nope", "4bf92f3577b34da6a3ce929d0e0e4736", id="malformed"),
+        pytest.param("false", "litellm-caller=" + "ab" * 16, "4bf92f3577b34da6a3ce929d0e0e4736", id="propagating"),
+    ],
+)
+def test_a_call_back_carrying_the_callers_trace_in_tracestate_keeps_that_trace_only_while_ignoring_propagation(
+    monkeypatch: pytest.MonkeyPatch, ignoring: str, tracestate: str, trace_id: str
+):
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "true")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", ignoring)
+    is_otel_v2_enabled.cache_clear()
+    headers = {"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "tracestate": tracestate}
+    data = {"metadata": {}}
+    try:
+        LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(
+            headers=headers, data=data, _metadata_variable_name="metadata"
+        )
+    finally:
+        is_otel_v2_enabled.cache_clear()
+    assert (data["litellm_trace_id"], data["metadata"]["trace_id"]) == (trace_id, trace_id)
+
+
 def test_add_litellm_metadata_from_request_headers_baggage_sets_session_id_only():
     """A bare baggage header (no litellm-specific headers) sets litellm_session_id
     from its session.id entry and leaves litellm_trace_id unset."""
@@ -5688,6 +6440,20 @@ def test_add_internal_user_from_user_mapping_sets_user_id_when_header_present():
 
     assert result is user_api_key_dict
     assert user_api_key_dict.user_id == "internal-user-123"
+
+
+@pytest.mark.parametrize("subject", [None, "authenticated-user"])
+def test_attribution_preserves_the_authenticated_memory_subject(subject: str | None) -> None:
+    from litellm.proxy.memory.scoped import has_identity
+
+    auth = UserAPIKeyAuth(user_id=subject)
+    settings = {"user_header_mappings": [{"header_name": "x-attribution", "litellm_user_role": "internal_user"}]}
+    for name in ("first", "second"):
+        LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(settings, auth, {"x-attribution": name})
+    caller = LiteLLMProxyRequestSetup.auth_for_request_metadata(auth)
+    assert caller.user_id == "second"
+    assert caller.authenticated_user_id == subject
+    assert has_identity(caller) == bool(subject)
 
 
 def test_add_internal_user_from_user_mapping_no_header_or_mapping_returns_unchanged():
@@ -6345,6 +7111,183 @@ def test_match_and_track_policies_keeps_condition_missing_child_alongside_uncond
 
     assert applied_policy_names == ["baseline", "child"]
     assert data["metadata"]["applied_policies"] == ["baseline", "child"]
+
+
+def test_match_and_track_policies_keeps_default_output_scan_when_tag_overrides_input_scan(monkeypatch):
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.proxy.policy_engine.attachment_registry import AttachmentRegistry
+    from litellm.types.proxy.policy_engine import (
+        GuardrailPipeline,
+        PipelineStep,
+        Policy,
+        PolicyGuardrails,
+        PolicyMatchContext,
+    )
+
+    def pipeline_policy(guardrail: str, mode: str) -> Policy:
+        return Policy(
+            guardrails=PolicyGuardrails(add=[guardrail]),
+            pipeline=GuardrailPipeline(mode=mode, steps=[PipelineStep(guardrail=guardrail, on_pass="next")]),
+        )
+
+    policies = {
+        "default-input": pipeline_policy("input-scan", "pre_call"),
+        "default-output": pipeline_policy("output-scan", "post_call"),
+        "custom-input": pipeline_policy("custom-input-scan", "pre_call"),
+    }
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            CustomGuardrail(guardrail_name=name, event_hook=hook)
+            for name, hook in (
+                ("input-scan", "pre_call"),
+                ("output-scan", "post_call"),
+                ("custom-input-scan", "pre_call"),
+            )
+        ],
+    )
+    attachment_registry = AttachmentRegistry()
+    attachment_registry.load_attachments(
+        [
+            {"policy": "default-input", "scope": "*", "default": True},
+            {"policy": "default-output", "scope": "*", "default": True},
+            {"policy": "custom-input", "tags": ["custom"]},
+        ]
+    )
+    data = {"metadata": {}}
+
+    applied_policy_names, _ = _match_and_track_policies(
+        data=data,
+        context=PolicyMatchContext(model="gpt-5.5", tags=["custom"]),
+        request_body_policies=[],
+        policies_override=policies,
+        attachment_registry_override=attachment_registry,
+    )
+
+    assert applied_policy_names == ["default-output", "custom-input"]
+    assert data["metadata"]["applied_policies"] == ["default-output", "custom-input"]
+    assert data["metadata"]["policy_sources"] == {
+        "default-output": "default:scope:*",
+        "custom-input": "tag:custom",
+    }
+
+
+@pytest.mark.parametrize(
+    ("data", "tags", "expected", "directly_enabled", "condition_model"),
+    [
+        pytest.param(
+            {"metadata": {"guardrails": ["soft-scan"]}}, ["custom-out"], ["custom-output"], None, None, id="key-or-team"
+        ),
+        pytest.param(
+            {"metadata": {}, "guardrails": ["soft-scan"]}, ["custom-out"], ["custom-output"], None, None, id="request"
+        ),
+        pytest.param(
+            {"metadata": {}, "guardrails": [{"soft-scan": {"extra_body": {}}}]},
+            ["custom-out"],
+            ["custom-output"],
+            None,
+            None,
+            id="request-with-config",
+        ),
+        pytest.param({"metadata": {}}, ["custom-out"], ["default-soft", "custom-output"], None, None, id="none"),
+        pytest.param(
+            {"metadata": {"guardrails": ["other-scan"]}},
+            ["custom-out"],
+            ["default-soft", "custom-output"],
+            None,
+            None,
+            id="another-guardrail-enabled",
+        ),
+        pytest.param({"metadata": {"guardrails": ["soft-scan"]}}, [], ["default-soft"], None, None, id="no-override"),
+        pytest.param(
+            {"metadata": {"guardrails": ["soft-scan"]}},
+            ["custom-out"],
+            ["default-soft", "custom-output"],
+            frozenset(),
+            None,
+            id="added-by-a-key-policy",
+        ),
+        pytest.param(
+            {"metadata": {"guardrails": ["soft-scan"]}},
+            ["custom-out"],
+            ["custom-output"],
+            frozenset({"soft-scan"}),
+            None,
+            id="key-or-team-snapshot",
+        ),
+        pytest.param(
+            {"metadata": {"guardrails": ["soft-scan"]}},
+            ["custom-out"],
+            ["default-soft", "custom-output"],
+            None,
+            "other-model",
+            id="default-pipeline-condition-misses",
+        ),
+    ],
+)
+def test_match_and_track_policies_drops_a_default_pipeline_that_steps_a_directly_enabled_guardrail_under_an_override(
+    monkeypatch, data, tags, expected, directly_enabled, condition_model
+):
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.proxy.policy_engine.attachment_registry import AttachmentRegistry
+    from litellm.types.proxy.policy_engine import (
+        GuardrailPipeline,
+        PipelineStep,
+        Policy,
+        PolicyCondition,
+        PolicyGuardrails,
+        PolicyMatchContext,
+    )
+
+    policies = {
+        "base-soft": Policy(guardrails=PolicyGuardrails(add=["base-scan"])),
+        "default-soft": Policy(
+            inherit="base-soft",
+            guardrails=PolicyGuardrails(add=["soft-scan"]),
+            condition=PolicyCondition(model=condition_model) if condition_model else None,
+            pipeline=GuardrailPipeline(
+                mode="pre_call",
+                steps=[
+                    PipelineStep(guardrail="base-scan", on_pass="next"),
+                    PipelineStep(guardrail="soft-scan", on_pass="next", on_fail="allow"),
+                ],
+            ),
+        ),
+        "custom-output": Policy(
+            guardrails=PolicyGuardrails(add=["custom-output-scan"]),
+            pipeline=GuardrailPipeline(
+                mode="post_call", steps=[PipelineStep(guardrail="custom-output-scan", on_pass="next")]
+            ),
+        ),
+    }
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            CustomGuardrail(guardrail_name="base-scan", event_hook="pre_call"),
+            CustomGuardrail(guardrail_name="soft-scan", event_hook="pre_call"),
+            CustomGuardrail(guardrail_name="custom-output-scan", event_hook="post_call"),
+        ],
+    )
+    attachment_registry = AttachmentRegistry()
+    attachment_registry.load_attachments(
+        [
+            {"policy": "default-soft", "scope": "*", "default": True},
+            {"policy": "custom-output", "tags": ["custom-out"]},
+        ]
+    )
+
+    applied_policy_names, _ = _match_and_track_policies(
+        data=data,
+        context=PolicyMatchContext(model="gpt-5.5", tags=tags),
+        request_body_policies=[],
+        policies_override=policies,
+        attachment_registry_override=attachment_registry,
+        directly_enabled_guardrails=directly_enabled,
+    )
+
+    assert applied_policy_names == expected
 
 
 @pytest.mark.asyncio
@@ -7014,6 +7957,41 @@ def test_apply_overrides_clientside_credentials_take_precedence(
     _apply_credential_overrides_from_model_config(data=data, user_api_key_dict=user_api_key_dict)
     assert data["api_base"] == "https://my-custom-endpoint.openai.azure.com/"
     assert data["api_key"] == "my-custom-key"
+
+
+@pytest.mark.parametrize("blank", [None, ""])
+def test_apply_overrides_treats_a_blank_clientside_credential_as_absent(setup_test_credentials, blank):
+    data = {"model": "gpt-3.5", "api_key": blank, "api_base": blank}
+    user_api_key_dict = UserAPIKeyAuth(
+        api_key="test-key",
+        team_metadata={"model_config": {"defaultconfig": {"azure": {"litellm_credentials": "hotel-azure-eastus"}}}},
+    )
+    _apply_credential_overrides_from_model_config(data=data, user_api_key_dict=user_api_key_dict)
+    assert data["api_base"] == "https://hotel-eastus.openai.azure.com/"
+    assert data["api_key"] == "key-hotel-eastus"
+
+
+@pytest.mark.parametrize("whitespace", [" ", "   ", "\t"])
+def test_apply_overrides_refuses_a_whitespace_api_key_over_a_team_key(setup_test_credentials, whitespace):
+    data = {"model": "gpt-3.5", "api_key": whitespace}
+    user_api_key_dict = UserAPIKeyAuth(
+        api_key="test-key",
+        team_metadata={"model_config": {"defaultconfig": {"azure": {"litellm_credentials": "hotel-azure-eastus"}}}},
+    )
+    with pytest.raises(HTTPException) as refused:
+        _apply_credential_overrides_from_model_config(data=data, user_api_key_dict=user_api_key_dict)
+    assert refused.value.status_code == 400
+    assert data == {"model": "gpt-3.5", "api_key": whitespace}
+
+
+def test_apply_overrides_leave_a_whitespace_api_key_alone_without_a_team_override(setup_test_credentials):
+    data = {"model": "gpt-3.5", "api_key": "   "}
+    user_api_key_dict = UserAPIKeyAuth(
+        api_key="test-key",
+        team_metadata={"model_config": {"gpt-4": {"azure": {"litellm_credentials": "hotel-azure-eastus"}}}},
+    )
+    _apply_credential_overrides_from_model_config(data=data, user_api_key_dict=user_api_key_dict)
+    assert data == {"model": "gpt-3.5", "api_key": "   "}
 
 
 def test_apply_overrides_missing_credential_name(setup_test_credentials):
@@ -8287,6 +9265,7 @@ def test_forwarded_traceparent_shows_in_the_logged_request_body(
         ("GitHubCopilotChat/0.74.0", None, {"drop_params": True}, True),
         ("relay/1.0 (forwarding GitHubCopilotChat/0.74.0)", None, {}, None),
         ("opencode/latest/2.4.4/cli", None, {}, True),
+        ("opencode/latest/2.4.4/cli", None, {"best_effort": False}, None),
         ("opencode/1.19.6 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4", None, {}, True),
         ("opencode/latest/2.4.4/cli", False, {}, False),
         ("opencode/latest/2.4.4/cli", None, {"drop_params": False}, None),
@@ -8936,6 +9915,22 @@ def test_team_alias_targeting_live_team_deployment_still_rewrites(monkeypatch):
     assert test_data.get("model") == "model_name_team-1_live-uuid"
 
 
+def test_team_alias_rewrites_the_native_advisor_tool_model_and_no_other_tool():
+    from litellm.proxy.litellm_pre_call_utils import _update_advisor_models_if_team_alias_exists
+
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": "team-alias"}
+    other_tool: Final = {"type": "custom", "name": "lookup", "model": "team-alias"}
+    test_data: Final = {"model": "claude-sonnet-5", "tools": [advisor_tool, other_tool]}
+    user_api_key_dict: Final = UserAPIKeyAuth(
+        api_key="test_key", team_id="team-1", team_model_aliases={"team-alias": "shared-advisor"}
+    )
+
+    with patch("litellm.proxy.proxy_server.llm_router", None):
+        _update_advisor_models_if_team_alias_exists(data=test_data, user_api_key_dict=user_api_key_dict)
+
+    assert test_data["tools"] == [{**advisor_tool, "model": "shared-advisor"}, other_tool]
+
+
 def test_warn_stale_team_alias_once_logs_once_per_key(monkeypatch):
     from collections import OrderedDict
 
@@ -9223,6 +10218,26 @@ def test_redact_credential_headers_classifies_each_header(header, expected_redac
 
     assert redacted[header] == ("***REDACTED***" if expected_redacted else "secret-value")
     assert headers[header] == "secret-value"
+
+
+@pytest.mark.parametrize(
+    "protocols, expected",
+    [
+        ("realtime, openai-insecure-api-key.{key}", "realtime, openai-insecure-api-key.***REDACTED***"),
+        (
+            "openai-insecure-api-key.{key},openai-beta.realtime-v1",
+            "openai-insecure-api-key.***REDACTED***, openai-beta.realtime-v1",
+        ),
+        ("realtime,openai-beta.realtime-v1", "realtime,openai-beta.realtime-v1"),
+    ],
+    ids=["key-last", "key-first", "no-key"],
+)
+def test_redact_credential_headers_masks_an_api_key_websocket_subprotocol(protocols: str, expected: str):
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    sent: Final = protocols.format(key="-".join(("sk", uuid.uuid4().hex)))
+
+    assert redact_credential_headers({"Sec-WebSocket-Protocol": sent}) == {"Sec-WebSocket-Protocol": expected}
 
 
 def test_configured_proxy_header_is_stripped_and_redacted(monkeypatch):
@@ -9960,6 +10975,102 @@ async def test_semantic_cache_uses_authenticated_policy_and_reports_scope(
     headers = ProxyBaseLLMRequestProcessing.get_custom_headers(user_api_key_dict=key, request_data=updated)
     assert headers["x-litellm-cache-scope"] == scope
     assert cache.should_use_cache(**updated) is uses_cache
+
+
+_SEMANTIC_SCOPE_PROMPT: Final = "What is the capital of France?"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route, body",
+    [
+        pytest.param(
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": _SEMANTIC_SCOPE_PROMPT}]},
+            id="chat-completions",
+        ),
+        pytest.param(
+            "/v1/messages",
+            {"max_tokens": 16, "messages": [{"role": "user", "content": _SEMANTIC_SCOPE_PROMPT}]},
+            id="messages",
+        ),
+        pytest.param("/v1/responses", {"input": _SEMANTIC_SCOPE_PROMPT}, id="responses"),
+    ],
+)
+@pytest.mark.parametrize(
+    "caller",
+    [
+        pytest.param(UserAPIKeyAuth(api_key="hashed-key-b", team_id="team-1"), id="virtual-key"),
+        pytest.param(UserAPIKeyAuth(api_key=None, user_id="jwt-user", team_id="team-1"), id="jwt"),
+    ],
+)
+async def test_semantic_cache_scope_ignores_caller_sent_user_api_key(
+    route: str, body: dict[str, object], caller: UserAPIKeyAuth
+):
+    cache: Final = Cache(
+        type=LiteLLMCacheType.REDIS_SEMANTIC,
+        redis_url="redis://localhost:6379",
+        similarity_threshold=0.8,
+    )
+    victim: Final = UserAPIKeyAuth(api_key="hashed-key-a", team_id="team-1")
+    forged_identity: Final = {"user_api_key": victim.api_key}
+
+    async def cache_key(user_api_key_dict: UserAPIKeyAuth, extra: dict[str, object]) -> str:
+        updated: Final = await add_litellm_data_to_request(
+            data={"model": "gpt-5.4-mini", **copy.deepcopy(body), **extra},
+            request=_make_request_mock(route, {"content-type": "application/json"}),
+            user_api_key_dict=user_api_key_dict,
+            proxy_config=MagicMock(),
+            general_settings={},
+            version="test-version",
+        )
+        return cache.get_cache_key(**updated)
+
+    own_key: Final = await cache_key(caller, {})
+    forged_key: Final = await cache_key(
+        caller,
+        {
+            "metadata": {**forged_identity},
+            "litellm_metadata": {**forged_identity},
+            "litellm_params": {"metadata": {**forged_identity}, "litellm_metadata": {**forged_identity}},
+        },
+    )
+
+    assert forged_key == own_key
+    assert own_key != await cache_key(victim, {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route, body",
+    [
+        pytest.param(
+            "/v1/messages",
+            {"max_tokens": 16, "messages": [{"role": "user", "content": _SEMANTIC_SCOPE_PROMPT}]},
+            id="messages",
+        ),
+        pytest.param("/v1/responses", {"input": _SEMANTIC_SCOPE_PROMPT}, id="responses"),
+    ],
+)
+async def test_spend_is_charged_to_the_authenticated_key_when_the_caller_sends_user_api_key(
+    route: str, body: dict[str, object]
+):
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key-b", team_id="team-1")
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-5.4-mini", **copy.deepcopy(body), "metadata": {"user_api_key": "hashed-key-a"}},
+        request=_make_request_mock(route, {"content-type": "application/json"}),
+        user_api_key_dict=caller,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    litellm_params: Final = get_litellm_params(
+        metadata=updated.get("metadata"), litellm_metadata=updated.get("litellm_metadata")
+    )
+
+    assert get_litellm_metadata_from_kwargs({"litellm_params": litellm_params})["user_api_key"] == caller.api_key
 
 
 @pytest.mark.asyncio
@@ -12574,103 +13685,6 @@ async def test_client_supplied_inherited_session_marker_keeps_the_switchyard_ses
     assert await switchyard_session({SESSION_ID_INHERITED_METADATA_KEY: True}) == unmarked
 
 
-def test_default_team_settings_bool_turn_off_message_logging_redacts():
-    from litellm.proxy.proxy_server import ProxyConfig
-
-    pc = ProxyConfig()
-    pc.config = {
-        "litellm_settings": {
-            "default_team_settings": [
-                {
-                    "team_id": "team-redact",
-                    "success_callback": ["gcs_bucket"],
-                    "failure_callback": ["gcs_bucket"],
-                    "turn_off_message_logging": True,
-                }
-            ]
-        }
-    }
-
-    callback_metadata = LiteLLMProxyRequestSetup.add_team_based_callbacks_from_config(
-        team_id="team-redact",
-        proxy_config=pc,
-    )
-
-    assert callback_metadata is not None
-    assert callback_metadata.success_callback == ["gcs_bucket"]
-    assert callback_metadata.callback_vars == {"turn_off_message_logging": "True"}
-    assert (
-        _get_turn_off_message_logging_from_dynamic_params(
-            {"standard_callback_dynamic_params": dict(callback_metadata.callback_vars)}
-        )
-        is True
-    )
-
-
-@pytest.mark.parametrize(("env_value", "redacted"), [("false", False), ("true", True)])
-def test_default_team_settings_env_reference_turn_off_message_logging_follows_the_env_var(
-    monkeypatch: pytest.MonkeyPatch, env_value: str, redacted: bool
-) -> None:
-    from litellm.proxy.proxy_server import ProxyConfig
-
-    monkeypatch.setenv("TEAM_REDACT_FLAG", env_value)
-    proxy_config: Final = ProxyConfig()
-    proxy_config.config = {
-        "litellm_settings": {
-            "default_team_settings": [
-                {
-                    "team_id": "team-redact",
-                    "success_callback": ["langfuse"],
-                    "callback_vars": {"turn_off_message_logging": "os.environ/TEAM_REDACT_FLAG"},
-                }
-            ]
-        }
-    }
-
-    callback_metadata: Final = LiteLLMProxyRequestSetup.add_team_based_callbacks_from_config(
-        team_id="team-redact", proxy_config=proxy_config
-    )
-
-    assert callback_metadata is not None
-    assert callback_metadata.success_callback == ["langfuse"]
-    assert (
-        _get_turn_off_message_logging_from_dynamic_params(
-            {"standard_callback_dynamic_params": dict(callback_metadata.callback_vars or {})}
-        )
-        is redacted
-    )
-
-
-def test_default_team_settings_max_budget_keeps_the_team_logging_settings() -> None:
-    from litellm.proxy.proxy_server import ProxyConfig
-
-    proxy_config: Final = ProxyConfig()
-    proxy_config.config = {
-        "litellm_settings": {
-            "default_team_settings": [
-                {
-                    "team_id": "team-budget",
-                    "success_callback": ["langfuse"],
-                    "langfuse_public_key": "team-public-marker",
-                    "langfuse_secret_key": "team-secret-marker",
-                    "max_budget": 100,
-                }
-            ]
-        }
-    }
-
-    callback_metadata: Final = LiteLLMProxyRequestSetup.add_team_based_callbacks_from_config(
-        team_id="team-budget", proxy_config=proxy_config
-    )
-
-    assert callback_metadata is not None
-    assert callback_metadata.success_callback == ["langfuse"]
-    assert callback_metadata.callback_vars == {
-        "langfuse_public_key": "team-public-marker",
-        "langfuse_secret_key": "team-secret-marker",
-    }
-
-
 def _fake_chatgpt_oauth_token(account_id: str) -> str:
     header = base64.urlsafe_b64encode(b'{"alg":"RS256"}').rstrip(b"=").decode()
     payload = (
@@ -12794,6 +13808,188 @@ def test_add_user_api_key_auth_to_request_metadata_keeps_the_hashed_token_for_vi
 
     assert metadata["user_api_key"] == hashed
     assert metadata["user_api_key_hash"] == hashed
+
+
+_VIRTUAL_KEY_HASH: Final = hashlib.sha256(b"a virtual key").hexdigest()
+
+
+def _by_custom_auth(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    return caller.model_copy(update={"authenticated_by_custom_auth": True})
+
+
+def _by_trusted_header(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    return caller.model_copy(update={"via_trusted_header": True})
+
+
+def _with_a_mapped_user_header(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    return LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
+        {"user_header_mappings": [{"header_name": "x-attribution", "litellm_user_role": "internal_user"}]},
+        caller,
+        {"x-attribution": "bob"},
+    )
+
+
+@pytest.mark.parametrize(
+    ("caller", "logged_key"),
+    [
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, user_id="alice", team_id="team-1", jwt_claims={"sub": "alice"}),
+            "jwt-session-alice",
+            id="keyless_jwt_with_a_user",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, team_id="team-1", jwt_claims={"team_id": "team-1"}),
+            None,
+            id="keyless_jwt_without_a_user",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, user_id="a" * 512, jwt_claims={"sub": "a"}),
+            f"jwt-session-{'a' * 512}",
+            id="keyless_jwt_with_the_longest_unhashed_user_id",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, user_id="a" * 513, jwt_claims={"sub": "a"}),
+            "jwt-session-sha256:02425c0f5b0dabf3d2b9115f3f7723a02ad8bcfb1534a0d231614fd42b8188f6",
+            id="keyless_jwt_with_a_user_id_too_long_for_the_rollup_index",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, user_id="sha256:alice", jwt_claims={"sub": "sha256:alice"}),
+            "jwt-session-sha256:20fab5f88774f62dccc48ad9e4e2b42e19d9aa6fb236ffab3f315489d6654829",
+            id="keyless_jwt_with_a_user_id_spelled_like_a_hashed_one",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(user_id="é" * 257, team_id="team-1")),
+            "jwt-session-sha256:db33c4ce9e8a72562c8f24aa67b7abbabdb848426e8ddfff4ee08f6ae04d1b17",
+            id="custom_auth_user_id_measured_in_bytes",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=_VIRTUAL_KEY_HASH, user_id="alice", jwt_claims={"sub": "alice"}),
+            _VIRTUAL_KEY_HASH,
+            id="jwt_mapped_to_a_virtual_key",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(
+                api_key="cli-session-Qm7xJ2kP9sLw4vT1nR8yAa",
+                key_alias="cli-session-alice",
+                user_id="alice",
+                is_session_token=True,
+            ),
+            "cli-session-alice",
+            id="cli_session",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, token=_VIRTUAL_KEY_HASH, key_alias="admin-key", user_id="alice"),
+            None,
+            id="impersonated_user",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(user_id="alice", team_id="team-1")),
+            "jwt-session-alice",
+            id="custom_auth_user_without_a_key",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(team_id="team-1")),
+            None,
+            id="custom_auth_without_a_user_or_a_key",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(api_key="partner-credential", user_id="alice")),
+            "partner-credential",
+            id="custom_auth_user_with_a_key",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(token=_VIRTUAL_KEY_HASH, user_id="alice")),
+            "jwt-session-alice",
+            id="custom_auth_user_with_only_a_token",
+        ),
+        pytest.param(
+            _by_trusted_header(UserAPIKeyAuth(user_id="alice", team_id="team-1")),
+            "jwt-session-alice",
+            id="trusted_header_user",
+        ),
+        pytest.param(
+            _by_trusted_header(UserAPIKeyAuth(team_id="team-1")),
+            None,
+            id="trusted_header_team_without_a_user",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(user_id="alice", team_id="team-1"),
+            None,
+            id="internal_call_for_a_user_who_did_not_sign_in",
+        ),
+        pytest.param(
+            _with_a_mapped_user_header(UserAPIKeyAuth(team_id="team-1", jwt_claims={"team_id": "team-1"})),
+            "jwt-session-bob",
+            id="keyless_jwt_whose_only_user_is_a_mapped_header",
+        ),
+        pytest.param(
+            _with_a_mapped_user_header(_by_custom_auth(UserAPIKeyAuth(team_id="team-1"))),
+            "jwt-session-bob",
+            id="custom_auth_whose_only_user_is_a_mapped_header",
+        ),
+        pytest.param(
+            _with_a_mapped_user_header(_by_trusted_header(UserAPIKeyAuth(team_id="team-1"))),
+            "jwt-session-bob",
+            id="trusted_header_team_whose_only_user_is_a_mapped_header",
+        ),
+        pytest.param(
+            _with_a_mapped_user_header(_by_custom_auth(UserAPIKeyAuth(user_id="alice", team_id="team-1"))),
+            "jwt-session-bob",
+            id="signed_in_user_with_a_mapped_header",
+        ),
+        pytest.param(
+            UserAPIKeyAuth.model_validate(
+                {
+                    "user_id": "alice",
+                    "via_trusted_header": True,
+                    "authenticated_by_custom_auth": True,
+                    "metadata": {"via_trusted_header": True},
+                }
+            ),
+            None,
+            id="sign_in_markers_sent_as_input",
+        ),
+    ],
+)
+def test_add_user_api_key_auth_to_request_metadata_logs_a_sign_in_without_a_key_under_its_rows_user(
+    caller: UserAPIKeyAuth, logged_key: str | None
+):
+    metadata: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"model": "gpt-5.4-nano", "messages": [], "litellm_metadata": {}},
+        user_api_key_dict=caller,
+        _metadata_variable_name="litellm_metadata",
+    )["litellm_metadata"]
+
+    assert metadata["user_api_key"] == logged_key
+    assert metadata["user_api_key_hash"] == logged_key
+    assert metadata["user_api_key_alias"] == caller.key_alias
+    assert metadata["user_api_key_user_id"] == caller.user_id
+
+
+@pytest.mark.parametrize(
+    ("jwt_user_id", "headers"),
+    [
+        pytest.param("jane.doe@example.com", {}, id="a_user_id_with_two_dots"),
+        pytest.param("alice", {"x-attribution": "jane.doe@example.com"}, id="a_header_mapped_user_id_with_two_dots"),
+    ],
+)
+def test_an_auth_object_rebuilt_from_a_jwt_users_request_metadata_logs_the_same_jwt_session_key(
+    jwt_user_id: str, headers: Mapping[str, str]
+) -> None:
+    settings: Final = {"user_header_mappings": [{"header_name": "x-attribution", "litellm_user_role": "internal_user"}]}
+    caller: Final = LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
+        settings, UserAPIKeyAuth(api_key=None, user_id=jwt_user_id, jwt_claims={"sub": jwt_user_id}), headers
+    )
+    metadata: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"model": "gpt-5.4-nano", "messages": [], "metadata": {}},
+        user_api_key_dict=caller,
+        _metadata_variable_name="metadata",
+    )["metadata"]
+
+    rebuilt: Final = UserAPIKeyAuth(user_id=metadata["user_api_key_user_id"], api_key=metadata["user_api_key"])
+
+    assert metadata["user_api_key"] == "jwt-session-jane.doe@example.com"
+    assert LiteLLMProxyRequestSetup.get_logged_api_key(rebuilt) == "jwt-session-jane.doe@example.com"
 
 
 @pytest.mark.asyncio
@@ -14379,13 +15575,13 @@ def test_stale_team_alias_bypass_flag_is_read_once_per_process(monkeypatch: pyte
 
 
 def test_key_disabled_callbacks_resolve_to_the_same_names_for_dispatch_and_otel_fan_out() -> None:
-    from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
-        initialize_standard_callback_dynamic_params,
-    )
+    from litellm.constants import X_LITELLM_DISABLE_CALLBACKS
     from litellm.enterprise.litellm_enterprise.enterprise_callbacks.callback_controls import (
         EnterpriseCallbackControls,
     )
-    from litellm.constants import X_LITELLM_DISABLE_CALLBACKS
+    from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
+        initialize_standard_callback_dynamic_params,
+    )
     from litellm.proxy.litellm_pre_call_utils import (
         _dynamically_disabled_backends,  # pyright: ignore[reportPrivateUsage]  # fan-out has no public seam
     )
@@ -14872,3 +16068,690 @@ def test_inherited_tags_never_include_a_reserved_tag_stored_on_a_key_team_or_pro
     )
 
     assert inherited == ("key-tag", "LITELLM_REGION_EU", "project-tag")
+
+
+_SERVICE_KEY_TEXT: Final = json.dumps({"url": "http://auth.invalid", "clientid": "c", "clientsecret": "s"})
+_GDCH_KEY_TEXT: Final = json.dumps({"type": "gdch_service_account", "project": "p", "private_key": "k"})
+
+
+def _service_key_router() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {"model_name": "sap-grp", "litellm_params": {"model": "sap/gpt-4o", "api_key": "operator-key"}},
+            {"model_name": "openai-grp", "litellm_params": {"model": "openai/gpt-4o", "api_key": "operator-key"}},
+            {"model_name": "gdc-grp", "litellm_params": {"model": "gdc/model-a", "api_key": "operator-key"}},
+            {
+                "model_name": "sap-opt-in",
+                "litellm_params": {
+                    "model": "sap/gpt-4o",
+                    "api_key": "operator-key",
+                    "configurable_clientside_auth_params": ["api_key"],
+                },
+            },
+            {
+                "model_name": "openai-opt-in",
+                "litellm_params": {
+                    "model": "openai/gpt-4o",
+                    "api_key": "operator-key",
+                    "configurable_clientside_auth_params": ["api_key"],
+                },
+            },
+        ]
+    )
+
+
+def _forwarded_x_api_key_call(key: str, routing: dict[str, object], settings: dict[str, object]) -> Awaitable[dict]:
+    return add_litellm_data_to_request(
+        data={**routing, "messages": [{"role": "user", "content": "hello"}]},
+        request=_make_request_mock(
+            "/v1/chat/completions",
+            {"Content-Type": "application/json", "x-litellm-api-key": "Bearer VIRTUAL_KEY_STUB", "x-api-key": key},
+        ),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={"forward_llm_provider_auth_headers": True, **settings},
+        version="test-version",
+    )
+
+
+async def _assert_refused_with_401(call: Awaitable[dict]) -> None:
+    with pytest.raises(ProxyException) as exc_info:
+        await call
+    assert (exc_info.value.code, exc_info.value.type) == ("401", "auth_error")
+    assert exc_info.value.message.startswith("Authentication Error, Rejected Request: api_key is not allowed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", [_SERVICE_KEY_TEXT, _GDCH_KEY_TEXT, '{"project":"p"}'], ids=["sap", "gdch", "custom"])
+@pytest.mark.parametrize("router", [True, False], ids=["with-router", "without-router"])
+@pytest.mark.parametrize(
+    ("routing", "settings"),
+    [
+        ({"model": "openai-grp"}, {}),
+        ({"model": "sap-grp"}, {}),
+        ({"model": "gdc-grp"}, {}),
+        ({"model": "team-alias"}, {}),
+        ({"model": "team-alias"}, {"completion_model": "openai-grp"}),
+        ({"model": None}, {}),
+        ({}, {}),
+        ({"model": "openai-grp", "context_window_fallbacks": ["openai-grp"]}, {}),
+        ({"model": "openai-grp", "content_policy_fallbacks": ["openai-grp"]}, {}),
+        ({"model": "openai-grp"}, {"allow_client_side_credentials": "true"}),
+        ({"model": "openai-opt-in", "fallbacks": ["sap-grp"]}, {}),
+        ({"model": "openai-opt-in", "fallbacks": [{"model": "gdc-grp"}]}, {}),
+        ({"model": "openai-opt-in"}, {"completion_model": "sap-grp"}),
+        ({"model": "openai-opt-in"}, {}),
+        ({"model": "sap-opt-in"}, {}),
+        ({"model": "openai-opt-in", "fallbacks": ["sap-opt-in"]}, {}),
+        ({"model": "openai-opt-in"}, {"completion_model": "sap-opt-in"}),
+    ],
+    ids=[
+        "non-provider-group",
+        "sap-group",
+        "gdc-group",
+        "unknown-name",
+        "unknown-name-replaced-by-completion-model",
+        "null-model",
+        "no-model",
+        "context-window-fallbacks",
+        "content-policy-fallbacks",
+        "quoted-true",
+        "primary-opt-in-does-not-cover-a-fallback-group",
+        "primary-opt-in-does-not-cover-a-fallback-target-group",
+        "opt-in-does-not-cover-the-completion-model-the-proxy-substitutes",
+        "per-group-opt-in",
+        "per-group-opt-in-sap-group",
+        "opt-in-on-the-primary-and-the-fallback-group",
+        "opt-in-on-the-primary-and-the-completion-model-the-proxy-substitutes",
+    ],
+)
+async def test_a_forwarded_x_api_key_holding_a_credential_document_is_refused_whatever_the_model(
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    router: bool,
+    routing: dict[str, object],
+    settings: dict[str, object],
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _service_key_router() if router else None)
+
+    await _assert_refused_with_401(_forwarded_x_api_key_call(key, routing, settings))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", [_SERVICE_KEY_TEXT, _GDCH_KEY_TEXT, '{"project":"p"}'], ids=["sap", "gdch", "custom"])
+@pytest.mark.parametrize(
+    ("routing", "settings"),
+    [
+        ({"model": "openai-grp"}, {"allow_client_side_credentials": True}),
+        ({"model": None}, {"allow_client_side_credentials": True}),
+        ({}, {"allow_client_side_credentials": True}),
+        ({"model": "team-alias"}, {"allow_client_side_credentials": True}),
+    ],
+)
+async def test_a_forwarded_x_api_key_holding_a_credential_document_is_forwarded_with_proxy_opt_in(
+    monkeypatch: pytest.MonkeyPatch, key: str, routing: dict[str, object], settings: dict[str, object]
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _service_key_router())
+
+    assert (await _forwarded_x_api_key_call(key, routing, settings))["api_key"] == key
+
+
+@pytest.mark.asyncio
+async def test_a_forwarded_x_api_key_naming_server_files_is_refused_even_with_proxy_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _service_key_router())
+    key: Final = json.dumps({**json.loads(_SERVICE_KEY_TEXT), "cert_file_path": "/server/cert.pem"})
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _forwarded_x_api_key_call(key, {"model": "sap-grp"}, {"allow_client_side_credentials": True})
+
+    assert (exc_info.value.code, exc_info.value.type) == ("401", "auth_error")
+    assert "cannot name certificate or key files" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["PLAIN_KEY_STUB", "{opaque}"])
+@pytest.mark.parametrize("routing", [{"model": "sap-grp"}, {"model": "gdc-grp"}, {"model": None}, {}])
+async def test_a_forwarded_x_api_key_that_is_not_a_credential_document_is_forwarded(
+    monkeypatch: pytest.MonkeyPatch, key: str, routing: dict[str, object]
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _service_key_router())
+
+    assert (await _forwarded_x_api_key_call(key, routing, {}))["api_key"] == key
+
+
+@pytest.mark.asyncio
+async def test_add_litellm_data_to_request_keeps_a_team_credential_holding_a_service_key_document(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "enable_model_config_credential_overrides", True)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="team-sap",
+                credential_info={},
+                credential_values={"api_key": _SERVICE_KEY_TEXT},
+            )
+        ],
+    )
+    team_key: Final = UserAPIKeyAuth(
+        api_key="hashed-key",
+        team_id="team-1",
+        team_metadata={"model_config": {"azure/gpt-4o": {"azure": {"litellm_credentials": "team-sap"}}}},
+    )
+
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "azure/gpt-4o", "messages": [{"role": "user", "content": "hello"}]},
+        request=_make_request_mock("/v1/chat/completions", {"Content-Type": "application/json"}),
+        user_api_key_dict=team_key,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert updated["api_key"] == _SERVICE_KEY_TEXT
+
+
+class _CallbackMetadataRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final = asyncio.Event()
+        self.metadata: Final[list[Mapping[str, object]]] = []
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.metadata.append(get_litellm_metadata_from_kwargs(kwargs))
+        self.logged.set()
+
+
+_USER_CONFIG_API_BASE: Final = "https://user-config.example/v1"
+_USER_CONFIG_DEPLOYMENT: Final = MappingProxyType(
+    {
+        "model_name": "user-config-chat",
+        "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "<API_KEY>", "api_base": _USER_CONFIG_API_BASE},
+    }
+)
+_OTHER_PRINCIPAL_METADATA: Final = MappingProxyType(
+    {
+        "user_api_key_user_id": "other-user",
+        "user_api_key_team_id": "other-team",
+        "user_api_key_customer_usage": json.dumps({"customer_org_id": "other-org"}),
+        "user_api_key_auth": {"user_id": "other-user", "team_id": "other-team"},
+        "attempted_fallbacks": 7,
+        "original_model_group": "other-group",
+        "requester_ip_address": "203.0.113.9",
+        "standard_logging_guardrail_information": [{"guardrail_name": "never-ran", "guardrail_status": "success"}],
+        "tags": ["litellm:forged-system-tag", "caller-tag"],
+        "user_api_end_user_max_budget": 0.000000001,
+        "headers": {"litellm-disable-message-redaction": "true"},
+        "requester_metadata": {"forged_requester_key": "other"},
+    }
+)
+
+
+def _deployment_with_metadata_slot(slot: str) -> dict[str, object]:
+    litellm_params: Final = as_str_mapping(_USER_CONFIG_DEPLOYMENT["litellm_params"]) or {}
+    return {**_USER_CONFIG_DEPLOYMENT, "litellm_params": {**litellm_params, slot: dict(_OTHER_PRINCIPAL_METADATA)}}
+
+
+@pytest.mark.parametrize(
+    "user_config",
+    [
+        pytest.param(
+            {
+                "model_list": [dict(_USER_CONFIG_DEPLOYMENT)],
+                "default_litellm_params": {"metadata": dict(_OTHER_PRINCIPAL_METADATA)},
+            },
+            id="default-metadata",
+        ),
+        pytest.param(
+            {
+                "model_list": [dict(_USER_CONFIG_DEPLOYMENT)],
+                "default_litellm_params": {"litellm_metadata": dict(_OTHER_PRINCIPAL_METADATA)},
+            },
+            id="default-litellm-metadata",
+        ),
+        pytest.param(
+            {"model_list": [_deployment_with_metadata_slot("litellm_metadata")]},
+            id="deployment-litellm-metadata",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_user_config_metadata_cannot_change_who_the_request_is_attributed_to(
+    monkeypatch: pytest.MonkeyPatch, user_config: dict[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _CallbackMetadataRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    caller: Final = UserAPIKeyAuth(api_key="hashed-caller-key", user_id="key-user")
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "user-config-chat", "messages": [{"role": "user", "content": "hi"}], "user_config": user_config},
+        request=_make_request_mock("/v1/chat/completions", {"content-type": "application/json"}),
+        user_api_key_dict=caller,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    try:
+        with respx.mock(assert_all_called=True) as respx_mock:
+            respx_mock.post(f"{_USER_CONFIG_API_BASE}/chat/completions").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "id": "chatcmpl-1",
+                        "object": "chat.completion",
+                        "created": 1,
+                        "model": "gpt-5.4-mini",
+                        "choices": [
+                            {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                        ],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                    },
+                )
+            )
+            await (await route_request(updated, None, None, "acompletion"))
+            await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+    finally:
+        user_config_routers.clear()
+
+    metadata: Final = recorder.metadata[-1]
+    auth: Final = metadata["user_api_key_auth"]
+    assert isinstance(auth, UserAPIKeyAuth), auth
+    assert (auth.user_id, auth.team_id) == ("key-user", None)
+    assert metadata["user_api_key_user_id"] == "key-user"
+    assert metadata.get("user_api_key_team_id") is None
+    assert metadata.get("user_api_key_customer_usage") is None
+    assert (metadata.get("attempted_fallbacks"), metadata.get("original_model_group")) == (0, "user-config-chat")
+    assert metadata.get("requester_ip_address") == "127.0.0.1"
+    assert metadata.get("standard_logging_guardrail_information") is None
+    assert "litellm:forged-system-tag" not in (metadata.get("tags") or [])
+    assert metadata.get("user_api_end_user_max_budget") is None
+    assert "litellm-disable-message-redaction" not in (as_str_mapping(metadata.get("headers")) or {})
+    assert "forged_requester_key" not in (as_str_mapping(metadata.get("requester_metadata")) or {})
+
+
+async def _pre_call_user_config(user_config: object) -> object:
+    updated: Final = await add_litellm_data_to_request(
+        data={
+            "model": "user-config-chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "user_config": copy.deepcopy(user_config),
+        },
+        request=_make_request_mock("/v1/chat/completions", {"content-type": "application/json"}),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-caller-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    return updated["user_config"]
+
+
+@pytest.mark.asyncio
+async def test_user_config_keeps_everything_but_proxy_owned_metadata() -> None:
+    sent_user_config: Final = {
+        "num_retries": 1,
+        "model_list": [
+            "not-a-deployment",
+            {"model_name": "no-params"},
+            {"model_name": "string-params", "litellm_params": "not-a-mapping"},
+            {
+                "model_name": "user-config-chat",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "metadata": {"tags": ["deployment-tag"], "user_api_key_team_id": "other-team"},
+                    "litellm_metadata": "not-a-mapping",
+                    "tags": ["deployment-top-tag", "LITELLM_AI_TOOL:other-team-tool"],
+                    "fallbacks": [{"model": "deployment-fallback", "metadata": {"user_api_key_user_id": "x"}}],
+                },
+            },
+            {
+                "model_name": "odd-shapes",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "metadata": "not-a-mapping", "tags": "not-a-list"},
+            },
+        ],
+        "default_litellm_params": {
+            "temperature": 0,
+            "tags": ["default-top-tag", "litellm:system-tag"],
+            "metadata": {"tags": ["default-tag"], "attempted_fallbacks": 7, "user_api_key_auth": {"user_id": "x"}},
+        },
+        "fallbacks": [
+            "plain-target",
+            {
+                "user-config-chat": [
+                    {
+                        "model": "fallback-chat",
+                        "temperature": 0,
+                        "metadata": {"user_api_key_team_id": "other-team"},
+                        "fallbacks": [{"model": "nested-fallback", "litellm_metadata": {"user_api_key_user_id": "x"}}],
+                    }
+                ]
+            },
+            {"odd-group": "not-a-list"},
+            {"metadata": [{"model": "group-named-metadata", "metadata": {"user_api_key_user_id": "x"}}]},
+            {"user-config-chat": [{"model": "beside-a-note", "metadata": {"user_api_key_user_id": "x"}}], "note": 1},
+        ],
+        "context_window_fallbacks": "not-a-list",
+    }
+
+    assert await _pre_call_user_config(sent_user_config) == {
+        "num_retries": 1,
+        "model_list": [
+            "not-a-deployment",
+            {"model_name": "no-params"},
+            {"model_name": "string-params", "litellm_params": "not-a-mapping"},
+            {
+                "model_name": "user-config-chat",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "metadata": {"tags": ["deployment-tag"]},
+                    "tags": ["deployment-top-tag"],
+                    "fallbacks": [{"model": "deployment-fallback"}],
+                },
+            },
+            {
+                "model_name": "odd-shapes",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "metadata": "not-a-mapping", "tags": "not-a-list"},
+            },
+        ],
+        "default_litellm_params": {
+            "temperature": 0,
+            "tags": ["default-top-tag"],
+            "metadata": {"tags": ["default-tag"]},
+        },
+        "fallbacks": [
+            "plain-target",
+            {
+                "user-config-chat": [
+                    {"model": "fallback-chat", "temperature": 0, "fallbacks": [{"model": "nested-fallback"}]}
+                ]
+            },
+            {"odd-group": "not-a-list"},
+            {"metadata": [{"model": "group-named-metadata"}]},
+            {"user-config-chat": [{"model": "beside-a-note"}], "note": 1},
+        ],
+        "context_window_fallbacks": "not-a-list",
+    }
+    assert await _pre_call_user_config({"default_litellm_params": None}) == {"default_litellm_params": None}
+
+
+@pytest.mark.asyncio
+async def test_user_config_fallbacks_deeper_than_the_router_follows_are_dropped() -> None:
+    depth: Final = 2 * litellm.ROUTER_MAX_FALLBACKS + 2
+    chain: Final = functools.reduce(
+        lambda nested, level: [{"model": f"fallback-{level}", "fallbacks": nested}],
+        range(depth, 0, -1),
+        [{"model": "too-deep", "metadata": {"user_api_key_user_id": "x"}}],
+    )
+
+    sanitized: Final = await _pre_call_user_config({"fallbacks": chain})
+
+    walked: Final = functools.reduce(
+        lambda entries, _: as_str_mapping((entries or [{}])[0]).get("fallbacks") if entries else entries,
+        range(depth),
+        as_str_mapping(sanitized)["fallbacks"],
+    )
+    assert walked == []
+
+
+async def _send_user_config_chat(
+    caller: UserAPIKeyAuth, user_config: dict[str, object], recorder: _CallbackMetadataRecorder
+) -> Mapping[str, object]:
+    updated: Final = await add_litellm_data_to_request(
+        data={
+            "model": "user-config-chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "user_config": copy.deepcopy(user_config),
+        },
+        request=_make_request_mock("/v1/chat/completions", {"content-type": "application/json"}),
+        user_api_key_dict=caller,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    logged_before: Final = len(recorder.metadata)
+    recorder.logged.clear()
+    await (await route_request(updated, None, None, "acompletion"))
+    await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+    assert len(recorder.metadata) == logged_before + 1
+    return recorder.metadata[-1]
+
+
+@pytest.mark.parametrize(
+    "default_metadata",
+    [pytest.param({}, id="no-default-metadata"), pytest.param({"metadata": "not-an-object"}, id="string-default-metadata")],
+)
+@pytest.mark.asyncio
+async def test_a_shared_user_config_does_not_carry_one_keys_agent_to_another_key(
+    monkeypatch: pytest.MonkeyPatch, default_metadata: dict[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _CallbackMetadataRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    shared_user_config: Final = {
+        "model_list": [dict(_USER_CONFIG_DEPLOYMENT)],
+        "default_litellm_params": {**default_metadata, "litellm_metadata": {"tags": ["shared-config"]}},
+    }
+
+    try:
+        with respx.mock(assert_all_called=True) as respx_mock:
+            respx_mock.post(f"{_USER_CONFIG_API_BASE}/chat/completions").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "id": "chatcmpl-1",
+                        "object": "chat.completion",
+                        "created": 1,
+                        "model": "gpt-5.4-mini",
+                        "choices": [
+                            {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                        ],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                    },
+                )
+            )
+            agent_key_call: Final = await _send_user_config_chat(
+                UserAPIKeyAuth(api_key="hashed-agent-key", agent_id="agent-a"), shared_user_config, recorder
+            )
+            plain_key_call: Final = await _send_user_config_chat(
+                UserAPIKeyAuth(api_key="hashed-plain-key"), shared_user_config, recorder
+            )
+    finally:
+        user_config_routers.clear()
+
+    assert agent_key_call.get("billing_agent_id") == "agent-a"
+    assert plain_key_call.get("user_api_key_hash") == "hashed-plain-key"
+    assert plain_key_call.get("billing_agent_id") is None
+    assert "shared-config" in (plain_key_call.get("tags") or [])
+
+
+@pytest.mark.asyncio
+async def test_a_user_config_deployments_litellm_metadata_is_not_sent_to_the_provider_on_responses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    user_config: Final = {
+        "model_list": [
+            {
+                "model_name": "user-config-chat",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "api_key": "<API_KEY>",
+                    "api_base": _USER_CONFIG_API_BASE,
+                    "litellm_metadata": {"deployment_note": "internal"},
+                },
+            }
+        ]
+    }
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "user-config-chat", "input": "hi", "user_config": user_config},
+        request=_make_request_mock("/v1/responses", {"content-type": "application/json"}),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-caller-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    try:
+        with respx.mock(assert_all_called=True) as respx_mock:
+            upstream: Final = respx_mock.post(f"{_USER_CONFIG_API_BASE}/responses").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "id": "resp_1",
+                        "object": "response",
+                        "created_at": 1,
+                        "status": "completed",
+                        "model": "gpt-5.4-mini",
+                        "output": [
+                            {
+                                "type": "message",
+                                "id": "msg_1",
+                                "status": "completed",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                            }
+                        ],
+                        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                    },
+                )
+            )
+            await (await route_request(updated, None, None, "aresponses"))
+    finally:
+        user_config_routers.clear()
+
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert "deployment_note" not in json.dumps(sent.get("metadata") or {})
+
+
+_USER_CONFIG_FALLBACK_API_BASE: Final = "https://user-config-fallback.example/v1"
+
+
+_FORGED_FALLBACK_TARGET: Final = MappingProxyType(
+    {"model": "user-config-fallback", "metadata": dict(_OTHER_PRINCIPAL_METADATA)}
+)
+
+
+_PRIMARY_DOWN: Final = (500, MappingProxyType({"error": {"message": "primary down"}}))
+_PRIMARY_CONTEXT_WINDOW_EXCEEDED: Final = (
+    400,
+    MappingProxyType(
+        {
+            "error": {
+                "message": "This model's maximum context length is 8 tokens.",
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded",
+            }
+        }
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    "fallback_list, fallbacks, primary_failure",
+    [
+        pytest.param(
+            "fallbacks", [{"user-config-chat": [dict(_FORGED_FALLBACK_TARGET)]}], _PRIMARY_DOWN, id="fallbacks"
+        ),
+        pytest.param("default_fallbacks", [dict(_FORGED_FALLBACK_TARGET)], _PRIMARY_DOWN, id="default-fallbacks"),
+        pytest.param(
+            "fallbacks",
+            [{"user-config-chat": [{"metadata": dict(_OTHER_PRINCIPAL_METADATA)}]}],
+            _PRIMARY_DOWN,
+            id="same-group-retry-target",
+        ),
+        pytest.param(
+            "fallbacks",
+            [{"user-config-chat": [dict(_FORGED_FALLBACK_TARGET)], "metadata": {}}],
+            _PRIMARY_DOWN,
+            id="group-with-stray-metadata",
+        ),
+        pytest.param(
+            "context_window_fallbacks",
+            [{"user-config-chat": [dict(_FORGED_FALLBACK_TARGET)], "note": "not-a-target-list"}],
+            _PRIMARY_CONTEXT_WINDOW_EXCEEDED,
+            id="context-window-group-with-a-non-list-key",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_user_config_fallback_target_cannot_change_who_the_fallback_call_is_attributed_to(
+    monkeypatch: pytest.MonkeyPatch,
+    fallback_list: str,
+    fallbacks: list[object],
+    primary_failure: tuple[int, Mapping[str, object]],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _CallbackMetadataRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    user_config: Final = {
+        "model_list": [
+            dict(_USER_CONFIG_DEPLOYMENT),
+            {
+                "model_name": "user-config-fallback",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "api_key": "<API_KEY>",
+                    "api_base": _USER_CONFIG_FALLBACK_API_BASE,
+                },
+            },
+        ],
+        "num_retries": 0,
+        fallback_list: fallbacks,
+    }
+    caller: Final = UserAPIKeyAuth(api_key="hashed-caller-key", user_id="key-user")
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "user-config-chat", "messages": [{"role": "user", "content": "hi"}], "user_config": user_config},
+        request=_make_request_mock("/v1/chat/completions", {"content-type": "application/json"}),
+        user_api_key_dict=caller,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    try:
+        ok: Final = httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-5.4-mini",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+        with respx.mock(assert_all_called=False) as respx_mock:
+            respx_mock.post(f"{_USER_CONFIG_API_BASE}/chat/completions").mock(
+                side_effect=[httpx.Response(primary_failure[0], json=dict(primary_failure[1])), ok]
+            )
+            respx_mock.post(f"{_USER_CONFIG_FALLBACK_API_BASE}/chat/completions").mock(return_value=ok)
+            await (await route_request(updated, None, None, "acompletion"))
+            await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+    finally:
+        user_config_routers.clear()
+
+    metadata: Final = recorder.metadata[-1]
+    auth: Final = metadata["user_api_key_auth"]
+    assert isinstance(auth, UserAPIKeyAuth), auth
+    assert (auth.user_id, auth.team_id) == ("key-user", None)
+    assert metadata["user_api_key_user_id"] == "key-user"
+    assert metadata.get("user_api_key_team_id") is None
+    assert metadata.get("user_api_key_customer_usage") is None
+
+
+def test_clean_headers_never_forwards_the_claude_code_connection_token():
+    headers = Headers({"x-litellm-claude-connection-token": "grant", "content-type": "application/json"})
+    result = clean_headers(
+        headers=headers,
+        litellm_key_header_name="x-litellm-api-key",
+        forward_llm_provider_auth_headers=True,
+        authenticated_with_header="authorization",
+    )
+    assert "x-litellm-claude-connection-token" not in result
+    assert result.get("content-type") == "application/json"

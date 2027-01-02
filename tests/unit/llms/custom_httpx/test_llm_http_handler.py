@@ -55,13 +55,14 @@ from litellm.llms.base_llm.search.transformation import BaseSearchConfig, Search
 from litellm.llms.base_llm.text_to_speech.transformation import BaseTextToSpeechConfig
 from litellm.llms.bedrock.base_aws_llm import SignsRequestsWithAWS
 from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
+from litellm.llms.s3_vectors.vector_stores.transformation import S3VectorsVectorStoreConfig
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
 from litellm.llms.brave.search.transformation import BraveSearchConfig
 from litellm.llms.chatgpt.authenticator import Authenticator as ChatGPTAuthenticator
 from litellm.llms.chatgpt.responses.transformation import ChatGPTResponsesAPIConfig
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, MaskedHTTPStatusError
 from litellm.llms.custom_httpx.llm_http_handler import (
     BaseLLMHTTPHandler,
     _collect_ws_project_quota_callbacks,
@@ -790,6 +791,7 @@ async def test_async_response_api_handler_validates_environment_off_the_event_lo
 
     config: Final = Mock()
     config.validate_environment.side_effect = validate_environment
+    config.pin_provider_owned_headers.side_effect = lambda headers, _litellm_params: headers
     config.get_complete_url.return_value = "https://responses.example.com/v1/responses"
     config.async_transform_responses_api_request = AsyncMock(return_value={"model": "model", "input": "hi"})
     config.sign_request.return_value = ({}, None)
@@ -2374,11 +2376,12 @@ async def test_anthropic_post_retry_reserializes_mutated_body():
     http_client = Mock()
     http_client.post = AsyncMock(side_effect=[err_resp, ok_resp])
 
-    def _mutate(e, request_data):
+    def _mutate(e, request_data, *, final_retry, earlier_errors, caller_messages):
         request_data["messages"][0]["content"] = "MUTATED"
 
     provider_config = Mock()
     provider_config.max_retry_on_anthropic_messages_http_error = 2
+    provider_config.counted_anthropic_messages_http_error_retries = len
     provider_config.should_retry_anthropic_messages_on_http_error = Mock(return_value=True)
     provider_config.transform_anthropic_messages_request_on_http_error = _mutate
     # Re-sign returns no signed body (native anthropic path) -> must re-dump.
@@ -2416,14 +2419,16 @@ _BOUND_THINKING_ERROR: Final = (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("prefix_mismatch_behavior", "expected_posts"),
-    (("error", 1), ("drop_block", 2)),
+    "thinking",
+    (
+        {"type": "adaptive"},
+        {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}},
+    ),
+    ids=("unpinned", "pinned"),
 )
-async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_errors(
-    prefix_mismatch_behavior: str, expected_posts: int
+async def test_anthropic_post_returns_a_thinking_binding_mismatch_without_stripping_and_retrying(
+    thinking: Mapping[str, object],
 ) -> None:
-    """A caller that pinned ``prefix_mismatch_behavior: error`` asked for the 400,
-    so the handler must surface it instead of stripping the bound blocks and retrying."""
     from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
 
     handler = BaseLLMHTTPHandler()
@@ -2434,7 +2439,7 @@ async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": [thinking_block, {"type": "text", "text": "hello"}]},
         ],
-        "thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": prefix_mismatch_behavior}},
+        "thinking": thinking,
     }
     request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
     http_client = Mock()
@@ -2462,15 +2467,13 @@ async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_
             model="claude-opus-5-5",
         )
 
-    if expected_posts == 1:
-        with pytest.raises(BaseLLMException) as raised:
-            await _post()
-        assert raised.value.status_code == 400
-        assert "bound to a different conversation" in raised.value.message
-        assert request_body["messages"][1]["content"][0] == thinking_block
-    else:
-        assert (await _post()).status_code == 200
-    assert http_client.post.await_count == expected_posts
+    with pytest.raises(BaseLLMException) as raised:
+        await _post()
+    assert raised.value.status_code == 400
+    assert "bound to a different conversation" in raised.value.message
+    assert request_body["messages"][1]["content"][0] == thinking_block
+    assert request_body["thinking"] == thinking
+    assert http_client.post.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -2487,7 +2490,8 @@ async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_
     [
         pytest.param(
             "thinking_strip",
-            _BOUND_THINKING_ERROR,
+            '{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: '
+            'Invalid `signature` in `thinking` block"}}',
             {
                 "model": "claude-fable-5-2",
                 "max_tokens": 1024,
@@ -6329,7 +6333,7 @@ async def test_responses_agentic_followup_does_not_repeat_request_params_from_pl
         plan=plan,
         model="gpt-5",
         response_api_optional_request_params={"prompt_cache_key": "thread-1"},
-        logging_obj=Mock(litellm_call_id="call-1"),
+        logging_obj=Mock(litellm_call_id="call-1", model_call_details={}),
         kwargs=dict(request_kwargs),
         depth=0,
         max_loops=3,
@@ -6343,6 +6347,60 @@ async def test_responses_agentic_followup_does_not_repeat_request_params_from_pl
     assert followup_calls[0]["prompt_cache_key"] == "thread-1"
     assert followup_calls[0]["metadata"] == {"user": "u1"}
     assert followup_calls[0]["_agentic_loop_depth"] == 1
+
+
+@pytest.mark.asyncio
+async def test_responses_agentic_followup_model_time_is_not_reported_as_request_overhead(monkeypatch):
+    """The request waits for its follow-up's model call, so that time is provider time in the request's overhead"""
+    import datetime
+
+    from litellm.litellm_core_utils.llm_response_utils.response_metadata import response_timing_metrics
+    from litellm.litellm_core_utils.logging_utils import _set_duration_in_model_call_details
+    from litellm.types.integrations.custom_logger import AgenticLoopPlan, AgenticLoopRequestPatch
+
+    received_at: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+
+    def after(seconds: float) -> datetime.datetime:
+        return received_at + datetime.timedelta(seconds=seconds)
+
+    request_metadata: Final[dict[str, object]] = {"litellm_received_at": received_at, "generation_id": "gen-1"}
+    request_logging: Final = Mock(
+        litellm_call_id="call-1",
+        caching_details=None,
+        model_call_details={"litellm_params": {"litellm_metadata": request_metadata}},
+    )
+    _set_duration_in_model_call_details(request_logging, after(0.1), after(1.1))
+
+    async def fake_aresponses(**kwargs: object) -> str:
+        follow_up_logging: Final = Mock(
+            model_call_details={"litellm_params": {"litellm_metadata": kwargs["litellm_metadata"]}}
+        )
+        _set_duration_in_model_call_details(follow_up_logging, after(1.2), after(3.2))
+        return "followup-response"
+
+    monkeypatch.setattr(litellm, "aresponses", fake_aresponses)
+
+    await BaseLLMHTTPHandler()._execute_responses_agentic_plan(
+        plan=AgenticLoopPlan(
+            run_agentic_loop=True,
+            request_patch=AgenticLoopRequestPatch(model="gpt-5", messages=[{"role": "user", "content": "x"}]),
+        ),
+        model="gpt-5",
+        response_api_optional_request_params={},
+        logging_obj=request_logging,
+        kwargs={"litellm_metadata": request_metadata},
+        depth=0,
+        max_loops=3,
+        fingerprints=[],
+        fingerprint="fp",
+    )
+
+    timing: Final = response_timing_metrics(after(0.1), after(3.3), request_logging)
+    assert timing["_response_ms"] == pytest.approx(3300.0)
+    assert timing["litellm_overhead_time_ms"] == pytest.approx(300.0), (
+        f"3.3s request with 1s + 2s of model calls, windows={request_metadata.get('llm_api_timing_windows')}"
+    )
+    assert request_metadata["generation_id"] == "gen-1"
 
 
 @pytest.mark.asyncio
@@ -6370,7 +6428,7 @@ async def test_responses_agentic_followup_sends_the_plans_request_param_over_a_s
         ),
         model="gpt-5",
         response_api_optional_request_params={"prompt_cache_key": "from-request"},
-        logging_obj=Mock(litellm_call_id="call-1"),
+        logging_obj=Mock(litellm_call_id="call-1", model_call_details={}),
         kwargs={},
         depth=0,
         max_loops=3,
@@ -7636,17 +7694,34 @@ async def _search_through(transport: httpx.MockTransport, is_async: bool) -> obj
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    ("api_base", "explicit_header", "expected_session"),
+    ("api_base", "configured_header", "explicit_header", "expected_header", "expected_session"),
     [
-        ("https://opencode.ai/inference/go/anthropic", None, "conversation-123"),
-        ("https://opencode.ai/inference/go/anthropic", "caller-override", "caller-override"),
-        ("https://other.example", None, None),
+        ("https://opencode.ai/inference/go/anthropic", None, None, "x-opencode-session", "conversation-123"),
+        (
+            "https://opencode.ai/inference/go/anthropic",
+            None,
+            "caller-override",
+            "x-opencode-session",
+            "caller-override",
+        ),
+        ("https://other.example", None, None, "x-opencode-session", None),
+        ("https://other.example", "x-session-affinity", None, "x-session-affinity", "conversation-123"),
+        ("https://other.example", "anthropic-beta", None, "anthropic-beta", None),
+        (
+            "https://opencode.ai/inference/go/anthropic",
+            "x-session-affinity",
+            None,
+            "x-session-affinity",
+            "conversation-123",
+        ),
     ],
 )
-async def test_messages_opencode_session_header(
+async def test_messages_sends_the_session_in_the_configured_or_default_affinity_header(
     stream: bool,
     api_base: str,
+    configured_header: str | None,
     explicit_header: str | None,
+    expected_header: str,
     expected_session: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -7687,6 +7762,7 @@ async def test_messages_opencode_session_header(
             api_key="test-key",
             stream=stream,
             litellm_session_id="conversation-123",
+            provider_affinity_header=configured_header,
             client=upstream,
             extra_headers={"X-OpenCode-Session": explicit_header} if explicit_header else {"x-existing": "unchanged"},
         )
@@ -7700,7 +7776,7 @@ async def test_messages_opencode_session_header(
         await upstream.close()
     sent: Final = received.get_nowait()
     assert str(sent.url) == f"{api_base}/v1/messages"
-    assert sent.headers.get("x-opencode-session") == expected_session
+    assert sent.headers.get(expected_header) == expected_session
     assert sent.headers["x-api-key"] == "test-key"
     assert json.loads(sent.content) == {
         "model": "claude-haiku-5-5",
@@ -8777,6 +8853,186 @@ def test_handle_error_keeps_the_status_a_provider_config_remapped():
     assert caught.value.response.content == wire_body
 
 
+_AWS_SESSION_TOKEN: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+_S3_CANONICAL_REQUEST: Final = (
+    f"PUT\n/qa-bucket/batch.jsonl\n\nhost:s3.us-west-2.amazonaws.com\nx-amz-security-token:{_AWS_SESSION_TOKEN}\n\n"
+    "host;x-amz-security-token\nUNSIGNED-PAYLOAD"
+)
+_S3_ACCESS_KEY_ID: Final = "".join(("ASIA", "EXAMPLEKEYID1234"))
+_S3_STRING_TO_SIGN: Final = "AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/us-west-2/s3/aws4_request\n5d672d79"
+_S3_SIGNATURE: Final = "9f2c41d0b7e5a3c8"
+
+
+_S3_REJECTIONS: Final = (
+    pytest.param(
+        400,
+        "<Error><Code>InvalidToken</Code><Message>The provided token is malformed or otherwise invalid.</Message>"
+        f"<Token-0>{_AWS_SESSION_TOKEN}</Token-0><RequestId>R1</RequestId></Error>",
+        "<Code>InvalidToken</Code>",
+        id="invalid_token",
+    ),
+    pytest.param(
+        403,
+        "<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match"
+        f"</Message><AWSAccessKeyId>{_S3_ACCESS_KEY_ID}</AWSAccessKeyId><StringToSign>{_S3_STRING_TO_SIGN}"
+        f"</StringToSign><SignatureProvided>{_S3_SIGNATURE}</SignatureProvided><StringToSignBytes>"
+        f"{_S3_STRING_TO_SIGN.encode().hex(' ')}</StringToSignBytes><CanonicalRequest>{_S3_CANONICAL_REQUEST}"
+        f"</CanonicalRequest><CanonicalRequestBytes>{_S3_CANONICAL_REQUEST.encode().hex(' ')}"
+        "</CanonicalRequestBytes></Error>",
+        "<Code>SignatureDoesNotMatch</Code>",
+        id="signature_mismatch",
+    ),
+)
+
+
+def _assert_keeps_only_the_aws_error(message: str, kept: str) -> None:
+    assert kept in message
+    for signing_detail in (_AWS_SESSION_TOKEN, _S3_ACCESS_KEY_ID, _S3_SIGNATURE, "PUT\n/qa-bucket", "AWS4-HMAC-SHA256"):
+        assert signing_detail not in message
+        assert signing_detail.encode().hex(" ") not in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code, s3_rejection, kept", _S3_REJECTIONS)
+async def test_a_rejected_bedrock_file_upload_keeps_the_signing_credential_out_of_the_error(
+    status_code: int, s3_rejection: str, kept: str
+) -> None:
+    row: Final = json.dumps(
+        {
+            "custom_id": "r1",
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "body": {
+                "model": "bedrock/us.anthropic.claude-sonnet-5-6",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        }
+    ).encode()
+    client: Final = AsyncHTTPHandler()
+    client.client = httpx.AsyncClient(transport=_replying(status_code, s3_rejection.encode()))
+
+    with pytest.raises(MaskedHTTPStatusError) as caught:
+        await litellm.acreate_file(
+            file=("batch.jsonl", row, "application/jsonl"),
+            purpose="batch",
+            custom_llm_provider="bedrock",
+            s3_bucket_name="qa-bucket",
+            aws_region_name="us-west-2",
+            aws_access_key_id="AKIDEXAMPLE",
+            aws_secret_access_key="test-secret-key",
+            aws_session_token=_AWS_SESSION_TOKEN,
+            client=client,
+        )
+
+    assert caught.value.status_code == status_code
+    _assert_keeps_only_the_aws_error(caught.value.message, kept)
+
+
+@pytest.mark.parametrize(
+    "provider_config", [pytest.param(None, id="no_provider_config"), pytest.param(BedrockFilesConfig(), id="bedrock")]
+)
+@pytest.mark.parametrize("status_code, s3_rejection, kept", _S3_REJECTIONS)
+def test_handle_error_keeps_the_signing_credential_out_of_a_bedrock_rejection(
+    status_code: int, s3_rejection: str, kept: str, provider_config: BedrockFilesConfig | None
+) -> None:
+    request: Final = httpx.Request("PUT", "https://s3.us-west-2.amazonaws.com/qa-bucket/batch.jsonl")
+    rejected: Final = httpx.HTTPStatusError(
+        "rejected", request=request, response=httpx.Response(status_code, text=s3_rejection, request=request)
+    )
+
+    with pytest.raises(BaseLLMException) as caught:
+        BaseLLMHTTPHandler()._handle_error(e=rejected, provider_config=provider_config)
+
+    assert caught.value.status_code == status_code
+    _assert_keeps_only_the_aws_error(caught.value.message, kept)
+
+
+_PAYLOAD_HASH: Final = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+_JSON_SERVICE_CANONICAL_REQUEST: Final = (
+    "POST\n/QueryVectors\n\nhost:s3vectors.us-west-2.api.aws\n"
+    f"x-amz-security-token:{_AWS_SESSION_TOKEN}\n\nhost;x-amz-security-token\n{_PAYLOAD_HASH}"
+)
+_JSON_SERVICE_REJECTION: Final = json.dumps(
+    {
+        "message": "The request signature we calculated does not match the signature you provided.\n\n"
+        f"The Canonical String for this request should have been\n'{_JSON_SERVICE_CANONICAL_REQUEST}'\n"
+    }
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "read",
+    (
+        pytest.param(
+            lambda: litellm.afile_retrieve(file_id=_BATCH_FILE_ID, custom_llm_provider="bedrock"), id="retrieve_file"
+        ),
+        pytest.param(
+            lambda: litellm.afile_content(file_id=_BATCH_FILE_ID, custom_llm_provider="bedrock"), id="file_content"
+        ),
+    ),
+)
+@pytest.mark.parametrize("status_code, s3_rejection, kept", _S3_REJECTIONS)
+async def test_a_rejected_bedrock_file_read_keeps_the_signing_credential_out_of_the_error(
+    read: Callable[[], Awaitable[object]],
+    status_code: int,
+    s3_rejection: str,
+    kept: str,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", _S3_ACCESS_KEY_ID)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", _AWS_SESSION_TOKEN)
+    monkeypatch.setenv("AWS_REGION_NAME", "us-west-2")
+    monkeypatch.setenv("AWS_S3_BUCKET_NAME", "batch-inputs")
+    _ = respx_mock.route().mock(return_value=httpx.Response(status_code, content=s3_rejection.encode()))
+
+    with pytest.raises(BaseLLMException) as caught:
+        _ = await read()
+
+    assert caught.value.status_code == status_code
+    _assert_keeps_only_the_aws_error(caught.value.message, kept)
+    _assert_keeps_only_the_aws_error(caught.value.response.text, kept)
+
+
+def test_an_aws_rejection_the_provider_config_raises_keeps_the_signing_credential_out_of_the_error() -> None:
+    request: Final = httpx.Request("POST", "https://s3vectors.us-west-2.api.aws/QueryVectors")
+    rejected: Final = httpx.Response(403, content=_JSON_SERVICE_REJECTION.encode(), request=request)
+
+    with pytest.raises(BaseLLMException) as caught:
+        BaseLLMHTTPHandler()._raise_for_provider_error_status(
+            response=rejected, provider_config=S3VectorsVectorStoreConfig()
+        )
+
+    for shown in (caught.value.message, caught.value.response.text):
+        assert json.loads(shown)["message"].startswith("The request signature we calculated does not match")
+        assert _AWS_SESSION_TOKEN not in shown
+        assert _JSON_SERVICE_CANONICAL_REQUEST not in shown
+
+
+@pytest.mark.parametrize("status_code, s3_rejection, kept", _S3_REJECTIONS)
+def test_a_redacted_bedrock_file_rejection_reports_the_length_of_the_body_it_carries(
+    status_code: int, s3_rejection: str, kept: str
+) -> None:
+    request: Final = httpx.Request("GET", "https://qa-bucket.s3.us-west-2.amazonaws.com/batch.jsonl")
+    body: Final = s3_rejection.encode()
+    rejected: Final = httpx.Response(
+        status_code,
+        headers={"content-type": "application/xml", "content-length": str(len(body))},
+        content=body,
+        request=request,
+    )
+
+    with pytest.raises(BaseLLMException) as caught:
+        BaseLLMHTTPHandler()._raise_for_provider_error_status(response=rejected, provider_config=BedrockFilesConfig())
+
+    reply: Final = caught.value.response
+    _assert_keeps_only_the_aws_error(reply.text, kept)
+    assert reply.headers["content-length"] == str(len(reply.content))
+
+
 _CALL_ID_LIMIT: Final = 64
 _OVERLONG_FUNCTION_ID: Final = "call_" + "f" * 80
 _OVERLONG_CUSTOM_ID: Final = "call_" + "c" * 80
@@ -9774,3 +10030,78 @@ def test_snapshot_original_request_before_retry_survives_uncopyable_messages() -
 
     assert mixed_logging_obj.model_call_details["messages"] == [{"role": "user", "content": "hi"}]
     assert mixed_logging_obj.model_call_details["additional_args"]["complete_input_dict"] is mixed_body
+
+
+@pytest.mark.asyncio
+async def test_a_binding_mismatch_retry_after_a_strip_is_recorded_as_a_thinking_strip() -> None:
+    from datetime import datetime as _datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+
+    def answered(signature: str) -> list[dict[str, object]]:
+        return [
+            {"role": "user", "content": f"Question {signature}"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "plan", "signature": signature},
+                    {"type": "text", "text": "answer"},
+                ],
+            },
+        ]
+
+    body: Final[dict[str, object]] = {
+        "model": "claude-fable-5-2",
+        "max_tokens": 1024,
+        "thinking": {"type": "adaptive"},
+        "messages": [*answered("a"), *answered("b"), {"role": "user", "content": "continue"}],
+    }
+    logging_obj: Final = Logging(
+        model="claude-fable-5-2",
+        messages=body["messages"],
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=_datetime(2026, 1, 1),
+        litellm_call_id="binding-retry-test",
+        function_id="binding-retry-test",
+    )
+    logging_obj.model_call_details.update(body)
+    url: Final = "https://api.anthropic.com/v1/messages"
+    req: Final = httpx.Request("POST", url)
+
+    def rejection(message: str) -> httpx.Response:
+        return httpx.Response(
+            400, request=req, json={"type": "error", "error": {"type": "invalid_request_error", "message": message}}
+        )
+
+    http_client: Final = Mock()
+    http_client.post = AsyncMock(
+        side_effect=[
+            rejection("messages.1.content.0: Invalid `signature` in `thinking` block"),
+            rejection(
+                "messages.3.content.0: Invalid `signature` in `thinking` block. "
+                "The block is bound to a different conversation."
+            ),
+            httpx.Response(200, request=req, json={"id": "msg_1", "type": "message", "content": []}),
+        ]
+    )
+
+    await BaseLLMHTTPHandler()._async_post_anthropic_messages_with_http_error_retry(
+        async_httpx_client=http_client,
+        request_url=url,
+        headers={"x-api-key": "<API_KEY>"},
+        signed_json_body=None,
+        request_body=body,
+        stream=False,
+        logging_obj=logging_obj,
+        provider_config=AnthropicMessagesConfig(),
+        litellm_params=GenericLiteLLMParams(),
+        api_key="<API_KEY>",
+        model="claude-fable-5-2",
+    )
+
+    assert [record["trigger"] for record in logging_obj.model_call_details["recovered_provider_errors"]] == [
+        "thinking_strip",
+        "thinking_strip",
+    ]

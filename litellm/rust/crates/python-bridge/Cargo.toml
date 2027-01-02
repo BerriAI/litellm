@@ -100,6 +100,10 @@ veil.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync"] }
 
+[build-dependencies]
+pep440_rs = "0.7"
+toml = "0.9"
+
 [dev-dependencies]
 tracing.workspace = true
 litellm-http = { workspace = true, features = ["test-support"] }

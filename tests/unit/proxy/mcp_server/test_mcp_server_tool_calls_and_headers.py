@@ -3,10 +3,10 @@ import contextlib
 import contextvars
 import json
 import os
-from collections.abc import Coroutine, Iterator, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Sequence
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from typing import Callable, Final, Literal
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -42,7 +42,7 @@ from litellm.proxy._types import (
 from litellm.proxy.mcp_server import operations as mcp_operations
 from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing
 from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
-from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller
+from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller, MCPServerManager
 from litellm.types.mcp import MCPAuth
 from litellm.types.mcp_server.mcp_server_manager import MCPOAuthMetadata, MCPServer, PinnedMCPTool
 
@@ -1324,7 +1324,7 @@ async def test_get_tools_from_mcp_servers_continues_when_one_server_fails():
 
     # Mock servers
     working_server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     working_server.name = "working_server"
     working_server.alias = "working"
@@ -1339,7 +1339,7 @@ async def test_get_tools_from_mcp_servers_continues_when_one_server_fails():
     working_server.tool_name_to_description = None
 
     failing_server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     failing_server.name = "failing_server"
     failing_server.alias = "failing"
@@ -1441,7 +1441,7 @@ async def test_get_tools_from_mcp_servers_handles_all_servers_failing():
 
     # Mock servers
     failing_server1: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     failing_server1.name = "failing_server1"
     failing_server1.alias = "failing1"
@@ -1453,7 +1453,7 @@ async def test_get_tools_from_mcp_servers_handles_all_servers_failing():
     failing_server1.extra_headers = None
 
     failing_server2: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     failing_server2.name = "failing_server2"
     failing_server2.alias = "failing2"
@@ -4577,7 +4577,7 @@ async def test_list_tools_single_server_unprefixed_names():
 
     # One allowed server
     server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     server.server_id = "server1"
     server.name = "Zapier MCP"
@@ -4647,7 +4647,7 @@ async def test_list_tools_multiple_servers_prefixed_names():
 
     # Two allowed servers
     server1: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     server1.server_id = "server1"
     server1.name = "Zapier MCP"
@@ -4659,7 +4659,7 @@ async def test_list_tools_multiple_servers_prefixed_names():
     server1.extra_headers = None
 
     server2: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     server2.server_id = "server2"
     server2.name = "Jira MCP"
@@ -4846,7 +4846,7 @@ async def test_call_mcp_tool_user_unauthorized_access():
     # Mock global_mcp_server_manager.get_mcp_server_by_id to return servers
     # only for allowed servers, not "restricted_server" (the server the user is trying to access)
     allowed_server_obj: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     allowed_server_obj.name = "allowed_server"
     allowed_server_obj.server_name = "allowed_server"
@@ -4858,7 +4858,7 @@ async def test_call_mcp_tool_user_unauthorized_access():
     allowed_server_obj.extra_headers = None
 
     another_server_obj: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     another_server_obj.name = "another_server"
     another_server_obj.server_name = "another_server"
@@ -5077,7 +5077,7 @@ async def test_list_tools_filters_by_key_team_permissions():
 
     # Mock server
     server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     server.server_id = "server1"
     server.name = "Test Server"
@@ -5190,7 +5190,7 @@ async def test_list_tools_with_team_tool_permissions_inheritance():
 
     # Mock server
     server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     server.server_id = "server1"
     server.name = "Test Server"
@@ -5289,7 +5289,7 @@ async def test_list_tools_with_no_tool_permissions_shows_all():
 
     # Mock server
     server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     server.server_id = "server1"
     server.name = "Test Server"
@@ -5394,7 +5394,7 @@ async def test_list_tools_strips_prefix_when_matching_permissions():
 
     # Mock server
     server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     server.server_id = "gitmcp_server"
     server.name = "GITMCP"
@@ -5706,7 +5706,9 @@ class TestMCPServerManagerReload:
         ):
             await manager.reload_servers_from_database()
 
-        mock_build.assert_awaited_once_with(db_row, env_vars_are_encrypted=True, register_oauth_discovery=False)
+        mock_build.assert_awaited_once_with(
+            db_row, env_vars_are_encrypted=True, register_oauth_discovery=False, for_registry=True
+        )
         assert manager.registry["server-1"] is rebuilt_server
 
     @pytest.mark.asyncio
@@ -5746,6 +5748,7 @@ class TestMCPServerManagerReload:
 
         mock_prisma = MagicMock()
         mock_prisma.writer_db = mock_prisma.db
+        mock_prisma.db.query_raw = AsyncMock(return_value=())
         mock_prisma.db.litellm_mcpservertable.find_many = AsyncMock(
             return_value=[healthy_row, bad_row, another_healthy_row]
         )
@@ -5820,6 +5823,7 @@ class TestMCPServerManagerReload:
 
         mock_prisma = MagicMock()
         mock_prisma.writer_db = mock_prisma.db
+        mock_prisma.db.query_raw = AsyncMock(return_value=())
         mock_prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[healthy_row, bad_openapi_row])
         mock_prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
         with (
@@ -5952,15 +5956,19 @@ async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enab
         inputSchema={"type": "object"},
     )
 
-    dummy_logging_obj = MagicMock()
-    dummy_logging_obj.model_call_details = {"metadata": {"spend_logs_metadata": {}}}
-    callback_finished: Final = asyncio.Event()
-    dummy_logging_obj.async_success_handler = AsyncMock(side_effect=lambda **_: callback_finished.set())
-    function_setup_kwargs = {}
+    from litellm.utils import function_setup as real_function_setup
 
-    def _capture_function_setup(*_args, **kwargs):
+    callback_finished: Final = asyncio.Event()
+    success_handler: Final = AsyncMock(side_effect=lambda **_: callback_finished.set())
+    function_setup_kwargs = {}
+    logging_objs: Final = []
+
+    def _capture_function_setup(*args, **kwargs):
         function_setup_kwargs.update(kwargs)
-        return dummy_logging_obj, None
+        logging_obj, setup_kwargs = real_function_setup(*args, **kwargs)
+        logging_obj.async_success_handler = success_handler
+        logging_objs.append(logging_obj)
+        return logging_obj, setup_kwargs
 
     with (
         patch(
@@ -6001,11 +6009,11 @@ async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enab
 
     assert listing.tools == [tool_1]
     assert callback_finished.is_set()
-    dummy_logging_obj.async_success_handler.assert_awaited_once()
-    assert dummy_logging_obj.async_success_handler.await_args.kwargs["result"] == [tool_1.model_dump(mode="json")]
+    success_handler.assert_awaited_once()
+    assert success_handler.await_args.kwargs["result"] == [tool_1.model_dump(mode="json")]
     assert function_setup_kwargs["metadata"]["tags"] == ["team-a"]
 
-    spend_meta = dummy_logging_obj.model_call_details["metadata"]["spend_logs_metadata"]
+    spend_meta = logging_objs[0].model_call_details["litellm_params"]["metadata"]["spend_logs_metadata"]
     assert spend_meta["tool_count_total"] == 1
     assert spend_meta["allowed_server_count"] == 1
     assert spend_meta["per_server_tool_counts"]["server_a"] == 1
@@ -6085,8 +6093,8 @@ async def test_get_tools_from_mcp_servers_all_failed_listing_never_runs_proxy_fa
     )
     user_auth: Final = UserAPIKeyAuth(api_key="test-key", user_id="test-user")
     logging_obj: Final = MagicMock()
-    logging_obj.model_call_details = {"metadata": {"spend_logs_metadata": {}}}
     logging_obj.async_success_handler = AsyncMock()
+    function_setup_mock: Final = MagicMock(return_value=(logging_obj, None))
     proxy_logging_obj: Final = MagicMock()
     proxy_logging_obj.post_call_failure_hook = AsyncMock()
     manager: Final = MagicMock()
@@ -6109,7 +6117,7 @@ async def test_get_tools_from_mcp_servers_all_failed_listing_never_runs_proxy_fa
         ),
         patch(
             "litellm.proxy.mcp_server.operations.function_setup",
-            return_value=(logging_obj, None),
+            function_setup_mock,
         ),
         patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging_obj),
     ):
@@ -6126,7 +6134,7 @@ async def test_get_tools_from_mcp_servers_all_failed_listing_never_runs_proxy_fa
     assert listing.tools == []
     await drain_logging_tasks()
     logging_obj.async_success_handler.assert_awaited_once()
-    spend_meta: Final = logging_obj.model_call_details["metadata"]["spend_logs_metadata"]
+    spend_meta: Final = function_setup_mock.call_args.kwargs["metadata"]["spend_logs_metadata"]
     assert spend_meta["per_server_list_outcomes"] == {
         "server_a": {"status": "internal"},
         "server_b": {"status": "internal"},
@@ -6164,7 +6172,6 @@ async def test_get_tools_from_mcp_servers_returns_tools_when_success_logging_fai
     tool_1.name = "server_a-tool_1"
 
     dummy_logging_obj = MagicMock()
-    dummy_logging_obj.model_call_details = {"metadata": {"spend_logs_metadata": {}}}
     dummy_logging_obj.async_success_handler = AsyncMock(
         side_effect=TypeError("Object of type Tool is not JSON serializable")
     )
@@ -7245,7 +7252,7 @@ async def test_probe_upstream_auth_returns_upstream_status():
     """_probe_upstream_auth forwards the status code from the upstream server."""
     from litellm.proxy.mcp_server.server import _probe_upstream_auth
 
-    mock_response = MagicMock()
+    mock_response = MagicMock(is_redirect=False)
     mock_response.status_code = 401
     mock_response.headers = {"www-authenticate": 'Bearer realm="test"'}
 
@@ -7266,6 +7273,35 @@ async def test_probe_upstream_auth_returns_upstream_status():
     assert kwargs["json"]["method"] == "initialize"
 
 
+@pytest.mark.parametrize(
+    "location,validation,expected",
+    [
+        ("/mcp/", True, (401, 'Bearer realm="mcp"')),
+        ("https://sign-in.example.com/login", True, (200, None)),
+        ("https://sign-in.example.com/login", False, (401, 'Bearer realm="mcp"')),
+    ],
+    ids=["same-origin-redirect", "other-origin-refused-fails-open", "other-origin-url-checks-off"],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_probe_upstream_auth_follows_redirects_on_the_server_origin(
+    location: str,
+    validation: bool,
+    expected: tuple[int, str | None],
+    respx_mock,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.proxy.mcp_server.server import _probe_upstream_auth
+
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setattr("litellm.user_url_validation", validation)
+    respx_mock.post("http://upstream.example/mcp").respond(307, headers={"location": location})
+    challenge = {"www-authenticate": 'Bearer realm="mcp"'}
+    respx_mock.post(httpx.URL("http://upstream.example/mcp").join(location)).respond(401, headers=challenge)
+
+    assert await _probe_upstream_auth("http://upstream.example/mcp", "Bearer expired") == expected
+
+
 @pytest.mark.asyncio
 async def test_probe_upstream_auth_surfaces_httpx_status_error():
     """Probe extracts status + WWW-Authenticate from httpx.HTTPStatusError.
@@ -7278,7 +7314,7 @@ async def test_probe_upstream_auth_surfaces_httpx_status_error():
 
     from litellm.proxy.mcp_server.server import _probe_upstream_auth
 
-    mock_response = MagicMock()
+    mock_response = MagicMock(is_redirect=False)
     mock_response.status_code = 401
     mock_response.headers = {"www-authenticate": 'Bearer realm="test"'}
     request = httpx.Request("POST", "http://upstream/mcp")
@@ -8046,8 +8082,6 @@ def _worker_that_never_listed(server: MCPServer, upstream_tools: tuple[str, ...]
     tools/list with ``upstream_tools`` and a managed dispatch that records what reaches it."""
     from mcp.types import Tool as MCPTool
 
-    from litellm.proxy.mcp_server import server as mcp_module
-
     mcp_operations.global_mcp_server_manager.registry[server.server_id] = server
     dispatched: dict[str, object] = {}
 
@@ -8080,7 +8114,6 @@ def _worker_that_never_listed(server: MCPServer, upstream_tools: tuple[str, ...]
 async def test_execute_mcp_tool_lists_never_listed_passthrough_server_with_caller_token_first():
     """A prefixed tools/call on a worker that has not served tools/list must list that server once
     with the caller's own credentials and then dispatch, instead of answering 404."""
-    from litellm.proxy.mcp_server import server as mcp_module
 
     server = _never_listed_passthrough_server()
     with _worker_that_never_listed(server, upstream_tools=("add",)) as worker:
@@ -8101,7 +8134,6 @@ async def test_execute_mcp_tool_lists_never_listed_passthrough_server_with_calle
 
 @pytest.mark.asyncio
 async def test_execute_mcp_tool_rest_server_id_lists_never_listed_server_first():
-    from litellm.proxy.mcp_server import server as mcp_module
 
     server = _never_listed_passthrough_server()
     with _worker_that_never_listed(server, upstream_tools=("add",)) as worker:
@@ -8121,7 +8153,6 @@ async def test_execute_mcp_tool_rest_server_id_lists_never_listed_server_first()
 
 @pytest.mark.asyncio
 async def test_execute_mcp_tool_unknown_tool_on_never_listed_server_lists_once_then_404s():
-    from litellm.proxy.mcp_server import server as mcp_module
 
     server = _never_listed_passthrough_server()
     with (
@@ -8145,8 +8176,6 @@ async def test_execute_mcp_tool_unknown_tool_on_never_listed_server_lists_once_t
 async def test_execute_mcp_tool_does_not_relist_a_server_this_worker_already_listed():
     from mcp.types import Tool as MCPTool
 
-    from litellm.proxy.mcp_server import server as mcp_module
-
     server = _never_listed_passthrough_server()
     with _worker_that_never_listed(server, upstream_tools=("add",)) as worker:
         mcp_operations.global_mcp_server_manager._create_prefixed_tools([MCPTool(name="add", inputSchema={})], server)
@@ -8168,8 +8197,6 @@ async def test_execute_mcp_tool_lists_a_tool_this_worker_has_not_yet_seen_on_a_l
     for a different tool it has not cached, so callers with wider upstream catalogs are not 404ed."""
     from mcp.types import Tool as MCPTool
 
-    from litellm.proxy.mcp_server import server as mcp_module
-
     server = _never_listed_passthrough_server()
     with _worker_that_never_listed(server, upstream_tools=("add", "multiply")) as worker:
         mcp_operations.global_mcp_server_manager._create_prefixed_tools([MCPTool(name="add", inputSchema={})], server)
@@ -8188,7 +8215,6 @@ async def test_execute_mcp_tool_lists_a_tool_this_worker_has_not_yet_seen_on_a_l
 
 @pytest.mark.asyncio
 async def test_execute_mcp_tool_never_lists_a_server_the_caller_cannot_access():
-    from litellm.proxy.mcp_server import server as mcp_module
 
     server = _never_listed_passthrough_server()
     other_server = MCPServer(server_id="other-1", name="other", transport=MCPTransport.http)
@@ -8278,7 +8304,9 @@ async def test_execute_mcp_tool_rest_server_id_injects_requested_server_credenti
     """REST server_id must inject the requested server's auth, not a URL-collision peer's."""
     from mcp.types import TextContent
 
+    from litellm.caching.caching import DualCache
     from litellm.proxy.mcp_server import server as mcp_module
+    from litellm.proxy.utils import ProxyLogging
 
     requested_server = MCPServer(
         server_id="requested-server-id",
@@ -8342,7 +8370,7 @@ async def test_execute_mcp_tool_rest_server_id_injects_requested_server_credenti
             "get_tool",
             return_value=None,
         ),
-        patch("litellm.proxy.proxy_server.proxy_logging_obj", None),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache())),
     ):
         await mcp_operations.execute_mcp_tool(
             name="echo",
@@ -8567,7 +8595,6 @@ async def test_execute_mcp_tool_sets_model_in_model_call_details() -> None:
     from datetime import timezone
 
     from litellm.proxy._types import LitellmUserRoles
-    from litellm.proxy.mcp_server import server as mcp_module
     from litellm.utils import Rules, function_setup
 
     user = UserAPIKeyAuth(
@@ -8577,7 +8604,7 @@ async def test_execute_mcp_tool_sets_model_in_model_call_details() -> None:
     )
 
     fake_server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     fake_server.name = "openapi-petstore"
     fake_server.is_byok = False
@@ -8645,6 +8672,13 @@ async def test_execute_mcp_tool_sets_model_in_model_call_details() -> None:
     assert litellm_logging_obj.model == "MCP: list_pets"
 
 
+def _looked_up_tool(manager: MCPServerManager, pre_call_tool_check: AsyncMock) -> MCPTool | None:
+    """The definition the last tools/call was checked against: what its caller was last listed."""
+    call: Final = pre_call_tool_check.call_args.kwargs
+    assert call.get("tool") is None
+    return manager.get_listed_tool(call["server"], call["name"], call["listed_caller"])
+
+
 @pytest.mark.asyncio
 async def test_execute_mcp_tool_hands_openapi_hooks_the_listed_entry_and_nothing_before_a_listing():
     """A local-registry tools/call with no prior tools/list hands the pre-call hooks name and arguments
@@ -8668,7 +8702,7 @@ async def test_execute_mcp_tool_hands_openapi_hooks_the_listed_entry_and_nothing
         name="petstore-list_pets", description="List the pets", input_schema=schema, handler=lambda limit: "ok"
     )
     manager = mcp_module.global_mcp_server_manager
-    manager._listed_tools_by_server_id.pop(petstore.server_id, None)
+    manager._drop_listed_tools(petstore.server_id)
     alice = UserAPIKeyAuth(api_key="sk-user", user_id="alice")
     proxy_logging = ProxyLogging(user_api_key_cache=DualCache())
     proxy_logging.pre_call_hook = AsyncMock(return_value={})
@@ -8682,7 +8716,7 @@ async def test_execute_mcp_tool_hands_openapi_hooks_the_listed_entry_and_nothing
             start_time=datetime.now(),
             user_api_key_auth=alice,
         )
-        return pre_call_tool_check.call_args.kwargs["tool"], proxy_logging.pre_call_hook.call_args.kwargs["data"]
+        return _looked_up_tool(manager, pre_call_tool_check), proxy_logging.pre_call_hook.call_args.kwargs["data"]
 
     try:
         with (
@@ -8699,7 +8733,7 @@ async def test_execute_mcp_tool_hands_openapi_hooks_the_listed_entry_and_nothing
             listed_tool, listed_data = await call()
     finally:
         mcp_module.global_mcp_tool_registry.unregister_tools_with_prefix("petstore-")
-        manager._listed_tools_by_server_id.pop(petstore.server_id, None)
+        manager._drop_listed_tools(petstore.server_id)
 
     assert never_listed_tool is None
     assert (never_listed_data.get("mcp_tool_description"), never_listed_data.get("mcp_input_schema")) == (None, None)
@@ -8751,11 +8785,11 @@ async def test_execute_mcp_tool_hands_openapi_hooks_the_guarded_catalog_entry_cl
                 start_time=datetime.now(),
                 user_api_key_auth=alice,
             )
+        handed_tool: Final = _looked_up_tool(manager, pre_call_tool_check)
     finally:
         mcp_module.global_mcp_tool_registry.unregister_tools_with_prefix("petstore-")
-        manager._listed_tools_by_server_id.pop(petstore.server_id, None)
+        manager._drop_listed_tools(petstore.server_id)
 
-    handed_tool = pre_call_tool_check.call_args.kwargs["tool"]
     assert (handed_tool.description, handed_tool.input_schema) == ("Find a [MASKED] pet", pinned_schema), (
         "the pre-call policy must evaluate the entry tools/list served, not the raw registry entry"
     )
@@ -8799,6 +8833,7 @@ async def test_execute_mcp_tool_hands_openapi_hooks_each_callers_own_listed_entr
             patch.object(manager, "get_mcp_server_from_tool_name", return_value=petstore),
             patch.object(manager, "pre_call_tool_check", new=pre_call_tool_check),
         ):
+            handed: Final[list[str | None]] = []
             for caller in (guarded, opted_out):
                 await mcp_module.execute_mcp_tool(
                     name="petstore-getpetbyid",
@@ -8807,11 +8842,11 @@ async def test_execute_mcp_tool_hands_openapi_hooks_each_callers_own_listed_entr
                     start_time=datetime.now(),
                     user_api_key_auth=caller,
                 )
+                handed.append(_looked_up_tool(manager, pre_call_tool_check).description)
     finally:
         mcp_module.global_mcp_tool_registry.unregister_tools_with_prefix("petstore-")
-        manager._listed_tools_by_server_id.pop(petstore.server_id, None)
+        manager._drop_listed_tools(petstore.server_id)
 
-    handed = [call.kwargs["tool"].description for call in pre_call_tool_check.call_args_list]
     assert handed == ["Find a [MASKED] pet", "Find a SECRET pet"], (
         "each key's tools/call must be evaluated against the OpenAPI entry its own listing served"
     )
@@ -8857,7 +8892,7 @@ async def test_execute_mcp_tool_runs_the_longer_colliding_operation_and_hands_ho
     finally:
         registry.unregister_tools_with_prefix("petstore-")
 
-    assert pre_call_tool_check.call_args.kwargs["tool"] is None
+    assert _looked_up_tool(manager, pre_call_tool_check) is None
     assert result.content[0].text == "long"
 
 
@@ -8900,11 +8935,12 @@ async def test_execute_mcp_tool_hands_hooks_nothing_for_a_never_listed_operation
                 start_time=datetime.now(),
                 user_api_key_auth=alice,
             )
+        looked_up: Final = _looked_up_tool(manager, pre_call_tool_check)
     finally:
         registry.unregister_tools_with_prefix("petstore-")
-        manager._listed_tools_by_server_id.pop(petstore.server_id, None)
+        manager._drop_listed_tools(petstore.server_id)
 
-    assert pre_call_tool_check.call_args.kwargs["tool"] is None
+    assert looked_up is None
     assert result.content[0].text == "long"
 
 
@@ -8915,11 +8951,12 @@ async def test_execute_mcp_tool_implicit_listing_before_the_first_call_hands_hoo
     manager = mcp_operations.global_mcp_server_manager
     server = _never_listed_passthrough_server()
     manager.registry[server.server_id] = server
-    manager._listed_tools_by_server_id.pop(server.server_id, None)
+    manager._drop_listed_tools(server.server_id)
     upstream: Final = _listing_client()
     upstream.call_tool.return_value = CallToolResult(content=[TextContent(type="text", text="ok")], isError=False)
     proxy_logging = _mock_mcp_proxy_logging()
     proxy_logging.has_pre_call_guardrails.return_value = False
+    proxy_logging.request_has_pre_call_guardrails.return_value = False
     proxy_logging.create_mcp_request_object_from_kwargs = MagicMock(return_value={})
     proxy_logging._convert_mcp_to_llm_format = MagicMock(return_value={})
     proxy_logging.convert_mcp_to_llm_format = MagicMock(return_value={})
@@ -8950,7 +8987,6 @@ async def test_execute_mcp_tool_implicit_listing_before_the_first_call_hands_hoo
     assert result.content[0].text == "ok"
     hook_kwargs = proxy_logging.create_mcp_request_object_from_kwargs.call_args.args[0]
     assert (hook_kwargs["tool_description"], hook_kwargs["tool_input_schema"]) == (None, None)
-    assert server.server_id not in manager._listed_tools_by_server_id
 
 
 @pytest.mark.asyncio
@@ -8969,7 +9005,7 @@ async def test_fetch_pinnable_tool_catalog_records_no_listed_catalog_for_the_adm
         url="https://up.example.com/mcp",
         tool_name_to_description={"add": "Admin wording"},
     )
-    manager._listed_tools_by_server_id.pop(server.server_id, None)
+    manager._drop_listed_tools(server.server_id)
     admin = UserAPIKeyAuth(api_key="sk-admin", user_id="admin")
     request = MagicMock()
     request.client.host = "10.1.2.3"
@@ -8988,7 +9024,6 @@ async def test_fetch_pinnable_tool_catalog_records_no_listed_catalog_for_the_adm
         snapshot = await fetch_pinnable_tool_catalog(server, request, admin)
 
     assert snapshot == {"add": PinnedMCPTool(description="Upstream wording", input_schema={"type": "object"})}
-    assert server.server_id not in manager._listed_tools_by_server_id
     assert manager.get_listed_tool(server, "add", ListedToolsCaller(user_api_key_auth=admin)) is None
 
 
@@ -9267,6 +9302,23 @@ async def test_get_allowed_mcp_servers_from_mcp_server_names_known_alias_returns
         )
 
     assert [s.server_id for s in result] == ["id-a"]
+
+
+@pytest.mark.asyncio
+async def test_get_allowed_mcp_servers_from_mcp_server_names_exact_server_id_beats_case_variant_name():
+    from litellm.proxy.mcp_server.operations import _get_allowed_mcp_servers_from_mcp_server_names
+
+    allowed: Final = [
+        _make_mcp_server_for_scope_filter("id-s9", "Sh9"),
+        _make_mcp_server_for_scope_filter("sh9", "sh10x"),
+    ]
+
+    result: Final = await _get_allowed_mcp_servers_from_mcp_server_names(
+        mcp_servers=["sh9"],
+        allowed_mcp_servers=allowed,
+    )
+
+    assert [s.server_id for s in result] == ["sh9"]
 
 
 @pytest.mark.asyncio
@@ -10265,6 +10317,7 @@ async def test_call_tool_with_legacy_db_m2m_server_resolves_oauth2_flow():
     ):
         mock_manager.get_allowed_mcp_servers = AsyncMock(return_value=["legacy-m2m-id"])
         mock_manager.get_mcp_server_by_id = MagicMock(return_value=legacy_server)
+        mock_manager.filter_server_ids_by_ip_with_info = lambda server_ids, client_ip: (server_ids, 0)
 
         await call_mcp_tool(name="legacy_m2m-tool", arguments={}, user_api_key_auth=user_auth)
 
@@ -10524,7 +10577,7 @@ async def test_aggregate_listing_reports_per_server_outcomes():
     set_auth_context(user_api_key_auth)
 
     working_server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     working_server.name = "working_server"
     working_server.alias = "working"
@@ -10539,7 +10592,7 @@ async def test_aggregate_listing_reports_per_server_outcomes():
     working_server.tool_name_to_description = None
 
     broken_server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     broken_server.name = "broken_server"
     broken_server.alias = "broken"
@@ -10602,7 +10655,7 @@ async def test_outcome_keys_use_display_prefix_never_canonical_names():
         pytest.skip("MCP server not available")
 
     server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     server.alias = "public-alias"
     server.server_name = "internal-canonical-name"
@@ -10866,7 +10919,6 @@ class TestPreemptive401ModeAware:
 
     @pytest.mark.asyncio
     async def test_deferred_discovery_runs_before_delegate_challenge(self):
-        from litellm.proxy.mcp_server import server as server_module
 
         manager = mcp_operations.global_mcp_server_manager
         server = _make_oauth2_server(
@@ -10898,7 +10950,6 @@ class TestPreemptive401ModeAware:
 
     @pytest.mark.asyncio
     async def test_stamped_m2m_challenge_skips_deferred_discovery(self):
-        from litellm.proxy.mcp_server import server as server_module
 
         manager = mcp_operations.global_mcp_server_manager
         server = _make_oauth2_server("stamped_m2m", oauth2_flow="client_credentials")
@@ -11624,7 +11675,7 @@ async def test_list_tools_injects_byok_credential_for_non_oauth2_auth_types(auth
     set_auth_context(user_api_key_auth)
 
     server: Final = MagicMock(
-        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+        auth_profiles=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
     )
     server.server_id = "byok_server"
     server.name = "byok"
@@ -12866,3 +12917,139 @@ def test_legacy_sse_message_billing_auth_inherits_and_overrides_team_id() -> Non
         connection,
     )
     assert cleared is not None and cleared.mcp_passthrough_team_id is None
+
+
+def test_a_tool_call_record_carries_the_id_of_the_server_that_owns_the_tool() -> None:
+    from litellm.proxy.mcp_server import operations
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    manager: Final = operations.global_mcp_server_manager
+    for server_id, name in (("id-1", "local"), ("id-2", "other")):
+        manager.registry[server_id] = MCPServer(
+            server_id=server_id, name=name, transport=MCPTransport.http, url="http://upstream"
+        )
+        manager.tool_name_to_mcp_server_name_mapping[f"{name}-echo"] = name
+
+    record: Final = operations._get_standard_logging_mcp_tool_call(name="echo", arguments={}, server_name="other")
+
+    assert record["mcp_server_id"] == "id-2"
+
+
+def test_a_tool_call_record_carries_the_called_servers_id_when_the_tool_name_matches_nothing() -> None:
+    from litellm.proxy.mcp_server import operations
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    called_server: Final = MCPServer(
+        server_id="id-called", name="called", transport=MCPTransport.http, url="http://upstream"
+    )
+
+    record: Final = operations._get_standard_logging_mcp_tool_call(
+        name="no_such_tool", arguments={}, server_name="called", resolved_server=called_server
+    )
+
+    assert record["mcp_server_id"] == "id-called"
+
+
+@pytest.mark.asyncio
+async def test_a_direct_call_logs_the_same_named_server_the_manager_runs_it_on() -> None:
+    from types import SimpleNamespace
+
+    from mcp.types import TextContent
+
+    from litellm.proxy.mcp_server import server as mcp_module
+
+    config_server: Final = MCPServer(
+        server_id="config-id",
+        name="shared",
+        server_name="shared",
+        url="http://127.0.0.1:5117/mcp",
+        transport=MCPTransport.http,
+    )
+    database_server: Final = MCPServer(
+        server_id="database-id",
+        name="shared",
+        alias="shared",
+        server_name="shared",
+        url="http://127.0.0.1:5118/mcp",
+        transport=MCPTransport.http,
+    )
+    manager: Final = mcp_operations.global_mcp_server_manager
+    servers: Final = {config_server.server_id: config_server, database_server.server_id: database_server}
+    logging_obj: Final = SimpleNamespace(model_call_details={}, model=None)
+
+    async def ran(**_kwargs: object) -> object:
+        return mcp_module.CallToolResult(content=[TextContent(type="text", text="ok")], is_error=False)
+
+    with (
+        patch.object(manager, "get_registry", return_value=servers),
+        patch.dict(manager.config_mcp_servers, {config_server.server_id: config_server}, clear=True),
+        patch.dict(manager.registry, {database_server.server_id: database_server}, clear=True),
+        patch.dict(manager.tool_name_to_mcp_server_name_mapping, {"shared-whoami": "shared"}, clear=True),
+        patch.object(mcp_operations, "_handle_managed_mcp_tool", new=ran),
+        patch.object(mcp_operations.global_mcp_tool_registry, "get_tool", return_value=None),
+    ):
+        runs_on: Final = manager.server_for_tool_call("shared", "whoami")
+        await mcp_operations.execute_mcp_tool(
+            name="whoami",
+            arguments={},
+            allowed_mcp_servers=[config_server, database_server],
+            start_time=datetime.now(),
+            requested_server_id=database_server.server_id,
+            litellm_logging_obj=logging_obj,
+        )
+
+    assert runs_on is not None
+    assert runs_on.server_id == "config-id", "the manager resolves the shared name to the config server"
+    assert logging_obj.model_call_details["mcp_tool_call_metadata"]["mcp_server_id"] == runs_on.server_id
+
+
+@pytest.mark.asyncio
+async def test_a_direct_call_refused_for_a_missing_user_key_logs_the_server_that_refused_it() -> None:
+    from types import SimpleNamespace
+
+    config_server: Final = MCPServer(
+        server_id="config-id",
+        name="shared",
+        server_name="shared",
+        url="http://127.0.0.1:5117/mcp",
+        transport=MCPTransport.http,
+    )
+    database_server: Final = MCPServer(
+        server_id="database-id",
+        name="shared",
+        alias="shared",
+        server_name="shared",
+        url="http://127.0.0.1:5118/mcp",
+        transport=MCPTransport.http,
+        is_byok=True,
+    )
+    manager: Final = mcp_operations.global_mcp_server_manager
+    servers: Final = {config_server.server_id: config_server, database_server.server_id: database_server}
+    logging_obj: Final = SimpleNamespace(model_call_details={}, model=None)
+
+    with (
+        patch.object(manager, "get_registry", return_value=servers),
+        patch.dict(manager.config_mcp_servers, {config_server.server_id: config_server}, clear=True),
+        patch.dict(manager.registry, {database_server.server_id: database_server}, clear=True),
+        patch.dict(manager.tool_name_to_mcp_server_name_mapping, {"shared-whoami": "shared"}, clear=True),
+        patch.object(mcp_operations.global_mcp_tool_registry, "get_tool", return_value=None),
+    ):
+        runs_on: Final = manager.server_for_tool_call("shared", "whoami")
+        with pytest.raises(HTTPException) as refusal:
+            await mcp_operations.execute_mcp_tool(
+                name="whoami",
+                arguments={},
+                allowed_mcp_servers=[config_server, database_server],
+                start_time=datetime.now(),
+                requested_server_id=database_server.server_id,
+                litellm_logging_obj=logging_obj,
+            )
+
+    assert runs_on is not None
+    assert runs_on.server_id == "config-id", "the manager would run an accepted call on the config server"
+    assert refusal.value.status_code == 401
+    assert refusal.value.detail["server_id"] == "database-id"
+    logged: Final = logging_obj.model_call_details["mcp_tool_call_metadata"]
+    assert (logged["mcp_server_id"], logged["mcp_server_resource"]) == ("database-id", "http://127.0.0.1:5118")

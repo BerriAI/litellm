@@ -630,22 +630,6 @@ def daily_activity_scope(
     )
 
 
-async def get_api_key_metadata(
-    prisma_client: PrismaClient, api_keys: AbstractSet[str], spend_logs_window: SpendLogsWindow | None = None
-) -> Mapping[str, _KeyMetadataDict]:
-    rows: Final = await daily_activity_repository(prisma_client).key_metadata(frozenset(api_keys), spend_logs_window)
-    return {
-        key: {
-            "key_alias": value.key_alias,
-            "team_id": value.team_id,
-            "user_id": value.user_id,
-            "user_email": value.user_email,
-            "key_exists": value.key_exists,
-        }
-        for key, value in rows.items()
-    }
-
-
 def _aggregate_spend_records_sync(
     *,
     records: Sequence[DailySpendRecord],
@@ -1254,6 +1238,7 @@ async def get_daily_activity_aggregated(
     include_entity_breakdown: bool = False,
     include_guardrail_breakdown: bool = False,
     api_key_limit: int = constants.USAGE_TOP_API_KEYS_DEFAULT,
+    entity_limit: int | None = None,
     page: int | None = None,
     page_size: int = constants.USAGE_AGGREGATE_PAGE_DAYS,
 ) -> SpendAnalyticsPaginatedResponse:
@@ -1281,6 +1266,7 @@ async def get_daily_activity_aggregated(
                 scope,
                 include_entity_breakdown=include_entity_breakdown,
                 api_key_limit=api_key_limit,
+                entity_limit=entity_limit,
                 page_dates=page_dates,
             ),
             _guardrail_spend_or_empty(repository, page_scope)
@@ -1475,10 +1461,12 @@ async def get_user_daily_report(
     include_entity_breakdown: bool,
     include_guardrail_breakdown: bool,
     entity_metadata_field: Mapping[str, Mapping[str, object]] | None,
+    entity_limit: int | None = None,
 ) -> DailyActivityJSONResponse:
     snapshot: Final = await repository.report_snapshot(
         scope,
         api_key_limit=api_key_limit,
+        entity_limit=entity_limit,
         include_entity_breakdown=include_entity_breakdown,
         include_guardrails=include_guardrail_breakdown,
     )

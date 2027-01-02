@@ -9,6 +9,7 @@ on:
 permissions:
   contents: read
   pull-requests: read
+  statuses: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
@@ -17,6 +18,7 @@ concurrency:
 jobs:
   cost-map-guard:
     runs-on: ubuntu-latest
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
@@ -74,8 +76,26 @@ jobs:
       - name: Load the cost map through model-catalog
         if: steps.changed.outputs.cost_map == 'true'
         env:
+          MERGE_BASE: ${{ steps.revisions.outputs.merge_base }}
+          TARGET: ${{ steps.revisions.outputs.target }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          git show "${HEAD_SHA}:model_prices_and_context_window.json" > "$RUNNER_TEMP/model_prices_and_context_window.json"
+          merged_tree="$(git merge-tree --write-tree --no-messages --merge-base "$MERGE_BASE" "$TARGET" "$HEAD_SHA")"
+          git show "${merged_tree}:model_prices_and_context_window.json" > "$RUNNER_TEMP/model_prices_and_context_window.json"
           cargo run --locked --quiet --manifest-path litellm/rust/Cargo.toml -p litellm-model-catalog --bin check-registry \
             -- "$RUNNER_TEMP/model_prices_and_context_window.json"
+      - name: Wait for a new model's launch tests on the released versions
+        if: github.event.pull_request.base.ref == github.event.repository.default_branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_BASE: ${{ steps.revisions.outputs.merge_base }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          gate=litellm/scripts/ci_cd/launch_tests_gate.py
+          # TODO: Drop this check after the gate lands on main.
+          if [ -f "$gate" ]; then
+            uv run --no-project python "$gate" --base "$MERGE_BASE" --head "$HEAD_SHA" --head-ref "$HEAD_REF" \
+              --head-repo "$HEAD_REPO" --repo "$GITHUB_REPOSITORY" --timeout-minutes 320
+          fi

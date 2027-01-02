@@ -77,6 +77,8 @@ pub enum Feature {
     GoogleMapsGroundingQuery,
     OcrCredit,
     OcrPage,
+    OcrAddOnPage,
+    OcrQueryFieldsPage,
     /// `browser_open_cost_per_request`, Groq `browser.open`
     BrowserOpen,
     /// `cost_per_additional_result`, Parallel AI results past the ones the query price includes
@@ -133,7 +135,7 @@ impl GuardrailUnit {
 
 impl ImageSize {
     pub fn new(label: &str) -> Option<Self> {
-        let number = label.strip_suffix('K').unwrap_or(label);
+        let number = label.strip_suffix(['K', 'k']).unwrap_or(label);
         let (whole, fraction) = number.split_once('.').unwrap_or((number, "0"));
         (is_digits(whole) && is_digits(fraction)).then(|| Self(label.into()))
     }
@@ -165,6 +167,7 @@ mod tests {
     #[rstest]
     #[case::kilo("1K", true)]
     #[case::half_kilo("0.5K", true)]
+    #[case::lowercase_kilo("2k", true)]
     #[case::pixels("1024", true)]
     #[case::word("big", false)]
     #[case::bare_suffix("K", false)]

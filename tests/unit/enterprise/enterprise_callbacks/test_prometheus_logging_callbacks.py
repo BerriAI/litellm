@@ -1,11 +1,15 @@
 
 
 import asyncio
+import time
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from typing import Final, TypeAlias
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 from prometheus_client import REGISTRY
+from prometheus_client.samples import Sample
 
 import litellm
 from litellm.types.utils import (
@@ -25,12 +29,26 @@ except Exception:
     PrometheusLogger = None
 from litellm.proxy._types import UserAPIKeyAuth
 
+DeploymentStateValues: TypeAlias = Callable[[str], list[float]]
+
+REQUEST_SERIES: Final = {
+    "litellm_model_name": "gpt-5.4-mini",
+    "model_id": "dep-1",
+    "api_base": "https://api.openai.com/v1",
+    "api_provider": "openai",
+}
+LABELS_DERIVED_FROM_CONFIG: Final = {**REQUEST_SERIES, "litellm_model_name": "prod-chat", "api_base": ""}
+
+
+def succeed_with_a_provider_call_sent_now(prometheus_logger: PrometheusLogger, **series: object) -> None:
+    from litellm.integrations.prometheus import _logging_request
+
+    with _logging_request(time.time()):
+        prometheus_logger.set_deployment_healthy(**series)
+
 
 @pytest.fixture
-def prometheus_logger() -> PrometheusLogger:
-    collectors = list(REGISTRY._collector_to_names.keys())
-    for collector in collectors:
-        REGISTRY.unregister(collector)
+def prometheus_logger(isolated_prometheus_registry: None) -> PrometheusLogger:
     return PrometheusLogger()
 
 
@@ -1190,6 +1208,149 @@ def test_deployment_state_management(prometheus_logger):
     # Test set_deployment_complete_outage (state=2)
     prometheus_logger.set_deployment_complete_outage(**test_params)
     prometheus_logger.litellm_deployment_state.labels().set.assert_called_with(2)
+
+
+def test_the_public_state_setter_writes_the_given_labels_straight_to_the_gauge(
+    prometheus_logger: PrometheusLogger, deployment_state_values: DeploymentStateValues
+) -> None:
+    prometheus_logger.set_litellm_deployment_state(2, "gpt-5.4-mini", "dep-1", "https://api.openai.com/v1", "openai")
+
+    assert deployment_state_values("dep-1") == [2.0]
+
+
+@pytest.mark.parametrize(
+    ("record_request_outcome", "request_line"),
+    [("set_deployment_healthy", 0.0), ("set_deployment_partial_outage", 1.0)],
+)
+def test_a_cooldown_writes_two_on_the_group_line_only_and_the_next_success_clears_it(
+    prometheus_logger: PrometheusLogger,
+    deployment_state_values: DeploymentStateValues,
+    record_request_outcome: str,
+    request_line: float,
+) -> None:
+    prometheus_logger.set_deployment_healthy(**{**REQUEST_SERIES, "model_id": "dep-2"})
+    getattr(prometheus_logger, record_request_outcome)(**REQUEST_SERIES)
+
+    prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
+
+    assert deployment_state_values("dep-1") == [request_line, 2.0]
+    assert deployment_state_values("dep-2") == [0.0]
+
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
+
+    assert deployment_state_values("dep-1") == [0.0, 0.0]
+
+
+def test_a_cooldown_leaves_the_request_line_as_its_requests_wrote_it_and_the_next_success_clears_the_group_line(
+    prometheus_logger: PrometheusLogger, deployment_state_samples: Callable[[str], list[Sample]]
+) -> None:
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
+
+    prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
+    during_cooldown: Final = {
+        sample.labels["litellm_model_name"]: sample.value for sample in deployment_state_samples("dep-1")
+    }
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
+
+    assert during_cooldown == {"gpt-5.4-mini": 0.0, "prod-chat": 2.0}
+    assert {sample.labels["litellm_model_name"]: sample.value for sample in deployment_state_samples("dep-1")} == {
+        "gpt-5.4-mini": 0.0,
+        "prod-chat": 0.0,
+    }
+
+
+def test_cooldown_before_any_request_series_is_cleared_by_the_next_success(
+    prometheus_logger: PrometheusLogger, deployment_state_values: DeploymentStateValues
+) -> None:
+    prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
+    prometheus_logger.set_deployment_partial_outage(**REQUEST_SERIES)
+
+    assert deployment_state_values("dep-1") == [1.0, 2.0]
+
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
+
+    assert deployment_state_values("dep-1") == [0.0, 0.0]
+
+
+def test_failures_logged_during_the_cooldown_read_one_on_the_request_line_and_leave_the_group_line_at_two(
+    prometheus_logger: PrometheusLogger, deployment_state_values: DeploymentStateValues
+) -> None:
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
+    prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
+
+    prometheus_logger.set_deployment_partial_outage(**REQUEST_SERIES)
+    prometheus_logger.set_deployment_partial_outage(**REQUEST_SERIES)
+
+    assert deployment_state_values("dep-1") == [1.0, 2.0]
+
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
+
+    assert deployment_state_values("dep-1") == [0.0, 0.0]
+
+
+def test_a_second_cooldown_leaves_no_series_stuck_at_two_after_the_next_success(
+    prometheus_logger: PrometheusLogger, deployment_state_values: DeploymentStateValues
+) -> None:
+    prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
+    prometheus_logger.set_deployment_partial_outage(**REQUEST_SERIES)
+    prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
+
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
+
+    assert deployment_state_values("dep-1") == [0.0, 0.0]
+
+
+def test_a_cooldown_leaves_every_request_line_of_the_deployment_as_its_requests_wrote_it(
+    prometheus_logger: PrometheusLogger, deployment_state_values: DeploymentStateValues
+) -> None:
+    streaming_series: Final = {**REQUEST_SERIES, "api_base": "https://api.openai.com/v1/streaming"}
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
+    prometheus_logger.set_deployment_partial_outage(**streaming_series)
+
+    prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
+
+    assert deployment_state_values("dep-1") == [0.0, 1.0, 2.0]
+
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
+
+    assert deployment_state_values("dep-1") == [0.0, 0.0, 1.0]
+
+
+def test_a_failure_after_the_deployment_recovered_from_a_cooldown_is_a_partial_outage_again(
+    prometheus_logger: PrometheusLogger, deployment_state_values: DeploymentStateValues
+) -> None:
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
+    prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
+
+    prometheus_logger.set_deployment_partial_outage(**REQUEST_SERIES)
+
+    assert deployment_state_values("dep-1") == [0.0, 1.0]
+
+
+def test_a_success_with_no_provider_call_time_leaves_the_group_line_at_two(
+    prometheus_logger: PrometheusLogger, deployment_state_values: DeploymentStateValues
+) -> None:
+    prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
+
+    prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
+
+    assert deployment_state_values("dep-1") == [0.0, 2.0]
+
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
+
+    assert deployment_state_values("dep-1") == [0.0, 0.0]
+
+
+def test_a_success_leaves_the_partial_outage_of_another_series_alone_when_no_cooldown_happened(
+    prometheus_logger: PrometheusLogger, deployment_state_values: DeploymentStateValues
+) -> None:
+    other_series: Final = {**REQUEST_SERIES, "litellm_model_name": "gpt-5.6"}
+    prometheus_logger.set_deployment_partial_outage(**other_series)
+
+    prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
+
+    assert deployment_state_values("dep-1") == [0.0, 1.0]
 
 
 @pytest.mark.parametrize("enable_end_user_cost_tracking_prometheus_only", [True, False])

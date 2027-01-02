@@ -22,7 +22,7 @@ Pins covered:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, Literal
@@ -33,7 +33,6 @@ from pydantic import BaseModel
 
 import litellm
 import litellm.proxy.proxy_server as ps
-from litellm.proxy.spend_tracking import legacy_spend_counters
 from litellm._internal_context import current_service_target
 from litellm.constants import GLOBAL_PROXY_SPEND_CACHE_KEY
 from litellm.models.end_user import LiteLLM_EndUserTable
@@ -45,17 +44,18 @@ from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_local
 from litellm.proxy.common_utils.cache_pydantic_utils import CacheCodec, CacheValue
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.team_endpoints import refresh_cached_team
-from litellm.redis.stores.spend_counters import user_window_counter
+from litellm.proxy.spend_tracking import legacy_spend_counters
 from litellm.proxy.spend_tracking.committed_spend import committed_spend_key
+from litellm.proxy.spend_tracking.own_hold import own_hold_excluded
 from litellm.proxy.utils import hash_token
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.redis.stores.connection import connect
+from litellm.redis.stores.spend_counters import SpendCounterStore, user_window_counter
 from litellm.rust_bridge._rust import RedisStoreError
 from litellm.types.proxy.carried_budget_state import EntitySpendCounterKeys
+from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
-from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
-from litellm.redis.stores.connection import connect
-from litellm.redis.stores.spend_counters import SpendCounterStore
 
 from .conftest import normalize
 
@@ -151,6 +151,52 @@ async def test_get_current_spend_no_floor_without_max_budget(monkeypatch):
 
     assert result == 2.0
     assert from_db.await_count == 0
+
+
+@pytest.mark.parametrize(
+    ("reservation", "recorded_spend", "expected"),
+    [
+        ({"reserved_cost": 1.0, "entries": [{"counter_key": "spend:key:own-hold"}]}, 0.0, 1.5),
+        ({"reserved_cost": 1.0, "entries": [{"counter_key": "spend:key:own-hold", "reserved_cost": 0.5}]}, 0.0, 2.0),
+        ({"reserved_cost": 1.0, "entries": [{"counter_key": "spend:key:own-hold"}]}, 2.0, 2.0),
+        ({"reserved_cost": 1.0, "entries": [{"counter_key": "spend:key:own-hold"}]}, 2.5, 2.5),
+        ({"reserved_cost": 1.0, "entries": [{"counter_key": "spend:team:other"}]}, 0.0, 2.5),
+        ({"reserved_cost": 1.0, "entries": [{"counter_key": "spend:key:own-hold"}], "finalized": True}, 0.0, 2.5),
+        (
+            {"reserved_cost": 1.0, "entries": [{"counter_key": "spend:key:own-hold", "applied_adjustment": -0.75}]},
+            0.0,
+            2.5,
+        ),
+        (None, 0.0, 2.5),
+    ],
+    ids=[
+        "own-hold",
+        "entry-hold",
+        "recorded-spend-floor",
+        "reseeded-without-hold",
+        "other-counter",
+        "finalized",
+        "settled-entry",
+        "no-hold",
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_current_spend_leaves_out_only_the_open_hold_the_request_itself_placed(
+    monkeypatch: pytest.MonkeyPatch,
+    reservation: Mapping[str, object] | None,
+    recorded_spend: float,
+    expected: float,
+) -> None:
+    _spend_counters(monkeypatch, redis={"spend:key:own-hold": 2.5})
+    ps.spend_counter_cache.in_memory_cache.set_cache(key="spend_db_floor:spend:key:own-hold", value=recorded_spend)
+
+    with own_hold_excluded(reservation):
+        inside: Final = await ps.get_current_spend(
+            counter_key="spend:key:own-hold", fallback_spend=0.0, max_budget=10.0
+        )
+    outside: Final = await ps.get_current_spend(counter_key="spend:key:own-hold", fallback_spend=0.0, max_budget=10.0)
+
+    assert (inside, outside) == (expected, 2.5)
 
 
 @pytest.mark.asyncio
@@ -948,7 +994,9 @@ async def test_increment_spend_counters_pipeline_failure_invalidates_all_counter
 
 @pytest.mark.asyncio
 async def test_reconcile_budget_reservation_for_counter_update_returns_empty_set_when_none():
-    result = await legacy_spend_counters._reconcile_budget_reservation_for_counter_update(budget_reservation=None, response_cost=1.0)
+    result = await legacy_spend_counters._reconcile_budget_reservation_for_counter_update(
+        budget_reservation=None, response_cost=1.0
+    )
     assert result.reserved_counter_keys == frozenset()
     assert result.pending == ()
 

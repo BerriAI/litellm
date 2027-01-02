@@ -3,6 +3,7 @@ import math
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeAlias
+from urllib.parse import unquote_to_bytes
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
@@ -48,6 +49,16 @@ def _aspect_ratio(size: object) -> Mapping[str, str]:
         return MappingProxyType({})
     divisor: Final = math.gcd(int(width_text), int(height_text))
     return MappingProxyType({"aspect_ratio": f"{int(width_text) // divisor}:{int(height_text) // divisor}"})
+
+
+_IMAGE_OUTPUT_PREFIXES: Final = ("http://", "https://", "data:image/")
+
+
+def _inline_b64(url: str) -> str | None:
+    if not url.startswith("data:"):
+        return None
+    media_type, _, payload = url.partition(",")
+    return payload if media_type.endswith(";base64") else base64.b64encode(unquote_to_bytes(payload)).decode()
 
 
 _NATIVE_INPUT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
@@ -134,7 +145,7 @@ class ReplicateImageGenerationConfig(BaseImageGenerationConfig):
         failure: Final = replicate_prediction_failure(prediction)
         if failure is not None:
             raise ReplicateError(status_code=raw_response.status_code, message=failure, headers=raw_response.headers)
-        urls: Final = replicate_output_urls(prediction.get("output"))
+        urls: Final = replicate_output_urls(prediction.get("output"), _IMAGE_OUTPUT_PREFIXES)
         if not urls:
             raise ReplicateError(
                 status_code=raw_response.status_code,
@@ -151,10 +162,10 @@ class ReplicateImageGenerationConfig(BaseImageGenerationConfig):
         return {"size": f"{width}x{height}"} if width is not None and height is not None else {}
 
     @staticmethod
-    def _image_objects(urls: tuple[str, ...], contents: tuple[bytes, ...] | None) -> tuple[ImageObject, ...]:
+    def _image_objects(urls: tuple[str, ...], contents: tuple[str, ...] | None) -> tuple[ImageObject, ...]:
         if contents is None:
             return tuple(ImageObject(url=url, b64_json=None) for url in urls)
-        return tuple(ImageObject(url=None, b64_json=base64.b64encode(content).decode()) for content in contents)
+        return tuple(ImageObject(url=None, b64_json=content) for content in contents)
 
     def transform_image_generation_response(
         self,
@@ -207,12 +218,18 @@ class ReplicateImageGenerationConfig(BaseImageGenerationConfig):
         )
 
     @staticmethod
-    def _download(client: HTTPHandler, url: str) -> bytes:
-        return replicate_download(client, url).content
+    def _download(client: HTTPHandler, url: str) -> str:
+        inline: Final = _inline_b64(url)
+        return base64.b64encode(replicate_download(client, url).content).decode() if inline is None else inline
 
     @staticmethod
-    async def _async_download(client: AsyncHTTPHandler, url: str) -> bytes:
-        return (await async_replicate_download(client, url)).content
+    async def _async_download(client: AsyncHTTPHandler, url: str) -> str:
+        inline: Final = _inline_b64(url)
+        return (
+            base64.b64encode((await async_replicate_download(client, url)).content).decode()
+            if inline is None
+            else inline
+        )
 
     def get_error_class(
         self, error_message: str, status_code: int, headers: _ImageHeaders | httpx.Headers

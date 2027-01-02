@@ -165,6 +165,59 @@ def test_finished_prediction_returns_urls_without_downloading(output: object):
     assert client.calls == []
 
 
+def test_data_uri_output_is_returned_as_the_image_url():
+    data_uri: Final = "data:image/webp;base64," + base64.b64encode(b"img0").decode()
+    client: Final = _FakeClient()
+    result: Final = _transform(
+        _config(client),
+        _prediction_response({"id": "p1", "status": "succeeded", "output": {"image": data_uri, "style_id": "s1"}}),
+    )
+    assert [(image.url, image.b64_json) for image in result.data] == [(data_uri, None)]
+    assert client.calls == []
+
+
+@pytest.mark.parametrize(
+    "data_uri",
+    ["data:image/webp;base64," + base64.b64encode(b"<svg/>").decode(), "data:image/svg+xml,%3Csvg%2F%3E"],
+)
+def test_b64_json_reads_data_uri_output_without_downloading(data_uri: str):
+    client: Final = _FakeClient(_download(IMAGE_URLS[0], b"img0"))
+    result: Final = _transform(
+        _config(client),
+        _prediction_response({"id": "p1", "status": "succeeded", "output": [data_uri, IMAGE_URLS[0]]}),
+        {"response_format": "b64_json"},
+    )
+    assert [image.b64_json for image in result.data] == [
+        base64.b64encode(b"<svg/>").decode(),
+        base64.b64encode(b"img0").decode(),
+    ]
+    assert [url for url, _ in client.calls] == [IMAGE_URLS[0]]
+
+
+@pytest.mark.asyncio
+async def test_async_b64_json_reads_data_uri_output_without_downloading():
+    client: Final = _FakeAsyncClient()
+    config: Final = ReplicateImageGenerationConfig(async_client_factory=lambda _ssl_verify: client)  # pyright: ignore[reportArgumentType]  # fake stands in for AsyncHTTPHandler
+    result: Final = await config.async_transform_image_generation_response(
+        model=MODEL,
+        raw_response=_prediction_response(
+            {
+                "id": "p1",
+                "status": "succeeded",
+                "output": {"image": "data:image/webp;base64," + base64.b64encode(b"img0").decode()},
+            }
+        ),
+        model_response=litellm.ImageResponse(),
+        logging_obj=Mock(),
+        request_data={},
+        optional_params={"response_format": "b64_json"},
+        litellm_params={},
+        encoding=None,
+    )
+    assert [image.b64_json for image in result.data] == [base64.b64encode(b"img0").decode()]
+    assert client.calls == []
+
+
 def test_b64_json_downloads_each_output():
     client = _FakeClient(_download(IMAGE_URLS[0], b"img0"), _download(IMAGE_URLS[1], b"img1"))
     result = _transform(

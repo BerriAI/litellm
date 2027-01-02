@@ -1,22 +1,30 @@
+import json
 import os
 import re
 import secrets
-from collections.abc import AsyncGenerator, Iterator, Mapping
+import ssl
+from collections import Counter
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from functools import partial
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
+from cachetools import TTLCache
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
-from pydantic import TypeAdapter
-from starlette.datastructures import Headers
+from pydantic import JsonValue, TypeAdapter
+from starlette.datastructures import Headers, QueryParams
+from starlette.responses import JSONResponse
 from starlette.routing import Mount
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import Receive, Scope, Send
 
 from litellm.constants import STANDARD_CUSTOMER_ID_HEADERS
 from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy._lazy_features import LAZY_FEATURES, load_lazy_features
 from litellm.proxy._types import (
     AdminMCPPermissions,
     LiteLLMRoutes,
@@ -24,12 +32,44 @@ from litellm.proxy._types import (
     ProxyException,
     SpecialHeaders,
     UserAPIKeyAuth,
+    hash_token,
 )
+from litellm.proxy.admin_mcp_connector_names import CONNECTOR_TOOL_ROUTES
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.management.roles.authorize import WITHOUT_ROLES_SCOPE_KEY
 from litellm.proxy.middleware.admission_control_middleware import ADMISSION_LEASE_SCOPE_KEY
+from litellm.proxy.route_metadata import RouteCategory, category_of
 
 if TYPE_CHECKING:
-    from litellm_admin_mcp.gateway import Authorization  # pyright: ignore[reportMissingTypeStubs]  # optional connector
+    import httpx2
+    from fastmcp import FastMCP
+    from mcp.server.transport_security import TransportSecuritySettings
+    from starlette.applications import Starlette
+
+
+@dataclass(frozen=True, slots=True)
+class Authorization:
+    principal: str
+    tools: frozenset[str]
+    allow_snapshots: bool = False
+
+
+class AdminError(Exception):
+    def __init__(self, message: str, status: int = 403) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass(frozen=True, slots=True)
+class Operation:
+    name: str
+    method: str
+    path: str
+    operation_id: str
+
+    @property
+    def read_only(self) -> bool:
+        return self.method == "GET"
 
 
 _REQUEST_HEADERS: Final = frozenset(
@@ -70,12 +110,26 @@ _RESERVED_KEY_HEADERS: Final = (
     | frozenset(STANDARD_CUSTOMER_ID_HEADERS)
     | frozenset(name.decode("ascii") for name in _REQUEST_HEADERS - {b"authorization"})
 )
+_SECRET: Final = re.compile(
+    r"(?:^|_)(?:api_key|password|secret|token|authorization|headers|credentials|credential_values|env_vars|private_key|litellm_params)$",
+    re.I,
+)
+_MCP_SECRET: Final = frozenset(
+    {"auth_value", "static_headers", "env", "args", "command", "aws_secret_access_key", "health_check_error"}
+)
+_MCP_LOCATION: Final = ("url", "uri", "endpoint", "issuer", "spec_path")
+_KEY_ID: Final = re.compile(r"[a-f0-9]{64}")
+_ARGUMENTS: Final[TypeAdapter[Mapping[str, JsonValue]]] = TypeAdapter(Mapping[str, JsonValue])
+_JSON: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _SETTINGS: Final = TypeAdapter(Mapping[str, object])
 _IDENTITY_MAPPINGS: Final[TypeAdapter[tuple[dict[str, object], ...] | dict[str, object] | None]] = TypeAdapter(
     tuple[dict[str, object], ...] | dict[str, object] | None
 )
 _OAUTH_MAPPINGS: Final = TypeAdapter(dict[str, str])
 _ROUTE_GRANTS: Final = TypeAdapter(tuple[str, ...])
+_ADMIN_FEATURES: Final = frozenset(
+    feature.name for feature in LAZY_FEATURES if feature.route_category == RouteCategory.MANAGEMENT
+)
 
 
 def _admin_route_allowed(auth: UserAPIKeyAuth, request: Request, method: str, path: str) -> bool:
@@ -91,8 +145,7 @@ def _scope_app(scope: Mapping[str, object]) -> object:
     return scope["app"]
 
 
-def _admin_routes(request: Request) -> Iterator[tuple[tuple[str, str], APIRoute]]:
-    app: Final = _scope_app(request.scope)
+def _admin_routes(app: object) -> Iterator[tuple[tuple[str, str], APIRoute]]:
     if not isinstance(app, FastAPI):
         return
     for route in app.routes:
@@ -147,7 +200,55 @@ def _role_can_use_tool(auth: UserAPIKeyAuth, request: Request, method: str, rout
     return True
 
 
-def get_admin_mcp_permissions(
+def _operations(routes: Mapping[tuple[str, str], APIRoute]) -> Mapping[str, "Operation"]:
+    def eligible() -> Iterator[Operation]:
+        for (method, path), route in routes.items():
+            if not route.include_in_schema or method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+                continue
+            if (
+                category_of(route) == RouteCategory.MANAGEMENT
+                or (route.openapi_extra or {}).get("x-litellm-admin-mcp") is True
+            ):
+                yield Operation(route.name, method, path, route.unique_id)
+
+    generated: Final = tuple(eligible())
+    counts: Final = Counter(op.name for op in generated)
+
+    def named(op: Operation) -> Operation:
+        if counts[op.name] == 1:
+            return op
+        return replace(op, name=re.sub(r"[^a-z0-9]+", "_", (op.method + op.path).lower()).strip("_")[:56])
+
+    return MappingProxyType({op.name: op for op in map(named, generated)})
+
+
+def select_hosted_tools(app: object, allowed: frozenset[str], *, writable: bool) -> Mapping[str, Operation]:
+    routes: Final = dict(_admin_routes(app))
+    operations: Final = _operations(routes)
+    # A name the hosted server lists means that tool, so a connector name only adds its route when no hosted tool has it
+    connector_named: Final = frozenset(
+        route for name, route in CONNECTOR_TOOL_ROUTES.items() if name in allowed and name not in operations
+    )
+    marked: Final = frozenset(
+        key for key, route in routes.items() if (route.openapi_extra or {}).get("x-litellm-admin-mcp") is True
+    )
+    default: Final = frozenset(CONNECTOR_TOOL_ROUTES.values()) | marked
+    return MappingProxyType(
+        {
+            op.operation_id: op
+            for op in operations.values()
+            if (
+                "*" in allowed
+                or op.name in allowed
+                or (op.method, op.path) in connector_named
+                or (not allowed and (op.method, op.path) in default)
+            )
+            and (op.read_only or writable)
+        }
+    )
+
+
+async def get_admin_mcp_permissions(
     auth: UserAPIKeyAuth,
     request: Request,
     tool: str | None = None,
@@ -155,36 +256,45 @@ def get_admin_mcp_permissions(
     *,
     scoped: bool = False,
     org_admin: bool = False,
+    connector_names: bool = True,
 ) -> AdminMCPPermissions:
-    try:
-        from litellm_admin_mcp.catalog import (  # pyright: ignore[reportMissingTypeStubs]  # connector has no py.typed marker
-            BY_NAME,
-            OPERATIONS,
-        )
-    except ImportError as exc:
-        raise HTTPException(
-            status_code=503, detail="Admin MCP permissions require the admin-mcp dependency group (Python 3.12+)"
-        ) from exc
-
-    routes: Final = dict(_admin_routes(request))
-    allowed: Final = tuple(
-        operation.name
-        for operation in OPERATIONS
-        if (route := routes.get((operation.method, operation.path))) is not None
-        and _admin_tool_visible(auth, request, operation.method, route)
+    app: Final = _scope_app(request.scope)
+    if isinstance(app, FastAPI):
+        await load_lazy_features(app, _ADMIN_FEATURES)
+    routes: Final = dict(_admin_routes(app))
+    operations: Final = _operations(routes)
+    # The hosted server lists its own names only: a connector name can match a hosted tool on another route
+    aliases: Final = connector_names and QueryParams(request.url.query).get("mcp_names") != "native"
+    connector: Final = tuple(
+        Operation(name, method, path, routes[(method, path)].unique_id)
+        for name, (method, path) in (CONNECTOR_TOOL_ROUTES.items() if aliases else ())
+        if (method, path) in routes
+    )
+    usable: Final = tuple(
+        operation
+        for operation in dict.fromkeys((*operations.values(), *connector))
+        if _admin_tool_visible(auth, request, operation.method, route := routes[(operation.method, operation.path)])
         and (not scoped or _role_can_use_tool(auth, request, operation.method, route, org_admin))
     )
+    allowed: Final = tuple(dict.fromkeys(operation.name for operation in usable))
     if tool is None:
         return AdminMCPPermissions(tools=allowed)
-    operation: Final = BY_NAME.get(tool)
-    if operation is None or tool not in allowed:
+    requested: Final = tuple(operation for operation in usable if operation.name == tool)
+    if not requested:
         return AdminMCPPermissions(tools=allowed, action_allowed=False)
     if path is None:
         return AdminMCPPermissions(tools=allowed, action_allowed=True)
-    registered: Final = routes[(operation.method, operation.path)]
     decoded_path: Final = unquote(path)
-    action_allowed: Final = registered.path_regex.fullmatch(decoded_path) is not None and _admin_route_allowed(
-        auth, request, operation.method, decoded_path
+    methods: Final = {operation.method for operation in requested}
+    matched: Final = {
+        verb: candidate
+        for (verb, _), candidate in reversed(routes.items())
+        if verb in methods and candidate.path_regex.fullmatch(decoded_path)
+    }
+    action_allowed: Final = any(
+        matched.get(operation.method) is routes[(operation.method, operation.path)]
+        and _admin_route_allowed(auth, request, operation.method, decoded_path)
+        for operation in requested
     )
     return AdminMCPPermissions(tools=allowed, action_allowed=action_allowed)
 
@@ -235,12 +345,6 @@ def _require_enterprise_license() -> None:
 async def _authorize_hosted_caller(
     request: Request, credential: str, tool: str | None, path: str | None
 ) -> "Authorization":
-    from litellm_admin_mcp.gateway import (  # pyright: ignore[reportMissingTypeStubs]  # optional connector
-        AdminError,
-        Authorization,
-    )
-
-    from litellm.proxy._types import hash_token
     from litellm.proxy.auth import jwt as proxy_jwt
     from litellm.proxy.auth.auth_checks import get_user_role
     from litellm.proxy.auth.user_api_key_auth import (
@@ -292,8 +396,8 @@ async def _authorize_hosted_caller(
                 for membership in stored.organization_memberships or ()
             )
         )
-        permissions: Final = get_admin_mcp_permissions(
-            auth, request, tool, path, scoped=tool is None, org_admin=is_org_admin
+        permissions: Final = await get_admin_mcp_permissions(
+            auth, request, tool, path, scoped=tool is None, org_admin=is_org_admin, connector_names=False
         )
         if tool is not None and permissions.action_allowed is not True:
             raise AdminError("This credential cannot access this operation.", 403)
@@ -301,7 +405,6 @@ async def _authorize_hosted_caller(
             principal=f"{principal.principal_type.value}:{principal.subject}",
             tools=frozenset(permissions.tools),
             allow_snapshots=bool(stored and stored.user_role == "proxy_admin" and auth.user_role == "proxy_admin"),
-            changed_by=None,
         )
     except AdminError:
         raise
@@ -311,21 +414,234 @@ async def _authorize_hosted_caller(
         raise AdminError("Gateway could not authorize this request.", code) from None
 
 
-class _CallerContext:
-    def __init__(self, app: ASGIApp, caller: ContextVar[Request]) -> None:
-        self.app = app
-        self.caller = caller
+def _create_http_app(
+    factory: type["FastMCP"],
+    app: FastAPI,
+    client: "httpx2.AsyncClient",
+    security: "TransportSecuritySettings",
+    identity: ContextVar[Authorization],
+    invoked: ContextVar[str],
+    resource: ContextVar[str],
+    caller: ContextVar[Request],
+    verify: Callable[[str, str], Awaitable[None]],
+) -> "Starlette":
+    from fastmcp.server.providers.openapi import MCPType, RouteMap
+    from mcp import types
+    from mcp.server import Server
 
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-        _require_enterprise_license()
-        token: Final = self.caller.set(Request(scope))
+    allowed: Final = frozenset(n.strip() for n in os.getenv("LITELLM_ADMIN_TOOLS", "").split(",") if n.strip())
+    read_only: Final = os.getenv("LITELLM_ADMIN_READ_ONLY", "false").strip().lower()
+    if read_only not in {"true", "false", "0", "1"}:
+        raise ValueError("LITELLM_ADMIN_READ_ONLY must be true or false")
+    operations: Final = _operations(dict(_admin_routes(app)))
+    selected: Final = select_hosted_tools(app, allowed, writable=read_only in {"false", "0"})
+    provider: Final = factory.from_openapi(
+        app.openapi(),
+        client=client,
+        forward_client_headers=False,
+        allow_path_slashes=True,
+        validate_output=False,
+        mcp_names={key: item.name for key, item in selected.items()},
+        route_maps=[RouteMap(mcp_type=MCPType.EXCLUDE)],
+        route_map_fn=lambda route, _: (
+            MCPType.TOOL
+            if route.operation_id
+            and (item := selected.get(route.operation_id))
+            and (item.method, item.path) == (route.method, route.path)
+            else MCPType.EXCLUDE
+        ),
+    )
+    snapshots: Final = TTLCache[str, tuple[str, str, str, str, str]](maxsize=64, ttl=300)
+    helpers: Final = (
+        types.Tool(
+            name="describe_admin_tool",
+            input_schema={"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+        ),
+        types.Tool(
+            name="read_admin_result",
+            input_schema={
+                "type": "object",
+                "properties": {"result_id": {"type": "string"}, "view": {"const": "full"}},
+                "required": ["result_id"],
+            },
+        ),
+    )
+
+    async def visible() -> Mapping[str, types.Tool]:
+        auth: Final = identity.get()
+        return MappingProxyType(
+            {
+                tool.name: tool.to_mcp_tool(
+                    outputSchema=None,
+                    annotations=types.ToolAnnotations(
+                        read_only_hint=operations[tool.name].read_only,
+                        destructive_hint=not operations[tool.name].read_only,
+                    ),
+                )
+                for tool in await provider.list_tools()
+                if tool.name in auth.tools and tool.name in operations
+            }
+        )
+
+    async def list_tools(_: object, params: types.PaginatedRequestParams | None) -> types.ListToolsResult:
+        return types.ListToolsResult(
+            tools=[*(await visible()).values(), *helpers[: 2 if identity.get().allow_snapshots else 1]]
+        )
+
+    async def execute(name: str, args: Mapping[str, JsonValue]) -> str:
+        auth: Final = identity.get()
+        owner: Final = hash_token(caller.get().headers["authorization"])
+        if name == "describe_admin_tool":
+            return (await visible())[str(args["name"])].model_dump_json(by_alias=True, exclude_none=True)
+        if name == "read_admin_result" and auth.allow_snapshots:
+            saved_owner, subject, source, path, text = snapshots[str(args["result_id"])]
+            if saved_owner != owner or subject != auth.principal or source not in auth.tools:
+                raise AdminError("Access denied")
+            await verify(source, path)
+            return text
+        if name not in auth.tools or name not in operations:
+            raise AdminError("Access denied")
+        tool: Final = await provider.get_tool(name)
+        if tool is None:
+            raise AdminError("Tool disabled")
+        token: Final = invoked.set(name)
         try:
-            await self.app(scope, receive, send)
+            result: Final = await tool.run(dict(_arguments(args)))
         finally:
-            self.caller.reset(token)
+            invoked.reset(token)
+        concrete: Final = resource.get()
+        await verify(name, concrete)
+        value: Final = _JSON.validate_python(
+            result.structured_content
+            if result.structured_content is not None
+            else [block.model_dump(mode="json") for block in result.content]
+        )
+        redact: Final = partial(_redacted, mcp=operations[name].path.startswith("/v1/mcp/"))
+        output: Final = json.dumps(json.loads(json.dumps(value), object_hook=redact), default=_unheld).replace(
+            caller.get().headers["authorization"].partition(" ")[2], "[redacted]"
+        )
+        view: Final = _SETTINGS.validate_python(args.get("response", {})).get(
+            "view", os.getenv("LITELLM_ADMIN_RESPONSE_VIEW", "full")
+        )
+        compact: Final = view == "compact" and auth.allow_snapshots and operations[name].read_only
+        if compact and 16000 < len(output) <= 2_000_000 and "sk-" not in output:
+            handle: Final = ssl.RAND_bytes(24).hex()
+            snapshots[handle] = (owner, auth.principal, name, concrete, output)
+            return json.dumps({"result_id": handle, "full_read": {"result_id": handle, "view": "full"}})
+        return output
+
+    async def call_tool(_: object, params: types.CallToolRequestParams) -> types.CallToolResult:
+        try:
+            answer: Final = await execute(params.name, _ARGUMENTS.validate_python(params.arguments or {}))
+            return types.CallToolResult(content=[types.TextContent(type="text", text=answer)])
+        except Exception:  # noqa: BLE001  # provider errors may contain secrets
+            return types.CallToolResult(
+                is_error=True,
+                content=[
+                    types.TextContent(type="text", text="Management call failed. Check state before retrying writes.")
+                ],
+            )
+
+    server: Final = Server("litellm-admin-mcp", on_list_tools=list_tools, on_call_tool=call_tool)
+    return server.streamable_http_app(
+        stateless_http=True, json_response=True, max_request_body_size=256_000, transport_security=security
+    )
+
+
+def _arguments(args: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    wrappers: Final = tuple(args.get(key, {}) for key in ("path", "query", "body"))
+    if not args.keys() <= {"path", "body", "query", "response"} or not all(isinstance(item, dict) for item in wrappers):
+        return args
+    return MappingProxyType(
+        {
+            **_ARGUMENTS.validate_python(args.get("path", {})),
+            **_ARGUMENTS.validate_python(args.get("query", {})),
+            **_ARGUMENTS.validate_python(args.get("body", {})),
+        }
+    )
+
+
+def _has_embedded_secret(name: str, item: object) -> bool:
+    return isinstance(item, str) and name.endswith(_MCP_LOCATION) and any(mark in item for mark in "@?#")
+
+
+def _is_number(item: object) -> bool:
+    return isinstance(item, (int, float)) and not isinstance(item, bool)
+
+
+@dataclass(frozen=True, slots=True)
+class _Held:
+    definition: JsonValue
+
+
+def _unheld(_: object) -> str:
+    return "[redacted]"
+
+
+def _redacted(fields: Mapping[str, "JsonValue | _Held"], mcp: bool = False) -> Mapping[str, "JsonValue | _Held"]:
+    def safe(key: str, item: "JsonValue | _Held") -> "JsonValue | _Held":
+        name: Final = key.lower()
+        if name == "litellm_params":
+            try:
+                params: Final = json.loads(item, object_hook=_redacted) if isinstance(item, str) else item
+            except ValueError:
+                return "[redacted]"
+            if not isinstance(params, dict):
+                return "[redacted]"
+            return {field: params[field] for field in ("model", "litellm_credential_name") if field in params}
+        if mcp and (name in _MCP_SECRET or _has_embedded_secret(name, item)):
+            return _Held(item) if isinstance(item, dict) else "[redacted]"
+        if not _SECRET.search(key) or item is None or _is_number(item):
+            return item
+        if name in {"api_key", "token"} and isinstance(item, str) and _KEY_ID.fullmatch(item):
+            return item
+        return "[redacted]"
+
+    safe_fields: Final = {key: safe(key, item) for key, item in fields.items()}
+    properties: Final = safe_fields.get("properties")
+    kind: Final = fields.get("type", "object")
+    if "object" not in (kind if isinstance(kind, list) else [kind]) or not isinstance(properties, dict):
+        return safe_fields
+    shown: Final = {key: item.definition if isinstance(item, _Held) else item for key, item in properties.items()}
+    return {**safe_fields, "properties": shown}
+
+
+def _profile(response: "httpx2.Response", tool: str | None) -> Authorization:
+    if response.status_code != 200:
+        raise AdminError("Access denied", 401 if response.status_code == 401 else 403)
+    data: Final = _SETTINGS.validate_json(response.content)
+    user: Final = _SETTINGS.validate_python(data.get("user_info") or {})
+    subject: Final = user.get("user_id")
+    if not isinstance(subject, str) or not subject or subject != data.get("user_id"):
+        raise AdminError("Access denied")
+    if user.get("blocked") or user.get("deleted") or user.get("is_active") is False:
+        raise AdminError("Access denied")
+    permissions: Final = AdminMCPPermissions.model_validate(data.get("admin_mcp_permissions") or {"tools": ()})
+    if tool and not permissions.action_allowed:
+        raise AdminError("Access denied")
+    return Authorization(subject, frozenset(permissions.tools), user.get("user_role") == "proxy_admin")
+
+
+def _transport_security() -> "TransportSecuritySettings":
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    configured_url: Final = os.environ.get("LITELLM_MCP_PUBLIC_URL") or os.environ.get("PROXY_BASE_URL", "")
+    public_url: Final = urlsplit(configured_url)
+    loopback: Final = public_url.hostname in ("localhost", "127.0.0.1", "::1")
+    scheme: Final = "https" if loopback and public_url.scheme == "http" else public_url.scheme
+    invalid: Final = scheme != "https" or not public_url.hostname or public_url.username
+    if configured_url and invalid:
+        raise ValueError("Expected an HTTPS gateway origin")
+    origin: Final = f"{public_url.scheme}://{public_url.netloc}"
+    return TransportSecuritySettings(
+        allowed_hosts=["localhost:*", "127.0.0.1:*", "[::1]:*", *([public_url.netloc] if configured_url else [])],
+        allowed_origins=[
+            "http://localhost:*",
+            "http://127.0.0.1:*",
+            "http://[::1]:*",
+            *([origin] if configured_url else []),
+        ],
+    )
 
 
 @asynccontextmanager
@@ -341,36 +657,18 @@ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     try:
         import httpx2
-        from litellm_admin_mcp.config import (  # pyright: ignore[reportMissingTypeStubs]  # upstream has no py.typed marker
-            Config,
-            env_bool,
-        )
-        from litellm_admin_mcp.gateway import (  # pyright: ignore[reportMissingTypeStubs]  # upstream has no py.typed marker
-            AdminError,
-            Gateway,
-        )
-        from litellm_admin_mcp.server import (  # pyright: ignore[reportMissingTypeStubs]  # upstream has no py.typed marker
-            create_http_app,
-        )
+        from fastmcp import FastMCP
     except ImportError as exc:
         raise RuntimeError(
             "Admin MCP requires Python 3.12+ and the admin-mcp dependency group. "
             "Use a LiteLLM image that bundles it, or run uv sync --extra proxy --group admin-mcp."
         ) from exc
 
-    configured_url: Final = os.environ.get("LITELLM_MCP_PUBLIC_URL") or os.environ.get("PROXY_BASE_URL", "")
-    public_url: Final = urlsplit(configured_url)
-    config: Final = Config(
-        base_url="http://localhost",
-        public_url=f"{public_url.scheme}://{public_url.netloc}" if public_url.netloc else configured_url,
-        read_only=env_bool("LITELLM_ADMIN_READ_ONLY"),
-        allowed_tools=frozenset(
-            name.strip() for name in os.environ.get("LITELLM_ADMIN_TOOLS", "").split(",") if name.strip()
-        ),
-        response_view=os.environ.get("LITELLM_ADMIN_RESPONSE_VIEW", "full").strip(),
-        schema_mode=os.environ.get("LITELLM_ADMIN_SCHEMA_MODE", "full").strip(),
-    )
+    security: Final = _transport_security()
     caller: Final[ContextVar[Request]] = ContextVar("admin_mcp_caller")
+    identity: Final[ContextVar[Authorization]] = ContextVar("admin_mcp_identity")
+    invoked: Final[ContextVar[str]] = ContextVar("admin_mcp_operation", default="")
+    resource: Final[ContextVar[str]] = ContextVar("admin_mcp_resource")
 
     async def management_api(scope: Scope, receive: Receive, send: Send) -> None:
         request: Final = caller.get()
@@ -382,19 +680,33 @@ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         )
         caller_headers: Final = tuple(pair for pair in request.headers.raw if pair[0].lower() not in excluded)
         generated_headers: Final = Headers(scope=scope)
-        api_headers: Final = tuple(pair for pair in generated_headers.raw if pair[0] in _REQUEST_HEADERS)
+        if invoked.get():
+            path: Final = quote(Request(scope).url.path, safe="/")
+            await verify(invoked.get(), path)
+            resource.set(path)
+        bearer: Final = request.headers["authorization"].encode("ascii")
+        api_headers: Final = tuple(
+            pair for pair in generated_headers.raw if pair[0] in {b"content-type", b"content-length", b"accept"}
+        )
         configured_auth: Final = (
-            ((configured_header, generated_headers["authorization"].encode("ascii")),)
-            if configured_header is not None and configured_header != b"authorization"
+            ((configured_header, bearer),) if configured_header and configured_header != b"authorization" else ()
+        )
+        audit: Final = (
+            ((b"litellm-changed-by", identity.get().principal.encode()),)
+            if invoked.get() and identity.get().allow_snapshots
             else ()
         )
-        headers: Final = list(caller_headers + api_headers + configured_auth)
+        headers: Final = list(
+            caller_headers + api_headers + configured_auth + audit + ((b"authorization", bearer), (b"cookie", b""))
+        )
         gateway_scope: Final[Scope] = {
             **scope,
             "client": request.client,
             "scheme": request.url.scheme,
             "headers": headers,
             ADMISSION_LEASE_SCOPE_KEY: request.scope.get(ADMISSION_LEASE_SCOPE_KEY),
+            WITHOUT_ROLES_SCOPE_KEY: True,
+            "state": dict(request.scope.get("state", {})),
         }
         await app(gateway_scope, receive, send)
 
@@ -409,35 +721,72 @@ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             }
         )
 
-    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=management_api)) as client:
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=management_api), base_url="http://localhost"
+    ) as client:
         from litellm.proxy import proxy_server
         from litellm.proxy.auth.user_api_key_auth import is_no_auth_dev_mode
         from litellm.proxy.mcp_server.bridge_token_flow import custom_auth_configured
 
-        async def hosted_authorizer(credential: str, tool: str | None, path: str | None) -> "Authorization":
+        async def authorize(tool: str | None = None, path: str | None = None) -> Authorization:
+            credential: Final = caller.get().headers["authorization"].partition(" ")[2]
             settings: Final = _gateway_settings()
             master: Final = proxy_server.master_key
-            if master and secrets.compare_digest(master.encode(), credential.encode()):
-                return await gateway.authorize_admin(credential, tool=tool, path=path)
-            if (
-                is_no_auth_dev_mode(proxy_server.master_key, settings)
+            if not (
+                (master and secrets.compare_digest(master.encode(), credential.encode()))
+                or is_no_auth_dev_mode(master, settings)
                 or custom_auth_configured()
-                or any(settings.get(key) for key in ("enable_oauth2_auth", "enable_oauth2_proxy_auth"))
+                or settings.get("enable_oauth2_auth")
+                or settings.get("enable_oauth2_proxy_auth")
             ):
-                return await gateway.authorize_admin(credential, tool=tool, path=path)
-            authorization: Final = await _authorize_hosted_caller(identity_request(credential), credential, tool, path)
-            if authorization.allow_snapshots:
-                try:
-                    return await gateway.authorize_admin(credential, tool=tool, path=path)
-                except AdminError as exc:
-                    if exc.status not in (401, 403, 404):
-                        raise
-                return replace(authorization, allow_snapshots=False)
-            return authorization
+                return await _authorize_hosted_caller(identity_request(credential), credential, tool, path)
+            reset: Final = invoked.set("")
+            try:
+                response: Final = await client.get(
+                    "/user/info",
+                    params={
+                        "admin_mcp": "true",
+                        "mcp_names": "native",
+                        **({"mcp_tool": tool, "mcp_path": path} if tool else {}),
+                    },
+                )
+            finally:
+                invoked.reset(reset)
+            profile: Final = _profile(response, tool)
+            if not profile.allow_snapshots and (
+                is_no_auth_dev_mode(master, settings) or settings.get("enable_oauth2_proxy_auth")
+            ):
+                raise AdminError("Access denied")
+            return profile
 
-        gateway: Final = Gateway(config, client, authorizer=hosted_authorizer)
-        admin_app: Final = create_http_app(gateway)
-        route: Final = Mount("/admin", app=_CallerContext(admin_app, caller), name="admin_mcp")
+        async def verify(name: str, path: str) -> None:
+            current: Final = await authorize(name, path)
+            if current.principal != identity.get().principal or name not in current.tools:
+                raise AdminError("Access denied")
+
+        async def protected(scope: Scope, receive: Receive, send: Send) -> None:
+            _require_enterprise_license()
+            request: Final = Request(scope)
+            scheme, _, credential = request.headers.get("authorization", "").partition(" ")
+            token: Final = caller.set(request)
+            try:
+                if scheme.lower() != "bearer" or not credential:
+                    raise AdminError("Bearer credential required", 401)
+                auth: Final = identity.set(await authorize())
+                try:
+                    await admin_app(scope, receive, send)
+                finally:
+                    identity.reset(auth)
+            except AdminError as exc:
+                await JSONResponse({"error": str(exc)}, status_code=exc.status, headers={"Cache-Control": "no-store"})(
+                    scope, receive, send
+                )
+            finally:
+                caller.reset(token)
+
+        await load_lazy_features(app, _ADMIN_FEATURES)
+        admin_app: Final = _create_http_app(FastMCP, app, client, security, identity, invoked, resource, caller, verify)
+        route: Final = Mount("/admin", app=protected, name="admin_mcp")
         async with admin_app.router.lifespan_context(admin_app):
             app.router.routes.insert(0, route)
             try:

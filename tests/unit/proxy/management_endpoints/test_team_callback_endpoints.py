@@ -17,7 +17,9 @@ from pydantic import ValidationError
 
 import litellm
 from litellm.proxy._types import (
+    STORED_CALLBACK_ENTRY,
     AddTeamCallback,
+    LiteLLM_TeamTable,
     LitellmTableNames,
     LitellmUserRoles,
     UserAPIKeyAuth,
@@ -484,6 +486,32 @@ async def test_add_team_callbacks_writes_encrypted_callback_vars(monkeypatch):
     recovered = decrypt_callback_vars(written)["logging"][0]["callback_vars"]
     assert recovered["langfuse_secret_key"] == "sk-lf-real-secret"
     assert recovered["langfuse_public_key"] == "pk-lf-real-public"
+
+
+@pytest.mark.asyncio
+async def test_add_team_callbacks_response_hides_team_secret_manager_credentials():
+    settings: Final = {"aws_secret_access_key": "stored-secret", "aws_region_name": "us-gov-west-1"}
+    mock_prisma: Final = _patch_prisma(_team_row(team_id="team-1", metadata={"secret_manager_settings": settings}))
+    mock_prisma.db.litellm_teamtable.update = AsyncMock(
+        return_value=LiteLLM_TeamTable(team_id="team-1", metadata={"secret_manager_settings": settings})
+    )
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
+        patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
+        patch("litellm.proxy.proxy_server.master_key", None),
+    ):
+        response: Final = await add_team_callbacks(
+            data=AddTeamCallback(callback_name="langsmith", callback_type="success", callback_vars={}),
+            http_request=MagicMock(spec=Request),
+            team_id="team-1",
+            user_api_key_dict=_admin_auth(),
+            litellm_changed_by=None,
+        )
+
+    assert response["data"].metadata == {
+        "secret_manager_settings": {"aws_secret_access_key": "***REDACTED***", "aws_region_name": "us-gov-west-1"}
+    }
 
 
 @pytest.mark.asyncio
@@ -1897,3 +1925,19 @@ def test_add_team_callback_rejects_non_string_destination_callback_vars(callback
     with pytest.raises(ValidationError) as exc:
         AddTeamCallback(callback_name="newrelic", callback_vars=callback_vars)
     assert f"{callback_var} must be a string, got {type(value).__name__}" in str(exc.value)
+
+
+@pytest.mark.parametrize("value", [123, True, ["a", "b"], {"x": 1}], ids=["int", "bool", "list", "dict"])
+def test_add_team_callback_rejects_a_non_string_arize_project_name(value: object) -> None:
+    callback_vars: Final = cast("dict[str, str]", {"arize_project_name": value})
+    with pytest.raises(ValidationError) as exc:
+        AddTeamCallback(callback_name="arize", callback_type="success", callback_vars=callback_vars)
+    assert f"arize_project_name must be a string, got {type(value).__name__}" in str(exc.value)
+
+
+def test_a_stored_null_arize_project_name_keeps_its_entry_as_unset() -> None:
+    stored: Final = AddTeamCallback.model_validate(
+        {"callback_name": "arize", "callback_type": "success", "callback_vars": {"arize_project_name": None}},
+        context={STORED_CALLBACK_ENTRY: True},
+    )
+    assert stored.callback_vars == {"arize_project_name": "None"}

@@ -34,7 +34,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm import anthropic_beta_headers_manager
-from litellm._logging import verbose_logger
+from litellm._logging import redact_aws_sigv4_echoes, verbose_logger
 from litellm.caching.caching_handler import LLMCachingHandler
 from litellm.constants import (
     ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS,
@@ -63,7 +63,10 @@ from litellm.litellm_core_utils.litellm_logging import (
     use_custom_pricing_for_model,
 )
 from litellm.litellm_core_utils.model_latest_aliases import is_model_latest_alias
-from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
+from litellm.litellm_core_utils.provider_affinity import (
+    ANTHROPIC_MESSAGES_PROTOCOL_HEADERS,
+    add_provider_affinity_header,
+)
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
 from litellm.litellm_core_utils.request_timeout_resolver import get_configured_request_timeout
 from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
@@ -73,6 +76,7 @@ from litellm.llms.anthropic.common_utils import (
     anthropic_pass_through_api_base,
     drop_clear_thinking_edits_for_dropped_thinking,
     strip_provider_specific_fields_from_anthropic_messages,
+    with_resolved_native_advisor_models,
 )
 from litellm.llms.anthropic.messages.convertible_blocks import reject_non_string_system_text
 from litellm.llms.anthropic.messages.deferred_tools import (
@@ -87,18 +91,14 @@ from litellm.llms.anthropic.messages.native.handler import (
 )
 from litellm.llms.anthropic.messages.native.handler import (
     _BridgeTarget,  # pyright: ignore[reportPrivateUsage]  # the handler's own bridge target
-)
-from litellm.llms.anthropic.messages.native.handler import (
-    _native_messages_config as native_messages_config,  # pyright: ignore[reportPrivateUsage]  # the handler's own config lookup
+    native_messages_config,
+    with_deployment_output_effort,
 )
 from litellm.llms.anthropic.messages.native.handler import (
     _resolve_requested_provider as _requested_provider,  # pyright: ignore[reportPrivateUsage]  # the handler's own provider resolution
 )
 from litellm.llms.anthropic.messages.native.handler import (
     _sets_own_entra_credential as _own_entra_credential,  # pyright: ignore[reportPrivateUsage]  # the handler's own credential check
-)
-from litellm.llms.anthropic.messages.native.handler import (
-    _with_deployment_output_effort as _deployment_output_effort,  # pyright: ignore[reportPrivateUsage]  # the handler's own effort rounding
 )
 from litellm.llms.anthropic.messages.native.interceptors import MessagesInterceptor, get_messages_interceptors
 from litellm.llms.anthropic.messages.native.utils import (
@@ -122,6 +122,7 @@ from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropi
 from litellm.llms.base_llm.auth.provider_oauth import provider_oauth_token
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.common_utils import (
+    BedrockModelInfo,
     bedrock_price_region,
     bedrock_runtime_endpoint,
     ensure_bedrock_anthropic_messages_tool_names,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
@@ -130,8 +131,11 @@ from litellm.llms.bedrock.common_utils import (
 )
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
+    credential_header_values,
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # its params dict is untyped
     get_ssl_configuration,
+    mask_echoed_credentials,
+    mask_sensitive_info,
 )
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import (
@@ -143,6 +147,7 @@ from litellm.rust_bridge.execution import AsyncStream
 from litellm.rust_bridge.host import cache, callbacks_legacy_python, http_transport
 from litellm.rust_bridge.messages.entrypoints import MessagesStreamHead
 from litellm.rust_bridge.public_call import NativeCall, known_params, optional_sequence, optional_str
+from litellm.rust_bridge.runtime import without_signing_details
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.integrations.custom_logger import WEBSEARCH_CONVERTED_STREAM_KEY
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
@@ -386,18 +391,12 @@ def _raise_provider_refusal(refusal: AnthropicError, request: Mapping[str, objec
         raise
 
 
-def _shape_bedrock_tools(tools: object, model: str) -> None:
-    """Python's Bedrock invoke transform shapes the caller's own tool dicts in place, so its logs show them shaped."""
+def _shape_bedrock_tools(tools: object) -> None:
+    """Python's Bedrock invoke transform shapes the caller's own tool dicts in place, so its logs show them shaped.
+    It drops the cache_control fields Bedrock refuses only on copies, so those stay on the caller's tools here too."""
     if not isinstance(tools, list):
         return
-    from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
-        AmazonAnthropicClaudeMessagesConfig,
-    )
-
     body: Final[dict[str, object]] = {"tools": tools}  # mutable-ok: the Bedrock transform helpers shape it in place
-    AmazonAnthropicClaudeMessagesConfig()._remove_ttl_from_cache_control(  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the transform's own in-place step
-        anthropic_messages_request=body, model=model
-    )
     normalize_custom_field_on_tools(body)
     normalize_tool_input_schema_types_for_bedrock_invoke(body)
     ensure_bedrock_anthropic_messages_tool_names(body)
@@ -408,9 +407,9 @@ def body_params(
 ) -> Mapping[str, object]:
     """`shapes_invoke_tools` is set by Rust for a Bedrock invoke call, whose Python transform shapes the caller's
     own tool dicts in place."""
-    fields: Final = _body_fields(request)
+    fields: Final = _with_native_advisor_models(_body_fields(request), request)
     if shapes_invoke_tools:
-        _shape_bedrock_tools(fields.get("tools"), str(request["model"]).removeprefix("bedrock/"))
+        _shape_bedrock_tools(fields.get("tools"))
     if not detectors.cache_control_injection(NativeCall(args=(), kwargs=request, base={})):
         return {**fields, "messages": request["messages"]} if hooked else fields
     messages, system, tools = _prompt_cached(request, asynchronous, hooked)
@@ -418,8 +417,18 @@ def body_params(
         **fields,
         "messages": messages,
         **({"system": system} if "system" in fields else {}),
-        **({"tools": tools} if tools is not None and "tools" in fields else {}),
+        **(
+            {"tools": with_resolved_native_advisor_models(tools, request)}
+            if tools is not None and "tools" in fields
+            else {}
+        ),
     }
+
+
+def _with_native_advisor_models(fields: Mapping[str, object], request: Mapping[str, object]) -> Mapping[str, object]:
+    if "tools" not in fields:
+        return fields
+    return {**fields, "tools": with_resolved_native_advisor_models(fields["tools"], request)}
 
 
 def _with_deployment_effort(params: Mapping[str, object], request: Mapping[str, object]) -> Mapping[str, object]:
@@ -432,7 +441,7 @@ def _with_deployment_effort(params: Mapping[str, object], request: Mapping[str, 
         )
     except litellm.BadRequestError:
         return params
-    return _deployment_output_effort(
+    return with_deployment_output_effort(
         params,
         model=model,
         custom_llm_provider=provider,
@@ -1190,10 +1199,13 @@ def _upstream_failure(
         headers: Final = _UPSTREAM_HEADERS.validate_python(getattr(error, "headers", None))
     except ValidationError:
         return None
+    masked: Final = mask_echoed_credentials(
+        redact_aws_sigv4_echoes(mask_sensitive_info(text)), _sent_credentials(request)
+    )
     if not headers:
-        return status, text, headers
-    # Python's `MaskedHTTPStatusError` rebuilds the response from its decoded body without the
-    # wire's content-encoding and content-length, so httpx states a length only for a non-empty body.
+        return status, masked, headers
+    # Python's `MaskedHTTPStatusError` drops the wire's content-encoding and states the decoded body's
+    # length before masking, which httpx states only for a non-empty body.
     rebuilt: Final = httpx.Response(
         status,
         content=text.encode(),
@@ -1201,7 +1213,16 @@ def _upstream_failure(
             (name, value) for name, value in headers if name.lower() not in ("content-encoding", "content-length")
         ],
     )
-    return status, text, tuple(rebuilt.headers.items())
+    return status, masked, tuple(rebuilt.headers.items())
+
+
+def _sent_credentials(request: Mapping[str, object]) -> tuple[str, ...]:
+    api_key: Final = optional_str(request.get("api_key"))
+    return (
+        *(() if api_key is None else (api_key,)),
+        *credential_header_values(as_str_mapping(request.get("headers"))),
+        *credential_header_values(as_str_mapping(request.get("extra_headers"))),
+    )
 
 
 def _provider_error(
@@ -1263,7 +1284,7 @@ def _public_provider_error(
             extra_kwargs=_mapped_kwargs(request, request_provider),
         )
     except Exception as mapped:  # noqa: BLE001  # exception_type raises the mapped public error
-        mapped.__context__ = error
+        mapped.__context__ = without_signing_details(error)
         return mapped
 
 
@@ -1675,11 +1696,12 @@ def _affinity_extra_headers(
     api_base: Final = optional_str(request.get("api_base"))
     anthropic_header: Final = get_provider_affinity_header(AnthropicModelInfo.get_api_base(api_base))
     other_header: Final = get_provider_affinity_header(api_base)
-    if anthropic_header is None and other_header is None:
+    configured: Final = request.get("provider_affinity_header") is not None
+    if not configured and anthropic_header is None and other_header is None:
         return None
     provider: Final = explicit_provider or inferred_provider(model, api_base)
     default_header: Final = anthropic_header if provider == "anthropic" else other_header
-    if default_header is None:
+    if not configured and default_header is None:
         return None
     headers: Final = as_str_mapping(request.get("headers"))
     extra_headers: Final = as_str_mapping(request.get("extra_headers"))
@@ -1694,7 +1716,14 @@ def _affinity_extra_headers(
             native_anthropic_messages=True,
         ),
     )
-    added: Final = add_provider_affinity_header(merged, _handler_params(request), default_header)
+    try:
+        added: Final = add_provider_affinity_header(
+            merged, _handler_params(request), default_header, ANTHROPIC_MESSAGES_PROTOCOL_HEADERS
+        )
+    except ValueError as affinity_error:
+        raise litellm.BadRequestError(
+            message=str(affinity_error), model=model, llm_provider=provider or ""
+        ) from affinity_error
     affinity: Final = {name: value for name, value in added.items() if name not in merged}
     if not affinity:
         return None
@@ -1724,10 +1753,12 @@ def _with_call_settings(
 def _bedrock_price_region(request: Mapping[str, object]) -> str | None:
     if _resolved_provider(request) != "bedrock":
         return None
-    api_base: Final = optional_str(request.get("api_base"))
-    return bedrock_price_region(
-        "invoke", _requested_model(request), api_base or bedrock_runtime_endpoint(request), request
+    model: Final = _requested_model(request)
+    route: Final = (
+        "claude_platform" if BedrockModelInfo.named_bedrock_route(model, None) == "claude_platform" else "invoke"
     )
+    api_base: Final = optional_str(request.get("api_base"))
+    return bedrock_price_region(route, model, api_base or bedrock_runtime_endpoint(request), request)
 
 
 def _pricing_identity(request: Mapping[str, object], logger: object) -> PricingIdentity | None:
@@ -1736,6 +1767,10 @@ def _pricing_identity(request: Mapping[str, object], logger: object) -> PricingI
     routed request, since on the proxy the logger still names the previous attempt's deployment during a retry or a
     fallback."""
     if not isinstance(logger, LiteLLMLoggingObj) or request.get("model_id") is not None:
+        return None
+    # Let the same logger price stream events and final spend. The native meter only
+    # knows token rates and cannot tell covered usage from paid overage.
+    if request.get("anthropic_auth_type") == "claude_subscription":
         return None
     if use_custom_pricing_for_model(litellm_params=request) or router_pricing_provider(request) is not None:
         return None
@@ -1837,8 +1872,9 @@ def _gateway(
             "custom_llm_provider": resolved_provider,
         }
         logging_obj.model_call_details.setdefault("litellm_params", {})[CallTypes.aanthropic_messages.value] = is_async
-        if kwargs.get("_websearch_interception_converted_stream", False):
-            logging_obj.model_call_details["websearch_interception_converted_stream"] = True
+        logging_obj.model_call_details["websearch_interception_converted_stream"] = bool(
+            kwargs.get(WEBSEARCH_CONVERTED_STREAM_KEY, False)
+        )
     bridge: Final = _bridged(
         _BridgeTarget(model=model, api_key=api_key, api_base=api_base),
         _BridgeTarget(
@@ -2247,8 +2283,9 @@ def record_agentic_loop(request: Mapping[str, object], custom_llm_provider: str)
         "model": request["model"],
         "custom_llm_provider": custom_llm_provider,
     }
-    if request.get(WEBSEARCH_CONVERTED_STREAM_KEY, False):
-        logger.model_call_details["websearch_interception_converted_stream"] = True
+    logger.model_call_details["websearch_interception_converted_stream"] = bool(
+        request.get(WEBSEARCH_CONVERTED_STREAM_KEY, False)
+    )
 
 
 @dataclass(frozen=True, slots=True)

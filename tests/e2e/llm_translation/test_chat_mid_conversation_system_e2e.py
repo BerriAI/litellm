@@ -31,6 +31,7 @@ built from the typed content blocks shared in ``models.py``.
 from __future__ import annotations
 
 import time
+from typing import Final
 
 import pytest
 from pydantic import BaseModel
@@ -69,8 +70,12 @@ def _invoke_params(model: str, region: str) -> LiteLLMParamsBody:
 def _cacheable_system_turn(marker: str) -> RichMessage:
     """A system prompt comfortably above the 4096-token minimum cacheable size
     of Haiku 4.5 (the smallest model here), unique per run so no other run's
-    cache entry can satisfy the read."""
-    text = " ".join(f"Reference paragraph {index} for run {marker}." for index in range(300))
+    cache entry can satisfy the read. The marker appears once, so the prompt is
+    about 5400 tokens whatever the marker tokenizes to: repeated in all 300
+    paragraphs, a marker that tokenized short left the prompt near 3900 tokens,
+    which Haiku 4.5 never caches."""
+    paragraphs: Final = " ".join(f"Reference paragraph {index} of these notes." for index in range(600))
+    text: Final = f"Reference notes for run {marker}. {paragraphs}"
     return RichMessage(role="system", content=[TextBlock(text=text, cache_control=CacheControl())])
 
 

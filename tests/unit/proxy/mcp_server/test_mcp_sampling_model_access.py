@@ -7,6 +7,7 @@ calls, preventing a malicious upstream MCP server from requesting
 inference on models the caller's API key is not authorized to use.
 """
 
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -14,6 +15,7 @@ import pytest
 from litellm.proxy.mcp_server.sampling_handler import (
     _check_model_access,
 )
+from tests.unit.proxy.auth.test_auth_checks import _TEAM_B_INTERNAL_NAME, _router_where_team_b_shares_access_groups
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -196,6 +198,37 @@ class TestCheckModelAccess:
             result = await _check_model_access("gpt-4o", user_api_key_auth=auth)
 
         assert result is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "allowed"), [("nova", True), (_TEAM_B_INTERNAL_NAME, False)])
+async def test_sampling_lets_a_teamless_key_owners_access_group_reach_only_deployments_no_team_owns(
+    model: str, allowed: bool
+):
+    from litellm.proxy._types import LiteLLM_UserTable, UserAPIKeyAuth
+    from litellm.proxy.auth.model_access_denied import model_access_denied_client_message
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(
+        key=AuthObject.user("sampling-owner"), value=LiteLLM_UserTable(user_id="sampling-owner", models=["nova-group"])
+    )
+
+    with (
+        patch("litellm.proxy.proxy_server.llm_router", _router_where_team_b_shares_access_groups()),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", cache),
+    ):
+        denial: Final = await _check_model_access(
+            model, UserAPIKeyAuth(api_key="hashed-key", models=[], user_id="sampling-owner")
+        )
+
+    if allowed:
+        assert denial is None
+        return
+    assert denial is not None
+    assert denial.message == model_access_denied_client_message(model=model)
 
 
 # ---------------------------------------------------------------------------

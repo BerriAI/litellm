@@ -7,16 +7,20 @@ middleware is a transparent pass-through when no recorder is injected.
 """
 
 import asyncio
+import re
 import threading
 from datetime import datetime, timezone
+from itertools import chain
 from typing import Final, List, Optional, Tuple
 
 import pytest
+from fastapi import FastAPI
+from fastapi.routing import APIRoute
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
-from starlette.routing import Route
+from starlette.routing import BaseRoute, Match, Route
 from starlette.testclient import TestClient
 
 from litellm.constants import OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX
@@ -27,6 +31,7 @@ from litellm.proxy.middleware.billable_request_metrics_middleware import (
     BillableRequestMetricsMiddleware,
     _extract_model_id,
     classify_billable_request,
+    mark_model_group_relay,
 )
 from litellm.proxy.middleware.in_flight_requests_middleware import (
     InFlightRequestsMiddleware,
@@ -100,6 +105,7 @@ def test_is_pure_asgi_not_base_http_middleware():
         ("/v1/messages", (BillableCategory.LLM, "/v1/messages")),
         ("/interactions", (BillableCategory.LLM, "/interactions")),
         ("/v1beta/interactions", (BillableCategory.LLM, "/v1beta/interactions")),
+        ("/v1/interactions", (BillableCategory.LLM, "/v1/interactions")),
         ("/v1/videos", (BillableCategory.LLM, "/videos")),
         ("/v1/videos/video_123/remix", (BillableCategory.LLM, "/remix")),
         ("/v1/ocr", (BillableCategory.LLM, "/ocr")),
@@ -117,6 +123,51 @@ def test_is_pure_asgi_not_base_http_middleware():
         ("/cohere/v2/chat", (BillableCategory.LLM, "/cohere")),
         # Passthrough inference bills under its provider prefix
         ("/anthropic/v1/messages", (BillableCategory.LLM, "/anthropic")),
+        ("/gemini/v1beta/models/gemini-embedding-001:batchEmbedContents", (BillableCategory.LLM, "/gemini")),
+        ("/azure/openai/deployments/files/chat/completions", (BillableCategory.LLM, "/chat/completions")),
+        # a dot segment is resolved before forwarding, so this reaches /v1/messages
+        ("/anthropic/v1/files/../messages", (BillableCategory.LLM, "/anthropic")),
+        ("/bedrock/model/team/batch/claude/converse", (BillableCategory.LLM, "/bedrock")),
+        # a model, deployment, or endpoint the caller names is never read as a resource
+        ("/bedrock/model/files/converse", (BillableCategory.LLM, "/bedrock")),
+        ("/watsonx/ml/v1/deployments/files/text/generation", (BillableCategory.LLM, "/watsonx")),
+        ("/nvidia_nim/files/v1/infer", (BillableCategory.LLM, "/nvidia_nim")),
+        ("/bedrock/model-invocation-job/model/claude/converse", (BillableCategory.LLM, "/bedrock")),
+        (
+            "/vertex_ai/v1/projects/p/locations/us-central1/endpoints/datasets:rawPredict",
+            (BillableCategory.LLM, "/vertex_ai"),
+        ),
+        # the pass-through decodes an escape again before forwarding
+        ("/anthropic/v1/files/%2E%2E/messages", (BillableCategory.LLM, "/anthropic")),
+        ("/anthropic/v1/files/..%2Fmessages", (BillableCategory.LLM, "/anthropic")),
+        ("/openai_passthrough/responses/compact", (BillableCategory.LLM, "/openai_passthrough")),
+        # a path the pass-through could forward elsewhere than it reads keeps counting
+        ("/anthropic/v1/messages/../files", (BillableCategory.LLM, "/anthropic")),
+        # a model alias is never read as a resource
+        ("/bedrock/model/openai/datasets/converse", (BillableCategory.LLM, "/bedrock")),
+        (
+            "/vertex_ai/v1/projects/p/locations/us-central1/publishers/google/models/openai/batches:rawPredict",
+            (BillableCategory.LLM, "/vertex_ai"),
+        ),
+        # /openai_passthrough is served ahead of the native batch routes, so its cancel shape is read as forwarded
+        ("/openai_passthrough/v1/batches/b/../../responses?/cancel", (BillableCategory.LLM, "/openai_passthrough")),
+        # a pass-through may read a first segment with a colon, or a leading //, as part of a URL
+        ("/openai_passthrough/files:responses/compact", (BillableCategory.LLM, "/openai_passthrough")),
+        ("/openai_passthrough//files/responses/compact", (BillableCategory.LLM, "/openai_passthrough")),
+        # a grader run can call a model
+        ("/azure/openai/v1/fine_tuning/alpha/graders/run", (BillableCategory.LLM, "/azure")),
+        # the pass-through ends the forwarded path at a decoded ? or #
+        ("/anthropic/v1/messages?/files", (BillableCategory.LLM, "/anthropic")),
+        ("/anthropic/v1/messages#/batches", (BillableCategory.LLM, "/anthropic")),
+        # the Vertex pass-through can replace the project and location the caller names
+        (
+            "/vertex_ai/v1/projects/locations/locations/cachedContents/publishers/google/models/text-embedding-005:predict",
+            (BillableCategory.LLM, "/vertex_ai"),
+        ),
+        (
+            "/vertex_ai/v1/projects/datasets/locations/us-central1/publishers/google/models/text-embedding-005:predict",
+            (BillableCategory.LLM, "/vertex_ai"),
+        ),
         # Bare AWS-SDK-shaped route carries the operation in X-Amz-Target and writes SpendLogs
         ("/comprehendmedical", (BillableCategory.LLM, "/comprehendmedical")),
         ("/comprehendmedical/DetectEntitiesV2", (BillableCategory.LLM, "/comprehendmedical")),
@@ -166,6 +217,8 @@ def test_classify_billable(path: str, expected: Tuple[BillableCategory, str]):
         "/v1beta/interactions/int_123",
         "/interactions/int_123/cancel",
         "/v1beta/interactions/int_123/cancel",
+        "/v1/interactions/int_123",
+        "/v1/interactions/int_123/cancel",
         # observability passthrough writes no SpendLogs row
         "/langfuse/api/public/ingestion",
         "/opensearch/docs/_doc",
@@ -200,6 +253,70 @@ def test_classify_billable(path: str, expected: Tuple[BillableCategory, str]):
     ],
 )
 def test_classify_non_billable_returns_none(path: str):
+    assert classify_billable_request(path) is None
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/azure/openai/files",
+        "/azure/openai/batches",
+        "/azure/openai/batches/batch_abc/cancel",
+        "/azure/openai/v1/files",
+        "/azure/openai/v1/batches",
+        "/azure_ai/openai/files",
+        "/anthropic/v1/messages/batches",
+        "/anthropic/v1/messages/batches/msgbatch_abc/cancel",
+        "/vertex_ai/v1/projects/p/locations/us-central1/batchPredictionJobs",
+        "/vertex_ai/v1/projects/p/locations/us-central1/batchPredictionJobs/123:cancel",
+        "/gemini/v1beta/models/gemini-3.8-flash:batchGenerateContent",
+        "/gemini/v1beta/models/gemini-embedding-001:asyncBatchEmbedContent",
+        "/gemini/v1beta/batches/batch_abc:cancel",
+        "/gemini/upload/v1beta/files",
+        "/mistral/v1/batch/jobs",
+        "/mistral/v1/batch/jobs/job_abc/cancel",
+        "/cohere/v1/datasets",
+        "/assemblyai/v2/upload",
+        "/openai_passthrough/v1/containers/cntr_abc/files",
+        "/mistral/v1/libraries/lib_abc/documents",
+        "/gemini/upload/v1beta/fileSearchStores/store_abc:uploadToFileSearchStore",
+        "/vertex_ai/v1/projects/p/locations/us-central1/ragCorpora/c/ragFiles:import",
+        "/cohere/v1/embed-jobs",
+        "/cohere/v1/embed-jobs/job_abc/cancel",
+        "/openai_passthrough/v1/files",
+        "/openai_passthrough/v1/batches",
+        "/openai_passthrough/v1/batches/batch_abc/cancel",
+        "/openai_passthrough/v1/uploads",
+        "/openai_passthrough/v1/uploads/upload_abc/parts",
+        "/openai_passthrough/v1/uploads/upload_abc/complete",
+        "/openai_passthrough/v1/vector_stores/vs_abc/file_batches",
+        "/openai_passthrough/v1/fine_tuning/jobs",
+        "/openai_passthrough/files",
+        "/openai_passthrough/batches",
+        "/openai_passthrough/uploads",
+        "/openai_passthrough/v1/vector_stores",
+        "/anthropic/v1/skills",
+        "/gemini/v1beta/cachedContents",
+        "/vertex_ai/v1/projects/p/locations/us-central1/customJobs",
+        "/watsonx/ml/v1/fine_tunings",
+        "/azure_speech/speechtotext/v3.2/datasets",
+        "/vertex_ai/cachedContents",
+        "/vertex_ai/v1/projects/p/locations/us-central1/hyperparameterTuningJobs",
+        "/watsonx/ml/v4/deployment_jobs",
+        "/openai_passthrough/v1/fine_tuning/jobs/ftjob_abc/cancel",
+        "/azure/openai/fine_tuning/jobs",
+        "/mistral/v1/fine_tuning/jobs",
+        "/cohere/v1/finetuning/finetuned-models",
+        "/vertex_ai/v1/projects/p/locations/us-central1/tuningJobs",
+        "/vertex_ai/v1/projects/p/locations/us-central1/tuningJobs/123:cancel",
+        "/gemini/v1beta/openai/files",
+        "/gemini/v1beta/openai/batches",
+        "/gemini/v1beta/openai/batches/batch_abc/cancel",
+        "/bedrock/model-invocation-job",
+        "/bedrock/model-invocation-job/job_abc/stop",
+    ],
+)
+def test_pass_through_batch_file_and_tuning_calls_do_not_count(path: str) -> None:
     assert classify_billable_request(path) is None
 
 
@@ -248,6 +365,69 @@ def test_classify_get_reads_are_not_billable(path: str):
     """GETs on inference resources (list videos, fetch a response) write no
     SpendLogs row and must not bill; only POST inference calls count."""
     assert classify_billable_request(path, "GET") is None
+
+
+_PATH_PARAM: Final = re.compile(r"\{[^}]+\}")
+_PASSTHROUGH_PREFIXES_THAT_COUNT_FILE_AND_BATCH_PATHS: Final = frozenset({"/bedrock"})
+_PREFIXES_AND_HOW_THEIR_CATCH_ALL_COUNTS: Final = (
+    *(
+        (prefix, None)
+        for prefix in billable_route_passthrough_prefixes()
+        if prefix.count("/") == 1 and prefix not in _PASSTHROUGH_PREFIXES_THAT_COUNT_FILE_AND_BATCH_PATHS
+    ),
+    *(
+        (prefix, (BillableCategory.LLM, prefix))
+        for prefix in sorted(_PASSTHROUGH_PREFIXES_THAT_COUNT_FILE_AND_BATCH_PATHS)
+    ),
+    ("/mcp", (BillableCategory.MCP, "/mcp")),
+)
+
+
+def _first_route_serving(app: Starlette, path: str) -> BaseRoute | None:
+    scope: Final = {"type": "http", "method": "POST", "path": path, "root_path": ""}
+    return next((route for route in app.router.routes if route.matches(scope)[0] is Match.FULL), None)
+
+
+async def _load_lazy_features_below(app: FastAPI, prefix: str) -> None:
+    from litellm.proxy._lazy_features import LAZY_FEATURES, _force_load
+
+    for feature in LAZY_FEATURES:
+        if feature.matches(f"{prefix}/"):
+            await _force_load(app, feature)
+
+
+def _provider_scoped_posts(app: FastAPI) -> tuple[tuple[APIRoute, ...], frozenset[str]]:
+    routes: Final = tuple(
+        route
+        for route in app.routes
+        if isinstance(route, APIRoute) and route.path.startswith("/{provider}/") and "POST" in route.methods
+    )
+    unscoped_post_paths: Final = frozenset(
+        _PATH_PARAM.sub("batch_abc", route.path.removeprefix("/{provider}")) for route in routes
+    )
+    assert {"/v1/files", "/v1/batches", "/v1/batches/batch_abc/cancel"} <= unscoped_post_paths
+    return routes, frozenset(
+        chain.from_iterable((path, f"{path}/", f"{path}/file_abc") for path in unscoped_post_paths)
+    )
+
+
+@pytest.mark.parametrize("prefix, catch_all_classification", _PREFIXES_AND_HOW_THEIR_CATCH_ALL_COUNTS)
+def test_provider_scoped_routes_count_like_the_route_that_serves_them(
+    prefix: str, catch_all_classification: tuple[BillableCategory, str] | None
+) -> None:
+    from litellm.proxy.proxy_server import app as proxy_app
+
+    asyncio.run(_load_lazy_features_below(proxy_app, prefix))
+    provider_scoped_routes, paths_and_their_neighbours = _provider_scoped_posts(proxy_app)
+
+    assert {path: classify_billable_request(f"{prefix}{path}") for path in paths_and_their_neighbours} == {
+        path: (
+            classify_billable_request(path)
+            if _first_route_serving(proxy_app, f"{prefix}{path}") in provider_scoped_routes
+            else catch_all_classification
+        )
+        for path in paths_and_their_neighbours
+    }
 
 
 def test_classify_mcp_not_method_gated():
@@ -578,6 +758,34 @@ def test_billing_recorder_still_2xx_only_when_sink_present():
     client.post("/v1/chat/completions")
     assert len(recorder.calls) == 1
     assert len(sink.calls) == 1
+
+
+def _relay_app(sink: FakeSink, path: str, *, rewrites_the_path: bool) -> Starlette:
+    async def relay(request: Request) -> Response:
+        if rewrites_the_path:
+            mark_model_group_relay(request)
+        return JSONResponse({}, status_code=200)
+
+    app: Final = Starlette(routes=[Route(path, relay, methods=["POST"])])
+    app.add_middleware(BillableRequestMetricsMiddleware, sink=sink)
+    return app
+
+
+@pytest.mark.parametrize(
+    "path, rewrites_the_path, recorded_routes",
+    [
+        ("/azure/openai/files", True, ["/azure"]),
+        ("/azure/openai/files", False, []),
+        ("/key/generate", True, []),
+        ("/v1/files", True, []),
+    ],
+)
+def test_a_management_path_counts_only_when_a_model_group_relay_rewrote_it(
+    path: str, rewrites_the_path: bool, recorded_routes: list[str]
+) -> None:
+    sink: Final = FakeSink()
+    TestClient(_relay_app(sink, path, rewrites_the_path=rewrites_the_path)).post(path)
+    assert [call["route"] for call in sink.calls] == recorded_routes
 
 
 def test_sink_ignores_non_billable_paths():

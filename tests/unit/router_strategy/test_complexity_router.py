@@ -25,7 +25,6 @@ import litellm
 from litellm import Router
 from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
-from litellm.redis.stores.router_session_pins import RouterSessionPinStore
 from litellm.constants import (
     CLIENT_OUTPUT_CEILING_METADATA_KEY,
     OUTPUT_TOKEN_CEILING_PARAMS,
@@ -33,19 +32,18 @@ from litellm.constants import (
     SESSION_ID_GENERATED_METADATA_KEY,
 )
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.dotprompt import prompt_initializer as dotprompt_initializer
+from litellm.integrations.langfuse.langfuse_prompt_management import langfuse_client_init
+from litellm.litellm_core_utils import litellm_logging
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     REASONING_EFFORT_ADVERTISEMENT_ORDER,
     declared_reasoning_efforts_for_map_key,
 )
-from litellm.integrations.dotprompt import prompt_initializer as dotprompt_initializer
-from litellm.integrations.langfuse.langfuse_prompt_management import langfuse_client_init
-from litellm.litellm_core_utils import litellm_logging
+from litellm.redis.stores.router_session_pins import RouterSessionPinStore
 from litellm.router import as_output_cap, stamped_client_ceiling
 from litellm.router_api import RoutingContext
-from tests.unit.redis.stores.router_session_pins_memory import memory_pins
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     CUSTOMIZATION_CAPABILITY,
-    GATED_AUTO_ROUTER_CAPABILITIES,
     HEURISTIC_V2_CAPABILITY,
     count_capability_routers,
 )
@@ -103,6 +101,7 @@ from litellm.types.router import (
     RouterErrors,
 )
 from litellm.types.utils import StandardLoggingRoutingDecision
+from tests.unit.redis.stores.router_session_pins_memory import memory_pins
 
 requires_semantic_router = pytest.mark.skipif(
     sys.version_info >= (3, 14), reason="The semantic-router extra excludes Python 3.14"
@@ -1557,7 +1556,6 @@ class TestSingletonMutation:
     def test_default_config_not_mutated(self, mock_router_instance):
         """Test that creating routers without config doesn't mutate defaults."""
         from litellm.router_strategy.complexity_router.config import (
-            DEFAULT_CLASSIFIER_CONTEXT_WINDOW_SIZE,
             ComplexityRouterConfig,
         )
 
@@ -1611,9 +1609,7 @@ class TestKeywordFalsePositives:
         """'try' should not match in 'entry'."""
         prompt = "What is the entry point for this application?"
         tier, score, signals = complexity_router.classify(prompt)
-        # 'entry' contains 'try' but should not trigger code detection
-        # Note: 'application' might trigger something, but 'try' should not
-        pass  # Just ensure no crash; false positive check is the main goal
+        assert not any("code" in s.lower() for s in signals), "False positive: got code signal from 'entry'"
 
     def test_error_not_in_terrorism(self, complexity_router):
         """'error' should not match in 'terrorism'."""
@@ -2634,54 +2630,10 @@ class TestAsyncPreRoutingHookMultiFormat:
         assert result.model is not None
 
 
-class TestExtractUserMessageAndSystemPrompt:
-    """Test the _extract_user_message_and_system_prompt static method."""
 
-    def test_should_extract_user_message(self):
-        """Test extraction of the last user message."""
-        messages = [
-            {"role": "system", "content": "You are helpful."},
-            {"role": "user", "content": "Hello"},
-            {"role": "assistant", "content": "Hi!"},
-            {"role": "user", "content": "How are you?"},
-        ]
-        user_msg, sys_prompt = ComplexityRouter._extract_user_message_and_system_prompt(messages)
-        assert user_msg == "How are you?"
-        assert sys_prompt == "You are helpful."
 
-    def test_should_handle_no_user_message(self):
-        """Test when there is no user message."""
-        messages = [
-            {"role": "system", "content": "You are helpful."},
-            {"role": "assistant", "content": "Hi!"},
-        ]
-        user_msg, sys_prompt = ComplexityRouter._extract_user_message_and_system_prompt(messages)
-        assert user_msg is None
-        assert sys_prompt == "You are helpful."
 
-    def test_should_handle_multipart_content(self):
-        """Test extraction from multipart content messages."""
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Describe this image"},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": "https://example.com/img.png"},
-                    },
-                ],
-            }
-        ]
-        user_msg, sys_prompt = ComplexityRouter._extract_user_message_and_system_prompt(messages)
-        assert user_msg == "Describe this image"
-        assert sys_prompt is None
 
-    def test_should_handle_empty_messages(self):
-        """Test with empty messages list."""
-        user_msg, sys_prompt = ComplexityRouter._extract_user_message_and_system_prompt([])
-        assert user_msg is None
-        assert sys_prompt is None
 
 
 def _llm_response(content: str, response_cost: float | None = None):
@@ -4526,7 +4478,7 @@ class TestLLMClassifier:
         assert call_kwargs["turn_off_message_logging"] is None
 
     @pytest.mark.asyncio
-    async def test_aclassify_strips_budget_reservation_from_classifier_metadata(
+    async def test_aclassify_strips_budget_reservation_and_log_record_ids_from_classifier_metadata(
         self, llm_complexity_router, mock_router_instance
     ):
         """The classifier call must not receive the parent request's budget reservation.
@@ -4535,7 +4487,8 @@ class TestLLMClassifier:
         on, not to this internal classifier call. Forwarding it would let the
         classifier's own cost-tracking reconcile against a reservation it has no
         business touching, so it must be stripped while the rest of the attribution
-        metadata (key/team) is preserved.
+        metadata (key/team) is preserved. The parent's log record ids go too, so the
+        classifier call logs under its own id inside the parent's trace.
         """
         mock_router_instance.acompletion = AsyncMock(return_value=_llm_response('{"tier": "SIMPLE"}'))
         request_metadata = {
@@ -4543,6 +4496,9 @@ class TestLLMClassifier:
             "user_api_key_team_id": "team-1",
             "user_api_key_budget_reservation": {"reserved_cost": 1.0},
             "user_api_key_auth": {"models": ["gpt-4o"], "budget_reservation": {"reserved_cost": 1.0}},
+            "trace_id": "trace-1",
+            "generation_id": "gen-1",
+            "dotted_order": "20261223T000000000000Zrun-1",
         }
         await llm_complexity_router.aclassify("hi", request_kwargs={"litellm_metadata": request_metadata})
         call_kwargs = mock_router_instance.acompletion.call_args.kwargs
@@ -4556,6 +4512,7 @@ class TestLLMClassifier:
             "user_api_key": "sk-abc",
             "user_api_key_team_id": "team-1",
             "user_api_key_auth": {"models": ["gpt-4o"]},
+            "trace_id": "trace-1",
             "internal_call_origin": "autorouter_classifier",
         }
         assert request_metadata["user_api_key_auth"] == {
@@ -6394,7 +6351,7 @@ class TestSemanticKeywordTierRules:
 
     @requires_semantic_router
     @pytest.mark.asyncio
-    async def test_semantic_embedding_call_strips_budget_reservation(self, basic_config):
+    async def test_semantic_embedding_call_strips_budget_reservation_and_log_record_ids(self, basic_config):
         """The embedding call must not carry the parent request's budget reservation.
 
         The reservation belongs to the routed completion this embedding helps select, not
@@ -6402,6 +6359,7 @@ class TestSemanticKeywordTierRules:
         finalize the reservation, so the routed completion's callback then skips
         incrementing the key/team budget - letting a caller run completions while only the
         embedding cost is enforced. Key/team attribution fields must still be forwarded.
+        The parent's log record ids must not, so the embedding logs under its own id.
         """
         fake_router = FakeEmbeddingRouter()
         config = {
@@ -6421,6 +6379,9 @@ class TestSemanticKeywordTierRules:
             "user_api_key_team_id": "team-1",
             "user_api_key_budget_reservation": {"reserved_cost": 1.0},
             "user_api_key_auth": {"models": ["voyage-3-5"], "budget_reservation": {"reserved_cost": 1.0}},
+            "trace_id": "trace-1",
+            "generation_id": "gen-1",
+            "run_id": "run-1",
         }
         await router.async_pre_routing_hook(
             model="test-model",
@@ -6437,6 +6398,7 @@ class TestSemanticKeywordTierRules:
             "user_api_key_hash": "hash-abc",
             "user_api_key_team_id": "team-1",
             "user_api_key_auth": {"models": ["voyage-3-5"]},
+            "trace_id": "trace-1",
             "internal_call_origin": "autorouter_classifier",
         }
         assert fake_router.async_embedding_kwargs[0]["metadata"] == expected
@@ -10686,6 +10648,21 @@ class TestRedactedLoggingDropsPromptText:
         request_kwargs: Dict = {"metadata": {"headers": {"x-litellm-enable-message-redaction": True}}}
         decision = await self._decision(request_kwargs)
         assert "matched_keyword" not in decision
+        assert decision["cause"] == "literal_keyword_match"
+
+    @pytest.mark.asyncio
+    async def test_a_no_log_request_that_redact_mode_logs_drops_quoted_prompt_text(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "no_log_mode", "redact")
+        request_kwargs: Dict = {
+            "no-log": False,
+            "turn_off_message_logging": True,
+            "proxy_server_request": {"body": {"no-log": True}},
+        }
+        decision = await self._decision(request_kwargs)
+        for field in ("signals", "matched_keyword", "escalation_keyword"):
+            assert field not in decision, f"{field} quotes the prompt and must be dropped"
         assert decision["cause"] == "literal_keyword_match"
 
 

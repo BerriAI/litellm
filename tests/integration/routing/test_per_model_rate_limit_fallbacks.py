@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import uuid
 from collections import Counter
@@ -21,15 +23,17 @@ from integration._support.client import (
     JSON_OBJECT,
     Gateway,
     Scenario,
+    eventually,
     gateway_from_environment,
     object_value,
     string_value,
 )
 from integration._support.openai_wire import chat_reply, responses_reply
-from integration._support.process import OwnedProxy, graceful_stop_seconds, owned_proxy_process
+from integration._support.process import OwnedProxy, OwnedState, graceful_stop_seconds, owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
 from integration.routing.test_payment_required_mapping import OPENAI_MODEL, is_model_info_probe, model_list_reply
 from pydantic import JsonValue, TypeAdapter
+from redis import Redis
 
 pytestmark: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
 
@@ -265,8 +269,25 @@ def unset(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
             fallbacks=({groups.primary: [groups.metered, groups.last]},),
             general_settings={},
         )
-        owned: Final = stack.enter_context(owned_proxy_process(rig_gateway, directory, {}, config=config, workers=2))
+        owned: Final = stack.enter_context(
+            owned_proxy_process(
+                rig_gateway, directory, {}, config=config, workers=2, state=OwnedState.SHARED_WITH_WORKER
+            )
+        )
         yield Rig(owned.gateway, owned, groups, wires)
+
+
+def key_model_output_tokens(key: str, group: str) -> int:
+    counter: Final = f"{{model_per_key_otpm:{hashlib.sha256(key.encode()).hexdigest()}:{group}}}:tokens"
+    with Redis(host=os.environ["REDIS_HOST"], port=int(os.environ["REDIS_PORT"]), socket_timeout=2) as cache:
+        return int(cache.get(counter) or 0)
+
+
+def settled_metered_output(key: str, group: str) -> int:
+    """The reply is sent before its usage replaces the max_tokens reservation in the key's counter, so wait for it."""
+    return eventually(
+        lambda: key_model_output_tokens(key, group), lambda charged: charged >= METERED_USAGE["completion_tokens"]
+    )
 
 
 def chat(gateway: Gateway, key: str, group: str, content: str, **extra: JsonValue) -> httpx.Response:
@@ -597,6 +618,7 @@ def test_a_provider_error_skips_a_fallback_over_the_key_model_otpm_and_is_served
         assert_served(
             chat(unset.gateway, key, groups.metered, spend, max_tokens=MAX_TOKENS), groups.metered, f"chatcmpl-{spend}"
         )
+        assert settled_metered_output(key, groups.metered) == METERED_USAGE["completion_tokens"]
         assert_served(chat(unset.gateway, key, groups.primary, moved), groups.last, f"chatcmpl-{moved}")
     assert unset.traffic() == unset.expected({groups.metered: (spend,), groups.last: (moved,)})
 

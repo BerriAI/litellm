@@ -17,12 +17,14 @@ from litellm.anthropic_interface.exceptions import (
 )
 from litellm.integrations.custom_guardrail import ModifyResponseException
 from litellm.litellm_core_utils.agentic_followup_failure import is_agentic_followup_failure
+from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias, as_str_mapping
 from litellm.litellm_core_utils.tool_fields import first_validation_error
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.anthropic.count_tokens.transformation import COUNT_TOKEN_OPTION_NAMES, without_dropped_paths
 from litellm.llms.anthropic.messages.context_management import (
     AnthropicContextManagementError,
 )
+from litellm.llms.anthropic.messages.native.mcp_gateway_calls import with_request_gateway_calls_replayed
 from litellm.proxy._types import *
 from litellm.proxy.anthropic_endpoints.answered_status import with_answered_status
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -95,6 +97,13 @@ def _token_count_fields(
     }
     resolving: Final = {**fields, "drop_params": True} if auto_drop_params else fields
     return resolve_counted_tool_fields(resolving, llm_router, team_id)
+
+
+def _request_model_id(data: Mapping[str, object]) -> str:
+    metadata: Final = as_str_mapping(data.get("litellm_metadata"))
+    model_info: Final = as_str_mapping(metadata.get("model_info")) if metadata is not None else None
+    model_id: Final = model_info.get("id") if model_info is not None else None
+    return model_id if isinstance(model_id, str) else ""
 
 
 def _strip_total_tokens_from_anthropic_response(response: object) -> None:
@@ -185,7 +194,7 @@ async def anthropic_response(
         version,
     )
 
-    data: Final = await read_request_body(request=request)
+    data: Final = dict(with_request_gateway_calls_replayed(await read_request_body(request=request)))
     base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data, route_type="anthropic_messages")
     try:
         result: Final = await base_llm_response_processor.base_process_llm_request(
@@ -259,10 +268,7 @@ async def anthropic_response(
                 with_litellm_call_id(answered, base_llm_response_processor.litellm_call_id), request
             )
 
-        # Extract model_id from request metadata (same as success path)
-        litellm_metadata: Final = data.get("litellm_metadata", {}) or {}
-        model_info: Final = litellm_metadata.get("model_info", {}) or {}
-        model_id: Final = model_info.get("id", "") or ""
+        model_id: Final = _request_model_id(data)
 
         # Get headers
         headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
@@ -308,15 +314,17 @@ def _requested_output_format(data: Mapping[str, JsonValue]) -> JsonValue:
 
 _COUNTED_LITELLM_PARAMS: Final = (
     "additional_drop_params",
+    "allowed_openai_params",
     "drop_params",
     "store",
     "extra_body",
+    "chat_template_kwargs",
+    "reasoning_effort",
     "previous_response_id",
     "conversation",
     "truncation",
     "instructions",
     "stop_sequences",
-    "reasoning_effort",
     "reasoning_summary",
     "reasoningSummary",
 )
@@ -399,7 +407,8 @@ async def _count_tokens(
 
     try:
         request_data: Final = await read_request_body(request=request)
-        data: Final[dict] = {**request_data}
+        data: Final = dict[str, JsonValue](request_data)
+        apply_best_effort_alias(data)
 
         # Extract required fields
         model_name: Final = data.get("model")

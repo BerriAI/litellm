@@ -13,6 +13,7 @@ export enum ModelMode {
   ANTHROPIC_MESSAGES = "anthropic_messages",
   EMBEDDING = "embedding",
   REALTIME = "realtime",
+  INTERACTIONS = "interactions",
 }
 
 // Define an enum for the endpoint types your UI calls
@@ -45,6 +46,7 @@ export const litellmModeMapping: Record<ModelMode, EndpointType> = {
   [ModelMode.AUDIO_TRANSCRIPTION]: EndpointType.TRANSCRIPTION,
   [ModelMode.EMBEDDING]: EndpointType.EMBEDDINGS,
   [ModelMode.REALTIME]: EndpointType.REALTIME,
+  [ModelMode.INTERACTIONS]: EndpointType.INTERACTIONS,
 };
 
 export const getEndpointType = (mode: string): EndpointType => {

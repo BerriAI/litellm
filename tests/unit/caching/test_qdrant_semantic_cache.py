@@ -1,5 +1,7 @@
+import json
 import sys
 import types
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -870,7 +872,7 @@ def test_qdrant_sync_set_cache_falls_back_to_direct(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_qdrant_async_embedding_forwards_full_metadata(monkeypatch):
+async def test_qdrant_async_embedding_forwards_metadata_without_log_record_ids(monkeypatch):
     from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
 
     cache = QdrantSemanticCache.__new__(QdrantSemanticCache)
@@ -887,13 +889,22 @@ async def test_qdrant_async_embedding_forwards_full_metadata(monkeypatch):
 
     await cache._get_async_embedding(
         "hello",
-        metadata={"user_api_key": "sk-x", "user_api_key_team_id": "team-1"},
+        metadata={
+            "user_api_key": "sk-x",
+            "user_api_key_team_id": "team-1",
+            "trace_id": "trace-1",
+            "generation_id": "gen-1",
+            "run_id": "run-1",
+        },
     )
 
     md = router.aembedding.call_args.kwargs["metadata"]
     assert md["user_api_key"] == "sk-x"
     assert md["user_api_key_team_id"] == "team-1"
     assert md["semantic-cache-embedding"] is True
+    assert md["trace_id"] == "trace-1"
+    assert "generation_id" not in md
+    assert "run_id" not in md
 
 
 LONG_PROMPT = " ".join(f"token{i}" for i in range(300))
@@ -1016,16 +1027,23 @@ def test_qdrant_semantic_cache_defaults_embedding_timeout():
 
 @pytest.mark.asyncio
 async def test_qdrant_async_embedding_truncates_off_the_event_loop(monkeypatch):
-    from tests.unit.litellm_core_utils.event_loop_lag import (
-        assert_loop_stayed_free,
-        timed_with_loop_lags,
-        uncounted_text,
-        warm_tokenizer,
-    )
+    from threading import get_ident
 
     from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
+    from litellm.utils import select_tokenizer
 
-    warm_tokenizer("sem-embed")
+    prompt = "one two three four five six seven eight"
+    loop_thread = get_ident()
+    encoding_threads: list[int] = []
+    tokenizer = select_tokenizer(model="sem-embed")["tokenizer"]
+    encode = tokenizer.encode
+
+    def record_encoding(text: str, **kwargs: object) -> list[int]:
+        if text == prompt:
+            encoding_threads.append(get_ident())
+        return encode(text, **kwargs)
+
+    monkeypatch.setattr(tokenizer, "encode", record_encoding)
     cache = QdrantSemanticCache.__new__(QdrantSemanticCache)
     cache.embedding_model = "sem-embed"
     cache.embedding_max_input_tokens = 5
@@ -1040,8 +1058,42 @@ async def test_qdrant_async_embedding_truncates_off_the_event_loop(monkeypatch):
         _router_proxy_module(router, "sem-embed"),
     )
 
-    response, took, lags = await timed_with_loop_lags(lambda: cache._get_async_embedding(uncounted_text()))
+    response = await cache._get_async_embedding(prompt)
 
     assert response["data"][0]["embedding"] == [0.1, 0.2]
     assert _token_count("sem-embed", router.aembedding.call_args.kwargs["input"]) == 5
-    assert_loop_stayed_free(took, lags)
+    assert encoding_threads
+    assert loop_thread not in encoding_threads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", (False, True))
+async def test_qdrant_entries_are_stored_as_json_so_a_large_hit_is_not_parsed_as_python(use_async: bool) -> None:
+    from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
+
+    entry: Final = {
+        "timestamp": 1.5,
+        "response": '{"id": "chatcmpl-1"}',
+        "litellm_stream_logprobs": [None, {"content": [{"token": "it's", "logprob": -0.1, "bytes": None}]}],
+    }
+    embedding: Final = {"data": [{"embedding": [0.1, 0.2]}]}
+    messages: Final = [{"role": "user", "content": "hi"}]
+    cache: Final = QdrantSemanticCache.__new__(QdrantSemanticCache)
+    cache.qdrant_api_base = "http://qdrant.example"
+    cache.collection_name = "replies"
+    cache.headers = {}
+    if use_async:
+        cache.async_client = AsyncMock()
+        cache._get_async_embedding = AsyncMock(return_value=embedding)
+        await cache.async_set_cache("key", entry, messages=messages)
+        written = cache.async_client.put.call_args.kwargs["json"]
+    else:
+        cache.sync_client = MagicMock()
+        cache._get_embedding = MagicMock(return_value=embedding)
+        cache.set_cache("key", entry, messages=messages)
+        written = cache.sync_client.put.call_args.kwargs["json"]
+
+    stored: Final = written["points"][0]["payload"]["response"]
+    assert json.loads(stored) == entry
+    assert cache._get_cache_logic(stored) == entry
+    assert cache._get_cache_logic(str(entry)) == entry, "an entry an older proxy wrote must still be a hit"

@@ -164,6 +164,8 @@ class SupportedGuardrailIntegrations(Enum):
     WINGBACK = "wingback"
     DECISION_MODEL = "decision_model"
     COLLIEAI = "collieai"
+    REALMLABS = "realmlabs"
+    TRENDAI = "trendai"
 
 
 class Role(Enum):
@@ -674,7 +676,9 @@ class BedrockGuardrailConfigModel(LiteLLMBaseModel):
         gt=0,
         description="ApplyGuardrail: batch size, in characters, used to re-send content after AWS "
         "has rejected a request as too large. Requests AWS accepts are always sent in a single "
-        "call, so this has no effect until a rejection happens. Defaults to 25,000; a batch AWS "
+        "call, so this has no effect until a rejection happens. A text-units-per-second throttle "
+        "on content longer than this is split the same way, and shorter content is retried whole, "
+        "so raise it when the account's per-second quota is above 25 text units. Defaults to 25,000; a batch AWS "
         "still rejects is bisected automatically, so this value only trades round trips against "
         "batch size and cannot fail a request on its own.",
     )
@@ -1024,7 +1028,7 @@ def runtime_stream_scope(
 LoggingOnlyScope = Literal["input", "output"]
 
 
-def _is_blank(value: object) -> bool:
+def is_blank(value: object) -> bool:
     return isinstance(value, str) and not value.strip()
 
 
@@ -1032,7 +1036,7 @@ _OPAQUE_VALUE: Final = TypeAdapter(object)
 
 
 def _default_if_blank(field: FieldInfo | None, value: object) -> object:
-    if field is None or field.is_required() or not _is_blank(value):
+    if field is None or field.is_required() or not is_blank(value):
         return value
     return _OPAQUE_VALUE.validate_python(field.get_default(call_default_factory=True))
 
@@ -1256,7 +1260,7 @@ class BaseLitellmParams(ContentFilterConfigModel):  # works for new and patch up
         default="fail_closed",
         description=(
             "Behavior when a guardrail endpoint is unreachable due to network errors. "
-            "Implemented by guardrail='generic_guardrail_api', 'agent_365', 'akto', 'vigil_guard', 'repelloai', 'headroom', 'compresr', and 'typesafe'. "
+            "Implemented by guardrail='generic_guardrail_api', 'agent_365', 'akto', 'vigil_guard', 'repelloai', 'headroom', 'compresr', 'typesafe', and 'trendai'. "
             "'fail_closed' raises an error (default). 'fail_open' logs a critical error and allows the request to proceed. "
             "Also implemented by guardrail='decision_model'."
         ),
@@ -1300,6 +1304,13 @@ class BaseLitellmParams(ContentFilterConfigModel):  # works for new and patch up
     )
 
     num_retries: GuardrailNumRetries = None
+    full_request_metadata: bool | None = Field(
+        default=None,
+        description=(
+            "Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy "
+            "merged it, rather than a plain-data copy. Off by default"
+        ),
+    )
 
     timeout: float | None = Field(
         default=None,
@@ -1512,7 +1523,7 @@ class LitellmParams(  # pyright: ignore[reportIncompatibleVariableOverride]  # o
 
     def __init__(self, **kwargs: object) -> None:
         default_on: Final = kwargs.pop("default_on", None)
-        if default_on is not None and not _is_blank(default_on):
+        if default_on is not None and not is_blank(default_on):
             kwargs["default_on"] = default_on
         else:
             kwargs["default_on"] = False
@@ -1540,6 +1551,7 @@ class Guardrail(TypedDict, total=False):
     policy_template: str | None
     created_at: datetime | None
     updated_at: datetime | None
+    team_id: ReadOnly[object]
 
 
 class guardrailConfig(TypedDict):

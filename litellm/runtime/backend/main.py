@@ -22,14 +22,17 @@ from litellm.proxy.db.db_url_settings import DatabaseURLSettings
 
 DatabaseURLSettings.from_env().apply_to_env()
 
+from litellm.proxy._lazy_features import LazyFeature, limit_lazy_paths
 from litellm.proxy.common_utils.openapi_route import proxy_documentation_route_name
 from litellm.proxy.proxy_server import app
+from litellm.proxy.route_metadata import RouteCategory
 
 from litellm.runtime.backend.routes.allowlist import (
     BACKEND_EXACT_PATHS,
     BACKEND_MOUNT_PATHS,
     BACKEND_PATH_PREFIXES,
 )
+from litellm.runtime.gateway.routes.allowlist import GATEWAY_EXACT_PATHS, GATEWAY_PATH_PREFIXES
 
 
 def _is_backend_route(route) -> bool:
@@ -46,6 +49,16 @@ def _is_backend_route(route) -> bool:
     return any(path.startswith(prefix) for prefix in BACKEND_PATH_PREFIXES)
 
 
+def _serves_lazy_path(feature: LazyFeature, path: str) -> bool:
+    """Leave the inference paths the gateway serves to it. Lazy admin routes missing from the
+    backend allowlist (/guardrails, /policies, /scim) have no other component to serve them."""
+    if feature.route_category is not RouteCategory.INFERENCE:
+        return True
+    if path in BACKEND_EXACT_PATHS or path.startswith(BACKEND_PATH_PREFIXES):
+        return True
+    return path not in GATEWAY_EXACT_PATHS and not path.startswith(GATEWAY_PATH_PREFIXES)
+
+
 # See litellm/runtime/gateway/main.py for why the trim runs inside the lifespan instead of at
 # module scope.
 _proxy_lifespan: Final = app.router.lifespan_context
@@ -57,6 +70,8 @@ async def _backend_lifespan(
 ) -> AsyncGenerator[Mapping[str, object], None]:
     async with lifespan(app_) as state:
         app_.router.routes = [r for r in app_.router.routes if _is_backend_route(r)]
+        limit_lazy_paths(app_, _serves_lazy_path)
+        app_.openapi_schema = None  # rebind-ok: a schema cached during startup predates the trim
         yield state if state is not None else {}
 
 

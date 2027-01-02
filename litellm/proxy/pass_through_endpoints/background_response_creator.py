@@ -52,9 +52,8 @@ def _disabled_callbacks(
     litellm_params: Mapping[str, object] | None, requested: Sequence[str] | None
 ) -> tuple[str, ...]:
     header: Final = (proxy_request_headers(litellm_params) or {}).get(X_LITELLM_DISABLE_CALLBACKS)
-    if isinstance(header, str):
-        return tuple(sorted({name.strip().lower() for name in header.split(",")}))
-    return tuple(requested or ())
+    from_header: Final = (name.strip().lower() for name in header.split(",")) if isinstance(header, str) else ()
+    return tuple(sorted({*from_header, *(requested or ())}))
 
 
 def _has_key_or_team_logging(logging_obj: LiteLLMLoggingObj) -> bool:

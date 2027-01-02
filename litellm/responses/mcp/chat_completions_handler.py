@@ -16,6 +16,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_with_gateway_tools_as_functions,
     raise_if_mcp_tool_choice_forces_a_gateway_server,
 )
+from litellm.litellm_core_utils.guardrail_token_map import UNRESTORABLE_TOKEN_MAP, RefusedTokenMap, token_maps_of
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.responses.mcp.chat_stream_round_billing import ChatStreamRoundBilling, engaged_round_billing
@@ -143,6 +144,11 @@ async def acompletion_with_mcp(
             **kwargs,
         )
     raise_if_mcp_tool_choice_forces_a_gateway_server(kwargs.get("tool_choice"), mcp_tools_with_litellm_proxy, model)
+    should_auto_execute: Final = LiteLLM_Proxy_MCP_Handler.should_auto_execute_tools(
+        mcp_tools_with_litellm_proxy=mcp_tools_with_litellm_proxy
+    )
+    if should_auto_execute and token_maps_of(kwargs.get("litellm_logging_obj")).restores_reply():
+        raise RefusedTokenMap(message=UNRESTORABLE_TOKEN_MAP, should_wrap_with_default_message=False)
 
     user_api_key_auth: Final = await resolve_inference_mcp_auth(MCPRequestContext.caller_auth(kwargs))
     context: Final = MCPRequestContext.resolve(
@@ -179,11 +185,6 @@ async def acompletion_with_mcp(
     # Combine with other tools
     all_tools: Final = openai_tools + other_tools if (openai_tools or other_tools) else None
 
-    # Determine if we should auto-execute tools
-    should_auto_execute: Final = LiteLLM_Proxy_MCP_Handler.should_auto_execute_tools(
-        mcp_tools_with_litellm_proxy=mcp_tools_with_litellm_proxy
-    )
-
     # Prepare call parameters
     # Remove keys that shouldn't be passed to acompletion
     clean_kwargs: Final = {k: v for k, v in kwargs.items() if k not in ["acompletion"]}
@@ -210,10 +211,11 @@ async def acompletion_with_mcp(
     # For auto-execute: handle streaming vs non-streaming differently
     stream: Final[object] = kwargs.get("stream", False)
     mock_tool_calls: Final = base_call_args.pop("mock_tool_calls", None)
+    round_call_args: Final = LiteLLM_Proxy_MCP_Handler.gateway_round_params(base_call_args)
 
     if stream:
         # Streaming mode: make initial call with streaming, collect chunks, detect tool calls
-        initial_call_args = dict(base_call_args)
+        initial_call_args = dict(round_call_args)
         initial_call_args["stream"] = True
         if mock_tool_calls is not None:
             initial_call_args["mock_tool_calls"] = mock_tool_calls
@@ -527,6 +529,7 @@ async def acompletion_with_mcp(
                             litellm_trace_id=self.litellm_trace_id,
                             request_tags=self.request_tags,
                             guardrail_context=context.guardrail_context,
+                            request_logging_obj=kwargs.get("litellm_logging_obj"),
                         )
 
             async def _prepare_follow_up_call(self):
@@ -593,7 +596,7 @@ async def acompletion_with_mcp(
             litellm_call_id=context.litellm_call_id,
             litellm_trace_id=context.litellm_trace_id,
             openai_tools=openai_tools,
-            base_call_args=base_call_args,
+            base_call_args=round_call_args,
             request_tags=request_tags,
         )
 
@@ -608,7 +611,6 @@ async def acompletion_with_mcp(
                     logging_obj=original_wrapper.logging_obj,
                     custom_llm_provider=getattr(original_wrapper, "custom_llm_provider", None),
                     stream_options=getattr(original_wrapper, "stream_options", None),
-                    make_call=getattr(original_wrapper, "make_call", None),
                     _response_headers=getattr(original_wrapper, "_response_headers", None),
                 )
                 self._original_wrapper = original_wrapper
@@ -675,7 +677,7 @@ async def acompletion_with_mcp(
 
         return cast(CustomStreamWrapper, MCPStreamWrapper(initial_stream, iterator))
 
-    initial_call_args = dict(base_call_args)
+    initial_call_args = dict(round_call_args)
     initial_call_args["stream"] = False
     if mock_tool_calls is not None:
         initial_call_args["mock_tool_calls"] = mock_tool_calls
@@ -717,6 +719,7 @@ async def acompletion_with_mcp(
             litellm_trace_id=context.litellm_trace_id,
             request_tags=request_tags,
             guardrail_context=context.guardrail_context,
+            request_logging_obj=logging_obj,
         )
 
         if not tool_results:
@@ -734,8 +737,8 @@ async def acompletion_with_mcp(
         )
 
         follow_up_call_args: Final = {
-            **base_call_args,
-            **allowed_tools_tool_choice_kept_on_follow_up(base_call_args.get("tool_choice")),
+            **round_call_args,
+            **allowed_tools_tool_choice_kept_on_follow_up(round_call_args.get("tool_choice")),
             "messages": follow_up_messages,
             "stream": stream,
         }

@@ -51,8 +51,14 @@ class AmazonMantleMessagesConfig(AmazonAnthropicClaudeMessagesConfig):
     def should_filter_anthropic_beta_headers(self) -> bool:
         return False
 
+    def request_specific_anthropic_betas(self, optional_params: Mapping[str, object]) -> frozenset[str]:
+        return frozenset()
+
     def drops_dangerous_tool_use_beta_without_safeguards(self) -> bool:
         return False
+
+    def adds_interleaved_beta_for_injected_thinking(self) -> bool:
+        return True
 
     def get_complete_url(
         self,

@@ -8,12 +8,26 @@ before the completion call, similar to langfuse/model resolution.
 from collections.abc import Mapping, Sequence
 from typing import Final
 
+import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.utils import StandardCallbackDynamicParams
 
 LITELLM_AGENT_PREFIX: Final = "litellm_agent/"
+
+
+def routes_behind_the_agent_prefix(
+    model: object, custom_llm_provider: object, use_litellm_proxy: object = None
+) -> bool:
+    return (
+        isinstance(model, str)
+        and model.startswith(LITELLM_AGENT_PREFIX)
+        and not custom_llm_provider
+        and model not in litellm.model_alias_map
+        and use_litellm_proxy is not True
+        and not litellm.LiteLLMProxyChatConfig.should_use_litellm_proxy_by_default(litellm_params=None)
+    )
 
 
 class LiteLLMAgentModelResolver(CustomLogger):

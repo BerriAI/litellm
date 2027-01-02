@@ -1,6 +1,6 @@
 import types
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, cast, get_args
 
 import httpx
@@ -40,7 +40,7 @@ STANDARD_MODE_REASONING_FIELD_VALUES: Final[ReasoningFieldValues] = types.Mappin
     {**STANDARD_MODE_WITHOUT_CONTEXT_REASONING_FIELD_VALUES, "context": None}
 )
 ANY_REASONING_FIELD_VALUES: Final[ReasoningFieldValues] = types.MappingProxyType(
-    {**SUMMARY_ONLY_REASONING_FIELD_VALUES, "mode": None, "context": None}
+    {**SUMMARY_ONLY_REASONING_FIELD_VALUES, "mode": None, "context": None, "experimental": None}
 )
 
 
@@ -153,6 +153,9 @@ class BaseResponsesAPIConfig(ABC):
     def ignores_unsupported_reasoning_fields(self) -> bool:
         return False
 
+    def tools_sent_to_provider(self, tools: Sequence[object]) -> Sequence[object]:
+        return tools
+
     @abstractmethod
     def map_openai_params(
         self,
@@ -167,6 +170,14 @@ class BaseResponsesAPIConfig(ABC):
         self, headers: dict[str, object], model: str, litellm_params: GenericLiteLLMParams | None
     ) -> dict[str, str]:
         return {}
+
+    def pin_provider_owned_headers(
+        self,
+        headers: dict[str, object],  # mutable-ok: legacy HTTP handler methods require a dict of headers
+        litellm_params: GenericLiteLLMParams | None,
+    ) -> dict[str, object]:  # mutable-ok: legacy HTTP handler methods require a dict of headers
+        """Runs after caller extra_headers are merged, so a provider can keep headers the caller must not replace."""
+        return headers
 
     @abstractmethod
     def get_complete_url(
