@@ -17479,3 +17479,27 @@ def _ordinary_key_outcome(route: str) -> str:
     except ProxyException as refused:
         return f"{refused.code}: {refused.message}"
     return "allowed"
+
+
+@pytest.mark.parametrize(
+    ("target", "forwards_to_a_url"),
+    [
+        pytest.param("https://upstream.example/v1", True, id="url_target"),
+        pytest.param(CustomLogger(), False, id="adapter_target_calls_a_model"),
+    ],
+)
+def test_only_a_url_backed_pass_through_route_is_marked_as_forwarding_to_a_url(
+    monkeypatch: pytest.MonkeyPatch, target: object, forwards_to_a_url: bool
+) -> None:
+    from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+        LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
+        LITELLM_URL_PASS_THROUGH_ENDPOINT_MARKER,
+    )
+
+    monkeypatch.setattr(litellm, "adapters", [])
+    endpoint: Final = create_pass_through_route(
+        endpoint="/qa-route",
+        target=target,  # pyright: ignore[reportArgumentType]  # an adapter target is a CustomLogger instance
+    )
+    assert getattr(endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
+    assert (getattr(endpoint, LITELLM_URL_PASS_THROUGH_ENDPOINT_MARKER, False) is True) is forwards_to_a_url

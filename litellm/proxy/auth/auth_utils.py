@@ -85,6 +85,7 @@ from litellm.secret_managers.main import (
 )
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
+    LITELLM_URL_PASS_THROUGH_ENDPOINT_MARKER,
 )
 from litellm.types.router import (
     CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS,
@@ -656,6 +657,47 @@ def _allow_model_level_clientside_configurable_parameters(
     )
 
 
+def _pins_api_base(api_base: str, configurable_clientside_auth_params: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS) -> bool:
+    return any(
+        isinstance(item, dict) and check_regex_or_str_match(request_body_value=api_base, regex_str=item["api_base"])
+        for item in configurable_clientside_auth_params or ()
+    )
+
+
+def _endpoint_key(url: str) -> str:
+    scheme, separator, rest = url.strip().rstrip("/").partition("://")
+    host, slash, path = rest.partition("/")
+    return f"{scheme.lower()}{separator}{host.lower() if host.isascii() else host}{slash}{path}"
+
+
+def _named_credential_endpoints(params: Mapping[str, object]) -> Mapping[str, object]:
+    match params:
+        case {"litellm_credential_name": str(name)} if name:
+            credential: Final = CredentialAccessor.find_credential(name)
+            return credential.credential_values if credential is not None else MappingProxyType({})
+        case _:
+            return MappingProxyType({})
+
+
+def _configured_endpoints(params: Mapping[str, object]) -> frozenset[str]:
+    sources: Final = (params, _named_credential_endpoints(params))
+    values: Final = chain.from_iterable((source.get(param) for param in _CALLER_ENDPOINT_PARAMS) for source in sources)
+    return frozenset(_endpoint_key(value) for value in values if isinstance(value, str) and value.strip())
+
+
+def _deployment_chose_endpoint(litellm_params: LiteLLMParamsTypedDict, param: str, endpoint: str) -> bool:
+    return _endpoint_key(endpoint) in _configured_endpoints(litellm_params) or (
+        param == "api_base" and _pins_api_base(endpoint, deployment_clientside_auth_params(litellm_params))
+    )
+
+
+def _model_group_chose_endpoint(model: str, param: str, endpoint: str, llm_router: Router, team_id: str | None) -> bool:
+    deployments: Final = _model_group_deployments(model, llm_router, team_id)
+    return bool(deployments) and all(
+        _deployment_chose_endpoint(deployment["litellm_params"], param, endpoint) for deployment in deployments
+    )
+
+
 # Config dicts whose entries are spread as ``**dict`` into outbound LLM
 # API calls. ``litellm_embedding_config`` is consumed by the Milvus
 # vector store transformer. ``extra_body`` is the OpenAI-SDK passthrough
@@ -1076,6 +1118,7 @@ class _OptInGroups:
     vertex_target: tuple[str, ...]
     aws: tuple[str, ...]
     team_id: str | None = None
+    reachable: tuple[str, ...] = ()
 
     def checked_for(self, param: str) -> tuple[str, ...]:
         if param in VERTEX_TARGET_PARAMS:
@@ -1137,7 +1180,8 @@ def _resolve_opt_in_groups(
             f"Rejected Request: the request names more than {_MAX_OPT_IN_FALLBACK_MODELS} fallback models, "
             "too many to check against configurable_clientside_auth_params."
         )
-    every: Final = _distinct_opt_in_groups(_opt_in_model_groups(requested, llm_router, team_id), llm_router, team_id)
+    reachable: Final = _opt_in_model_groups(requested, llm_router, team_id)
+    every: Final = _distinct_opt_in_groups(reachable, llm_router, team_id)
     served: Final = (
         every
         if served_models is None
@@ -1158,7 +1202,44 @@ def _resolve_opt_in_groups(
         if aws_fields_reach_provider
         else (),
         team_id=team_id,
+        reachable=_reachable_with_shadow_fallbacks(reachable, llm_router, team_id),
     )
+
+
+def _deployment_silent_models(litellm_params: Mapping[str, object]) -> tuple[str, ...]:
+    match litellm_params:
+        case {"silent_model": str(name)}:
+            return (name,)
+        case {"silent_model": list() | tuple()}:
+            names: Final = _LIST_ENTRIES.validate_python(litellm_params["silent_model"])
+            return tuple(name for name in names if isinstance(name, str))
+        case _:
+            return ()
+
+
+def _silent_model_groups(
+    model_groups: frozenset[str], llm_router: Router | None, team_id: str | None
+) -> frozenset[str]:
+    if llm_router is None:
+        return frozenset()
+    registry: Final = llm_router.registry()
+    deployments: Final = chain.from_iterable(
+        _model_group_deployments(group, llm_router, team_id) for group in model_groups
+    )
+    silent_models: Final = chain.from_iterable(
+        _deployment_silent_models(deployment["litellm_params"]) for deployment in deployments
+    )
+    return frozenset(registry.resolve(name, kind="alias") or name for name in silent_models)
+
+
+def _reachable_with_shadow_fallbacks(
+    model_groups: frozenset[str], llm_router: Router | None, team_id: str | None
+) -> tuple[str, ...]:
+    shadows: Final = _silent_model_groups(model_groups, llm_router, team_id)
+    shadow_reach: Final = (
+        _opt_in_model_groups(tuple(sorted(shadows)), llm_router, team_id) if shadows else frozenset[str]()
+    )
+    return tuple(sorted(model_groups | shadow_reach))
 
 
 _ClientSideAllowlistSetting: TypeAlias = Literal[
@@ -1269,6 +1350,117 @@ def reject_unopted_credential_document(api_key: object, general_settings: Mappin
             "Set `general_settings.allow_client_side_credentials: true` in config.yaml to allow credential documents. "
             "This proxy-wide setting also permits other credential and endpoint overrides."
         )
+
+
+_CALLER_ENDPOINT_PARAMS: Final[tuple[str, ...]] = ("api_base", "base_url")
+_CALLER_ENDPOINT_CONFIG_KEYS: Final[tuple[str, ...]] = ("litellm_embedding_config",)
+_ROUTES_OWNING_BASE_URL: Final = frozenset({"/vantage/init", "/vantage/settings"})
+_PIN_EXAMPLE: Final = '{"api_base": "^https://your-host\\.example/v1$"}'
+
+
+def _caller_endpoint_without_own_key_error(param: str) -> ValueError:
+    as_api_base: Final = "" if param == "api_base" else "send it as api_base and "
+    return ValueError(
+        f"Rejected Request: a request that sets {param} must also send its own api_key, so the model's own key is "
+        f"never sent to an endpoint the request chose. Send api_key with {param}, or {as_api_base}ask the admin to "
+        f"pin the endpoint with {_PIN_EXAMPLE} in configurable_clientside_auth_params on every model the request "
+        "can reach, fallbacks included."
+    )
+
+
+def _sends_caller_key(params: Mapping[str, object]) -> bool:
+    api_key: Final = params.get("api_key")
+    match api_key:
+        case str():
+            return bool(api_key.strip())
+        case Mapping() if api_key:
+            return True
+        case _:
+            return False
+
+
+def _admin_chose_endpoint(
+    param: str, value: object, *, llm_router: Router | None, opt_in_groups: Callable[[], _OptInGroups]
+) -> bool:
+    if llm_router is None or not isinstance(value, str):
+        return False
+    groups: Final = opt_in_groups()
+    return bool(groups.reachable) and all(
+        _model_group_chose_endpoint(group, param, value, llm_router, groups.team_id) for group in groups.reachable
+    )
+
+
+def _sets_caller_endpoint(params: Mapping[str, object]) -> bool:
+    return any(not is_blank_credential(params.get(param)) for param in _CALLER_ENDPOINT_PARAMS)
+
+
+def _needs_inherited_judgment(target: Mapping[str, object]) -> bool:
+    return not _sends_caller_key(target) and ("api_key" in target or _sets_caller_endpoint(target))
+
+
+def _endpoint_pairs(params: Mapping[str, object]) -> Iterator[tuple[str, object]]:
+    return ((param, params[param]) for param in _CALLER_ENDPOINT_PARAMS if not is_blank_credential(params.get(param)))
+
+
+def _fallback_attempt_levels(
+    root_body: Mapping[str, object], targets: tuple[Mapping[str, object], ...]
+) -> Iterator[tuple[Mapping[str, object], bool]]:
+    last_judged: Final = max(
+        (index for index, target in enumerate(targets) if _needs_inherited_judgment(target)), default=-1
+    )
+    if last_judged < 0:
+        return
+    pairs: Final = chain.from_iterable(_endpoint_pairs(source) for source in (root_body, *targets[: last_judged + 1]))
+    distinct: Final = MappingProxyType(
+        {(param, value if isinstance(value, str) else repr(value)): (param, value) for param, value in pairs}
+    )
+    yield from ((MappingProxyType({param: value}), False) for param, value in distinct.values())
+
+
+def _caller_endpoint_levels(
+    request_body: Mapping[str, object], root_body: Mapping[str, object], query_only_fields: frozenset[str]
+) -> Iterator[tuple[Mapping[str, object], bool]]:
+    root_key: Final = "api_key" not in query_only_fields and _sends_caller_key(request_body)
+    root_endpoints: Final = MappingProxyType({param: root_body.get(param) for param in _CALLER_ENDPOINT_PARAMS})
+    yield root_endpoints, root_key
+    nested_levels: Final = (_coerce_metadata_to_dict(request_body.get(key)) for key in _CALLER_ENDPOINT_CONFIG_KEYS)
+    yield from ((level, _sends_caller_key(level)) for level in nested_levels if level is not None)
+    targets: Final = tuple(
+        target for target in iter_request_fallback_targets(request_body) if isinstance(target, Mapping)
+    )
+    yield from _fallback_attempt_levels(root_endpoints, targets)
+
+
+def _unkeyed_caller_endpoints(
+    request_body: Mapping[str, object],
+    root_body: Mapping[str, object],
+    admin_chose: Callable[[str, object], bool],
+    query_only_fields: frozenset[str],
+) -> Iterator[str]:
+    for params, has_caller_key in _caller_endpoint_levels(request_body, root_body, query_only_fields):
+        if has_caller_key:
+            continue
+        yield from (
+            param
+            for param in _CALLER_ENDPOINT_PARAMS
+            if not is_blank_credential(params.get(param)) and not admin_chose(param, params[param])
+        )
+
+
+def _reject_caller_endpoints_without_own_key(
+    request_body: Mapping[str, object],
+    root_body: Mapping[str, object],
+    *,
+    admin_chose: Callable[[str, object], bool],
+    defer_model_checks: bool,
+    query_only_fields: frozenset[str],
+    reaches_a_model: bool,
+) -> None:
+    if defer_model_checks or not reaches_a_model:
+        return
+    unkeyed: Final = next(_unkeyed_caller_endpoints(request_body, root_body, admin_chose, query_only_fields), None)
+    if unkeyed is not None:
+        raise _caller_endpoint_without_own_key_error(unkeyed)
 
 
 def _check_banned_params(
@@ -1579,6 +1771,8 @@ def is_request_body_safe(
     body_skips_batch: bool = False,
     url_model: str | None = None,
     admits_stored_credential_name: bool = False,
+    query_only_fields: frozenset[str] = frozenset(),
+    forwards_body_verbatim: bool = False,
 ) -> bool:
     """
     Check if the request body is safe.
@@ -1734,6 +1928,14 @@ def is_request_body_safe(
         reject_api_key_secret_reference(user_config_params)
         reject_credential_document_naming_server_files(user_config_params.get("api_key"))
         _reject_user_config_secret_references(user_config_params)
+    _reject_caller_endpoints_without_own_key(
+        request_body,
+        root_body,
+        admin_chose=partial(_admin_chose_endpoint, llm_router=llm_router, opt_in_groups=opt_in_groups),
+        defer_model_checks=defer_model_checks,
+        query_only_fields=query_only_fields,
+        reaches_a_model=not forwards_body_verbatim and route not in _ROUTES_OWNING_BASE_URL,
+    )
     _reject_gigachat_auth_url_without_own_credential(request_body)
     return True
 
@@ -2092,6 +2294,18 @@ def enforce_team_s3_bucket_allowlist(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=f"Authentication Error, {rejection}")
 
 
+def _query_keys(request: Request) -> frozenset[str]:
+    try:
+        return frozenset(request.query_params)
+    except KeyError:
+        return frozenset()
+
+
+def query_only_fields(request: Request) -> frozenset[str]:
+    body: Final[Mapping[str, object] | None] = safe_get_request_parsed_body(request)
+    return frozenset(key for key in _query_keys(request) if body is None or key not in body)
+
+
 def request_fields_for_body_check(request: Request, request_data: Mapping[str, object]) -> Mapping[str, object]:
     """A user-defined pass-through forwards its query string verbatim to the admin-set target, so query-only
     fields there are not client-side overrides. Without the parsed-body cache, provenance is unknown."""
@@ -2147,6 +2361,8 @@ async def pre_db_read_auth_checks(
         unresolved="deferred" if defer_team_checks else "reads",
         body_skips_batch=parsed_body_skips_comma_batch(request),
         url_model=handler_url_model(request),
+        query_only_fields=query_only_fields(request),
+        forwards_body_verbatim=request_dispatched_to_url_pass_through_endpoint(request),
     )
     try:
         check_body()
@@ -3769,6 +3985,14 @@ def request_dispatched_to_pass_through_endpoint(request: Request | None) -> bool
     configured route shadowed by such a catch-all is dispatched ahead of it unless
     ``LITELLM_BUILTIN_PASS_THROUGH_ROUTES_FIRST`` is set.
     """
+    return _dispatched_endpoint_carries(request, LITELLM_PASS_THROUGH_ENDPOINT_MARKER)
+
+
+def request_dispatched_to_url_pass_through_endpoint(request: Request | None) -> bool:
+    return _dispatched_endpoint_carries(request, LITELLM_URL_PASS_THROUGH_ENDPOINT_MARKER)
+
+
+def _dispatched_endpoint_carries(request: Request | None, marker: str) -> bool:
     if request is None:
         return False
     scope: Final = getattr(request, "scope", None)
@@ -3778,7 +4002,7 @@ def request_dispatched_to_pass_through_endpoint(request: Request | None) -> bool
     # Identity check against True (not truthiness): the marker is set to the literal
     # True, and this keeps a spec'd Mock request (whose attribute access yields truthy
     # child mocks) from being misread as a pass-through dispatch.
-    return getattr(endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
+    return getattr(endpoint, marker, False) is True
 
 
 def request_dispatched_to_provider_pass_through(request: Request) -> bool:

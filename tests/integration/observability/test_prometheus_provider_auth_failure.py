@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import threading
 import uuid
 from collections import Counter
@@ -289,7 +290,7 @@ def config(directory: Path, upstream: Wire) -> Path:
                 "model": f"openai/{REJECTS}",
                 "api_key": "sk-deployment-credential-caller-api-base",
                 "api_base": api_base,
-                "configurable_clientside_auth_params": ["api_base"],
+                "configurable_clientside_auth_params": [{"api_base": f"{re.escape(upstream.url)}/caller-endpoint-"}],
             },
             "model_info": {"id": identity("caller-api-base")},
         },

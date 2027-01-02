@@ -149,9 +149,11 @@ from litellm.proxy.auth.auth_utils import (
     pass_through_request_is_open,
     pass_through_serving_entries,
     pre_db_read_auth_checks,
+    query_only_fields,
     refusals_fail_authentication,
     request_dispatched_to_pass_through_endpoint,
     request_dispatched_to_provider_pass_through,
+    request_dispatched_to_url_pass_through_endpoint,
     request_fallback_model_names,
     request_fields_for_body_check,
     route_in_additonal_public_routes,
@@ -3202,6 +3204,8 @@ async def _recheck_request_body_after_key_lookup(
         body_skips_batch=parsed_body_skips_comma_batch(request),
         url_model=dispatch.url_model if dispatch is not None else None,
         admits_stored_credential_name=user_api_key_auth_obj.user_role == LitellmUserRoles.PROXY_ADMIN,
+        query_only_fields=query_only_fields(request),
+        forwards_body_verbatim=request_dispatched_to_url_pass_through_endpoint(request),
     )
 
 

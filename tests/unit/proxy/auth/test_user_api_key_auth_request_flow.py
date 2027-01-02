@@ -3813,7 +3813,10 @@ async def test_the_comma_batch_judgement_follows_the_request_body_the_router_rea
                     "model_name": "haiku,us",
                     "litellm_params": {
                         **bedrock_params,
-                        "configurable_clientside_auth_params": ["api_base", "aws_region_name"],
+                        "configurable_clientside_auth_params": [
+                            {"api_base": r"^https://caller\.example\.com/v1$"},
+                            "aws_region_name",
+                        ],
                     },
                 },
             ]
@@ -12406,7 +12409,11 @@ async def test_managed_actor_cannot_access_provider_resource_routes(monkeypatch,
 
 @pytest.mark.parametrize(
     "body,allows_api_base",
-    [({}, False), ({"api_base": "https://upstream.test"}, False), ({"api_base": "https://upstream.test"}, True)],
+    [
+        ({}, False),
+        ({"api_base": "https://upstream.test", "api_key": "caller-key"}, False),
+        ({"api_base": "https://upstream.test", "api_key": "caller-key"}, True),
+    ],
 )
 @pytest.mark.asyncio
 @pytest.mark.parametrize("requested", [None, "test-model"])

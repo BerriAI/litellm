@@ -65,6 +65,7 @@ def test_admin_opt_in_still_permits_extra_body_credentials():
     body = {
         "model": "openai/gpt-4",
         "messages": [{"role": "user", "content": "x"}],
+        "api_key": "own-key",
         "extra_body": {"api_base": "https://my-private-openai.internal"},
     }
     assert is_request_body_safe(

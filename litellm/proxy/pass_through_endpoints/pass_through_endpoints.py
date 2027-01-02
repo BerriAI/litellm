@@ -228,6 +228,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_PRICING_STATE_KEY,
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
+    LITELLM_URL_PASS_THROUGH_ENDPOINT_MARKER,
     DeploymentPricingResolver,
     EndpointType,
     PassthroughStandardLoggingPayload,
@@ -3265,6 +3266,8 @@ def create_pass_through_route(
                 ping_interval_seconds=(litellm.sse_keepalive_ping_interval_seconds if is_stream else None),
                 late_framing=late_sse_framing,
             )
+
+        setattr(endpoint_func, LITELLM_URL_PASS_THROUGH_ENDPOINT_MARKER, True)
 
     setattr(endpoint_func, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
     return endpoint_func
