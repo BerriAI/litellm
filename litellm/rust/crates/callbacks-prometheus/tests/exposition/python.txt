@@ -95,6 +95,10 @@ litellm_spend_metric_total{api_key_alias="alias",api_provider="line\nbreak",clie
 # TYPE litellm_team_rate_limit_allowed_metric gauge
 # HELP litellm_team_rate_limit_used_metric Requests or tokens the Team has consumed in the current rate limit window, by rate_limit_type
 # TYPE litellm_team_rate_limit_used_metric gauge
+# HELP litellm_team_model_rate_limit_allowed_metric Configured rate limit for the Team on the requested model in the current window (model_rpm_limit / model_tpm_limit / model_itpm_limit / model_otpm_limit), by rate_limit_type
+# TYPE litellm_team_model_rate_limit_allowed_metric gauge
+# HELP litellm_team_model_rate_limit_used_metric Requests or tokens the Team has consumed on the requested model in the current rate limit window, by rate_limit_type
+# TYPE litellm_team_model_rate_limit_used_metric gauge
 # HELP litellm_project_model_rate_limit_allowed_metric Configured rate limit for the Project on the requested model in the current window (model_rpm_limit / model_tpm_limit / model_itpm_limit / model_otpm_limit), by rate_limit_type
 # TYPE litellm_project_model_rate_limit_allowed_metric gauge
 # HELP litellm_project_model_rate_limit_used_metric Requests or tokens the Project has consumed on the requested model in the current rate limit window, by rate_limit_type
