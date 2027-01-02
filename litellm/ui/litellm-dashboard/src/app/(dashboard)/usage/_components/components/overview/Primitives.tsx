@@ -35,21 +35,15 @@ export function Panel({
 }) {
   return (
     <section data-testid={testId} className={cn("flex min-w-0 flex-col rounded-xl border bg-card", className)}>
-      <header
-        className={cn(
-          "flex min-h-8 flex-wrap justify-between gap-x-3 gap-y-2 pt-5",
-          PANEL_INSET_X,
-          subtitle ? "items-start" : "items-center",
-        )}
-      >
+      <header className={cn("flex flex-wrap items-start justify-between gap-x-3 gap-y-2 pt-5", PANEL_INSET_X)}>
         <div className="min-w-0">
-          <h3 className="flex min-w-0 items-center gap-2 text-sm leading-5 font-medium text-foreground">
+          <h3 className="flex h-8 min-w-0 items-center gap-2 text-sm leading-5 font-medium text-foreground">
             {Icon && <Icon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.75} />}
             <span className="truncate">{title}</span>
           </h3>
-          {subtitle && <p className="mt-0.5 truncate text-xs text-muted-foreground">{subtitle}</p>}
+          {subtitle && <p className="-mt-1 truncate text-xs text-muted-foreground">{subtitle}</p>}
         </div>
-        {action && <div className="flex flex-wrap items-center gap-2">{action}</div>}
+        {action && <div className="flex min-h-8 flex-wrap items-center gap-2">{action}</div>}
       </header>
       <div className={cn("flex min-h-0 min-w-0 flex-1 flex-col pt-3 pb-5", PANEL_INSET_X, bodyClassName)}>
         {children}
