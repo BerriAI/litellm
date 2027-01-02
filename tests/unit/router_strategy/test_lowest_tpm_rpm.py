@@ -49,14 +49,11 @@ def test_usage_based_routing_v1_selects_the_lowest_recorded_tpm() -> None:
     }
     now: Final = datetime.now()
     cache_keys: Final = tuple(
-        f"{MODEL_GROUP}:tpm:{(now + timedelta(minutes=offset)).strftime('%H-%M')}"
-        for offset in range(60)
+        f"{MODEL_GROUP}:tpm:{(now + timedelta(minutes=offset)).strftime('%H-%M')}" for offset in range(60)
     )
 
     for cache_key in cache_keys:
-        router.cache.set_cache(
-            key=cache_key, value=usage_by_deployment, ttl=float("inf")
-        )
+        router.cache.set_cache(key=cache_key, value=usage_by_deployment, ttl=float("inf"))
 
     deployment: Final = router.get_available_deployment(
         model=MODEL_GROUP,
@@ -173,7 +170,9 @@ def test_usage_based_routing_v1_ignores_a_sync_call_that_was_not_routed_to_a_dep
     response: Final = litellm.ModelResponse(usage=litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15))
 
     with caplog.at_level(logging.ERROR, logger="LiteLLM Router"):
-        handler.log_success_event(unrouted_call, response, datetime(2026, 1, 1, 12, 0, 0), datetime(2026, 1, 1, 12, 0, 2))
+        handler.log_success_event(
+            unrouted_call, response, datetime(2026, 1, 1, 12, 0, 0), datetime(2026, 1, 1, 12, 0, 2)
+        )
 
     assert [record.getMessage() for record in caplog.records] == []
     assert cache.in_memory_cache.cache_dict == {}
@@ -214,9 +213,13 @@ def _router_with_recorded_rpm(recorded: int, enable_pre_call_checks: bool) -> Ro
     return router
 
 
+@pytest.mark.parametrize("recorded", [0, 1, RPM_LIMIT - 1])
 @pytest.mark.parametrize("enable_pre_call_checks", [True, False])
-def test_usage_based_routing_v1_serves_a_deployment_below_its_recorded_rpm_limit(enable_pre_call_checks: bool) -> None:
-    router: Final = _router_with_recorded_rpm(recorded=1, enable_pre_call_checks=enable_pre_call_checks)
+def test_usage_based_routing_v1_serves_a_deployment_below_its_recorded_rpm_limit(
+    recorded: int,
+    enable_pre_call_checks: bool,
+) -> None:
+    router: Final = _router_with_recorded_rpm(recorded=recorded, enable_pre_call_checks=enable_pre_call_checks)
     response: Final = router.completion(model=MODEL_GROUP, messages=[{"role": "user", "content": "hello"}])
     assert response.choices[0].message.content == f"from {LOW_USAGE_DEPLOYMENT_ID}"
 
@@ -246,6 +249,8 @@ async def test_usage_based_routing_v1_counts_no_tpm_or_rpm_for_a_response_cache_
             await handler.async_log_success_event(logged_kwargs, response, 0.0, 1.0)
 
     recorded: Final = {
-        key.split(":")[1]: value for key, value in cache.in_memory_cache.cache_dict.items() if key.startswith(MODEL_GROUP)
+        key.split(":")[1]: value
+        for key, value in cache.in_memory_cache.cache_dict.items()
+        if key.startswith(MODEL_GROUP)
     }
     assert recorded == {"tpm": {LOW_USAGE_DEPLOYMENT_ID: 15}, "rpm": {LOW_USAGE_DEPLOYMENT_ID: 1}}
