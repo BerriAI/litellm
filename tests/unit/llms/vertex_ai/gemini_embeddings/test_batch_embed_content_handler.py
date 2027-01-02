@@ -4,6 +4,7 @@ import json
 from typing import Final
 
 import httpx
+import openai
 import pytest
 import respx
 from google.oauth2.credentials import Credentials
@@ -481,17 +482,22 @@ async def test_vertex_nested_list_gets_one_combined_embedding_per_inner_list(
 
 
 @pytest.mark.usefixtures("error_test_vertex_credentials")
+@pytest.mark.parametrize(("input_count", "chunk_sizes"), [(250, [250]), (251, [250, 1])])
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.asyncio
-async def test_vertex_list_above_250_inputs_is_sent_in_chunks_of_250_and_answered_in_order(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+async def test_vertex_list_of_250_or_more_inputs_is_sent_in_chunks_of_250_and_answered_in_order(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    sync_mode: bool,
+    input_count: int,
+    chunk_sizes: list[int],
 ) -> None:
-    texts: Final = [f"chunk text {position}" for position in range(251)]
+    texts: Final = [f"chunk text {position}" for position in range(input_count)]
     response, calls = await _embed_on_vertex(respx_mock, monkeypatch, sync_mode, texts)
 
-    assert [len(call) for call in calls] == [250, 1]
+    assert [len(call) for call in calls] == chunk_sizes
     assert list(itertools.chain.from_iterable(calls)) == [[{"text": text}] for text in texts]
-    assert [row["index"] for row in response.data] == list(range(251))
+    assert [row["index"] for row in response.data] == list(range(input_count))
     assert [row["embedding"] for row in response.data] == [_vector_for([{"text": text}]) for text in texts]
     assert response.usage.prompt_tokens == len(texts)
 
@@ -581,10 +587,11 @@ async def test_vertex_chunked_input_has_no_item_usage_when_one_chunk_cannot_be_s
 class _FailureSpend(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
-        self.billed: Final[list[tuple[int, float]]] = []
+        self.billed: Final[list[tuple[int | None, object]]] = []
 
     def _record(self, kwargs: dict[str, object]) -> None:
-        self.billed.append((kwargs["combined_usage_object"].prompt_tokens, kwargs["response_cost"]))
+        usage: Final = kwargs.get("combined_usage_object")
+        self.billed.append((getattr(usage, "prompt_tokens", None), kwargs.get("response_cost")))
 
     def log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
         self._record(kwargs)
@@ -619,3 +626,115 @@ async def test_vertex_chunks_answered_before_a_failed_chunk_are_billed_on_the_fa
             break
         await asyncio.sleep(0.05)
     assert spend.billed[0] == (250, pytest.approx(250 * 0.001))
+
+
+def _chunk_reply(embedding_count: int, prompt_tokens: int) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "embeddings": [{"values": [float(position)]} for position in range(embedding_count)],
+            "usageMetadata": {"promptTokenCount": prompt_tokens, "totalTokenCount": prompt_tokens},
+        },
+    )
+
+
+async def _embed_251_inputs_with_replies(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool, replies: list[httpx.Response]
+) -> tuple[openai.APIError, int, list[tuple[int | None, object]]]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    spend: Final = _FailureSpend()
+    monkeypatch.setattr(litellm, "callbacks", [spend])
+    route: Final = respx_mock.post(VERTEX_BATCH_EMBED_CONTENTS_URL).mock(side_effect=replies)
+    params: Final = {
+        "model": "vertex_ai/gemini-embedding-2",
+        "input": [f"chunk text {position}" for position in range(251)],
+        "input_cost_per_token": 0.001,
+        **_vertex_params("vertex_ai/gemini-embedding-2"),
+    }
+
+    with pytest.raises(openai.APIError) as caught:
+        _ = litellm.embedding(**params) if sync_mode else await litellm.aembedding(**params)
+
+    return caught.value, route.call_count, spend.billed
+
+
+@pytest.mark.usefixtures("error_test_vertex_credentials")
+@pytest.mark.parametrize(
+    ("first_chunk_embeddings", "second_chunk_embeddings"),
+    [(249, 1), (251, 1), (249, 2)],
+    ids=["first-chunk-short", "first-chunk-long", "total-matches-but-boundary-is-wrong"],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_vertex_chunk_reply_with_the_wrong_embedding_count_fails_before_the_next_chunk_is_sent(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    sync_mode: bool,
+    first_chunk_embeddings: int,
+    second_chunk_embeddings: int,
+) -> None:
+    error, posts, billed = await _embed_251_inputs_with_replies(
+        respx_mock,
+        monkeypatch,
+        sync_mode,
+        [_chunk_reply(first_chunk_embeddings, 250), _chunk_reply(second_chunk_embeddings, 1)],
+    )
+
+    assert posts == 1
+    assert billed == [(None, 0.0)]
+    assert type(error) is litellm.APIConnectionError
+    assert f"Vertex batchEmbedContents reply has {first_chunk_embeddings} embeddings for 250 requests" in str(error)
+
+
+@pytest.mark.usefixtures("error_test_vertex_credentials")
+@pytest.mark.parametrize(
+    ("second_reply", "expected_type", "expected_message"),
+    [
+        (
+            _chunk_reply(0, 1),
+            litellm.APIConnectionError,
+            "Vertex batchEmbedContents reply has 0 embeddings for 1 requests",
+        ),
+        (
+            _chunk_reply(2, 1),
+            litellm.APIConnectionError,
+            "Vertex batchEmbedContents reply has 2 embeddings for 1 requests",
+        ),
+        (
+            httpx.Response(200, json={"usageMetadata": {"promptTokenCount": 1}}),
+            litellm.APIConnectionError,
+            "Vertex batchEmbedContents reply is malformed: embeddings:",
+        ),
+        (
+            httpx.Response(200, json={"embeddings": [{"value": [1.0]}]}),
+            litellm.APIConnectionError,
+            "Vertex batchEmbedContents reply is malformed: embeddings.0.values:",
+        ),
+        (httpx.Response(200, content=b"not json"), litellm.APIConnectionError, None),
+        (
+            httpx.Response(500, json={"error": {"message": "backend unavailable"}}),
+            litellm.InternalServerError,
+            "backend unavailable",
+        ),
+    ],
+    ids=["short", "long", "no-embeddings", "entry-missing-values", "not-json", "transport-failure"],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_vertex_bad_second_chunk_reply_bills_the_answered_first_chunk_once(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    sync_mode: bool,
+    second_reply: httpx.Response,
+    expected_type: type[openai.APIError],
+    expected_message: str | None,
+) -> None:
+    error, posts, billed = await _embed_251_inputs_with_replies(
+        respx_mock, monkeypatch, sync_mode, [_chunk_reply(250, 250), second_reply]
+    )
+
+    assert posts == 2
+    assert billed == [(250, pytest.approx(250 * 0.001))]
+    assert type(error) is expected_type
+    assert expected_message is None or expected_message in str(error)
