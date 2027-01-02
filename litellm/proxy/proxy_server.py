@@ -14467,14 +14467,55 @@ def _row_listed_as(row: "ModelInfoResponse", response_id: str) -> "ModelInfoResp
     return {**copy.deepcopy(row), "id": response_id}
 
 
-def _listed_rows(
+_ListingItem = TypeVar("_ListingItem")
+_LISTING_ROWS_PER_TURN: Final = 16
+
+
+async def _cooperative_listing(items: Iterable[_ListingItem]) -> AsyncIterator[_ListingItem]:
+    """Keep registry reads on the router's thread while letting other requests run between batches."""
+    for index, item in enumerate(items):
+        if index and index % _LISTING_ROWS_PER_TURN == 0:
+            await asyncio.sleep(0)
+        yield item
+
+
+async def _resolve_listing_entries(
+    entries: Sequence[tuple[str, str]], include_metadata: bool, fallback_type: str | None, team_id: str | None
+) -> "Sequence[ModelInfoResponse]":
+    def resolve(response_id: str, lookup_id: str) -> "ModelInfoResponse":
+        return _listed_model_info(response_id, lookup_id, include_metadata, fallback_type, team_id)
+
+    async def current_rows() -> "AsyncIterator[ModelInfoResponse]":
+        router: Final = llm_router
+        version: Final = router.registry().version if router is not None else None
+        async for response_id, lookup_id in _cooperative_listing(entries):
+            if llm_router is not router or (router is not None and router.registry().version != version):
+                return
+            yield resolve(response_id, lookup_id)
+
+    if len(entries) > _LISTING_ROWS_PER_TURN:
+        for _ in range(2):
+            if len(rows := [row async for row in current_rows()]) == len(entries):
+                return rows
+
+    # A second reload during the retry must not starve the request or mix deployment versions.
+    return [resolve(response_id, lookup_id) for response_id, lookup_id in entries]
+
+
+async def _listed_rows(
     entries: Sequence[tuple[str, str]], include_metadata: bool, fallback_type: str | None, team_id: str | None
 ) -> "tuple[ModelInfoResponse, ...]":
-    rows_by_lookup_id: Final = {
-        lookup_id: _listed_model_info(lookup_id, lookup_id, include_metadata, fallback_type, team_id)
-        for lookup_id in dict.fromkeys(lookup_id for _, lookup_id in entries)
-    }
-    return tuple(_row_listed_as(rows_by_lookup_id[lookup_id], response_id) for response_id, lookup_id in entries)
+    lookup_ids: Final = dict.fromkeys(lookup_id for _, lookup_id in entries)
+    resolved: Final = await _resolve_listing_entries(
+        tuple((name, name) for name in lookup_ids), include_metadata, fallback_type, team_id
+    )
+    rows_by_lookup_id: Final = {row["id"]: row for row in resolved}
+    return tuple(
+        [
+            _row_listed_as(rows_by_lookup_id[lookup_id], response_id)
+            async for response_id, lookup_id in _cooperative_listing(entries)
+        ]
+    )
 
 
 async def _key_model_listing(
@@ -14541,7 +14582,7 @@ async def _key_model_listing(
         alias_lookup_id,
     )
     return _KeyModelListing(
-        rows=_listed_rows(entries, include_metadata, fallback_type, team_id or user_api_key_dict.team_id),
+        rows=await _listed_rows(entries, include_metadata, fallback_type, team_id or user_api_key_dict.team_id),
         entries=entries,
         labels=label_entries(available.described_by_served_models(listed_entries, alias_lookup_id), entries),
     )
@@ -14660,8 +14701,6 @@ async def model_list(
     from litellm.proxy.management_endpoints.common_utils import (
         user_has_admin_privileges,
     )
-    from litellm.proxy.utils import create_model_info_response
-    from litellm.types.proxy.model_listing import ModelInfoResponse
 
     http_request: Final = cast(Request | None, request)  # cast-ok: in-process callers pass no request
     wants_anthropic_format: Final = (
@@ -14739,23 +14778,12 @@ async def model_list(
         # Surface the public team name by default; legacy internal keys via flag.
         # The internal routing key drives the metadata/fallback lookup, while the
         # public name is what the client sees as the model id.
-        model_data = []
         admin_entries: Final = await _entries_kept_by_listing_callbacks(
             TeamModelNameTranslator.listing_entries(all_models, llm_router, settings), user_api_key_dict
         )
-        for response_id, lookup_id in admin_entries:
-            model_info = create_model_info_response(
-                model_id=lookup_id,
-                provider="openai",
-                include_metadata=include_metadata or False,
-                fallback_type=fallback_type,
-                llm_router=llm_router,
-                team_id=team_id or user_api_key_dict.team_id,
-            )
-            model_info["id"] = response_id
-            model_data.append(model_info)
-
-        admin_listing: Final = cast(Sequence[ModelInfoResponse], model_data)  # cast-ok: rows built above
+        admin_listing: Final = await _resolve_listing_entries(
+            admin_entries, include_metadata or False, fallback_type, effective_team_id
+        )
         if client_version is not None:
             admin_codex_stock: Final = await codex_catalog_source.stock(client_version)
             return Response(
@@ -14792,7 +14820,7 @@ async def model_list(
             )
 
         return dict(
-            data=model_data,
+            data=admin_listing,
             object="list",
         )
 
