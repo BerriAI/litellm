@@ -830,18 +830,6 @@ class PrometheusMetricLabels:
 
     litellm_customer_budget_remaining_hours_metric = litellm_remaining_customer_budget_metric
 
-    litellm_remaining_api_key_requests_for_model = [
-        UserAPIKeyLabelNames.API_KEY_HASH.value,
-        UserAPIKeyLabelNames.API_KEY_ALIAS.value,
-        UserAPIKeyLabelNames.v1_LITELLM_MODEL_NAME.value,
-    ]
-
-    litellm_remaining_api_key_tokens_for_model = [
-        UserAPIKeyLabelNames.API_KEY_HASH.value,
-        UserAPIKeyLabelNames.API_KEY_ALIAS.value,
-        UserAPIKeyLabelNames.v1_LITELLM_MODEL_NAME.value,
-    ]
-
     litellm_callback_logging_failures_metric = [
         UserAPIKeyLabelNames.CALLBACK_NAME.value,
     ]
