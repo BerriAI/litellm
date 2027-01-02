@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Callable
 from typing import Any, Dict, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,7 +13,7 @@ from fastapi import HTTPException
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.exceptions import RejectedRequestError
-from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_guardrail import CustomGuardrail, route_without_during_call_step
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.utils import ProxyLogging
@@ -1211,3 +1213,130 @@ async def test_body_aws_fields_are_judged_against_the_model_a_prompt_template_sw
         )
     assert int(rejection.value.code) == 401
     assert next(iter(body_fields)) in str(rejection.value)
+
+
+
+_MASKED: Final = [{"role": "user", "content": "masked"}]
+_UNCHANGED: Final = [{"role": "user", "content": "here is my SECRET"}]
+_REFUSED: Final = "refused by its during-call check"
+
+
+class _ChecksEachStepDifferently(CustomGuardrail):
+    """Masks the prompt in its pre-call hook and refuses it in its during-call hook."""
+
+    def __init__(self, event_hook: GuardrailEventHooks | None, **kwargs: object) -> None:
+        super().__init__(guardrail_name="two-steps", default_on=True, event_hook=event_hook, **kwargs)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
+    ) -> dict[str, object]:
+        return {**data, "messages": _MASKED}
+
+    async def async_moderation_hook(
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, call_type: CallTypesLiteral
+    ) -> None:
+        raise HTTPException(status_code=400, detail=_REFUSED)
+
+
+class _ChecksOnlyDuringTheCall(CustomGuardrail):
+    def __init__(self, event_hook: GuardrailEventHooks | None) -> None:
+        super().__init__(guardrail_name="during-only", default_on=True, event_hook=event_hook)
+
+    async def async_moderation_hook(
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, call_type: CallTypesLiteral
+    ) -> str:
+        if "SECRET" in str(data.get("messages")):
+            raise HTTPException(status_code=400, detail=_REFUSED)
+        return "looks fine"
+
+
+class _ChecksOnlyBeforeTheCall(CustomGuardrail):
+    def __init__(self, event_hook: GuardrailEventHooks | None) -> None:
+        super().__init__(guardrail_name="pre-only", default_on=True, event_hook=event_hook)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
+    ) -> dict[str, object]:
+        return {**data, "messages": _MASKED}
+
+
+async def _pre_call_step(
+    proxy_logging: ProxyLogging, auth: UserAPIKeyAuth, data: dict[str, object], *, without_during_call_step: bool
+) -> dict[str, object] | str:
+    route = route_without_during_call_step() if without_during_call_step else contextlib.nullcontext()
+    with route:
+        try:
+            return await proxy_logging.pre_call_hook(user_api_key_dict=auth, data=data, call_type="pass_through_endpoint")
+        except HTTPException as refused:
+            return str(refused.detail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrail", "without_during_call_step", "stream", "outcome"),
+    [
+        (_ChecksEachStepDifferently(GuardrailEventHooks.during_call), True, False, _MASKED),
+        (_ChecksEachStepDifferently(GuardrailEventHooks.during_call), False, False, _UNCHANGED),
+        (_ChecksEachStepDifferently(GuardrailEventHooks.pre_call), True, False, _MASKED),
+        (_ChecksEachStepDifferently(None), True, False, _MASKED),
+        (_ChecksEachStepDifferently(None), False, False, _MASKED),
+        (_ChecksOnlyDuringTheCall(GuardrailEventHooks.during_call), True, False, _REFUSED),
+        (_ChecksOnlyDuringTheCall(GuardrailEventHooks.pre_call), True, False, _UNCHANGED),
+        (_ChecksOnlyBeforeTheCall(GuardrailEventHooks.during_call), True, False, _MASKED),
+        (_ChecksOnlyBeforeTheCall(GuardrailEventHooks.during_call), False, False, _UNCHANGED),
+        (
+            _ChecksEachStepDifferently(
+                GuardrailEventHooks.during_call, stream_scope={"during_call": "non_streaming"}
+            ),
+            True,
+            True,
+            _UNCHANGED,
+        ),
+    ],
+    ids=[
+        "routed-to-during-call-runs-its-pre-call-hook",
+        "routed-to-during-call-waits-for-the-during-call-step",
+        "routed-to-pre-call-runs-only-its-pre-call-hook",
+        "every-step-runs-its-pre-call-hook-once",
+        "every-step-leaves-the-during-call-check-to-its-step",
+        "only-a-during-call-hook-runs-it-before-the-call",
+        "only-a-during-call-hook-routed-to-pre-call",
+        "only-a-pre-call-hook-routed-to-during-call",
+        "only-a-pre-call-hook-waits-for-the-during-call-step",
+        "during-call-stream-scope-still-applies",
+    ],
+)
+async def test_pre_call_step_takes_a_check_routed_to_during_call_where_no_during_call_step_follows(
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth: Callable[..., UserAPIKeyAuth],
+    monkeypatch: pytest.MonkeyPatch,
+    guardrail: CustomGuardrail,
+    without_during_call_step: bool,
+    stream: bool,
+    outcome: str | list[dict[str, str]],
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    request: Final[dict[str, object]] = {**_secret_request(), "stream": stream}
+
+    result: Final = await _pre_call_step(
+        proxy_logging, make_user_api_key_auth(), request, without_during_call_step=without_during_call_step
+    )
+
+    assert (result if isinstance(result, str) else result["messages"]) == outcome
+
+
+@pytest.mark.asyncio
+async def test_a_passing_during_call_check_before_the_call_forwards_the_request_unchanged(
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth: Callable[..., UserAPIKeyAuth],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ChecksOnlyDuringTheCall(GuardrailEventHooks.during_call)])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    request: Final[dict[str, object]] = {"messages": [{"role": "user", "content": "hello"}], "model": "m"}
+
+    result: Final = await _pre_call_step(proxy_logging, make_user_api_key_auth(), request, without_during_call_step=True)
+
+    assert not isinstance(result, str)
+    assert result["messages"] == [{"role": "user", "content": "hello"}]

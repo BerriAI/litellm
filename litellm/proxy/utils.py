@@ -198,6 +198,7 @@ from litellm.integrations.custom_guardrail import (
     ModifyResponseException,
     is_guardrail_intervention,
     merged_guardrail_entries,
+    route_has_no_during_call_step,
 )
 from litellm.integrations.custom_logger import (
     LITELLM_PACKAGES,
@@ -2726,6 +2727,24 @@ def _overrides_moderation_hook(callback: CustomLogger) -> bool:
     return _overrides_hook(callback, "async_moderation_hook")
 
 
+class _RoutesRequestsToSteps(Protocol):
+    def should_run_guardrail(self, data: Mapping[str, object], event_type: GuardrailEventHooks) -> bool: ...
+
+
+def _routes_to_during_call(callback: _RoutesRequestsToSteps, data: Mapping[str, object]) -> bool:
+    return callback.should_run_guardrail(data=data, event_type=GuardrailEventHooks.during_call) is True
+
+
+def _runs_its_during_call_hook_before_the_call(callback: CustomGuardrail, data: Mapping[str, object]) -> bool:
+    return (
+        route_has_no_during_call_step()
+        and not routes_through_apply_guardrail(callback)
+        and _overrides_moderation_hook(callback)
+        and not _overrides_hook(callback, "async_pre_call_hook")
+        and _routes_to_during_call(callback, data)
+    )
+
+
 _LISTED_MODEL_NAMES: Final = TypeAdapter(tuple[str, ...])
 _MCP_TOOL_DESCRIPTION: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
 _MCP_TOOL_INPUT_SCHEMA: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
@@ -3733,6 +3752,15 @@ class ProxyLogging:
 
         target: Final = unified_guardrail if use_unified else callback
 
+        if (
+            hook_type == "pre_call"
+            and user_api_key_dict is not None
+            and _runs_its_during_call_hook_before_the_call(callback, data)
+        ):
+            _ = await callback.async_moderation_hook(
+                data=data, user_api_key_dict=user_api_key_dict, call_type=call_type
+            )
+            return None
         if hook_type == "pre_call":
             return await target.async_pre_call_hook(
                 user_api_key_dict=user_api_key_dict,

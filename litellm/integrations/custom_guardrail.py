@@ -457,17 +457,14 @@ def route_without_during_call_step() -> Generator[None]:
         _ROUTE_HAS_NO_DURING_CALL_STEP.reset(token)
 
 
-_RunsByTag: TypeAlias = Callable[[Mapping[str, object], Mode, GuardrailEventHooks], bool | None]
+def route_has_no_during_call_step() -> bool:
+    return _ROUTE_HAS_NO_DURING_CALL_STEP.get()
 
 
-def _header_tag_moved_check_to_during_call(data: object, mode: Mode, runs_by_tag: _RunsByTag) -> bool:
-    """Whether only a tag read from the request headers moves a guardrail from pre_call to during_call."""
-    request: Final[Mapping[str, object]] = _str_keyed_dict(data) or MappingProxyType({})
-    without_headers: Final[Mapping[str, object]] = {**request, "proxy_server_request": {}}
-    return bool(
-        runs_by_tag(request, mode, GuardrailEventHooks.during_call)
-        and runs_by_tag(without_headers, mode, GuardrailEventHooks.pre_call)
-    )
+def _events_checked_at(event_type: GuardrailEventHooks) -> tuple[GuardrailEventHooks, ...]:
+    if event_type is GuardrailEventHooks.pre_call and route_has_no_during_call_step():
+        return (GuardrailEventHooks.pre_call, GuardrailEventHooks.during_call)
+    return (event_type,)
 
 
 _REALTIME_STREAMING_HOOKS: Final = frozenset({GuardrailEventHooks.realtime_input_transcription})
@@ -1817,6 +1814,9 @@ class CustomGuardrail(CustomLogger):
         return self._runs_on_event(attached_data, event_type)
 
     def _runs_on_event(self, data: object, event_type: GuardrailEventHooks) -> bool:
+        return any(self._runs_on_exact_event(data, event) for event in _events_checked_at(event_type))
+
+    def _runs_on_exact_event(self, data: object, event_type: GuardrailEventHooks) -> bool:
         if not self._event_hook_is_event_type(event_type):
             return False
         if isinstance(self.event_hook, Mode):
@@ -1830,16 +1830,7 @@ class CustomGuardrail(CustomLogger):
                 )
             result = EnterpriseCustomGuardrailHelper._should_run_if_mode_by_tag(data, self.event_hook, event_type)
             if result is not None:
-                runs: Final = bool(cast(object, result)) or (  # cast-ok: helper
-                    event_type is GuardrailEventHooks.pre_call
-                    and _ROUTE_HAS_NO_DURING_CALL_STEP.get()
-                    and _header_tag_moved_check_to_during_call(
-                        data,
-                        self.event_hook,
-                        cast(_RunsByTag, EnterpriseCustomGuardrailHelper._should_run_if_mode_by_tag),  # cast-ok: helper
-                    )
-                )
-                return runs and self.stream_scope_allows(data, event_type)
+                return bool(cast(object, result)) and self.stream_scope_allows(data, event_type)  # cast-ok: helper
         return self.stream_scope_allows(data, event_type)
 
     def runs_on_mcp_events(self, events: Iterable[GuardrailEventHooks]) -> bool:
