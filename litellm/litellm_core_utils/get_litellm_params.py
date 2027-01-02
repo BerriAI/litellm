@@ -91,6 +91,7 @@ OPTIONAL_KWARGS_KEYS: Final = (
             "rpd",
             "daily_reset_time",
             "tpm_counts_cached_tokens",
+            "max_output_tokens_cap",
             "use_xai_oauth",
             "chatgpt_auth_file",
             "anthropic_auth_type",
