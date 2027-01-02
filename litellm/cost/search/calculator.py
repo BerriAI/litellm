@@ -45,7 +45,7 @@ PROVIDER_USAGE_ADAPTER: Final[TypeAdapter[tuple[Mapping[str, object], ...]]] = T
 )
 EMPTY_OPTIONAL_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
 SEARCH_MODE_PARAM_BY_PROVIDER: Final[Mapping[str, str]] = MappingProxyType(
-    {"exa_ai": "type", "tavily": "search_depth", "linkup": "depth", "seltz": "tier"}
+    {"exa_ai": "type", "tavily": "search_depth", "linkup": "depth", "seltz": "tier", "octen": "tier"}
 )
 
 

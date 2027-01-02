@@ -5189,6 +5189,7 @@ class SearchProviders(str, Enum):
     SEARCHAPI = "searchapi"
     SERPER = "serper"
     SELTZ = "seltz"
+    OCTEN = "octen"
     YOU_COM = "you_com"
     APISERPENT = "apiserpent"
     TINYFISH = "tinyfish"
