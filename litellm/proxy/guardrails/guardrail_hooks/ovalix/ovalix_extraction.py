@@ -3,7 +3,7 @@ import json
 import posixpath
 import re
 from bisect import bisect_left
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import chain, groupby
 from operator import attrgetter
 from types import MappingProxyType
@@ -13,7 +13,7 @@ from urllib.parse import unquote, urlparse
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.llms.base_llm.guardrail_translation.utils import message_speech_styles
+from litellm.llms.base_llm.guardrail_translation.utils import chat_text_sources, message_speech_styles
 
 _TOOL_NAME_MAX_LENGTH: Final = 100
 _DEFAULT_TOOL_RESULT_NAME: Final = "tool_result"
@@ -375,12 +375,14 @@ def _block_texts(content: object) -> Iterator[object]:
     return (block.get("text") for block in blocks if block is not None and block.get("text") is not None)
 
 
-def _message_text_origins(structured_messages: Sequence[object] | None) -> Iterator[tuple[object, bool]]:
-    for message in map(as_str_mapping, structured_messages or ()):
-        if message is None:
-            continue
+def _is_submitted_tool_result(message: Mapping[str, object]) -> bool:
+    return message.get("role") == "tool" and _extract_tool_content(message.get("content")) is not None
+
+
+def _message_text_origins(messages: Iterable[Mapping[str, object]]) -> Iterator[tuple[object, bool]]:
+    for message in messages:
         content = message.get("content")
-        from_tool_result = message.get("role") == "tool" and _extract_tool_content(content) is not None
+        from_tool_result = _is_submitted_tool_result(message)
         if isinstance(content, str):
             yield content, from_tool_result
         else:
@@ -397,7 +399,11 @@ def tool_result_text_indices(structured_messages: Sequence[object] | None, texts
     so the mapping is only trusted when replaying it reproduces ``texts`` exactly; anything else
     falls back to checking every text.
     """
-    origins: Final = tuple(_message_text_origins(structured_messages))
+    messages: Final = tuple(filter(None, map(as_str_mapping, structured_messages or ())))
+    sources: Final = chat_text_sources(messages, texts)
+    if sources is not None:
+        return frozenset(index for index, source in enumerate(sources) if _is_submitted_tool_result(messages[source]))
+    origins: Final = tuple(_message_text_origins(messages))
     if tuple(text for text, _ in origins) != tuple(texts):
         return frozenset()
     return frozenset(index for index, (_, from_tool_result) in enumerate(origins) if from_tool_result)

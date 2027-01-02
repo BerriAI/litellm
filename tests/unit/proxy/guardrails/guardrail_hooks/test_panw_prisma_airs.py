@@ -27,6 +27,7 @@ import litellm
 from litellm.caching import DualCache
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.panw_prisma_airs import (
     PanwPrismaAirsHandler,
@@ -4935,6 +4936,37 @@ class TestPanwAirsLatestRoleMessageOnly:
         scanned = "\n".join(str(call.kwargs["content"]) for call in mock_api.call_args_list)
         assert "Whisper" in scanned and "Latest question" in scanned
         assert "Earlier user question" not in scanned
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("latest_only", "scanned"),
+        [(False, ["Earlier question", "Latest question"]), (True, ["Latest question"])],
+        ids=["every user turn", "latest user turn"],
+    )
+    async def test_chat_reasoning_replayed_in_the_history_leaves_only_user_turns_scanned(self, latest_only, scanned):
+        prompts = []
+
+        def airs(request: httpx.Request) -> httpx.Response:
+            prompts.extend(content["prompt"] for content in json.loads(request.content)["contents"])
+            return httpx.Response(200, json={"action": "allow", "category": "benign"})
+
+        handler = make_handler(
+            experimental_use_latest_role_message_only=latest_only,
+            http_client=AsyncHTTPHandler(transport=httpx.MockTransport(airs)),
+        )
+        data = {
+            "litellm_call_id": "test-call-id",
+            "model": "reasoning-model",
+            "messages": [
+                {"role": "user", "content": "Earlier question"},
+                {"role": "assistant", "content": "Earlier answer", "reasoning_content": "They want an answer"},
+                {"role": "user", "content": "Latest question"},
+            ],
+        }
+
+        await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail_to_apply=handler)
+
+        assert prompts == scanned
 
 
 class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
