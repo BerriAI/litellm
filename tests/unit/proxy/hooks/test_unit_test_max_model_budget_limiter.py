@@ -20,7 +20,7 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
     resolve_model_budget,
 )
 from litellm.router_strategy.budget_limiter import BudgetWindow, budget_window_seconds
-from tests.unit.router_strategy.fake_budget_windows import open_window_script
+from tests.unit.router_strategy.fake_budget_windows import window_script
 
 
 async def _reset_at_of_open_window(
@@ -1675,8 +1675,10 @@ class _SharedFakeRedis(RedisCache):
         return self._store.get(key)
 
     def async_register_script(self, script):
-        return open_window_script(
-            read=self.async_get_cache, write=lambda key, value, ttl_ms: self.async_set_cache(key, float(value))
+        return window_script(
+            script,
+            read=self.async_get_cache,
+            write=lambda key, value, ttl_ms: self.async_set_cache(key, float(value)),
         )
 
     async def async_batch_get_cache(self, key_list, **kwargs):

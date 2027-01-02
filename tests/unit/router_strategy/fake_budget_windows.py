@@ -1,15 +1,20 @@
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import MappingProxyType
 
-from litellm.caching.redis_cache import RedisCache, RedisPipelineIncrementOperation
+from litellm.caching.redis_cache import INCREMENT_IN_WINDOW_SCRIPT, RedisCache, RedisPipelineIncrementOperation
+from litellm.types.caching import RedisWindow
 
 
-def open_window_script(
-    read: Callable[[str], Awaitable[object]], write: Callable[[str, str, int], Awaitable[object]]
+def window_script(
+    script: str, read: Callable[[str], Awaitable[object]], write: Callable[[str, str, int], Awaitable[object]]
 ) -> Callable[..., Awaitable[object]]:
-    """What the script that opens a budget window does, for Redis doubles that cannot run Lua."""
+    """What the scripts that open a budget window and read its spend do, for Redis doubles that cannot run Lua and
+    only hold counters of the window in use."""
 
-    async def run(keys: Sequence[str], args: Sequence[object]) -> object:
+    async def read_spend(keys: Sequence[str], args: Sequence[object]) -> object:
+        return await read(keys[0]) or "0"
+
+    async def open_window(keys: Sequence[str], args: Sequence[object]) -> object:
         ended, now, ttl_ms = args
         held = await read(keys[0])
         if held is not None and (ended == "" or float(held) != float(ended)):
@@ -17,7 +22,7 @@ def open_window_script(
         await write(keys[0], now, ttl_ms)
         return now
 
-    return run
+    return read_spend if script == INCREMENT_IN_WINDOW_SCRIPT else open_window
 
 
 class LualessRedisCache(RedisCache):
@@ -25,7 +30,9 @@ class LualessRedisCache(RedisCache):
 
     def async_register_script(self, script: str) -> Callable[..., Awaitable[object]]:
         client = self.init_async_client()
-        return open_window_script(read=client.get, write=lambda key, value, ttl_ms: client.set(key, value, px=ttl_ms))
+        return window_script(
+            script, read=client.get, write=lambda key, value, ttl_ms: client.set(key, value, px=ttl_ms)
+        )
 
     async def async_increment_pipeline(
         self, increment_list: list[RedisPipelineIncrementOperation], **kwargs: object
@@ -80,11 +87,22 @@ class SharedWindowRedis(RedisCache):
         async def write(key: str, value: str, ttl_ms: int) -> None:
             self._put(key, value, ttl_ms / 1000)
 
-        run = open_window_script(read=read, write=write)
+        run = window_script(script, read=read, write=write)
 
         async def run_after_pause(keys: Sequence[str], args: Sequence[object]) -> object:
             await self._pause()
-            return await run(keys, args)
+            if script != INCREMENT_IN_WINDOW_SCRIPT:
+                return await run(keys, args)
+            amount, remaining_ms, length_ms = (float(str(arg)) for arg in args)
+            self._increment(
+                RedisPipelineIncrementOperation(
+                    key=keys[0],
+                    increment_value=amount,
+                    ttl=None,
+                    window=RedisWindow(remaining_ms=int(remaining_ms), length_ms=int(length_ms)),
+                )
+            )
+            return str(self.value(keys[0]))
 
         return run_after_pause
 

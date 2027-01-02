@@ -1335,6 +1335,27 @@ async def test_an_instance_joining_a_window_enforces_what_others_already_spent(
 
 
 @pytest.mark.asyncio
+@_EVERY_BUDGET_SCOPE
+async def test_an_instance_joining_a_window_ignores_spend_the_last_window_left_in_redis(
+    disable_budget_sync, monkeypatch, spend_key
+) -> None:
+    budgets: Final = _SharedBudgets(monkeypatch)
+    opener: Final = await budgets.instance()
+    joiner: Final = await budgets.instance()
+    budgets.now += 3601
+    await _charge(opener, 0.25)
+    budgets.now += 1
+    await budgets.redis.async_set_cache(spend_key, 9.0, ttl=2)
+
+    await _charge(joiner, 0.5)
+
+    assert await joiner.dual_cache.in_memory_cache.async_get_cache(spend_key) == 0.5
+    await joiner._sync_in_memory_spend_with_redis()
+    await opener._sync_in_memory_spend_with_redis()
+    assert budgets.redis.value(spend_key) == 0.75
+
+
+@pytest.mark.asyncio
 async def test_a_budget_is_still_enforced_when_its_window_cannot_be_opened_in_redis(
     disable_budget_sync, monkeypatch
 ) -> None:

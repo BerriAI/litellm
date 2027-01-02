@@ -37,6 +37,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_router_logger
 from litellm.caching.caching import DualCache
 from litellm.caching.redis_cache import (
+    INCREMENT_IN_WINDOW_SCRIPT,
     RedisCache,
     RedisCircuitBreakerOpenError,
     RedisPipelineIncrementOperation,
@@ -573,16 +574,29 @@ class RouterBudgetLimiting(CustomLogger):
         async with self._get_redis_increment_queue_lock():
             if in_memory_cache.get_cache(start_time_key) == window.opened_at:
                 return
-            shared_spend: Final[object] = (
-                None
+            shared_spend: Final = (
+                0.0
                 if redis_cache is None or window.opened_at == current_time
-                else await redis_cache.async_get_cache(spend_key)
+                else await self._read_shared_spend(redis_cache, spend_key, window.in_redis(current_time))
             )
             for key, value in (
-                (spend_key, _WINDOW_SPEND.validate_python(shared_spend or 0.0)),
+                (spend_key, shared_spend),
                 (start_time_key, window.opened_at),
             ):
                 in_memory_cache.set_cache(key, value, ttl=window.closes_at - current_time, replace_ttl=True)
+
+    @staticmethod
+    async def _read_shared_spend(redis_cache: RedisCache, spend_key: str, window: RedisWindow) -> float:
+        """What the window holds in Redis. Adding nothing to it clears a counter the last window left behind."""
+        try:
+            return _WINDOW_SPEND.validate_python(
+                await redis_cache.async_register_script(INCREMENT_IN_WINDOW_SCRIPT)(
+                    keys=[spend_key], args=["0", window["remaining_ms"], window["length_ms"]]
+                )
+            )
+        except Exception as e:  # noqa: BLE001  # without Redis this instance keeps enforcing the budget on its own
+            log_redis_failure(verbose_router_logger, logging.ERROR, "Error reading budget window spend from Redis", e)
+            return 0.0
 
     async def _increment_spend_in_window(self, spend_key: str, response_cost: float, window: BudgetWindow) -> None:
         """

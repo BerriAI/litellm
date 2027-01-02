@@ -133,6 +133,18 @@ async def test_instances_that_roll_over_together_share_one_window(redis_client: 
 
 
 @pytest.mark.asyncio
+async def test_an_instance_joining_a_window_ignores_the_counter_of_the_last_one(redis_client: Redis) -> None:
+    opener: Final = _unconfigured_limiter()
+    joiner: Final = _unconfigured_limiter()
+    await _charge(opener, 0.25)
+    redis_client.set(SHORT_SPEND_KEY, "9.0", px=100)
+
+    await _charge(joiner, 0.5)
+
+    assert await joiner.dual_cache.in_memory_cache.async_get_cache(SHORT_SPEND_KEY) == 0.5
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("held_ms", "remaining_ms", "spend", "expires_ms"),
     [
