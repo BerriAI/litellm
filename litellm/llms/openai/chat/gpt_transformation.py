@@ -36,6 +36,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     hoist_images_from_tool_messages,
     message_with_file_parts_as_image_urls,
     messages_with_file_parts_as_image_urls,
+    strip_answer_annotations,
     strip_litellm_response_only_fields,
     strip_replayed_tool_call_response_only_fields,
     system_messages_first,
@@ -948,7 +949,10 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             model=model,
         )
         cleaned_messages: Final = (
-            [with_text_offsets_beside_thinking_blocks(message) for message in raw_transformed_messages]
+            [
+                with_text_offsets_beside_thinking_blocks(strip_answer_annotations(message))
+                for message in raw_transformed_messages
+            ]
             if self._forwards_litellm_reply_fields(custom_llm_provider, api_base)
             else [self._without_litellm_reply_fields(message) for message in raw_transformed_messages]
         )

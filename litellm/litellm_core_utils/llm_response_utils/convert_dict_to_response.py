@@ -27,6 +27,7 @@ from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, r
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extra_attribute, set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     extract_reasoning_content,
+    flatten_content_parts,
 )
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.databricks import DatabricksTool
@@ -139,7 +140,7 @@ def partition_annotations(annotations: object) -> tuple[object, tuple[object, ..
 
 
 def _normalize_images_for_message(
-    images: list[dict[str, object]] | None,
+    images: Sequence[Mapping[str, object]] | None,
 ) -> list[ImageURLListItem] | None:
     """
     Ensure each image has an 'index' field, as required by ImageURLListItem.
@@ -1020,9 +1021,13 @@ def convert_to_model_response_object(
                     annotations, other_annotations = partition_annotations(choice["message"].get("annotations", None))
                     if other_annotations:
                         provider_specific_fields["annotations"] = list(other_annotations)
+                    flattened = flatten_content_parts(choice["message"])
+                    for field, value in flattened.provider_fields.items():
+                        if field not in provider_specific_fields:
+                            provider_specific_fields[field] = value
 
                     # Handle reasoning models that display `reasoning_content` within `content`
-                    reasoning_content, content = extract_reasoning_content(choice["message"])
+                    reasoning_content, content = extract_reasoning_content(flattened.message)
 
                     # Handle thinking models that display `thinking_blocks` within `content`
                     thinking_blocks: list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] | None = (
@@ -1045,7 +1050,11 @@ def convert_to_model_response_object(
                         annotations=cast(  # cast-ok: provider annotation dicts pass through whole, keeping keys such as url_citation.content
                             list[ChatCompletionAnnotation] | None, annotations
                         ),
-                        images=_normalize_images_for_message(choice["message"].get("images", None)),
+                        images=_normalize_images_for_message(
+                            choice["message"]["images"]
+                            if choice["message"].get("images") is not None
+                            else list(flattened.images) or None
+                        ),
                     )
                     finish_reason = choice.get("finish_reason", None)
                 if "refusal" in choice["message"]:
