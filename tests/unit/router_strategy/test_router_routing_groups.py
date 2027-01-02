@@ -22,7 +22,13 @@ from litellm.router import router_arguments
 from litellm.router_api import RoutingContext
 from litellm.router_config import build_router_config
 from litellm.router_strategy.least_busy import picks_reserve
-from litellm.types.router import DeploymentTypedDict, FallbackAccessCheck, RoutingGroup
+from litellm.types.router import (
+    DeploymentTypedDict,
+    FallbackAccessCheck,
+    LiteLLMParamsTypedDict,
+    RoutingGroup,
+)
+from litellm.types.utils import Choices, ModelResponse
 from litellm.utils import Rules, function_setup
 from tests.unit.redis.stores.router_usage_double import FakeUsageHandle, UsageHost
 
@@ -1138,3 +1144,202 @@ async def test_update_settings_changed_routing_strategy_args_flushes_replaced_se
                 await t
             except asyncio.CancelledError:
                 pass
+
+
+def _priority_limit_params(reply: str, *, tpm: int | None = None, rpm: int | None = None) -> LiteLLMParamsTypedDict:
+    params: LiteLLMParamsTypedDict = {
+        "model": "openai/gpt-4o",
+        "api_key": "sk-fake",
+        "mock_response": reply,
+    }
+    if tpm is not None:
+        params["tpm"] = tpm
+    if rpm is not None:
+        params["rpm"] = rpm
+    return params
+
+
+def _priority_limit_model_list(
+    *, id_prefix: str, tpm: int | None = None, rpm: int | None = None
+) -> list[DeploymentTypedDict]:
+    return [
+        {
+            "model_name": "m-a",
+            "litellm_params": _priority_limit_params("a", tpm=tpm, rpm=rpm),
+            "model_info": {"id": f"{id_prefix}-a"},
+        },
+        {
+            "model_name": "m-b",
+            "litellm_params": _priority_limit_params("b", tpm=tpm, rpm=rpm),
+            "model_info": {"id": f"{id_prefix}-b"},
+        },
+        {
+            "model_name": "m-c",
+            "litellm_params": _priority_limit_params("c"),
+            "model_info": {"id": f"{id_prefix}-c"},
+        },
+    ]
+
+
+def _three_tier_priority_group() -> RoutingGroup:
+    return RoutingGroup.model_validate(
+        {
+            "group_name": "m-group",
+            "models": ["m-a", "m-b", "m-c"],
+            "routing_strategy": "priority",
+            "model_priorities": {"m-a": 1, "m-b": 1, "m-c": 2},
+        }
+    )
+
+
+def _response_content(response: object) -> str:
+    assert isinstance(response, ModelResponse)
+    first_choice: Final = response.choices[0]
+    assert isinstance(first_choice, Choices)
+    content: Final = first_choice.message.content
+    assert isinstance(content, str)
+    return content
+
+
+async def _cancel_usage_sync_tasks() -> None:
+    for task in [
+        t
+        for t in asyncio.all_tasks()
+        if t.get_coro() is not None
+        and t.get_coro().__qualname__ == "BaseRoutingStrategy.periodic_sync_in_memory_spend_with_redis"
+    ]:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+@pytest.mark.parametrize(("tpm", "rpm"), [(25, None), (None, 1)], ids=["tpm", "rpm"])
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["async", "sync"])
+@pytest.mark.parametrize("requested_model", ["m-group", "m-alias"])
+@pytest.mark.asyncio
+async def test_priority_group_enforces_tpm_and_rpm_within_tier_under_usage_based_routing_v2(
+    monkeypatch: pytest.MonkeyPatch,
+    tpm: int | None,
+    rpm: int | None,
+    asynchronous: bool,
+    requested_model: str,
+) -> None:
+    from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2
+
+    fixed_utc: Final = datetime.datetime(2026, 1, 1, 12, 0, tzinfo=datetime.timezone.utc)
+    monkeypatch.setattr("litellm.router_strategy.lowest_tpm_rpm_v2.get_utc_datetime", lambda: fixed_utc)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "input_callback", [])
+    router: Final = Router(
+        model_list=_priority_limit_model_list(id_prefix=f"prio-{uuid.uuid4().hex}", tpm=tpm, rpm=rpm),
+        routing_groups=[_three_tier_priority_group()],
+        model_group_alias={"m-alias": "m-group"},
+        routing_strategy="usage-based-routing-v2",
+        num_retries=0,
+    )
+    selector: Final = next((cb for cb in litellm.callbacks if isinstance(cb, LowestTPMLoggingHandler_v2)), None)
+    assert selector is not None
+    selector.test_flag = True
+    try:
+        served: list[str] = []
+        for idx in range(1, 6):
+            if asynchronous:
+                response: object = await router.acompletion(
+                    model=requested_model, messages=[{"role": "user", "content": "hi"}]
+                )
+                deadline = asyncio.get_running_loop().time() + 2.0
+                while selector.logged_success < idx and asyncio.get_running_loop().time() < deadline:
+                    await asyncio.sleep(0.005)
+                assert selector.logged_success >= idx
+            else:
+                response = router.completion(model=requested_model, messages=[{"role": "user", "content": "hi"}])
+            served.append(_response_content(response))
+
+        assert set(served[:2]) == {"a", "b"}
+        assert served[2:] == ["c", "c", "c"]
+    finally:
+        await _cancel_usage_sync_tasks()
+
+
+@pytest.mark.asyncio
+async def test_priority_group_uses_least_busy_within_lowest_tier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "input_callback", [])
+    id_prefix: Final = f"lb-{uuid.uuid4().hex}"
+    router: Final = Router(
+        model_list=_priority_limit_model_list(id_prefix=id_prefix),
+        routing_groups=[_three_tier_priority_group()],
+        routing_strategy="least-busy",
+        num_retries=0,
+    )
+    for callback in litellm.input_callback:
+        if isinstance(callback, CustomLogger):
+            callback.log_pre_api_call(
+                model="openai/gpt-4o",
+                messages=[],
+                kwargs={
+                    "litellm_call_id": "in-flight-a",
+                    "litellm_params": {
+                        "metadata": {
+                            "model_group": "m-group",
+                            "deployment_model_name": "m-a",
+                            "model_info": {"id": f"{id_prefix}-a"},
+                        },
+                        "model_info": {"id": f"{id_prefix}-a"},
+                    },
+                },
+            )
+
+    response: Final[object] = await router.acompletion(model="m-group", messages=[{"role": "user", "content": "hi"}])
+    assert _response_content(response) == "b"
+
+
+@pytest.mark.asyncio
+async def test_priority_group_falls_back_to_tier_two_when_request_exceeds_tier_one_tpm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "input_callback", [])
+    router: Final = Router(
+        model_list=_priority_limit_model_list(id_prefix=f"over-{uuid.uuid4().hex}", tpm=1),
+        routing_groups=[_three_tier_priority_group()],
+        routing_strategy="usage-based-routing-v2",
+        num_retries=0,
+    )
+    try:
+        response: Final[object] = await router.acompletion(
+            model="m-group", messages=[{"role": "user", "content": "hello world"}]
+        )
+        assert _response_content(response) == "c"
+    finally:
+        await _cancel_usage_sync_tasks()
+
+
+def test_priority_group_arms_usage_prefetch_under_usage_based_routing_v2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.router_rust.core import RustCore
+    from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "input_callback", [])
+    arguments: Final = router_arguments(
+        model_list=_priority_limit_model_list(id_prefix=f"pref-{uuid.uuid4().hex}", tpm=25),
+        routing_groups=[_three_tier_priority_group()],
+        routing_strategy="usage-based-routing-v2",
+    )
+    router: Final = Router.from_config(build_router_config(arguments))
+    core: Final[object] = vars(router).get("_core")
+    assert isinstance(core, RustCore)
+    assert isinstance(
+        core._prefetch_usage_selector("m-group", {}),  # pyright: ignore[reportPrivateUsage]  # verifying prefetch routing context
+        LowestTPMLoggingHandler_v2,
+    )
+    assert (
+        core._prefetch_usage_selector("m-group", {"routing_strategy": "simple-shuffle"})  # pyright: ignore[reportPrivateUsage]  # same
+        is None
+    )

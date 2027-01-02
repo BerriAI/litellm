@@ -22,7 +22,9 @@ use litellm_router_core::{
     precall::{DeploymentFacts, PreCallFacts},
     select,
     select::PassThrough,
+    strategy::StrategyScope,
 };
+use litellm_router_types::RoutingStrategy;
 use parking_lot::Mutex;
 use rstest::{fixture, rstest};
 use serde_json::{Value, json};
@@ -7460,4 +7462,169 @@ async fn weighted_failover_never_returns_to_a_peer_the_retries_failed_on(
         !returns_to_a_retried_failure(&sends, RETRIES + 1),
         "{sends:?}"
     );
+}
+
+type StrategyPick = (RoutingStrategy, StrategyScope, Vec<String>);
+
+struct PriorityStrategyHost {
+    exhausted: &'static [&'static str],
+    picks: Mutex<Vec<StrategyPick>>,
+    served: Mutex<Vec<String>>,
+    cache: RecordingCache,
+}
+
+impl PriorityStrategyHost {
+    fn new(exhausted: &'static [&'static str]) -> Self {
+        Self {
+            exhausted,
+            picks: Mutex::new(Vec::new()),
+            served: Mutex::new(Vec::new()),
+            cache: RecordingCache::default(),
+        }
+    }
+}
+
+impl RouterHost for PriorityStrategyHost {
+    type Response = String;
+    type Failure = Raised;
+    type Cache = RecordingCache;
+
+    async fn attempt(&self, attempt: &Attempt) -> Result<Served<String>, AttemptFailure<Raised>> {
+        self.served.lock().push(attempt.deployment.id.clone());
+        Ok(Served::new(attempt.deployment.id.clone(), 0))
+    }
+
+    async fn pre_route(&self, _pre_route: &PreRoute<'_>) -> Result<Option<PreRouted>, Error> {
+        Ok(None)
+    }
+
+    async fn select(
+        &self,
+        stage: &SelectStage,
+        ctx: &RoutingContext<'_>,
+        candidates: Vec<Arc<Deployment>>,
+    ) -> Result<Vec<Arc<Deployment>>, Error> {
+        let SelectStage::Strategy(strategy) = stage else {
+            return Ok(candidates);
+        };
+        self.picks.lock().push((
+            strategy.clone(),
+            ctx.scope.clone(),
+            candidates.iter().map(|d| d.id.clone()).collect(),
+        ));
+        let eligible: Vec<Arc<Deployment>> = candidates
+            .into_iter()
+            .filter(|d| !self.exhausted.contains(&d.id.as_str()))
+            .collect();
+        if eligible.is_empty() {
+            return Err(rate_limited().into());
+        }
+        Ok(vec![eligible[0].clone()])
+    }
+
+    async fn find_pre_call_facts(
+        &self,
+        _ctx: &RoutingContext<'_>,
+        _candidates: &[Arc<Deployment>],
+    ) -> Result<PreCallFacts, Error> {
+        Ok(PreCallFacts::default())
+    }
+
+    async fn filter_deployments_by_callbacks(
+        &self,
+        _ctx: &RoutingContext<'_>,
+        candidates: Vec<Arc<Deployment>>,
+    ) -> Result<CallbackFiltered, AttemptError> {
+        Ok(CallbackFiltered {
+            kept: candidates,
+            preferred: None,
+        })
+    }
+
+    async fn allow_fallback(&self, _target: &str) -> Result<bool, AttemptError> {
+        Ok(true)
+    }
+
+    async fn refuses_fallbacks(
+        &self,
+        _level: u32,
+        _entries: &[serde_json::Map<String, Value>],
+    ) -> bool {
+        false
+    }
+
+    async fn sleep(&self, _duration: Duration) {}
+
+    fn observe(&self, _event: &RouterEvent) {}
+
+    fn cache(&self) -> &RecordingCache {
+        &self.cache
+    }
+}
+
+fn priority_usage_config() -> RouterConfig {
+    serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "m-a", "litellm_params": {"model": "openai/gpt-4o", "order": 1}, "model_info": {"id": "a"}},
+            {"model_name": "m-b", "litellm_params": {"model": "openai/gpt-4o", "order": 1}, "model_info": {"id": "b"}},
+            {"model_name": "m-c", "litellm_params": {"model": "openai/gpt-4o", "order": 2}, "model_info": {"id": "c"}},
+        ],
+        "routing_strategy": "usage-based-routing-v2",
+        "num_retries": 0,
+        "routing_groups": [
+            {
+                "group_name": "m-group",
+                "models": ["m-a", "m-b", "m-c"],
+                "routing_strategy": "priority",
+                "model_priorities": {"m-a": 1, "m-b": 1, "m-c": 2},
+            }
+        ],
+    }))
+    .unwrap()
+}
+
+#[rstest]
+#[case::stays_in_tier_one_when_peer_has_capacity(
+    &["a"],
+    "b",
+    vec![(
+        RoutingStrategy::UsageBasedV2,
+        StrategyScope::Default,
+        vec!["a".to_owned(), "b".to_owned()],
+    )]
+)]
+#[case::falls_back_to_tier_two_when_tier_one_exhausted(
+    &["a", "b"],
+    "c",
+    vec![
+        (
+            RoutingStrategy::UsageBasedV2,
+            StrategyScope::Default,
+            vec!["a".to_owned(), "b".to_owned()],
+        ),
+        (
+            RoutingStrategy::UsageBasedV2,
+            StrategyScope::Default,
+            vec!["c".to_owned()],
+        ),
+    ]
+)]
+#[tokio::test]
+async fn a_priority_group_uses_the_configured_strategy_within_its_lowest_available_tier(
+    #[case] exhausted: &'static [&'static str],
+    #[case] expected_served: &str,
+    #[case] expected_picks: Vec<StrategyPick>,
+) {
+    let host = Arc::new(PriorityStrategyHost::new(exhausted));
+    let dynamic: RouterDynamicConfig = serde_json::from_value(json!({"num_retries": 0})).unwrap();
+    let router = Router::new(priority_usage_config(), dynamic).unwrap();
+    let mut req = request();
+    req.model = "m-group".to_owned();
+    let response = router
+        .call(&*host, Op::from("acompletion"), req)
+        .await
+        .unwrap();
+    assert_eq!(response.output.response, expected_served);
+    assert_eq!(*host.served.lock(), vec![expected_served.to_owned()]);
+    assert_eq!(*host.picks.lock(), expected_picks);
 }

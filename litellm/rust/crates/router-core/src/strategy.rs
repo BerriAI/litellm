@@ -1,7 +1,7 @@
 //! Which routing strategy picks for a request, and whose state it reads: a port of
 //! `Router._get_routing_context`. A per-request `routing_strategy` override wins, then the
-//! routing group the resolved model belongs to (called as the group, or as a member of a
-//! non-priority group), then the router's own strategy.
+//! non-priority routing group the resolved model belongs to (called as the group, or as a
+//! member), then the router's own strategy (including within a priority group's active tier).
 
 use litellm_router_types::RoutingStrategy;
 
@@ -81,14 +81,11 @@ pub fn routing_context(
         | ResolveKind::Wildcard => None,
     };
     match group {
-        None => (default.clone(), StrategyScope::Default),
-        Some(group) if crate::routing_groups::is_priority(group) => {
-            (RoutingStrategy::SimpleShuffle, StrategyScope::Default)
-        }
-        Some(group) => (
+        Some(group) if !crate::routing_groups::is_priority(group) => (
             group.routing_strategy.clone(),
             StrategyScope::Group(group.group_name.clone()),
         ),
+        _ => (default.clone(), StrategyScope::Default),
     }
 }
 
@@ -117,5 +114,94 @@ mod tests {
     ) {
         let requested = raw.map(|raw| raw.parse::<RoutingStrategy>().unwrap());
         assert_eq!(request_override(requested.as_ref()), expected);
+    }
+
+    fn priority_registry() -> Registry {
+        let config: crate::RouterConfig = serde_json::from_value(serde_json::json!({
+            "model_list": [
+                {"model_name": "m-a", "litellm_params": {"model": "openai/gpt-4o"}, "model_info": {"id": "a"}},
+                {"model_name": "m-b", "litellm_params": {"model": "openai/gpt-4o"}, "model_info": {"id": "b"}},
+                {"model_name": "m-c", "litellm_params": {"model": "openai/gpt-4o"}, "model_info": {"id": "c"}},
+            ],
+            "routing_groups": [
+                {
+                    "group_name": "m-group",
+                    "models": ["m-a", "m-b", "m-c"],
+                    "routing_strategy": "priority",
+                    "model_priorities": {"m-a": 1, "m-b": 1, "m-c": 2},
+                },
+                {
+                    "group_name": "member-group",
+                    "models": ["m-a"],
+                    "routing_strategy": "latency-based-routing",
+                },
+            ],
+        }))
+        .unwrap();
+        Registry::build(
+            config.model_list,
+            std::collections::BTreeMap::new(),
+            config.routing_groups,
+        )
+        .unwrap()
+    }
+
+    #[rstest]
+    #[case::usage_based_v2(RoutingStrategy::UsageBasedV2)]
+    #[case::least_busy(RoutingStrategy::LeastBusy)]
+    #[case::latency_based(RoutingStrategy::LatencyBased)]
+    #[case::simple_shuffle(RoutingStrategy::SimpleShuffle)]
+    fn priority_group_uses_router_default_strategy(#[case] default: RoutingStrategy) {
+        let registry = priority_registry();
+        assert_eq!(
+            routing_context(
+                &registry,
+                &default,
+                None,
+                &ResolveKind::RoutingGroup,
+                "m-group",
+            ),
+            (default, StrategyScope::Default),
+        );
+    }
+
+    #[rstest]
+    #[case::simple_shuffle(RoutingStrategy::SimpleShuffle)]
+    #[case::least_busy(RoutingStrategy::LeastBusy)]
+    fn priority_group_honours_request_strategy_override(#[case] requested: RoutingStrategy) {
+        let registry = priority_registry();
+        assert_eq!(
+            routing_context(
+                &registry,
+                &RoutingStrategy::UsageBasedV2,
+                Some(&requested),
+                &ResolveKind::RoutingGroup,
+                "m-group",
+            ),
+            (requested, StrategyScope::Override),
+        );
+    }
+
+    #[rstest]
+    #[case::called_as_group(ResolveKind::RoutingGroup, "member-group")]
+    #[case::called_as_member(ResolveKind::Group, "m-a")]
+    fn non_priority_group_keeps_its_own_strategy_and_scope(
+        #[case] kind: ResolveKind,
+        #[case] model_group: &str,
+    ) {
+        let registry = priority_registry();
+        assert_eq!(
+            routing_context(
+                &registry,
+                &RoutingStrategy::UsageBasedV2,
+                None,
+                &kind,
+                model_group,
+            ),
+            (
+                RoutingStrategy::LatencyBased,
+                StrategyScope::Group("member-group".to_owned()),
+            ),
+        );
     }
 }

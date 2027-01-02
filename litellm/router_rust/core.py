@@ -1997,10 +1997,8 @@ class RustCore(
                 None,
             )
         )
-        if group_name is None:
+        if group_name is None or groups[group_name].routing_strategy == "priority":
             return normalize_strategy(self._resolved.routing_strategy), self._selectors.default
-        if groups[group_name].routing_strategy == "priority":
-            return None, None
         group_strategy: Final = normalize_strategy(groups[group_name].routing_strategy)
         return group_strategy, self._selectors.selector_for(group_strategy or "", "group", group_name, None)
 
