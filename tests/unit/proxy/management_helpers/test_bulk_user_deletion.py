@@ -6,15 +6,22 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Final, cast
 
+import fakeredis
 import pytest
 from fastapi import HTTPException
 from pytest_mock import MockerFixture
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 import litellm
+from litellm.caching.redis_cache import RedisCache
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.proxy._types import LiteLLM_TeamTable, LitellmTableNames, LitellmUserRoles, Member, UserAPIKeyAuth
+from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.credential_endpoints.user_provider_credentials import (
+    GithubCopilotUserConnectionPayload,
+    aget_user_provider_credentials,
+)
 from litellm.proxy.list_api.common import ManagementProblem
 from litellm.proxy.management_helpers.bulk_user_deletion import (
     bulk_delete_users,
@@ -25,6 +32,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkDeleteUserRequest
 from litellm.types.proxy.management_endpoints.team_endpoints import BulkTeamMemberDeleteRequest, TeamMemberRef
 from tests.unit.proxy.rust_auth_stores import JwtMapping, RustAuthStores, install_rust_auth_stores
+from tests.unit.redis.stores.auth_cache_double import shared_cache
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
 ADMIN: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-admin")
@@ -64,11 +72,13 @@ def _in(where: Mapping[str, object], field: str) -> set[str] | None:
 def _matches(row: Mapping[str, object], where: Mapping[str, object]) -> bool:
     if "OR" in where:
         return any(_matches(row, clause) for clause in where["OR"])
+    if "AND" in where:
+        return all(_matches(row, clause) for clause in where["AND"])
     return all((wanted := _in(where, field)) is not None and row.get(field) in wanted for field in where)
 
 
 class _Rows:
-    """A list-backed Prisma table supporting the `in`/equality/OR filters the helper issues."""
+    """A list-backed Prisma table supporting the `in`/equality/OR/AND filters the helper issues."""
 
     def __init__(self, rows: Sequence[Mapping[str, object]] = ()) -> None:
         self.rows: list[dict[str, object]] = [dict(r) for r in rows]
@@ -131,6 +141,7 @@ class _Db:
         invitations: Sequence[Mapping[str, object]] = (),
         org_memberships: Sequence[Mapping[str, object]] = (),
         after_user_read: Callable[[dict[str, _UserRow]], None] = lambda _: None,
+        provider_logins: Sequence[Mapping[str, object]] = (),
     ) -> None:
         self.litellm_usertable = _UserTable(users, after_user_read)
         self.litellm_teamtable = _TeamTable(teams)
@@ -139,6 +150,7 @@ class _Db:
         self.litellm_deletedverificationtoken = _Rows()
         self.litellm_invitationlink = _Rows(invitations)
         self.litellm_organizationmembership = _Rows(org_memberships)
+        self.litellm_userprovidercredentials = _Rows(provider_logins)
 
 
 class _Tx:
@@ -180,6 +192,13 @@ class _Tx:
             ]
             keys.rows = [k for k in keys.rows if k not in doomed]
             return [_Record.model_validate(k) for k in doomed]
+        if sql.startswith('DELETE FROM "LiteLLM_UserProviderCredentials"'):
+            assert "WHERE user_id = ANY($1::text[]) RETURNING" in sql and model is not None
+            logins = self._db.litellm_userprovidercredentials
+            owners = cast(Sequence[str], args[0])
+            deleted = [row for row in logins.rows if row["user_id"] in owners]
+            logins.rows = [row for row in logins.rows if row["user_id"] not in owners]
+            return [model.model_validate(row) for row in deleted]
         if 'ORDER BY user_id COLLATE "C" FOR UPDATE' in sql:
             self._on_user_lock(self._db)
             user_ids = [str(user_id) for user_id in cast(Sequence[object], args[0])]
@@ -210,9 +229,14 @@ class _Tx:
         return len(detached)
 
 
-class _ChatDb:
-    def __init__(self, chats: Sequence[Mapping[str, str]]) -> None:
+class _WriterDb:
+    def __init__(self, chats: Sequence[Mapping[str, str]], db: _Db) -> None:
         self.chats = [dict(c) for c in chats]  # mutable-ok: the DELETE below rewrites the table
+        self._db = db
+
+    @property
+    def litellm_userprovidercredentials(self) -> _Rows:
+        return self._db.litellm_userprovidercredentials
 
     async def execute_raw(
         self, sql: str, owners: Sequence[str], key_hashes: Sequence[str], user_ids: Sequence[str]
@@ -240,9 +264,12 @@ class _FakePrisma:
         before_key_delete: Callable[[_Db], None] = lambda _: None,
         after_user_read: Callable[[dict[str, _UserRow]], None] = lambda _: None,
         chats: Sequence[Mapping[str, str]] = (),
+        provider_logins: Sequence[Mapping[str, object]] = (),
     ) -> None:
-        self.db = _Db(users, teams, memberships, tokens, invitations, org_memberships, after_user_read)
-        self.writer_db = _ChatDb(chats)
+        self.db = _Db(
+            users, teams, memberships, tokens, invitations, org_memberships, after_user_read, provider_logins
+        )
+        self.writer_db = _WriterDb(chats, self.db)
         self._on_lock = on_lock
         self._on_user_lock = on_user_lock
         self._before_key_delete = before_key_delete
@@ -740,12 +767,14 @@ async def test_bulk_delete_evicts_jwt_key_mappings_of_the_deleted_users_keys(rus
     assert cache.get_cache(key=kept) is not None
 
 
-async def _delete_through_scim_or_user_delete(prisma: _FakePrisma, user_ids: Sequence[str]) -> object:
+async def _delete_through_scim_or_user_delete(
+    prisma: _FakePrisma, user_ids: Sequence[str], cache: UserApiKeyCache | None = None
+) -> object:
     return await delete_users_from_current_teams(
         prisma_client=prisma,  # pyright: ignore[reportArgumentType]  # fake stands in for PrismaClient
         user_ids=user_ids,
         user_api_key_dict=ADMIN,
-        user_api_key_cache=UserApiKeyCache(),
+        user_api_key_cache=cache or UserApiKeyCache(),
         proxy_logging_obj=None,
         litellm_changed_by=None,
     )
@@ -1473,3 +1502,102 @@ async def test_team_member_removal_deletes_and_evicts_a_key_moved_in_after_it_wa
     assert prisma.db.litellm_verificationtoken.rows == []
     assert sorted(k["token"] for k in prisma.db.litellm_deletedverificationtoken.rows) == ["k1", "k2"]
     assert [cache.get_cache(key=AuthObject.virtual_key(t)) for t in ("k1", "k2")] == [None, None]
+
+
+@pytest.fixture
+def two_workers(monkeypatch: pytest.MonkeyPatch) -> tuple[UserApiKeyCache, UserApiKeyCache]:
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "test-master-key")
+    server: Final = fakeredis.FakeAsyncRedis()
+
+    def worker() -> UserApiKeyCache:
+        redis: Final = RedisCache(host="localhost", port=6379)
+        monkeypatch.setattr(redis, "init_async_client", lambda: server)
+        cache: Final = shared_cache()[0]
+        cache.attach_redis_cache(redis)
+        return cache
+
+    return worker(), worker()
+
+
+def _copilot_login(user_id: str, credential_name: str = "copilot") -> Mapping[str, object]:
+    payload: Final = GithubCopilotUserConnectionPayload(
+        access_token=f"token-of-{user_id}", github_login=f"github-{user_id}"
+    )
+    return {
+        "user_id": user_id,
+        "credential_name": credential_name,
+        "provider": "github_copilot",
+        "credential_b64": encrypt_value_helper(payload.model_dump_json()),
+    }
+
+
+async def _usable_logins(prisma: _FakePrisma, cache: UserApiKeyCache, user_id: str) -> Mapping[str, str]:
+    connections: Final = await aget_user_provider_credentials(
+        prisma,  # pyright: ignore[reportArgumentType]  # fake stands in for PrismaClient
+        cache,
+        user_id,
+        ("copilot", "copilot-eu"),
+    )
+    return {name: connection["access_token"] for name, connection in connections.items()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delete", [_delete, _delete_through_scim_or_user_delete])
+async def test_user_deletes_revoke_the_users_provider_logins_on_every_worker(
+    delete: Callable[..., Awaitable[object]], two_workers: tuple[UserApiKeyCache, UserApiKeyCache]
+) -> None:
+    deleting_worker, other_worker = two_workers
+    prisma: Final = _FakePrisma(
+        users=[_user("u1"), _user("u2"), _user("keep")],
+        provider_logins=[
+            _copilot_login("u1"),
+            _copilot_login("u1", "copilot-eu"),
+            {"user_id": "u1", "credential_name": "claude", "provider": "anthropic", "credential_b64": "sealed"},
+            _copilot_login("u2"),
+            _copilot_login("keep"),
+        ],
+    )
+    assert await _usable_logins(prisma, other_worker, "u1") == {"copilot": "token-of-u1", "copilot-eu": "token-of-u1"}
+    assert await _usable_logins(prisma, other_worker, "u2") == {"copilot": "token-of-u2"}
+    assert await _usable_logins(prisma, other_worker, "keep") == {"copilot": "token-of-keep"}
+
+    _ = await delete(prisma, ["u1", "u2"], cache=deleting_worker)
+
+    assert [(r["user_id"], r["provider"]) for r in prisma.db.litellm_userprovidercredentials.rows] == [
+        ("keep", "github_copilot")
+    ]
+    for worker in two_workers:
+        assert await _usable_logins(prisma, worker, "u1") == {}
+        assert await _usable_logins(prisma, worker, "u2") == {}
+        assert await _usable_logins(prisma, worker, "keep") == {"copilot": "token-of-keep"}
+
+
+@pytest.mark.asyncio
+async def test_a_rolled_back_user_delete_keeps_the_users_provider_logins_working(
+    two_workers: tuple[UserApiKeyCache, UserApiKeyCache],
+) -> None:
+    deleting_worker, other_worker = two_workers
+    prisma: Final = _FakePrisma(users=[_user("u1")], provider_logins=[_copilot_login("u1")], fail_commit=True)
+
+    results: Final = await _delete(prisma, ["u1"], cache=deleting_worker)
+
+    assert [r.success for r in results] == [False]
+    assert await _usable_logins(prisma, other_worker, "u1") == {"copilot": "token-of-u1"}
+
+
+@pytest.mark.asyncio
+async def test_user_delete_succeeds_when_redis_cannot_revoke_the_cached_login(
+    two_workers: tuple[UserApiKeyCache, UserApiKeyCache], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deleting_worker, _ = two_workers
+
+    def unreachable() -> None:
+        raise ConnectionError("redis is down")
+
+    monkeypatch.setattr(deleting_worker.redis_connection, "init_async_client", unreachable)
+    prisma: Final = _FakePrisma(users=[_user("u1")], provider_logins=[_copilot_login("u1")])
+
+    results: Final = await _delete(prisma, ["u1"], cache=deleting_worker)
+
+    assert [r.success for r in results] == [True]
+    assert prisma.db.litellm_userprovidercredentials.rows == []

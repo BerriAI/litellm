@@ -34,6 +34,11 @@ from litellm.proxy.auth.auth_checks import delete_cache_key_objects, get_jwt_key
 from litellm.proxy.chat_store import PrismaChatStore
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.credential_endpoints.user_provider_credentials import (
+    DeletedUserProviderLogin,
+    delete_user_provider_credentials_for_users,
+    invalidate_user_provider_credential_cache,
+)
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
 from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
 from litellm.proxy.list_api.common import PROBLEM_TYPE_BASE, ManagementProblem
@@ -73,7 +78,7 @@ if TYPE_CHECKING:
 
     from litellm.repositories.prisma_protocols import TableActions
 
-_AUDIT_LOG_CONCURRENCY: Final = 10
+_POST_DELETE_CONCURRENCY: Final = 10
 _BATCH_TX_TIMEOUT: Final = timedelta(seconds=60)
 _USER_DELETE_ATTEMPTS: Final = 3
 _GLOBAL_ADMIN_ROLES: Final = frozenset(
@@ -113,6 +118,7 @@ class _UserBatchDeletion:
     removals: Mapping[str, _TeamRemoval]
     deleted_keys: tuple["prisma_models.LiteLLM_VerificationToken", ...]
     jwt_mapping_cache_keys: tuple[str, ...]
+    provider_logins: tuple[DeletedUserProviderLogin, ...]
     deleted_users: int
 
     @property
@@ -137,6 +143,7 @@ _NO_DELETED_KEYS: Final = _DeletedKeys(keys=(), jwt_mapping_cache_keys=())
 @dataclass(frozen=True, slots=True)
 class _DeletedUserRows:
     keys: _DeletedKeys
+    provider_logins: tuple[DeletedUserProviderLogin, ...]
     users: int
 
 
@@ -250,7 +257,7 @@ def _error_message(exc: BaseException) -> str:
 
 
 async def _bounded(awaitables: Iterable[Awaitable[object]]) -> tuple[object | BaseException, ...]:
-    semaphore: Final = asyncio.Semaphore(_AUDIT_LOG_CONCURRENCY)
+    semaphore: Final = asyncio.Semaphore(_POST_DELETE_CONCURRENCY)
 
     async def run(awaitable: Awaitable[object]) -> object:
         async with semaphore:
@@ -484,8 +491,9 @@ async def _delete_user_rows(
     )
     await _org_membership_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
     await _membership_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
+    provider_logins: Final = await delete_user_provider_credentials_for_users(tx, user_ids)
     deleted_users: Final = await _user_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
-    return _DeletedUserRows(keys=deleted_keys, users=deleted_users)
+    return _DeletedUserRows(keys=deleted_keys, provider_logins=provider_logins, users=deleted_users)
 
 
 def _teams_of(
@@ -575,6 +583,7 @@ async def _delete_users_tx(
         deleted_keys=deleted_rows.keys.keys + tuple(k for r in removals.values() for k in r.deleted_keys),
         jwt_mapping_cache_keys=deleted_rows.keys.jwt_mapping_cache_keys
         + tuple(k for r in removals.values() for k in r.jwt_mapping_cache_keys),
+        provider_logins=deleted_rows.provider_logins,
         deleted_users=deleted_rows.users,
     )
 
@@ -627,6 +636,10 @@ async def _after_users_deleted(
     )
     await evict_and_broadcast(cache_keys=deletion.jwt_mapping_cache_keys, user_api_key_cache=user_api_key_cache)
     await evict_and_broadcast(cache_keys=sorted(user_ids), user_api_key_cache=user_api_key_cache)
+    _ = await _bounded(
+        invalidate_user_provider_credential_cache(user_api_key_cache, login.user_id, login.credential_name)
+        for login in deletion.provider_logins
+    )
     from litellm.proxy.proxy_server import spend_counter_store
 
     await drop_committed_spend(spend_counter_store, tuple(user_counter(user_id) for user_id in sorted(user_ids)))
@@ -768,7 +781,11 @@ async def bulk_delete_users(
         )
         if candidates
         else _UserBatchDeletion(
-            removals=MappingProxyType({}), deleted_keys=(), jwt_mapping_cache_keys=(), deleted_users=0
+            removals=MappingProxyType({}),
+            deleted_keys=(),
+            jwt_mapping_cache_keys=(),
+            provider_logins=(),
+            deleted_users=0,
         )
     )
 
