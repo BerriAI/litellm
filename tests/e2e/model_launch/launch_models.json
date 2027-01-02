@@ -3,6 +3,7 @@
     "claude-opus-5-6": ["anthropic", "vertex_ai", "azure_ai", "bedrock"],
     "claude-sonnet-5-6": ["anthropic", "vertex_ai", "azure_ai", "bedrock"],
     "gpt-6.2-sol": ["openai"],
+    "gpt-6.3-astra": ["openai"],
     "gemini-4-neon": ["gemini", "vertex_ai"]
   },
   "not_launched_here": {}

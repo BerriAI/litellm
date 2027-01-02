@@ -1291,6 +1291,7 @@ class CostMapEntry(BaseModel):
     supports_function_calling: bool | None = None
     supports_reasoning: bool | None = None
     supports_response_schema: bool | None = None
+    supports_persistent_reasoning: bool | None = None
 
 
 class CostMap(RootModel[dict[str, CostMapEntry]]):
@@ -1536,6 +1537,7 @@ class ModelInfoBody(BaseModel):
     allowed_fails: int | None = None
     allowed_fails_policy: dict[str, int] | None = None
     token_count_model: TokenCountModelBody | None = None
+    deferred_tools: Literal["passthrough", "native", "emulate", "drop"] | None = None
 
 
 class ModelNewBody(BaseModel):
