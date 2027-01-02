@@ -16,6 +16,7 @@ from redis import Redis
 
 from litellm.caching.redis_cache import RedisCache
 from litellm.constants import REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY
+from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.db_transaction_queue.spend_claim import SpendClaim, SpendClaimLostError, take_spend_claim
 from tests.integration._support.database import scratch_database
@@ -95,7 +96,7 @@ async def _claimed_by_a_worker_that_dies() -> SpendClaim:
 
 
 async def _lose_the_connection_before_commit(ledger: Prisma, claim: SpendClaim) -> None:
-    async with ledger.tx() as transaction:
+    async with db_span("upsert_daily_spend", "LiteLLM_DailyTagSpend"), ledger.tx() as transaction:
         await claim.record_transaction(transaction, ["demo-row"])
         raise ConnectionAbortedError
 
@@ -122,7 +123,7 @@ async def test_a_batch_whose_transaction_never_committed_is_written_by_the_next_
 @pytest.mark.asyncio
 async def test_a_batch_that_committed_before_its_worker_died_is_not_written_again(ledger: Prisma, queue: Redis) -> None:
     claim: Final = await _claimed_by_a_worker_that_dies()
-    async with ledger.tx() as transaction:
+    async with db_span("upsert_daily_spend", "LiteLLM_DailyTagSpend"), ledger.tx() as transaction:
         await claim.record_transaction(transaction, ["demo-row"])
 
     await _tick(ledger)
