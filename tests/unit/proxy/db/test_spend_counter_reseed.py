@@ -24,6 +24,8 @@ from litellm.proxy.db.spend_counter_reseed import SpendCounterReseed
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import (
     SpendCounterStore,
+    model_access_group_counter,
+    tag_counter,
     team_member_counter,
     user_counter,
     user_window_counter,
@@ -53,6 +55,25 @@ async def test_only_a_users_own_counter_reseeds_from_the_user_row(counter_key: s
     users: Final = _FakeFindUniqueTable(row=SimpleNamespace(spend=7.0))
     prisma: Final = SimpleNamespace(db=SimpleNamespace(litellm_usertable=users))
     assert await SpendCounterReseed.from_db(prisma, counter_key) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "counter_key, table, where",
+    [
+        (tag_counter("env:prod"), "litellm_tagtable", {"tag_name": "env:prod"}),
+        (model_access_group_counter("tier:a"), "litellm_modelaccessgroupbudgettable", {"access_group_name": "tier:a"}),
+    ],
+    ids=["tag", "model_access_group"],
+)
+async def test_tag_and_access_group_counters_reseed_from_their_rows(
+    counter_key: str, table: str, where: dict[str, str]
+) -> None:
+    rows: Final = _FakeFindUniqueTable(row=SimpleNamespace(spend=50.0))
+    prisma: Final = SimpleNamespace(db=SimpleNamespace(**{table: rows}))
+
+    assert await SpendCounterReseed.from_db(prisma, counter_key) == 50.0
+    assert rows.where_clauses == [where]
 
 
 @pytest.mark.asyncio

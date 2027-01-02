@@ -897,8 +897,8 @@ async fn seed_cold_counters(
     fallback
 }
 
-/// Whether the database row a counter is named after holds its spend. End user, tag, access group
-/// and key, team and user window counters have none.
+/// Whether the database row a counter is named after holds its spend. An end user's is not read, and
+/// key, team, and user window counters have none.
 fn has_stored_spend(counter: &SpendCounter) -> bool {
     matches!(
         counter,
@@ -908,6 +908,8 @@ fn has_stored_spend(counter: &SpendCounter) -> bool {
             | SpendCounter::User(_)
             | SpendCounter::Org(_)
             | SpendCounter::Project(_)
+            | SpendCounter::Tag(_)
+            | SpendCounter::ModelAccessGroup(_)
             | SpendCounter::CustomerOrg(_)
             | SpendCounter::CustomerTeam(_)
             | SpendCounter::CustomerMember(_)

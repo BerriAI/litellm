@@ -233,8 +233,10 @@ async fn every_cold_counter_seeds_from_its_row_or_the_auth_cache_then_takes_the_
             ("spend:user:u", 30.0),
             ("spend:org:o", 40.0),
             ("spend:project:p", 50.0),
+            ("spend:tag:a", 60.0),
+            ("spend:model_access_group:g", 70.0),
         ]),
-        cached: values(&[("end_user_id:e", 3.0), ("tag:a", 4.0)]),
+        cached: values(&[("end_user_id:e", 3.0), ("tag:a", 4.0), ("tag:b", 5.0)]),
         ..Proxy::default()
     };
     let charged = CounterStep {
@@ -262,9 +264,9 @@ async fn every_cold_counter_seeds_from_its_row_or_the_auth_cache_then_takes_the_
             ("spend:org:o", 42.0),
             ("spend:project:p", 52.0),
             ("spend:end_user:e", 5.0),
-            ("spend:tag:a", 6.0),
-            ("spend:tag:b", 2.0),
-            ("spend:model_access_group:g", 2.0),
+            ("spend:tag:a", 62.0),
+            ("spend:tag:b", 7.0),
+            ("spend:model_access_group:g", 72.0),
         ])
     );
     assert_eq!(

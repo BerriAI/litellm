@@ -3584,15 +3584,14 @@ async def get_current_spend(
     that survived a Redis restart can return a stale-low value loaded from an
     older RDB snapshot; that read is a hit (not a clean miss), so step 3 never
     runs and a key can leak spend past ``max_budget`` indefinitely. The
-    authoritative source depends on the counter: primary key/team/user/org
-    counters read the DB row; per-window counters (``window_start`` supplied)
+    authoritative source depends on the counter: primary key/team/user/org/tag and
+    model access group counters read the DB row; per-window counters (``window_start`` supplied)
     read the maintained window-spend row and only aggregate spend logs when
     that row is missing or stale; end-user counters read ``LiteLLM_EndUserTable``, the
-    row the budget reset zeroes; tag counters have no DB row, so the caller's
-    ``fallback_spend`` (loaded fresh in auth) is authoritative. The DB read is
-    skipped for healthy primary counters (counter at or above recorded spend)
-    and cached in-process for a few seconds, so a persistently stale counter
-    drives at most one read per counter per window rather than one per request.
+    row the budget reset zeroes. The DB read is skipped for healthy primary
+    counters (counter at or above recorded spend) and cached in-process for a
+    few seconds, so a persistently stale counter drives at most one read per
+    counter per window rather than one per request.
     """
     current, verified = (
         (
@@ -3635,8 +3634,7 @@ async def get_current_spend(
             if authoritative > spent:
                 return authoritative
         elif fallback_spend > spent and (verified or not _fail_closed_budget_enforcement()):
-            # nothing to read (tag counters, an end user without a row or a DB client, a
-            # failed read); fallback_spend is the authoritative recorded value loaded in auth.
+            # nothing to read (no row, no DB client, a failed read); fallback_spend is the authoritative recorded value loaded in auth.
             return fallback_spend
 
     # Opt-in hard guarantee: when the spend backing this admit decision came
@@ -3691,7 +3689,7 @@ async def reseed_spend_counter_from_db(counter_key: str) -> bool:
     the read-time floor (_authoritative_floor_spend) converges to the true total
     as the buffer flushes. The point is to restore enforcement to a real floor
     rather than leave the counter deleted and unenforced (the prior fail-open).
-    Counters with no DB row (window/end-user/tag) are left untouched rather than
+    Counters with no DB row to read (window/end-user) are left untouched rather than
     deleted, so enforcement keeps reading whatever value they hold.
     """
     db_spend: Final = await SpendCounterReseed.from_db(prisma_client=prisma_client, counter_key=counter_key)

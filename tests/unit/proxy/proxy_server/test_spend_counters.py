@@ -258,6 +258,40 @@ async def test_get_current_spend_floors_end_user_tag_against_fallback(monkeypatc
     assert [command for command in spend.commands if command.startswith("SETMAX")] == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "counter_key, source, table",
+    [
+        ("spend:tag:cold", AuthObject.tag("cold"), "litellm_tagtable"),
+        ("spend:model_access_group:cold", AuthObject.model_access_group("cold"), "litellm_modelaccessgroupbudgettable"),
+    ],
+    ids=["tag", "model_access_group"],
+)
+@pytest.mark.parametrize("path", ["budget_check", "charge"])
+async def test_a_cold_tag_or_access_group_counter_takes_the_recorded_spend_over_a_stale_cached_one(
+    monkeypatch: pytest.MonkeyPatch,
+    counter_key: str,
+    source: AuthObject,
+    table: str,
+    path: Literal["budget_check", "charge"],
+) -> None:
+    """A lost counter was rebuilt from this worker's cached copy of the tag, so an over-budget tag was admitted
+    again and the low total was then shared with every worker."""
+    spend: Final = _spend_counters(monkeypatch)
+    cache, _ = shared_cache(_SharedAuthRoundTrip({str(source): {"spend": 0.5}}, None))
+    monkeypatch.setattr(ps, "user_api_key_cache", cache)
+    prisma: Final = MagicMock()
+    getattr(prisma.db, table).find_unique = AsyncMock(return_value=MagicMock(spend=50.0))
+    monkeypatch.setattr(ps, "prisma_client", prisma)
+
+    if path == "budget_check":
+        assert await ps.get_current_spend(counter_key=counter_key, fallback_spend=0.5, max_budget=1.0) == 50.0
+    else:
+        await ps.ensure_spend_counter_initialized(counter_key=counter_key, source_cache_key=source)
+
+    assert spend.redis == {counter_key: 50.0}
+
+
 def _make_prisma_with_end_user_row(spend: float | None):
     prisma: Final = MagicMock()
     prisma.db.litellm_endusertable.find_unique = AsyncMock(
