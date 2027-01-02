@@ -44,6 +44,7 @@ function DomainField({
   managed: boolean;
 }) {
   const { t } = useTranslation();
+  const [specificText, setSpecificText] = useState("");
   const modes = [
     { value: "off", label: t("artifacts.settings.off") },
     {
@@ -67,8 +68,10 @@ function DomainField({
         disabled={managed}
         value={value.mode}
         onValueChange={(mode) => {
+          if (mode === value.mode) return;
           if (mode === "off" || mode === "specific" || mode === "any") {
-            onChange({ mode, text: mode === "specific" ? value.text : "" });
+            if (value.mode === "specific") setSpecificText(value.text);
+            onChange({ mode, text: mode === "specific" ? specificText : "" });
           }
         }}
       >

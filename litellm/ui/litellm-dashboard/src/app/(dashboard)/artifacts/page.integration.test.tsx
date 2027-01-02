@@ -167,6 +167,48 @@ describe("Artifacts page", () => {
     );
   });
 
+  it.each(["configured", "typed"])("restores %s image domains after turning them back on", async (source) => {
+    const user = userEvent.setup();
+    useAuthorizedMock.mockReturnValue({ userId: "admin", userRole: "Admin", accessToken: "test" });
+    const listing = {
+      artifacts: [],
+      has_more: false,
+      managed_viewer_fields: [],
+      viewer_policy: {
+        allowed_link_domains: [],
+        allowed_image_domains: ["images.example.org", "cdn.example.org"],
+        allowed_data_origins: [],
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (request: Request) => (request.method === "GET" ? json(listing) : respond(request))),
+    );
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Artifact settings" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const images = dialog.getByRole("combobox", { name: "External images" });
+    const domains = { name: "Image domains" };
+    const expected = source === "typed" ? "draft.example.org" : listing.viewer_policy.allowed_image_domains.join("\n");
+    if (source === "typed") fireEvent.change(dialog.getByRole("textbox", domains), { target: { value: expected } });
+    await user.click(images);
+    await user.click(await screen.findByRole("option", { name: "Off" }));
+    await user.click(images);
+    await user.click(await screen.findByRole("option", { name: "Specific domains" }));
+    expect(dialog.getByRole("textbox", domains)).toHaveValue(expected);
+    const save = dialog.getByRole("button", { name: "Save changes" });
+    if (source === "configured") {
+      expect(save).toBeDisabled();
+      return;
+    }
+    await user.click(save);
+    await waitFor(() =>
+      expect(requests("PATCH")).toEqual([
+        { method: "PATCH", path: "/update/ui_settings", body: { artifact_allowed_image_domains: [expected] } },
+      ]),
+    );
+  });
+
   it.each(["capacity", "links"] as const)("keeps saved %s during a refresh", async (first) => {
     const user = userEvent.setup();
     useAuthorizedMock.mockReturnValue({ userId: "admin", userRole: "Admin", accessToken: "test" });
