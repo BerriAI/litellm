@@ -184,7 +184,8 @@ impl Error {
         match self {
             Self::ModelAccess(_) => StatusCode::FORBIDDEN,
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::InvalidBody(_) | Self::UnknownModel { .. } => StatusCode::BAD_REQUEST,
+            Self::InvalidBody(_) => StatusCode::BAD_REQUEST,
+            Self::UnknownModel { .. } => StatusCode::NOT_FOUND,
             Self::NoDeployments(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::BodyRejected(_) => StatusCode::UNAUTHORIZED,
             Self::Internal | Self::Callback(_) | Self::Credentials(_) => {
@@ -261,6 +262,14 @@ impl Error {
 
     /// A refusal names its own `type` and `code` when the proxy's exception does.
     fn openai_body(&self) -> Value {
+        if matches!(self, Self::UnknownModel { .. }) {
+            return json!({"error": {
+                "message": self.message(),
+                "type": "invalid_request_error",
+                "param": "model",
+                "code": "model_not_found",
+            }});
+        }
         let status = self.status();
         let (kind, code) = match self {
             Self::Refused(refusal) => (refusal.kind.clone(), refusal.code.clone()),
@@ -603,6 +612,22 @@ mod tests {
     }
 
     #[rstest]
+    fn an_unknown_model_has_the_openai_model_not_found_error() {
+        let error = unknown_model();
+
+        assert_eq!(error.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            error.openai_body(),
+            json!({"error": {
+                "message": error.message(),
+                "type": "invalid_request_error",
+                "param": "model",
+                "code": "model_not_found",
+            }})
+        );
+    }
+
+    #[rstest]
     #[case::anthropic_body(
         upstream(529, r#"{"type":"error","error":{"type":"overloaded_error","message":"busy","extra":1}}"#),
         Some("req_1"),
@@ -659,7 +684,7 @@ mod tests {
     )]
     #[case::unknown_model(
         unknown_model(),
-        "invalid_request_error",
+        "not_found_error",
         "/v1/messages: Invalid model name passed in model=nope. Call `/v1/models` to view available models for your key."
     )]
     fn other_failures_get_the_anthropic_envelope_with_their_message(
@@ -749,7 +774,7 @@ mod tests {
     )]
     #[case::invalid_body(invalid_json(), StatusCode::BAD_REQUEST)]
     #[case::missing_model(BodyError::MissingModel.into(), StatusCode::BAD_REQUEST)]
-    #[case::unknown_model(unknown_model(), StatusCode::BAD_REQUEST)]
+    #[case::unknown_model(unknown_model(), StatusCode::NOT_FOUND)]
     #[case::oversized_body(Error::BodyTooLarge, StatusCode::PAYLOAD_TOO_LARGE)]
     #[case::host_protocol(
         litellm_host_http::Error::<InferenceError>::Protocol.into(),

@@ -1456,11 +1456,13 @@ def proxy_exception_from_http_exception(
     existing_fields: Final = getattr(exc, "provider_specific_fields", None) or {}
     merged_fields: Final = {**existing_fields, **structured_fields} if structured_fields else (existing_fields or None)
     error_status: Final = error_status_code(exc, status.HTTP_400_BAD_REQUEST)
+    carried_code: Final = attribute_of(exc, "code")
     return ProxyException(
         message=message,
         type=openai_error_type(exc, error_status),
         param=openai_error_param(exc) or detail_error_param(raw_detail),
         code=error_status,
+        openai_code=carried_code if isinstance(carried_code, str) else None,
         provider_specific_fields=merged_fields,
         headers=under_caller_headers(relayable_headers(exc.headers or {}), headers),
         keep_status=keep_status or _message_beside_kind(raw_detail) is not None,

@@ -4362,6 +4362,8 @@ def proxy_exception_status_code(message: str, code: str) -> str:
 
 
 def openai_error_body_code(carried_code: object, status_code: str) -> str:
+    if carried_code == "model_not_found" and status_code == "404":
+        return "model_not_found"
     return CONTEXT_LENGTH_EXCEEDED_CODE if carried_code == CONTEXT_LENGTH_EXCEEDED_CODE else status_code
 
 

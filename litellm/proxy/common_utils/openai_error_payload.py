@@ -254,6 +254,7 @@ def _proxy_exception(
         type=error_type,
         param=openai_error_param(exc),
         code=answered_status,
+        openai_code=_carried_openai_code(exc),
         headers=under_caller_headers(relayable_raised_headers(exc), caller_headers),
     )
 

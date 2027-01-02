@@ -52,7 +52,7 @@ def test_get_credentials_for_model_rejects_an_unknown_model_without_persisting_t
             llm_router=llm_router, model_id=_RAW_MODEL_WITH_PROMPT, operation_context="file upload"
         )
 
-    assert (raised.value.status_code, handle_exception_on_proxy(raised.value).code) == (400, "400")
+    assert (raised.value.status_code, handle_exception_on_proxy(raised.value).code) == (404, "404")
     assert _RAW_MODEL_WITH_PROMPT in raised.value.detail["error"]
     assert raised.value.retryable_with_model_read_through is False
     assert raised.value.spend_log_error_message.startswith("file upload: ")

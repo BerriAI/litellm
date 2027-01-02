@@ -435,6 +435,10 @@ def _visible_local_model_names(
 
 
 class ProxyModelNotFoundError(HTTPException):
+    type: Final = "invalid_request_error"
+    param: Final = "model"
+    code: Final = "model_not_found"
+
     def __init__(
         self,
         route: str,
@@ -461,7 +465,7 @@ class ProxyModelNotFoundError(HTTPException):
         )
         self.spend_log_error_message: Final = spend_msg
         detail: Final = {"error": detail_msg}
-        super().__init__(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+        super().__init__(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
 
 
 REQUIRED_BODY_PARAMS_BY_ROUTE: Final[Mapping[str, tuple[str, ...]]] = {

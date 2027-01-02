@@ -6735,6 +6735,27 @@ class TestHandleLLMApiExceptionFramingHeaders:
         assert converted.headers == {"Retry-After": "3", "x-litellm-call-id": "call-1"}
 
 
+@pytest.mark.parametrize("retryable", (False, True))
+def test_unknown_model_error_preserves_the_openai_error_fields(retryable: bool) -> None:
+    from litellm.proxy.route_llm_request import ProxyModelNotFoundError
+    from litellm.proxy.utils import handle_exception_on_proxy
+
+    raised: Final = ProxyModelNotFoundError(
+        route="/chat/completions", model_name="does-not-exist", retryable_with_model_read_through=retryable
+    )
+    converted: Final = proxy_exception_from_http_exception(raised, {})
+
+    assert converted.code == "404"
+    assert converted.to_dict() == {
+        "message": raised.detail["error"],
+        "type": "invalid_request_error",
+        "param": "model",
+        "code": "model_not_found",
+        "provider_specific_fields": raised.detail,
+    }
+    assert handle_exception_on_proxy(raised).to_dict()["code"] == "model_not_found"
+
+
 class _FakeClock:
     """Hand-advanced stand-in for time.perf_counter, so the hook's cost is exact and no real time passes."""
 

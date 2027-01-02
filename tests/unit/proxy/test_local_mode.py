@@ -291,7 +291,7 @@ def test_proxy_model_not_found_error_uses_local_hint_when_local_mode_enabled(mon
         model_name="claude-sonnet-4-6",
         available_models=["openai/*", "ollama/llama3.2:latest"],
     )
-    assert err.status_code == 400
+    assert err.status_code == 404
     expected = format_local_model_not_found_hint(
         "/v1/messages",
         "claude-sonnet-4-6",
