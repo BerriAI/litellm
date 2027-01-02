@@ -60,6 +60,7 @@ from litellm.litellm_core_utils.fallback_utils import uses_fallbacks
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.internal_call_metadata import without_logging_record_ids_in_call_kwargs
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     RequestedReasoningEffort,
@@ -314,11 +315,16 @@ _PROVIDERS_VERIFIED_TO_ANSWER_WITHOUT_SEARCH: Final = frozenset(
 )
 
 _PROVIDERS_VERIFIED_TO_ANSWER_CHAT_WITHOUT_SEARCH: Final = _PROVIDERS_VERIFIED_TO_ANSWER_WITHOUT_SEARCH | frozenset(
-    {LlmProviders.AZURE.value, LlmProviders.CHATGPT.value}
+    {LlmProviders.AZURE.value, LlmProviders.CHATGPT.value, LlmProviders.BEDROCK_MANTLE.value}
 )
 
 _PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS: Final = frozenset(
-    {LlmProviders.OPENAI.value, LlmProviders.AZURE.value, LlmProviders.CHATGPT.value}
+    {
+        LlmProviders.OPENAI.value,
+        LlmProviders.AZURE.value,
+        LlmProviders.CHATGPT.value,
+        LlmProviders.BEDROCK_MANTLE.value,
+    }
 )
 
 
@@ -482,6 +488,11 @@ def _tool_choice_once_a_search_ran(
     return tool_choice
 
 
+def _chat_reply_tool_calls(response: object) -> tuple[object, ...]:
+    choices: Final = parts_of(message_field(response, "choices"))
+    return parts_of(message_field(message_field(choices[0], "message"), "tool_calls")) if choices else ()
+
+
 def _without_tool_only_chat_params(tool_params: Mapping[str, object]) -> Mapping[str, object]:
     if tool_params.get("tools") is not None:
         return tool_params
@@ -568,6 +579,7 @@ def _searches_through_web_search_options_on_the_responses_api(
         reasoning_summary=peek_reasoning_summary_aliases(kwargs),
         api_base=api_base,
         base_model=_optional_str(kwargs.get("base_model")),
+        web_search_options=OpenAIWebSearchOptions(),
     ) and _web_search_options_pass_the_param_check(kwargs, model, custom_llm_provider)
 
 
@@ -579,6 +591,8 @@ def _is_bedrock_invoke_claude(model: str, custom_llm_provider: str) -> bool:
 
 
 def _accepts_tool_choice_none(model: str, custom_llm_provider: object) -> bool:
+    if custom_llm_provider == LlmProviders.BEDROCK_MANTLE.value:
+        return False
     if custom_llm_provider != LlmProviders.BEDROCK.value:
         return True
     resolved_model, _ = resolve_model_and_provider_for_metadata(model, LlmProviders.BEDROCK.value)
@@ -1210,6 +1224,17 @@ class WebSearchInterceptionLogger(CustomLogger):
         return tool.get("name")
 
     @classmethod
+    def _calls_to_tools_not_offered(
+        cls, response: object, tools: Sequence[Mapping[str, object]] | None
+    ) -> tuple[Mapping[str, object], ...]:
+        offered: Final = frozenset(cls._tool_name(tool) for tool in tools or ())
+        return tuple(
+            MappingProxyType({"id": message_field(call, "id"), "name": name})
+            for call in _chat_reply_tool_calls(response)
+            if (name := message_field(message_field(call, "function"), "name")) not in offered
+        )
+
+    @classmethod
     def _sync_forced_tool_choice(cls, tool_choice: object, converted_tools: Sequence[Mapping[str, object]]) -> object:
         """Repoint a forced ``tool_choice`` at ``litellm_web_search`` when it
         names a web-search tool that was just converted away.
@@ -1481,13 +1506,14 @@ class WebSearchInterceptionLogger(CustomLogger):
             return False, {}
 
         # Detect WebSearch tool_calls in response (OpenAI format)
-        should_intercept, tool_calls = WebSearchTransformation.transform_request(
+        _, search_calls = WebSearchTransformation.transform_request(
             response=response,
             stream=stream,
             response_format="openai",
         )
+        tool_calls: Final = search_calls if has_websearch_tool else self._calls_to_tools_not_offered(response, tools)
 
-        if not should_intercept:
+        if not tool_calls:
             verbose_logger.debug("WebSearchInterception: No WebSearch tool_calls detected in response")
             return False, {}
 
