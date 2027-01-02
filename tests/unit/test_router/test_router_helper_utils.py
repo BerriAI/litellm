@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import respx
+import time_machine
 from pydantic import BaseModel
 
 import litellm
@@ -1504,6 +1505,56 @@ async def test_get_remaining_model_group_usage_merges_io_and_tpm_headers():
     assert headers["x-ratelimit-remaining-output-tokens"] == 450
     assert headers["x-ratelimit-remaining-tokens"] == 1000
     assert headers["x-ratelimit-remaining-requests"] == 100
+
+
+def _weighted_group(used: tuple[int, int]) -> Router:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "weighted",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake", "weighted_tpm": 600},
+                "model_info": {"id": "weighted-1"},
+            },
+            {
+                "model_name": "weighted",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake"},
+                "model_info": {"id": "weighted-2", "weighted_tpm": 400},
+            },
+        ],
+    )
+    usage: Final = router._core._usage  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # the store the router counts io tokens in
+    minute: Final = datetime.now(timezone.utc).strftime("%H-%M")
+    for (deployment_id, model), tokens in zip(
+        (("weighted-1", "openai/gpt-4o-mini"), ("weighted-2", "openai/gpt-4o")), used, strict=True
+    ):
+        usage.set_local(UsageCounter("global_router", deployment_id, model, minute, "wtpm"), tokens)
+    return router
+
+
+def _weighted_headers(remaining: int) -> dict[str, int]:
+    return {
+        "x-ratelimit-limit-weighted-tokens": 1000,
+        "x-ratelimit-remaining-weighted-tokens": remaining,
+        "x-ratelimit-reset-weighted-tokens": 43,
+    }
+
+
+@pytest.mark.asyncio
+@time_machine.travel("2026-01-01T12:00:17Z", tick=False)
+@pytest.mark.parametrize(("used", "remaining"), [((30, 70), 900), ((0, 1200), 0)], ids=["within", "past-the-limit"])
+async def test_a_groups_weighted_token_headers_sum_its_deployments(used: tuple[int, int], remaining: int) -> None:
+    headers: Final = await _weighted_group(used).get_remaining_model_group_usage("weighted")
+
+    assert headers == _weighted_headers(remaining)
+
+
+@time_machine.travel("2026-01-01T12:00:17Z", tick=False)
+def test_a_sync_response_carries_the_weighted_token_headers() -> None:
+    response: Final = _weighted_group((30, 70)).completion(
+        model="weighted", messages=[{"role": "user", "content": "ping"}], max_tokens=5, mock_response="pong"
+    )
+
+    assert _ratelimit_headers(response) == _weighted_headers(900)
 
 
 class _HeaderlessResponse(BaseModel):

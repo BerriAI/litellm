@@ -98,6 +98,17 @@ class TestModelInfoDefaultLimitsInResponse:
         assert result["litellm_params"]["default_api_key_tpm_limit"] == 100
         assert result["litellm_params"]["default_api_key_rpm_limit"] == 200
 
+    def test_output_token_weight_is_shown_as_the_configured_number(self):
+        deployment = Deployment(
+            model_name="model1",
+            litellm_params=LiteLLM_Params(model="openai/model1", weighted_tpm=1000, output_token_weight=2.5),
+            model_info=ModelInfo(),
+        )
+
+        shown = _get_proxy_model_info(model=deployment.model_dump(exclude_none=True))["litellm_params"]
+
+        assert (shown["weighted_tpm"], shown["output_token_weight"]) == (1000, 2.5)
+
 
 class TestModelInfoEndpointWithRouter:
     """

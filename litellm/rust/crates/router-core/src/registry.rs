@@ -340,8 +340,8 @@ impl Deployment {
 
     /// Whether the deployment declares a limit the router counts per-minute usage for
     /// (`_deployment_tracks_usage` and `deployment_has_io_token_limits`, without the limits only
-    /// the model catalog knows, which the host decides by): `tpm` or `rpm`, `itpm` or `otpm`, on
-    /// the entry itself, in `litellm_params` or in `model_info`.
+    /// the model catalog knows, which the host decides by): `tpm`, `rpm`, `itpm`, `otpm`, or
+    /// `weighted_tpm`, on the entry itself, in `litellm_params` or in `model_info`.
     pub fn tracks_usage(&self) -> bool {
         self.params.tpm.is_some()
             || self.params.rpm.is_some()
@@ -358,12 +358,13 @@ impl Deployment {
         }
     }
 
-    /// `deployment_has_io_token_limits`: `itpm` or `otpm` on the entry itself, in `litellm_params`
-    /// or in `model_info`.
+    /// `deployment_has_io_token_limits`: `itpm`, `otpm`, or `weighted_tpm` on the entry itself, in
+    /// `litellm_params` or in `model_info`.
     pub fn has_io_token_limits(&self) -> bool {
         self.params.itpm.is_some()
             || self.params.otpm.is_some()
-            || self.declares_any_key(&["itpm", "otpm"])
+            || self.params.weighted_tpm.is_some()
+            || self.declares_any_key(&["itpm", "otpm", "weighted_tpm"])
     }
 
     /// Whether the entry itself or its `model_info` sets one of `keys` to a value.
@@ -1464,9 +1465,12 @@ mod tests {
     #[case::none(json!({}), json!({}), json!({}), false)]
     #[case::params_rpm(json!({"rpm": 1}), json!({}), json!({}), true)]
     #[case::params_itpm(json!({"itpm": 1}), json!({}), json!({}), true)]
+    #[case::params_weighted_tpm(json!({"weighted_tpm": 1}), json!({}), json!({}), true)]
+    #[case::params_output_token_weight_alone(json!({"output_token_weight": 5}), json!({}), json!({}), false)]
     #[case::model_info_rpm(json!({}), json!({"rpm": 1}), json!({}), true)]
     #[case::model_info_tpm(json!({}), json!({"tpm": 1}), json!({}), true)]
     #[case::model_info_otpm(json!({}), json!({"otpm": 1}), json!({}), true)]
+    #[case::model_info_weighted_tpm(json!({}), json!({"weighted_tpm": 1}), json!({}), true)]
     #[case::model_info_null(json!({}), json!({"rpm": null}), json!({}), false)]
     #[case::top_level_tpm(json!({}), json!({}), json!({"tpm": 1}), true)]
     fn a_limit_anywhere_on_the_deployment_tracks_usage(

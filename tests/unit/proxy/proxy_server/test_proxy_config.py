@@ -6951,6 +6951,20 @@ def test_ProxyConfig_decrypt_model_list_from_db_returns_decrypted(monkeypatch):
     }
 
 
+def test_ProxyConfig_decrypt_model_list_from_db_loads_a_row_with_an_unusable_output_token_weight():
+    row = SimpleNamespace(
+        model_id="m-1",
+        model_name="weighted",
+        model_info={"id": "m-1"},
+        litellm_params={"model": "gpt-4", "weighted_tpm": 1000, "output_token_weight": 0},
+        blocked=False,
+    )
+
+    loaded = ProxyConfig().decrypt_model_list_from_db(new_models=[row])
+
+    assert [entry["litellm_params"]["output_token_weight"] for entry in loaded] == [0]
+
+
 def test_ProxyConfig_decrypt_model_list_from_db_resolves_env_refs_after_db_decrypt(
     monkeypatch,
 ):

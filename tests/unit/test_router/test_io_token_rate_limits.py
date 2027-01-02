@@ -7,6 +7,7 @@ import contextvars
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import asdict
 from datetime import datetime, timezone
+from decimal import Context, localcontext
 from types import MappingProxyType
 from typing import Final, Literal
 from unittest.mock import AsyncMock
@@ -30,6 +31,9 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     ITPM_RESERVED_KEY,
     OTPM_COUNTER_KEY,
     OTPM_RESERVED_KEY,
+    OUTPUT_TOKEN_WEIGHT_KEY,
+    WTPM_COUNTER_KEY,
+    WTPM_RESERVED_KEY,
     _explicit_max_tokens,
     _reservation_value,
     async_admit_io_token_turn,
@@ -42,6 +46,7 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     io_token_refund_failure,
     refund_stale_reservation_before_retry,
     set_io_token_rate_limit_request_kwargs,
+    without_io_token_limits,
 )
 from litellm.router_utils.pre_call_checks.model_rate_limit_check import (
     ModelRateLimitingCheck,
@@ -63,7 +68,7 @@ def _memory_usage() -> RouterUsageStore:
     return RouterUsageStore(connect(None).router_usage())
 
 
-def _io(deployment_id: str, model: str, kind: Literal["itpm", "otpm"], window: str) -> UsageCounter:
+def _io(deployment_id: str, model: str, kind: Literal["itpm", "otpm", "wtpm"], window: str) -> UsageCounter:
     return UsageCounter("global_router", deployment_id, model, window, kind)
 
 
@@ -1667,15 +1672,26 @@ async def test_success_settles_a_reservation_held_only_in_litellm_params_metadat
 
 _TURN_AT: Final = datetime(2026, 1, 1, 12, 34, 56, tzinfo=timezone.utc)
 _EMPTY_TURN: Final[Mapping[str, object]] = MappingProxyType({})
-_EMPTY_TURN_TOKENS: Final = MappingProxyType({"itpm": 1, "otpm": 0})
-_ACTUAL_TOKENS: Final = {"itpm": 5, "otpm": 2}
+_EMPTY_TURN_TOKENS: Final = MappingProxyType({"itpm": 1, "otpm": 0, "wtpm": 1})
+_TURN_USAGE: Final = (5, 2)
+_ACTUAL_TOKENS: Final = {"itpm": 5, "otpm": 2, "wtpm": 5 + 7}
+_LIMIT_SETTINGS: Final = MappingProxyType(
+    {"itpm": {"itpm": 100}, "otpm": {"otpm": 100}, "wtpm": {"weighted_tpm": 100, "output_token_weight": 3.5}}
+)
+_LIMIT_LABELS: Final = MappingProxyType({"itpm": "ITPM", "otpm": "OTPM", "wtpm": "Weighted TPM"})
+_STASHED_COUNTER_KEYS: Final = MappingProxyType(
+    {"itpm": ITPM_COUNTER_KEY, "otpm": OTPM_COUNTER_KEY, "wtpm": WTPM_COUNTER_KEY}
+)
 
 
 def _turn_deployment(kind: str) -> dict[str, object]:
-    return {"litellm_params": {"model": "openai/gpt-5-mini", kind: 100}, "model_info": {"id": f"ws-turn-{kind}"}}
+    return {
+        "litellm_params": {"model": "openai/gpt-5-mini", **_LIMIT_SETTINGS[kind]},
+        "model_info": {"id": f"ws-turn-{kind}"},
+    }
 
 
-def _turn_key(kind: Literal["itpm", "otpm"], minute: str = "12-34") -> UsageCounter:
+def _turn_key(kind: Literal["itpm", "otpm", "wtpm"], minute: str = "12-34") -> UsageCounter:
     return _io(f"ws-turn-{kind}", "openai/gpt-5-mini", kind, minute)
 
 
@@ -1687,35 +1703,33 @@ def settled_on_the_turn_s_minute(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["itpm", "otpm"])
+@pytest.mark.parametrize("kind", ["itpm", "otpm", "wtpm"])
 @pytest.mark.parametrize("used", [100, 101, 250])
 async def test_turn_admission_refuses_once_the_minutes_tokens_reach_the_limit(kind: str, used: int) -> None:
     usage: Final = _memory_usage()
     usage.increment_local(CounterIncrement(_turn_key(kind), used, 60))
 
     with pytest.raises(
-        litellm.RateLimitError, match=f"{kind.upper()} limit=100, current usage={used + _EMPTY_TURN_TOKENS[kind]}"
+        litellm.RateLimitError,
+        match=f"{_LIMIT_LABELS[kind]} limit=100, current usage={used + _EMPTY_TURN_TOKENS[kind]}",
     ):
         await async_admit_io_token_turn(usage, _turn_deployment(kind), _TURN_AT, _EMPTY_TURN)
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("settled_on_the_turn_s_minute")
-@pytest.mark.parametrize("kind", ["itpm", "otpm"])
+@pytest.mark.parametrize("kind", ["itpm", "otpm", "wtpm"])
 @pytest.mark.parametrize("used", [0, 1, 99])
 async def test_an_admitted_turn_reserves_nothing_and_counts_its_actual_tokens(kind: str, used: int) -> None:
     usage: Final = _memory_usage()
     usage.increment_local(CounterIncrement(_turn_key(kind), used, 60))
-    actual: Final = _ACTUAL_TOKENS
 
     reservation: Final = await async_admit_io_token_turn(usage, _turn_deployment(kind), _TURN_AT, _EMPTY_TURN)
-    counter_key: Final = _counter_in(reservation[ITPM_COUNTER_KEY if kind == "itpm" else OTPM_COUNTER_KEY])
+    counter_key: Final = _counter_in(reservation[_STASHED_COUNTER_KEYS[kind]])
     assert usage.get_local(counter_key) == used
-    await async_io_token_reconcile_success(
-        usage, _proxy_success_kwargs(reservation), _reply_using(actual["itpm"], actual["otpm"])
-    )
+    await async_io_token_reconcile_success(usage, _proxy_success_kwargs(reservation), _reply_using(*_TURN_USAGE))
 
-    assert usage.get_local(counter_key) == used + actual[kind]
+    assert usage.get_local(counter_key) == used + _ACTUAL_TOKENS[kind]
 
 
 @pytest.mark.asyncio
@@ -1734,7 +1748,7 @@ async def test_a_turn_without_io_token_counters_is_admitted_with_nothing_to_sett
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("settled_on_the_turn_s_minute")
-@pytest.mark.parametrize("kind", ["itpm", "otpm"])
+@pytest.mark.parametrize("kind", ["itpm", "otpm", "wtpm"])
 @pytest.mark.parametrize("used_by_others", [0, 1, 99])
 async def test_a_socket_open_reserves_nothing_and_its_first_turn_counts_its_actual_tokens_on_its_own_minute(
     kind: str, used_by_others: int
@@ -1749,28 +1763,26 @@ async def test_a_socket_open_reserves_nothing_and_its_first_turn_counts_its_actu
 
     opened_with: Final = socket_open["metadata"]
     assert isinstance(opened_with, dict)
-    await async_io_token_reconcile_success(
-        usage, _proxy_success_kwargs(opened_with), _reply_using(_ACTUAL_TOKENS["itpm"], _ACTUAL_TOKENS["otpm"])
-    )
+    await async_io_token_reconcile_success(usage, _proxy_success_kwargs(opened_with), _reply_using(*_TURN_USAGE))
 
     assert usage.get_local(_turn_key(kind)) == used_by_others + _ACTUAL_TOKENS[kind]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["itpm", "otpm"])
+@pytest.mark.parametrize("kind", ["itpm", "otpm", "wtpm"])
 async def test_a_turn_is_refused_on_this_instance_s_count_when_reading_the_shared_counter_fails(
-    kind: Literal["itpm", "otpm"],
+    kind: Literal["itpm", "otpm", "wtpm"],
 ) -> None:
     usage: Final = usage_store(FakeUsageHandle(local={_turn_key(kind): 100}, redis={}, redis_down=True))
 
     with pytest.raises(
-        litellm.RateLimitError, match=f"{kind.upper()} limit=100, current usage={100 + _EMPTY_TURN_TOKENS[kind]}"
+        litellm.RateLimitError, match=f"{_LIMIT_LABELS[kind]} limit=100, current usage={100 + _EMPTY_TURN_TOKENS[kind]}"
     ):
         await async_admit_io_token_turn(usage, _turn_deployment(kind), _TURN_AT, _EMPTY_TURN)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["itpm", "otpm"])
+@pytest.mark.parametrize("kind", ["itpm", "otpm", "wtpm"])
 @pytest.mark.parametrize("delivery", ["async", "sync"])
 async def test_a_turn_finishing_in_the_next_minute_counts_its_actual_tokens_on_that_minute(
     kind: str, delivery: str, monkeypatch: pytest.MonkeyPatch
@@ -1786,7 +1798,7 @@ async def test_a_turn_finishing_in_the_next_minute_counts_its_actual_tokens_on_t
         ModelRateLimitingCheck(usage=usage),
         delivery,
         _proxy_success_kwargs(reservation),
-        _reply_using(_ACTUAL_TOKENS["itpm"], _ACTUAL_TOKENS["otpm"]),
+        _reply_using(*_TURN_USAGE),
     )
 
     assert [usage.get_local(_turn_key(kind, minute)) for minute in ("12-34", "12-35")] == [
@@ -1881,21 +1893,43 @@ _INPUT_PAST_40_TOKENS: Final = "Write one plain sentence about how the ocean tid
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["itpm", "wtpm"])
 @pytest.mark.parametrize(("used", "admitted"), [(99, True), (100, False)])
-async def test_a_warmup_turn_is_not_refused_for_its_own_input(used: int, admitted: bool) -> None:
+async def test_a_warmup_turn_is_not_refused_for_its_own_input(
+    used: int, admitted: bool, kind: Literal["itpm", "wtpm"]
+) -> None:
     usage: Final = _memory_usage()
-    usage.increment_local(CounterIncrement(_turn_key("itpm"), used, 60))
+    usage.increment_local(CounterIncrement(_turn_key(kind), used, 60))
     warmup: Final = {"input": _INPUT_PAST_40_TOKENS * 4, "generate": False}
 
     if admitted:
-        await async_admit_io_token_turn(usage, _turn_deployment("itpm"), _TURN_AT, warmup)
+        await async_admit_io_token_turn(usage, _turn_deployment(kind), _TURN_AT, warmup)
         return
     with pytest.raises(litellm.RateLimitError):
-        await async_admit_io_token_turn(usage, _turn_deployment("itpm"), _TURN_AT, warmup)
+        await async_admit_io_token_turn(usage, _turn_deployment(kind), _TURN_AT, warmup)
 
 
-def _socket_deployment(deployment_id: str) -> dict[str, object]:
-    return {"litellm_params": {"model": "openai/gpt-5-mini", "itpm": 100}, "model_info": {"id": deployment_id}}
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["itpm", "wtpm"])
+@pytest.mark.parametrize(("used", "has_room"), [(90, True), (100, False)])
+async def test_a_turn_whose_input_does_not_fit_is_refused_naming_whether_a_smaller_turn_would(
+    kind: Literal["itpm", "wtpm"], used: int, has_room: bool
+) -> None:
+    usage: Final = _memory_usage()
+    usage.increment_local(CounterIncrement(_turn_key(kind), used, 60))
+
+    with pytest.raises(litellm.RateLimitError, match=f"{_LIMIT_LABELS[kind]} limit=100, current usage=") as refused:
+        await async_admit_io_token_turn(usage, _turn_deployment(kind), _TURN_AT, {"input": _INPUT_PAST_40_TOKENS})
+
+    assert getattr(refused.value, "deployment_has_itpm_room") is has_room
+    assert usage.get_local(_turn_key(kind)) == used
+
+
+def _socket_deployment(deployment_id: str, kind: str) -> dict[str, object]:
+    return {
+        "litellm_params": {"model": "openai/gpt-5-mini", **_LIMIT_SETTINGS[kind]},
+        "model_info": {"id": deployment_id},
+    }
 
 
 _SOCKET_TURN: Final = {
@@ -1906,6 +1940,7 @@ _SOCKET_TURN: Final = {
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["itpm", "wtpm"])
 @pytest.mark.parametrize(
     ("used_a", "used_b", "request_kwargs", "kept"),
     [
@@ -1920,15 +1955,15 @@ _SOCKET_TURN: Final = {
     ],
 )
 async def test_a_socket_turn_is_routed_to_a_deployment_with_room_for_it(
-    used_a: int, used_b: int, request_kwargs: Mapping[str, object], kept: list[str]
+    used_a: int, used_b: int, request_kwargs: Mapping[str, object], kept: list[str], kind: Literal["itpm", "wtpm"]
 ) -> None:
     usage: Final = _memory_usage()
-    usage.increment_local(CounterIncrement(_io("a", "openai/gpt-5-mini", "itpm", "12-34"), used_a, 60))
-    usage.increment_local(CounterIncrement(_io("b", "openai/gpt-5-mini", "itpm", "12-34"), used_b, 60))
+    usage.increment_local(CounterIncrement(_io("a", "openai/gpt-5-mini", kind, "12-34"), used_a, 60))
+    usage.increment_local(CounterIncrement(_io("b", "openai/gpt-5-mini", kind, "12-34"), used_b, 60))
     check: Final = ModelRateLimitingCheck(usage=usage, clock=lambda: _TURN_AT)
 
     remaining: Final = await check.async_filter_deployments(
-        "g", [_socket_deployment("a"), _socket_deployment("b")], None, dict(request_kwargs)
+        "g", [_socket_deployment("a", kind), _socket_deployment("b", kind)], None, dict(request_kwargs)
     )
 
     assert [deployment["model_info"]["id"] for deployment in remaining] == kept
@@ -2463,3 +2498,367 @@ def test_a_sync_output_cap_too_large_for_the_store_to_count_is_refused_instead_o
 
     with pytest.raises(litellm.RateLimitError, match="OTPM limit=50"):
         check.pre_call_check(_otpm_limited_deployment())
+
+
+def _weighted_deployment(**limits: object) -> dict[str, object]:
+    return {
+        "litellm_params": {"model": UNMAPPED_MODEL, **limits},
+        "model_info": {"id": "weighted-id"},
+        "model_name": "weighted",
+    }
+
+
+def _weighted_key(kind: Literal["itpm", "otpm", "wtpm"], minute: str = "12-34") -> UsageCounter:
+    return _io("weighted-id", UNMAPPED_MODEL, kind, minute)
+
+
+async def _admit(
+    check: ModelRateLimitingCheck, deployment: dict[str, object], asynchronous: bool, **params: object
+) -> dict[str, object]:
+    """The request kwargs `deployment` admitted, holding what it reserved."""
+    request: Final[dict[str, object]] = {"messages": PROXY_MESSAGES, "metadata": {}, **params}
+    set_io_token_rate_limit_request_kwargs(request, metadata_channel="metadata")
+    if asynchronous:
+        await check.async_pre_call_check(deployment)
+    else:
+        check.pre_call_check(deployment)
+    return request
+
+
+_PROXY_MESSAGES_TOKENS: Final = litellm.token_counter(model=UNMAPPED_MODEL, messages=PROXY_MESSAGES)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("settled_on_the_turn_s_minute")
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["async", "sync"])
+@pytest.mark.parametrize(
+    ("params", "reserved_output"),
+    [
+        pytest.param({"max_tokens": 40}, 40, id="request-max-tokens"),
+        pytest.param({}, int(1000 * NO_MAX_TOKENS_TPM_RESERVATION_FRACTION), id="default-output-reservation"),
+    ],
+)
+async def test_a_weighted_budget_reserves_estimated_input_and_output_at_one_x(
+    asynchronous: bool, params: dict[str, object], reserved_output: int
+) -> None:
+    usage: Final = _memory_usage()
+
+    await _admit(
+        ModelRateLimitingCheck(usage=usage),
+        _weighted_deployment(weighted_tpm=1000, output_token_weight=10),
+        asynchronous,
+        **params,
+    )
+
+    assert usage.snapshot() == {
+        f"global_router:weighted-id:{UNMAPPED_MODEL}:wtpm:12-34": _PROXY_MESSAGES_TOKENS + reserved_output
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("settled_on_the_turn_s_minute")
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["async", "sync"])
+@pytest.mark.parametrize(
+    ("deployment_cap", "request_caps", "weighted_output", "otpm_output"),
+    [
+        pytest.param({"max_tokens": 600}, {}, 600, 250, id="cap-above-the-default"),
+        pytest.param({"max_completion_tokens": 600}, {}, 600, 250, id="completion-cap-above-the-default"),
+        pytest.param({"max_tokens": 40}, {}, 40, 40, id="cap-below-the-default"),
+        pytest.param({"max_tokens": 600}, {"max_tokens": 30}, 30, 30, id="request-cap-first"),
+        pytest.param({"max_output_tokens": 600}, {}, 250, 250, id="cap-chat-does-not-send"),
+    ],
+)
+async def test_a_weighted_budget_holds_the_deployment_cap_in_full_where_otpm_holds_the_smaller_default(
+    asynchronous: bool,
+    deployment_cap: dict[str, object],
+    request_caps: dict[str, object],
+    weighted_output: int,
+    otpm_output: int,
+) -> None:
+    usage: Final = _memory_usage()
+
+    await _admit(
+        ModelRateLimitingCheck(usage=usage),
+        _weighted_deployment(weighted_tpm=1000, otpm=1000, **deployment_cap),
+        asynchronous,
+        **request_caps,
+    )
+
+    assert usage.get_local(_weighted_key("wtpm")) == _PROXY_MESSAGES_TOKENS + weighted_output
+    assert usage.get_local(_weighted_key("otpm")) == otpm_output
+
+
+@pytest.mark.usefixtures("settled_on_the_turn_s_minute")
+def test_a_responses_request_without_a_cap_holds_the_deployment_max_output_tokens_in_full() -> None:
+    usage: Final = _memory_usage()
+    text: Final = "hello there"
+    set_io_token_rate_limit_request_kwargs({"input": text, "metadata": {}}, metadata_channel="metadata")
+
+    ModelRateLimitingCheck(usage=usage).pre_call_check(_weighted_deployment(weighted_tpm=1000, max_output_tokens=600))
+
+    assert usage.get_local(_weighted_key("wtpm")) == litellm.token_counter(model=UNMAPPED_MODEL, text=text) + 600
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["async", "sync"])
+async def test_a_deployment_cap_above_its_weighted_budget_refuses_a_request_without_a_cap(asynchronous: bool) -> None:
+    check: Final = ModelRateLimitingCheck(usage=_memory_usage())
+
+    with pytest.raises(litellm.RateLimitError, match="Weighted TPM limit=1000"):
+        await _admit(check, _weighted_deployment(weighted_tpm=1000, max_tokens=2000), asynchronous)
+
+
+_CACHED_CLAUDE_REPLY: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "type": "message",
+        "usage": {
+            "input_tokens": 20,
+            "cache_creation_input_tokens": 30,
+            "cache_read_input_tokens": 1000,
+            "output_tokens": 50,
+        },
+    }
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("settled_on_the_turn_s_minute")
+@pytest.mark.parametrize("delivery", ["async", "sync"])
+@pytest.mark.parametrize(
+    ("limits", "counted"),
+    [
+        pytest.param({}, 20 + 30 + 50, id="no-weight-counts-output-once"),
+        pytest.param({"output_token_weight": 5}, 20 + 30 + 250, id="whole-weight"),
+        pytest.param({"output_token_weight": 0.25}, 20 + 30 + 13, id="fraction-rounds-up"),
+        pytest.param({"output_token_weight": 1.1}, 20 + 30 + 55, id="exact-product-is-not-rounded-up"),
+    ],
+)
+async def test_a_weighted_budget_counts_input_cache_writes_and_weighted_output_once_answered(
+    delivery: str, limits: dict[str, object], counted: int
+) -> None:
+    usage: Final = _memory_usage()
+    check: Final = ModelRateLimitingCheck(usage=usage)
+    usage.increment_local(CounterIncrement(_weighted_key("wtpm"), 7, 60))
+    request: Final = await _admit(
+        check, _weighted_deployment(weighted_tpm=1000, **limits), delivery == "async", max_tokens=400
+    )
+
+    with localcontext(Context(prec=2)):
+        await _deliver_success(check, delivery, request, dict(_CACHED_CLAUDE_REPLY))
+
+    settled: Final = usage.get_local(_weighted_key("wtpm"))
+    assert settled == 7 + counted
+    assert isinstance(settled, int)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("settled_on_the_turn_s_minute")
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["async", "sync"])
+async def test_a_failed_request_gives_its_weighted_reservation_back(asynchronous: bool) -> None:
+    usage: Final = _memory_usage()
+    check: Final = ModelRateLimitingCheck(usage=usage)
+    usage.increment_local(CounterIncrement(_weighted_key("wtpm"), 7, 60))
+    request: Final = await _admit(
+        check, _weighted_deployment(weighted_tpm=1000, output_token_weight=10), asynchronous, max_tokens=400
+    )
+    held: Final = usage.get_local(_weighted_key("wtpm"))
+
+    if asynchronous:
+        await check.async_log_failure_event(request, None, None, None)
+    else:
+        check.log_failure_event(request, None, None, None)
+
+    assert held == 7 + _PROXY_MESSAGES_TOKENS + 400
+    assert usage.get_local(_weighted_key("wtpm")) == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("settled_on_the_turn_s_minute")
+async def test_a_retry_refunds_the_weighted_reservation_its_previous_attempt_left_behind() -> None:
+    usage: Final = _memory_usage()
+    request: Final = await _admit(
+        ModelRateLimitingCheck(usage=usage), _weighted_deployment(weighted_tpm=1000), True, max_tokens=400
+    )
+
+    refund_stale_reservation_before_retry(usage, request)
+
+    assert usage.get_local(_weighted_key("wtpm")) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("settled_on_the_turn_s_minute")
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["async", "sync"])
+async def test_a_request_over_the_weighted_budget_is_refused_and_hands_back_its_itpm_and_otpm(
+    asynchronous: bool,
+) -> None:
+    usage: Final = _memory_usage()
+    check: Final = ModelRateLimitingCheck(usage=usage)
+    deployment: Final = _weighted_deployment(itpm=1000, otpm=1000, weighted_tpm=500, output_token_weight=10)
+    for kind, used in (("itpm", 3), ("otpm", 5), ("wtpm", 101)):
+        usage.increment_local(CounterIncrement(_weighted_key(kind), used, 60))
+    before: Final = usage.snapshot()
+
+    over: Final = 101 + _PROXY_MESSAGES_TOKENS + 400
+    with pytest.raises(litellm.RateLimitError, match=f"Weighted TPM limit=500, current usage={over}") as refused:
+        await _admit(check, deployment, asynchronous, max_tokens=400)
+
+    assert refused.value.response.headers["retry-after"] == "60"
+    assert usage.snapshot() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("limits", "named"),
+    [
+        pytest.param({"itpm": 1000}, "itpm/otpm", id="without-weighted-tpm"),
+        pytest.param({"weighted_tpm": 1000}, "itpm/otpm/weighted_tpm", id="with-weighted-tpm"),
+    ],
+)
+async def test_the_coexistence_warning_names_weighted_tpm_only_for_a_deployment_that_sets_it(
+    limits: dict[str, object], named: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("WARNING", logger="LiteLLM Router"):
+        await _admit(ModelRateLimitingCheck(usage=_memory_usage()), _weighted_deployment(rpm=5, **limits), True)
+
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Deployment 'weighted-id' configures {named} alongside tpm/rpm; "
+        "both limit types are enforced on this deployment"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("settled_on_the_turn_s_minute")
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["async", "sync"])
+@pytest.mark.parametrize(
+    ("place", "weight", "type_name"),
+    [
+        ("litellm_params", 0, "float"),
+        ("litellm_params", -0.5, "float"),
+        ("litellm_params", float("nan"), "float"),
+        ("model_info", 0, "int"),
+        ("model_info", -0.5, "float"),
+        ("model_info", "ten", "str"),
+        ("entry", 0, "int"),
+        ("entry", -0.5, "float"),
+    ],
+)
+async def test_an_invalid_weight_still_loads_counts_output_once_and_warns_once(
+    asynchronous: bool, place: str, weight: object, type_name: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    deployment_id: Final = f"rejected-{place}-{weight}-{asynchronous}"
+    setting: Final = {"output_token_weight": weight}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "weighted",
+                "litellm_params": {
+                    "model": UNMAPPED_MODEL,
+                    "api_key": "fake",
+                    "weighted_tpm": 1000,
+                    **(setting if place == "litellm_params" else {}),
+                },
+                "model_info": {"id": deployment_id, **(setting if place == "model_info" else {})},
+                **(setting if place == "entry" else {}),
+            }
+        ]
+    )
+    usage: Final = _memory_usage()
+    check: Final = ModelRateLimitingCheck(usage=usage)
+
+    with caplog.at_level("WARNING", logger="LiteLLM Router"):
+        requests: Final = [await _admit(check, router.model_list[0], asynchronous, max_tokens=5) for _ in range(2)]
+    for request in requests:
+        await check.async_log_success_event(request, _reply_using(3, 10), None, None)
+
+    assert usage.get_local(_io(deployment_id, UNMAPPED_MODEL, "wtpm", "12-34")) == 2 * (3 + 10)
+    assert [record.getMessage() for record in caplog.records if deployment_id in record.getMessage()] == [
+        f"Deployment '{deployment_id}' sets an output_token_weight that is not a finite number greater than 0 "
+        f"(type {type_name}); its weighted_tpm budget counts output tokens once"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_weight_without_a_weighted_budget_is_not_warned_about(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("WARNING", logger="LiteLLM Router"):
+        await _admit(
+            ModelRateLimitingCheck(usage=_memory_usage()), _weighted_deployment(itpm=1000, output_token_weight=0), True
+        )
+
+    assert caplog.records == []
+
+
+@pytest.mark.asyncio
+async def test_a_forged_weighted_reservation_cannot_lower_another_deployments_budget() -> None:
+    usage: Final = _memory_usage()
+    victim: Final = _io("victim", "model", "wtpm", "00-00")
+    usage.increment_local(CounterIncrement(victim, 100, 60))
+    forged: Final = {
+        "metadata": {
+            ITPM_RESERVED_KEY: 0,
+            WTPM_RESERVED_KEY: 100,
+            WTPM_COUNTER_KEY: asdict(victim),
+            OUTPUT_TOKEN_WEIGHT_KEY: 0.001,
+        }
+    }
+
+    set_io_token_rate_limit_request_kwargs(forged, metadata_channel="metadata")
+    await ModelRateLimitingCheck(usage=usage).async_log_failure_event(
+        {"metadata": {ITPM_RESERVED_KEY: 0, **forged["metadata"]}}, None, None, None
+    )
+
+    assert forged == {"metadata": {}}
+    assert usage.get_local(victim) == 100
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("settled_on_the_turn_s_minute")
+@pytest.mark.parametrize(
+    "deployment",
+    [
+        pytest.param(
+            {
+                "weighted_tpm": 1000,
+                "output_token_weight": 5,
+                "litellm_params": {"model": UNMAPPED_MODEL, "weighted_tpm": 1, "output_token_weight": 9},
+                "model_info": {"id": "weighted-id", "weighted_tpm": 1, "output_token_weight": 9},
+            },
+            id="entry-wins",
+        ),
+        pytest.param(
+            {
+                "litellm_params": {"model": UNMAPPED_MODEL, "weighted_tpm": 1000, "output_token_weight": 5},
+                "model_info": {"id": "weighted-id", "weighted_tpm": 1, "output_token_weight": 9},
+            },
+            id="litellm-params-before-model-info",
+        ),
+        pytest.param(
+            {
+                "litellm_params": {"model": UNMAPPED_MODEL},
+                "model_info": {"id": "weighted-id", "weighted_tpm": 1000, "output_token_weight": 5},
+            },
+            id="model-info",
+        ),
+    ],
+)
+async def test_the_weighted_budget_is_read_from_the_same_places_as_itpm_and_otpm(
+    deployment: dict[str, object],
+) -> None:
+    usage: Final = _memory_usage()
+    check: Final = ModelRateLimitingCheck(usage=usage)
+
+    request: Final = await _admit(check, deployment, True, max_tokens=400)
+    await check.async_log_success_event(request, _reply_using(3, 10), None, None)
+
+    assert usage.get_local(_weighted_key("wtpm")) == 3 + 50
+
+
+def test_a_deployment_stripped_of_its_io_token_limits_has_none_left() -> None:
+    limits: Final = {"itpm": 1, "otpm": 1, "weighted_tpm": 1, "output_token_weight": 2}
+
+    stripped: Final = without_io_token_limits(
+        {**limits, "tpm": 5, "litellm_params": {"model": "m", **limits}, "model_info": {"id": "a", **limits}}
+    )
+
+    assert stripped == {"tpm": 5, "litellm_params": {"model": "m"}, "model_info": {"id": "a"}}

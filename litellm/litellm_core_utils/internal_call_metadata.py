@@ -59,6 +59,9 @@ ITPM_RESERVED_KEY: Final = "_litellm_itpm_reserved"
 OTPM_RESERVED_KEY: Final = "_litellm_otpm_reserved"
 ITPM_COUNTER_KEY: Final = "_litellm_itpm_counter"
 OTPM_COUNTER_KEY: Final = "_litellm_otpm_counter"
+WTPM_RESERVED_KEY: Final = "_litellm_wtpm_reserved"
+WTPM_COUNTER_KEY: Final = "_litellm_wtpm_counter"
+OUTPUT_TOKEN_WEIGHT_KEY: Final = "_litellm_output_token_weight"
 IO_TOKEN_ATTEMPT_KEY: Final = "_litellm_io_token_attempt"
 IO_TOKEN_RESERVATION_ID_KEY: Final = "_litellm_io_token_reservation_id"
 IO_TOKEN_RESERVATION_KEYS: Final = frozenset(
@@ -67,6 +70,9 @@ IO_TOKEN_RESERVATION_KEYS: Final = frozenset(
         OTPM_RESERVED_KEY,
         ITPM_COUNTER_KEY,
         OTPM_COUNTER_KEY,
+        WTPM_RESERVED_KEY,
+        WTPM_COUNTER_KEY,
+        OUTPUT_TOKEN_WEIGHT_KEY,
         IO_TOKEN_ATTEMPT_KEY,
         IO_TOKEN_RESERVATION_ID_KEY,
     }

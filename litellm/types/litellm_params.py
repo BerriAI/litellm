@@ -240,6 +240,8 @@ class DeploymentOptions:
     tpm: int | None = None
     itpm: int | None = None
     otpm: int | None = None
+    weighted_tpm: int | None = None
+    output_token_weight: float | None = None
     rpd: int | None = None
     tpd: int | None = None
     daily_reset_time: str | None = None

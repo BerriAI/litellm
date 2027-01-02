@@ -227,8 +227,13 @@ pub async fn model_group_info(
     query: &GroupInfoQuery,
 ) -> Result<Option<GroupInfo>, Error> {
     let mut merged: Option<Merged> = None;
-    let mut totals: [(&str, Option<Value>); 4] =
-        [("tpm", None), ("rpm", None), ("itpm", None), ("otpm", None)];
+    let mut totals: [(&str, Option<Value>); 5] = [
+        ("tpm", None),
+        ("rpm", None),
+        ("itpm", None),
+        ("otpm", None),
+        ("weighted_tpm", None),
+    ];
     let mut clientside_auth_params = Value::Null;
     let mut efforts_initialized = false;
     let mut efforts_unknown = false;
@@ -252,7 +257,7 @@ pub async fn model_group_info(
             .unwrap_or(Value::Null);
         let model_params = get(model, "litellm_params")?.unwrap_or(&empty);
         let model_info_dict = get(model, "model_info")?.unwrap_or(&empty);
-        let mut deployment = [None, None, None, None];
+        let mut deployment = [const { None }; 5];
         for (slot, (metric, _)) in deployment.iter_mut().zip(totals.iter()) {
             *slot = first_set(model, model_params, model_info_dict, metric)?;
         }

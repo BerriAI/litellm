@@ -5,9 +5,10 @@ When enabled via router_settings.optional_pre_call_checks: ["enforce_model_rate_
 
 - tpm/rpm: combined TPM + optional RPM (legacy)
 - itpm/otpm: separate input/output tokens per minute
+- weighted_tpm: input + cache writes + output_token_weight x output tokens per minute
 - tpd/rpd: tokens and requests per UTC calendar day
 
-When a deployment sets both itpm/otpm and tpm/rpm, both are enforced. A warning
+When a deployment sets both itpm/otpm/weighted_tpm and tpm/rpm, both are enforced. A warning
 is logged the first time such a deployment is seen.
 """
 
@@ -37,6 +38,7 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     deployment_has_io_token_limits,
     deployment_tpm_tokens,
     failed_attempt_tokens_left_off_this_deployment,
+    get_deployment_weighted_tpm,
     get_io_token_rate_limit_request_kwargs,
     io_token_pre_call_check,
     io_token_reconcile_success,
@@ -228,8 +230,9 @@ class ModelRateLimitingCheck(CustomLogger):
                 return
             self._io_token_conflict_warned_ids.add(str(model_id))
         verbose_router_logger.warning(
-            "Deployment '%s' configures itpm/otpm alongside tpm/rpm; both limit types are enforced on this deployment",
+            "Deployment '%s' configures %s alongside tpm/rpm; both limit types are enforced on this deployment",
             model_id,
+            "itpm/otpm" if get_deployment_weighted_tpm(deployment) is None else "itpm/otpm/weighted_tpm",
         )
 
     def _refund_io_token_reservation_if_any(self) -> None:

@@ -25,6 +25,12 @@ config:
         api_key: provider-key
         tpm: 1000
         tpm_counts_cached_tokens: false
+    - model_name: claude-weighted-budget
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+        weighted_tpm: 1000
+        output_token_weight: 5
     - model_name: claude-backed
       litellm_params:
         model: anthropic/claude-haiku-5-5
@@ -138,6 +144,13 @@ requests:
     expect: python
     reason: model
     over: model_list.litellm_params.tpm_counts_cached_tokens
+
+  - name: group whose deployment holds a weighted token budget
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-weighted-budget, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: model_list.litellm_params.weighted_tpm
 
   - name: group that falls back to the tag routed one
     headers: {authorization: Bearer gateway-key}

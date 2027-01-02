@@ -9,7 +9,7 @@ from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_con
 from litellm.router_api import RegistryReader
 
 _ROWS_NAMED_PER_TABLE: Final = 100
-_DEPLOYMENT_LIMITS: Final = ("rpm", "tpm", "itpm", "otpm", "max_budget")
+_DEPLOYMENT_LIMITS: Final = ("rpm", "tpm", "itpm", "otpm", "weighted_tpm", "max_budget")
 
 
 class _HasModels(Protocol):

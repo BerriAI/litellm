@@ -357,6 +357,10 @@ def _limits_io(info: ModelGroupInfo | None) -> bool:
     return info is not None and (info.itpm is not None or info.otpm is not None)
 
 
+def _limits_weighted_tokens(info: ModelGroupInfo | None) -> bool:
+    return info is not None and info.weighted_tpm is not None
+
+
 def _limits_usage(info: ModelGroupInfo | None) -> bool:
     return info is not None and (info.tpm is not None or info.rpm is not None)
 
@@ -365,15 +369,22 @@ def _remaining_usage(
     info: ModelGroupInfo | None,
     io_usage: tuple[int | None, int | None] | None,
     usage: tuple[int | None, int | None] | None,
+    weighted_usage: int | None,
 ) -> dict[str, int]:  # mutable-ok: the headers the caller adds to
-    """The remaining-limit headers of a group. ITPM/OTPM groups emit input/output token headers, but they may
-    also set tpm/rpm, so both sets are built: clients and prometheus gauges that read the standard headers
-    still get data."""
+    """The remaining-limit headers of a group. ITPM/OTPM groups emit input/output token headers and
+    weighted_tpm groups weighted token headers, but they may also set tpm/rpm, so both sets are built: clients
+    and prometheus gauges that read the standard headers still get data."""
+    current_itpm, current_otpm = io_usage or (None, None)
     io_headers: Final = (
         {}
-        if info is None or io_usage is None
+        if info is None
         else build_io_token_rate_limit_headers(
-            itpm_limit=info.itpm, otpm_limit=info.otpm, current_itpm=io_usage[0], current_otpm=io_usage[1]
+            itpm_limit=info.itpm,
+            otpm_limit=info.otpm,
+            current_itpm=current_itpm,
+            current_otpm=current_otpm,
+            weighted_tpm_limit=info.weighted_tpm,
+            current_weighted_tpm=weighted_usage,
         )
     )
     current_tpm, current_rpm = usage or (None, None)
@@ -1230,13 +1241,28 @@ class HostModelInfo:
 
         return total_itpm, total_otpm
 
+    def _weighted_token_counters(self, model_group: str) -> tuple[UsageCounter, ...]:
+        """This minute's ``weighted_tpm`` counter of every deployment in ``model_group``."""
+        members: Final = self._group_members(model_group)
+        current_minute: Final = get_utc_datetime().strftime("%H-%M")
+        return tuple(
+            UsageCounter("global_router", f"{model_id}", f"{litellm_model}", current_minute, "wtpm")
+            for model_id, litellm_model in members or ()
+            if model_id is not None and litellm_model is not None
+        )
+
     async def _core_get_remaining_model_group_usage(
         self, model_group: str
     ) -> dict[str, int]:  # mutable-ok: ported from the Python core unchanged
         info: Final = self._cached_get_model_group_info(model_group)
         io_usage: Final = await self.get_model_group_io_token_usage(model_group) if _limits_io(info) else None
         usage: Final = await self._core_get_model_group_usage(model_group) if _limits_usage(info) else None
-        return _remaining_usage(info, io_usage, usage)
+        weighted_usage: Final = (
+            _usage_total(await self._core_usage_store.get_many(self._weighted_token_counters(model_group)))
+            if _limits_weighted_tokens(info)
+            else None
+        )
+        return _remaining_usage(info, io_usage, usage, weighted_usage)
 
     def _core_get_remaining_model_group_usage_sync(
         self, model_group: str, read_io_usage: Callable[[str], tuple[int | None, int | None]]
@@ -1245,7 +1271,12 @@ class HostModelInfo:
         info: Final = self._cached_get_model_group_info(model_group)
         io_usage: Final = read_io_usage(model_group) if _limits_io(info) else None
         usage: Final = self._core_get_model_group_usage_sync(model_group) if _limits_usage(info) else None
-        return _remaining_usage(info, io_usage, usage)
+        weighted_usage: Final = (
+            _usage_total(self._core_usage_store.get_many_sync(self._weighted_token_counters(model_group)))
+            if _limits_weighted_tokens(info)
+            else None
+        )
+        return _remaining_usage(info, io_usage, usage, weighted_usage)
 
     async def set_response_headers(
         self,

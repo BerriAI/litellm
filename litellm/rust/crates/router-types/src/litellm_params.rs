@@ -39,6 +39,9 @@ pub struct LitellmParams {
     pub rpm: Option<Spelled<f64>>,
     pub itpm: Option<Spelled<f64>>,
     pub otpm: Option<Spelled<f64>>,
+    /// The per-minute budget of input, cache writes, and output times `output_token_weight`.
+    pub weighted_tpm: Option<Spelled<f64>>,
+    pub output_token_weight: Option<Spelled<f64>>,
     pub tpd: Option<Spelled<f64>>,
     pub rpd: Option<Spelled<f64>>,
     #[serde(default, deserialize_with = "crate::daily_reset_time::deserialize")]

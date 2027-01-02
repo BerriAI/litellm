@@ -51,6 +51,7 @@ async fn ttl_of(raw: &litellm_redis_client::RedisClient, key: &str) -> Duration 
 #[case::rpm(Kind::Rpm, "rpm")]
 #[case::itpm(Kind::Itpm, "itpm")]
 #[case::otpm(Kind::Otpm, "otpm")]
+#[case::wtpm(Kind::Wtpm, "wtpm")]
 #[case::tpd(Kind::Tpd, "tpd")]
 #[case::rpd(Kind::Rpd, "rpd")]
 fn a_counter_kind_round_trips_through_its_key_segment(#[case] kind: Kind, #[case] segment: &str) {
@@ -749,6 +750,7 @@ async fn a_failed_deployment_pipeline_keeps_the_memory_counts_as_integers() {
 #[rstest]
 #[case::itpm(Kind::Itpm, "global_router:dep-1:bedrock/claude:itpm:12-34")]
 #[case::otpm(Kind::Otpm, "global_router:dep-1:bedrock/claude:otpm:12-34")]
+#[case::wtpm(Kind::Wtpm, "global_router:dep-1:bedrock/claude:wtpm:12-34")]
 #[tokio::test]
 async fn io_token_counters_increment_under_mains_keys(
     #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
