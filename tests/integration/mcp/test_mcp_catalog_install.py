@@ -7,7 +7,7 @@ from typing import Final
 import httpx
 import pytest
 import yaml
-from integration._support.client import Gateway
+from integration._support.client import Gateway, gateway_from_environment
 from integration._support.database import read_rows
 from integration._support.mcp import ARTIFACTS_SERVER_ID, forget_mcp
 from integration._support.process import owned_proxy
@@ -16,6 +16,17 @@ pytestmark: Final = pytest.mark.shares_worker_state
 
 INSTALL: Final = "/v1/mcp/server/install"
 GITHUB_URL: Final = "https://api.githubcopilot.com/mcp/"
+
+
+@pytest.fixture(scope="module")
+def gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    """A proxy without PROXY_BASE_URL, so no install here registers a client at a real vendor."""
+    directory: Final = tmp_path_factory.mktemp("mcp-catalog-install")
+    with (
+        gateway_from_environment() as shared,
+        owned_proxy(shared, directory, {}, remove_environment=("PROXY_BASE_URL",)) as proxy,
+    ):
+        yield proxy
 
 
 def _install(gateway: Gateway, body: Mapping[str, object], key: str | None = None) -> httpx.Response:
@@ -225,7 +236,7 @@ def test_servers_in_the_config_file_count_as_existing(gateway: Gateway, tmp_path
             }
         )
     )
-    with owned_proxy(gateway, tmp_path, {}, config=path) as candidate:
+    with owned_proxy(gateway, tmp_path, {}, config=path, remove_environment=("PROXY_BASE_URL",)) as candidate:
         body: Final = _install(candidate, {"servers": ["linear", "github", "sentry"]}).json()
         assert [entry["name"] for entry in body["imported"]] == ["sentry"]
         assert [entry["name"] for entry in body["skipped"]] == ["linear", "github"]

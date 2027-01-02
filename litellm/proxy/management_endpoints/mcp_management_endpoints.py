@@ -205,6 +205,7 @@ if MCP_AVAILABLE:
         ConnectorConversionError,
         ConvertedConnector,
         MCPCatalogInstallRequest,
+        MCPCatalogInstallResponse,
         MCPConnectorImportFailure,
         MCPConnectorImportRequest,
         MCPConnectorImportResponse,
@@ -224,6 +225,7 @@ if MCP_AVAILABLE:
         refuse_accounts,
         show_accounts,
     )
+    from litellm.proxy.mcp_server.client_registration import register_installed_clients
     from litellm.proxy.mcp_server.contracts import TargetCatalog
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
@@ -276,6 +278,7 @@ if MCP_AVAILABLE:
     from litellm.proxy.mcp_server.mcp_catalog import (
         CatalogPreset,
         auth_method_for_new_client,
+        awaits_client_registration,
         echoes_discovered_issuer,
         load_mcp_catalog,
         mcp_url_key,
@@ -742,10 +745,16 @@ if MCP_AVAILABLE:
             setattr(redacted_server, "credentials", _preserved_admin_config_credentials(redacted_server.credentials))
 
         is_public: Final = global_mcp_server_manager.is_mcp_server_public(redacted_server.server_id)
-        missing: Final = missing_client_detail(global_mcp_server_manager.get_registry().get(redacted_server.server_id))
+        live: Final = global_mcp_server_manager.get_registry().get(redacted_server.server_id)
+        missing: Final = missing_client_detail(live)
+        # OAuth discovery updates the registration without changing the revision get_registry() is cached on.
+        registered: Final = global_mcp_server_manager.registry.get(
+            redacted_server.server_id
+        ) or global_mcp_server_manager.config_mcp_servers.get(redacted_server.server_id)
         return redacted_server.model_copy(
             update={
                 "needs_oauth_client": missing["catalog_name"] if missing else None,
+                "awaits_client_registration": True if registered and awaits_client_registration(registered) else None,
                 "mcp_info": {
                     **(strip_admin_oauth_url_trust(redacted_server.mcp_info) or {}),
                     "is_public": is_public,
@@ -860,6 +869,7 @@ if MCP_AVAILABLE:
         sanitized: Final = _redact_mcp_credentials(mcp_server)
         sanitized.credentials = None
         sanitized.needs_oauth_client = None
+        sanitized.awaits_client_registration = None
         sanitized.pinned_tools = None
         # URL is the highest-impact vector: many MCP integrations embed
         # the upstream API key directly in the path. spec_path can carry
@@ -907,6 +917,7 @@ if MCP_AVAILABLE:
         sanitized: Final = _redact_mcp_credentials(mcp_server)
         sanitized.credentials = None
         sanitized.needs_oauth_client = None
+        sanitized.awaits_client_registration = None
         sanitized.pinned_tools = None
 
         # Remove potentially sensitive config + identity fields.
@@ -2633,19 +2644,21 @@ if MCP_AVAILABLE:
         "/server/install",
         description="Add servers from the MCP catalog by name",
         dependencies=(Depends(user_api_key_auth),),
-        response_model=MCPConnectorImportResponse,
+        response_model=MCPCatalogInstallResponse,
         status_code=status.HTTP_200_OK,
     )
     @management_endpoint_wrapper
     async def install_mcp_servers(
+        request: Request,
         payload: MCPCatalogInstallRequest,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),  # noqa: B008  # FastAPI dependency injection
-    ) -> MCPConnectorImportResponse:
+    ) -> MCPCatalogInstallResponse:
         """
         Add hosted servers from the MCP catalog. Takes catalog names, never URLs,
         and returns one result per name. A server that already exists is skipped
         unchanged. Only admins, and keys or teams that may use every MCP server, can
         use the new ones unless ``access_groups`` or ``allow_all_keys`` says otherwise.
+        A server whose vendor registers clients gets one now, and ``unregistered`` names those that did not.
         """
         if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
             raise HTTPException(
@@ -2659,7 +2672,7 @@ if MCP_AVAILABLE:
         live: Final = tuple(
             server for server in stored if server.approval_status in (None, "approved", MCPApprovalStatus.active)
         )
-        return await _import_connectors(
+        installed: Final = await _import_connectors(
             prisma_client,
             convert_catalog_entries(
                 payload,
@@ -2672,6 +2685,15 @@ if MCP_AVAILABLE:
             ),
             _mcp_server_names((*stored, *configured)),
             user_api_key_dict,
+        )
+        return MCPCatalogInstallResponse(
+            imported=installed.imported,
+            skipped=installed.skipped,
+            errors=installed.errors,
+            unregistered=tuple(
+                MCPConnectorImportFailure(name=name, error=reason)
+                for name, reason in await register_installed_clients(request, installed.imported)
+            ),
         )
 
     @router.post(
@@ -3033,6 +3055,8 @@ if MCP_AVAILABLE:
             data: Final[Mapping[str, object]] = {**request_data}
             client_redirect_uris: Final = client_supplied_redirect_uris(data.get("redirect_uris"))
             client_application_type: Final = client_supplied_application_type(data.get("application_type"))
+            if _user_is_full_admin(user_api_key_dict) and awaits_client_registration(mcp_server):
+                global_mcp_server_manager.end_oauth_discovery_cooldown(mcp_server.server_id)
 
             return await register_client_with_server(
                 request=request,

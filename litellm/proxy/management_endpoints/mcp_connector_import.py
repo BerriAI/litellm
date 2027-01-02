@@ -93,6 +93,12 @@ class MCPConnectorImportResponse(LiteLLMBaseModel):
     errors: tuple[MCPConnectorImportFailure, ...]
 
 
+class MCPCatalogInstallResponse(MCPConnectorImportResponse):
+    model_config = ConfigDict(frozen=True)
+
+    unregistered: tuple[MCPConnectorImportFailure, ...]
+
+
 _INVALID_SERVER_NAME_CHARS: Final = re.compile(r"[^A-Za-z0-9_]")
 
 

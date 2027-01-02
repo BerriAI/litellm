@@ -15850,7 +15850,13 @@
       "proxyUrlWarning": "PROXY_BASE_URL is not set on this proxy, so users may have to sign in again and again, and some vendors refuse sign-in. Set it to the HTTPS URL your users open.",
       "changing": "Changing...",
       "changed": "Changed who can use {{server}}",
-      "changeUnconfirmed": "Could not confirm the change for {{server}}. This list shows who has it now."
+      "changeUnconfirmed": "Could not confirm the change for {{server}}. This list shows who has it now.",
+      "unregistered": "Not registered yet",
+      "registrationFailed": "Couldn't register with {{vendor}}: {{reason}}",
+      "register": "Register",
+      "retry": "Retry",
+      "registering": "Registering...",
+      "noClient": "The vendor did not give LiteLLM an OAuth client. Retry, or add a client ID with the server form."
     },
     "vendorClient": {
       "title": "Add a client ID for {{vendor}}",

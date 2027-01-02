@@ -532,7 +532,7 @@ describe("MCPServerEdit (auth type switch)", () => {
     expect(payload.registration_url).toBeNull();
   });
 
-  it("keeps oauth2 endpoint overrides when the auth type is unchanged", async () => {
+  it("leaves stored oauth2 endpoints alone when nothing about them changed", async () => {
     vi.mocked(networking.updateMCPServer).mockResolvedValue({ ...interactiveOAuthServer });
 
     render(
@@ -559,7 +559,147 @@ describe("MCPServerEdit (auth type switch)", () => {
 
     const [, payload] = vi.mocked(networking.updateMCPServer).mock.calls[0];
     expect(payload.auth_type).toBe("oauth2");
-    expect(payload.token_url).toBe("https://idp.example.com/oauth/token");
+    expect(payload.token_url).toBeUndefined();
+  });
+});
+
+describe("MCPServerEdit sign-in addresses", () => {
+  const ADDRESSES = {
+    issuer: "https://old.example",
+    authorization_url: "https://old.example/authorize",
+    token_url: "https://old.example/token",
+    registration_url: "https://old.example/register",
+  };
+  const NAMES = Object.keys(ADDRESSES) as (keyof typeof ADDRESSES)[];
+  const PLACEHOLDERS = {
+    issuer: "https://issuer.example.com",
+    authorization_url: "https://example.com/oauth/authorize",
+    token_url: "https://example.com/oauth/token",
+    registration_url: "https://example.com/oauth/register",
+  };
+  const MOVED = "https://new.example/mcp";
+  const server = { ...interactiveOAuthServer, ...ADDRESSES, oauth2_flow: "authorization_code" };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockOauth.status = "idle";
+    window.sessionStorage.clear();
+    vi.mocked(networking.updateMCPServer).mockResolvedValue(server);
+  });
+
+  const renderEdit = () =>
+    render(
+      <MCPServerEdit
+        mcpServer={server}
+        accessToken="access-token"
+        onCancel={vi.fn()}
+        onSuccess={vi.fn()}
+        availableAccessGroups={[]}
+      />,
+    );
+  const type = (placeholder: string, value: string) =>
+    act(async () => {
+      fireEvent.change(screen.getByPlaceholderText(placeholder), { target: { value } });
+    });
+  const moveTo = (url: string) => type("https://your-mcp-server.com", url);
+  const shown = () =>
+    Object.fromEntries(
+      NAMES.map((name) => [name, (screen.getByPlaceholderText(PLACEHOLDERS[name]) as HTMLInputElement).value]),
+    );
+  const BLANK = { issuer: "", authorization_url: "", token_url: "", registration_url: "" };
+  const save = async (): Promise<Record<string, unknown>> => {
+    const calls = vi.mocked(networking.updateMCPServer).mock.calls.length;
+    await act(async () => {
+      fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    });
+    await waitFor(() => expect(networking.updateMCPServer).toHaveBeenCalledTimes(calls + 1));
+    return vi.mocked(networking.updateMCPServer).mock.calls[calls][1];
+  };
+  const sent = (payload: Record<string, unknown>) =>
+    Object.fromEntries(NAMES.filter((name) => payload[name] !== undefined).map((name) => [name, payload[name]]));
+
+  it("sends none of them when the admin changed none", async () => {
+    renderEdit();
+
+    expect(sent(await save())).toEqual({});
+  });
+
+  it("blanks them while the URL differs and sends none", async () => {
+    renderEdit();
+
+    await moveTo(MOVED);
+
+    expect(shown()).toEqual(BLANK);
+    const payload = await save();
+    expect(payload.url).toBe(MOVED);
+    expect(sent(payload)).toEqual({});
+  });
+
+  it("brings them back when the URL is put back, and saves as if nothing happened", async () => {
+    renderEdit();
+    const untouched = await save();
+
+    await moveTo(MOVED);
+    await moveTo(server.url);
+
+    expect(shown()).toEqual(ADDRESSES);
+    expect(await save()).toEqual(untouched);
+  });
+
+  it("sends what the admin typed for the new URL, even when it is the old value", async () => {
+    renderEdit();
+
+    await moveTo(MOVED);
+    await type(PLACEHOLDERS.token_url, ADDRESSES.token_url);
+
+    expect(sent(await save())).toEqual({ token_url: ADDRESSES.token_url });
+  });
+
+  it("keeps an address the admin changed before changing the URL", async () => {
+    renderEdit();
+
+    await type(PLACEHOLDERS.issuer, "https://mine.example");
+    await moveTo(MOVED);
+
+    expect(shown()).toEqual({ ...BLANK, issuer: "https://mine.example" });
+    expect(sent(await save())).toEqual({ issuer: "https://mine.example" });
+  });
+
+  it("sends an address the admin cleared, also after the URL is changed and put back", async () => {
+    renderEdit();
+
+    await type(PLACEHOLDERS.token_url, "");
+    await moveTo(MOVED);
+    await moveTo(server.url);
+
+    expect(shown()).toEqual({ ...ADDRESSES, token_url: "" });
+    expect(sent(await save())).toEqual({ token_url: "" });
+  });
+
+  it("signs in from the form with no address of the old URL once the URL differs", async () => {
+    renderEdit();
+
+    await moveTo(MOVED);
+
+    const temporary = mockOauth.getTemporaryPayload!()!;
+    expect(NAMES.map((name) => temporary[name] ?? null)).toEqual([null, null, null, null]);
+  });
+
+  it("keeps them blank when a sign-in redirect restores a draft with a new URL", async () => {
+    const first = renderEdit();
+    await moveTo(MOVED);
+    const draft = mockOauth.getTemporaryPayload!()!;
+    first.unmount();
+    setSecureItem(
+      EDIT_OAUTH_UI_STATE_KEY,
+      JSON.stringify({ serverId: server.server_id, formValues: JSON.parse(JSON.stringify(draft)) }),
+    );
+
+    renderEdit();
+
+    await waitFor(() => expect(screen.getByLabelText("MCP Server URL")).toHaveValue(MOVED));
+    expect(shown()).toEqual(BLANK);
+    expect(sent(await save())).toEqual({});
   });
 });
 

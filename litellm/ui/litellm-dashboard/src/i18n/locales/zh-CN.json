@@ -15544,7 +15544,13 @@
       "proxyUrlWarning": "此代理未设置 PROXY_BASE_URL，用户可能需要反复登录，部分供应商会拒绝登录。请将其设置为用户访问的 HTTPS URL。",
       "changing": "正在更改...",
       "changed": "已更改 {{server}} 的使用权限",
-      "changeUnconfirmed": "无法确认对 {{server}} 的更改。此列表显示当前的使用权限。"
+      "changeUnconfirmed": "无法确认对 {{server}} 的更改。此列表显示当前的使用权限。",
+      "unregistered": "尚未注册",
+      "registrationFailed": "无法向 {{vendor}} 注册：{{reason}}",
+      "register": "注册",
+      "retry": "重试",
+      "registering": "正在注册...",
+      "noClient": "供应商未向 LiteLLM 提供 OAuth 客户端。请重试，或在服务器表单中添加客户端 ID。"
     },
     "vendorClient": {
       "title": "添加 {{vendor}} 客户端 ID",

@@ -76,6 +76,7 @@ NEVER: Final = frozenset(
         "needs_oauth_client",
         "can_add_to_toolset",
         "auth_profiles",
+        "awaits_client_registration",
     }
 )
 _SHOWN_INFO: Final = frozenset(

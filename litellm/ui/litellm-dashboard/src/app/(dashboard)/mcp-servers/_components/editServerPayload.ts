@@ -266,6 +266,22 @@ const resolveCredentialsEntry = ({
   return {};
 };
 
+export const SIGN_IN_ADDRESSES = ["issuer", "authorization_url", "token_url", "registration_url"] as const;
+
+/**
+ * The server list shows discovered addresses where typed ones go, so an unchanged one is not sent back. A null is one
+ * the form blanked on a URL change, and "" one the admin cleared.
+ */
+const withoutUntouchedAddresses = <Values extends EditServerFormValues>(values: Values, saved: MCPServer): Values => {
+  const m2mToggled = (values.oauth_flow_type === OAUTH_FLOW.M2M) !== (saved.oauth2_flow === MCP_OAUTH2_FLOW_M2M);
+  if (values.auth_type !== saved.auth_type || m2mToggled) return values;
+  const moved = (values.url || "") !== (saved.url || "");
+  const untouched = SIGN_IN_ADDRESSES.filter((name) => name in values).filter(
+    (name) => values[name] == null || (!moved && values[name] === (saved[name] ?? "")),
+  );
+  return { ...values, ...Object.fromEntries(untouched.map((name) => [name, undefined])) };
+};
+
 export const buildEditServerPayload = (values: EditServerFormValues, ui: EditServerUiState): BuildEditPayloadResult => {
   const {
     mcpServer,
@@ -368,7 +384,7 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
   const credentialsEntry = resolveCredentialsEntry(credentialsEntryInput);
 
   const payload: EditServerPayload = {
-    ...restValues,
+    ...withoutUntouchedAddresses(restValues, mcpServer),
     ...stdio.fields,
     // Remove UI-only fields
     stdio_config: undefined,

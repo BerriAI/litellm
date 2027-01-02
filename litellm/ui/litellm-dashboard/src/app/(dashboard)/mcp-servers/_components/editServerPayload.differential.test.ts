@@ -456,3 +456,47 @@ it.each([
   if (result.kind !== "ok") throw new Error("Expected valid MCP server payload");
   expect(result.payload.credentials).toEqual({ scopes: expected, client_id: null, client_secret: null });
 });
+
+const OLD_ADDRESSES = {
+  issuer: "https://old.example",
+  authorization_url: "https://old.example/authorize",
+  token_url: "https://old.example/token",
+  registration_url: "https://old.example/register",
+};
+
+const addressesSent = (values: EditServerFormValues) => {
+  const mcpServer = { ...baseUi.mcpServer, ...OLD_ADDRESSES, auth_type: AUTH_TYPE.OAUTH2 };
+  const saved = { auth_type: AUTH_TYPE.OAUTH2, transport: "http", url: mcpServer.url };
+  const ui: EditServerUiState = { ...baseUi, mcpServer };
+  const result = buildEditServerPayload({ ...saved, ...values }, ui);
+  if (result.kind !== "ok") throw new Error("Expected valid MCP server payload");
+  return Object.fromEntries(
+    Object.keys(OLD_ADDRESSES).flatMap((key) =>
+      result.payload[key] === undefined ? [] : [[key, result.payload[key]]],
+    ),
+  );
+};
+
+it.each([
+  ["nothing changed", OLD_ADDRESSES, {}],
+  ["one was retyped", { ...OLD_ADDRESSES, issuer: "https://mine.example" }, { issuer: "https://mine.example" }],
+  ["one was cleared", { ...OLD_ADDRESSES, token_url: "" }, { token_url: "" }],
+  ["the URL moved and the form blanked them", { url: "https://new.example/mcp", issuer: null, token_url: null }, {}],
+  [
+    "the URL moved and the admin typed the old value",
+    { url: "https://new.example/mcp", token_url: OLD_ADDRESSES.token_url },
+    { token_url: OLD_ADDRESSES.token_url },
+  ],
+  [
+    "the flow changed",
+    { oauth_flow_type: OAUTH_FLOW.M2M, token_url: OLD_ADDRESSES.token_url },
+    { token_url: OLD_ADDRESSES.token_url },
+  ],
+  [
+    "the sign-in method changed",
+    { auth_type: AUTH_TYPE.TRUE_PASSTHROUGH, token_url: OLD_ADDRESSES.token_url },
+    { issuer: null, registration_url: null, token_url: OLD_ADDRESSES.token_url },
+  ],
+])("sends only the sign-in addresses the admin changed when %s", (_, values, expected) => {
+  expect(addressesSent(values)).toEqual(expected);
+});

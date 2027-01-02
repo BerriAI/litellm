@@ -154,6 +154,10 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
         "Set only for a caller who changes toolsets through a role.",
         exclude_if=lambda value: value is None,
     )
+    awaits_client_registration: bool | None = Field(
+        default=None,
+        description="True while a catalog server that registers its own OAuth client has none. Admins only.",
+    )
     source_url: str | None = None
     timeout: float | None = None
     max_concurrent_requests: int | None = None

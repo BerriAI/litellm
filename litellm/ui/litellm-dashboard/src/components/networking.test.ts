@@ -887,14 +887,16 @@ describe("installMCPServers", () => {
     const send = vi.fn().mockResolvedValue(Response.json({ detail: "Install rejected" }, { status }));
     vi.stubGlobal("fetch", send);
     const payload = { servers: ["notion", "linear"], access_groups: [], allow_all_keys: false };
-    await expect(Networking.installMCPServers("token", payload)).resolves.toEqual({
+    const rejected = {
       imported: [],
       skipped: [],
       errors: [
         { name: "notion", error: "Install rejected" },
         { name: "linear", error: "Install rejected" },
       ],
-    });
+      unregistered: [],
+    };
+    await expect(Networking.installMCPServers("token", payload)).resolves.toEqual(rejected);
     expect(send).toHaveBeenCalledOnce();
   });
 

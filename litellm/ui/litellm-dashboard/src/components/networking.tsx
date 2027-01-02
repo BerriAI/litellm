@@ -4672,7 +4672,7 @@ export const importMCPServers = async (accessToken: string, payload: Record<stri
 export const installMCPServers = async (
   accessToken: string,
   payload: { servers: string[]; access_groups: string[]; allow_all_keys: boolean },
-): Promise<components["schemas"]["MCPConnectorImportResponse"] | null> => {
+): Promise<components["schemas"]["MCPCatalogInstallResponse"] | null> => {
   try {
     return await apiClient.post(`/v1/mcp/server/install`, { accessToken, body: payload });
   } catch (error) {
@@ -4681,6 +4681,7 @@ export const installMCPServers = async (
         imported: [],
         skipped: [],
         errors: payload.servers.map((name) => ({ name, error: error.message })),
+        unregistered: [],
       };
     }
     return null;

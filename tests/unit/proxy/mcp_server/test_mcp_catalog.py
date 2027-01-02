@@ -8,6 +8,7 @@ import litellm
 from litellm.proxy.mcp_server.mcp_catalog import (
     CatalogPreset,
     auth_method_for_new_client,
+    awaits_client_registration,
     load_mcp_catalog,
     mcp_url_key,
     missing_client_detail,
@@ -18,6 +19,8 @@ from litellm.types.mcp import MCPAuth
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 GITHUB_URL: Final = "https://api.githubcopilot.com/mcp/"
+NOTION_URL: Final = "https://mcp.notion.com/mcp"
+SSO: Final = "https://sso.example"
 LOGO_PREFIX: Final = "/ui/assets/logos/"
 LOGO_DIRECTORY: Final = Path(litellm.__file__).parent / "ui/litellm-dashboard/public/assets/logos"
 HOSTED: Final = tuple(
@@ -38,6 +41,46 @@ def _server(**overrides: object) -> MCPServer:
             **overrides,
         }
     )
+
+
+@pytest.mark.parametrize(
+    ("changes", "public_url", "waiting"),
+    [
+        ({}, "https://gateway.example", True),
+        ({"client_id": "app"}, "https://gateway.example", False),
+        ({}, None, False),
+        ({"oauth2_flow": "client_credentials"}, "https://gateway.example", False),
+        ({"auth_type": MCPAuth.api_key}, "https://gateway.example", False),
+        ({"configured_authorization_url": f"{SSO}/authorize"}, "https://gateway.example", False),
+        ({"configured_token_url": f"{SSO}/token"}, "https://gateway.example", False),
+        ({"configured_registration_url": f"{SSO}/register"}, "https://gateway.example", False),
+        ({"client_id_metadata_document_supported": True}, "https://gateway.example", False),
+        ({"url": "https://mcp.example.com/mcp"}, "https://gateway.example", False),
+        ({"url": GITHUB_URL}, "https://gateway.example", False),
+    ],
+    ids=[
+        "waiting",
+        "has_a_client",
+        "no_public_url",
+        "client_credentials",
+        "not_oauth",
+        "own_authorization_url",
+        "own_token_url",
+        "own_registration_url",
+        "reads_our_metadata",
+        "outside_the_catalog",
+        "admin_supplies_the_client",
+    ],
+)
+def test_a_server_awaits_registration_only_when_an_admin_can_register_it(
+    monkeypatch: pytest.MonkeyPatch, changes: dict[str, object], public_url: str | None, waiting: bool
+) -> None:
+    if public_url is None:
+        monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("PROXY_BASE_URL", public_url)
+
+    assert awaits_client_registration(_server(**{"url": NOTION_URL, **changes})) is waiting
 
 
 def test_every_hosted_preset_can_be_installed_by_name() -> None:

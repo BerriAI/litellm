@@ -308,6 +308,21 @@ def _drop_stale_minted_on_client_rotation(merged: dict[str, object], new_creds: 
     }
 
 
+def _without_replaced_registered_client(
+    retained: Mapping[str, object], new_creds: Mapping[str, object], stored: Mapping[str, object]
+) -> Mapping[str, object]:
+    """A client the gateway registered hands none of its fields to a different one.
+
+    Only registration records ``redirect_uris``, so a client an admin entered merges as any other credential."""
+    if not stored.get("redirect_uris") or not new_creds.get("client_id"):
+        return retained
+    if _decrypted_credential_field(new_creds, "client_id") == _decrypted_credential_field(stored, "client_id"):
+        return retained
+    return MappingProxyType(
+        {key: value for key, value in retained.items() if key not in _OAUTH_CLIENT_CREDENTIAL_FIELDS}
+    )
+
+
 def _is_global_env_var_scope(scope: object) -> bool:
     """``scope="user"`` entries are placeholders the user fills in; everything
     else (including a missing scope) is an admin-supplied global value."""
@@ -1554,6 +1569,7 @@ async def update_mcp_server(
 
     ``discovered_issuer`` is the issuer discovery found for a server whose row stores none. The server's
     client was registered with it, so it stands in for the stored issuer when deciding whether the client is kept.
+    With neither, naming the issuer the saved client was registered with is no change.
     """
     from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 
@@ -1584,13 +1600,20 @@ async def update_mcp_server(
     # A url change re-points the server at a potentially different upstream, so any discovered or
     # trust-on-first-use OAuth endpoints/issuer belong to the old upstream and must re-discover.
     url_changed: Final = bool(url_provided and existing and existing.url != prepared_data["url"])
+    existing_credentials: Final = _credentials_blob_to_mutable_dict((existing.credentials or {}) if existing else {})
     old_issuer: Final = (_blank_to_none(existing.issuer) or _blank_to_none(discovered_issuer)) if existing else None
+    submitted_issuer: Final = _blank_to_none(prepared_data.get("issuer"))
+    # A worker that has not run discovery still knows the issuer from the client it saved.
+    names_registered_issuer: Final = (
+        not url_changed
+        and old_issuer is None
+        and submitted_issuer == _blank_to_none(existing_credentials.get("dcr_issuer"))
+    )
     issuer_changed: Final = bool(
-        issuer_provided and existing is not None and _blank_to_none(prepared_data.get("issuer")) != old_issuer
+        issuer_provided and existing is not None and submitted_issuer != old_issuer and not names_registered_issuer
     )
 
     oauth_upstream_edited: Final = bool(existing and existing.auth_type == "oauth2" and (url_changed or issuer_changed))
-    existing_credentials: Final = _credentials_blob_to_mutable_dict((existing.credentials or {}) if existing else {})
     retained_credentials: Final = (
         oauth_credentials_for_upstream_edit(
             existing_credentials,
@@ -1673,7 +1696,10 @@ async def update_mcp_server(
                 new_creds: Final = _credentials_blob_to_mutable_dict(_credentials_blob(data_dict["credentials"]))
                 # New values override existing; existing keys not in update are preserved. A client
                 # rotation additionally drops the previous app's stale minted token keys.
-                merged: Final = _drop_stale_minted_on_client_rotation({**retained_credentials, **new_creds}, new_creds)
+                carried: Final = _without_replaced_registered_client(
+                    retained_credentials, new_creds, existing_credentials
+                )
+                merged: Final = _drop_stale_minted_on_client_rotation({**carried, **new_creds}, new_creds)
                 # Migrate-on-write for legacy rows: token-exchange settings the
                 # old blob shape carried move to their dedicated columns (unless
                 # the caller set the column this update, or the row already has
@@ -2402,7 +2428,7 @@ async def list_user_oauth_credentials(
     return results
 
 
-def _decrypted_credential_field(creds: dict[str, object], field: str) -> object:
+def _decrypted_credential_field(creds: Mapping[str, object], field: str) -> object:
     """Return one credential field decrypted with the global salt key; non-string and legacy
     plaintext values come back unchanged (decrypt_value_helper returns the original on failure)."""
     value: Final = creds.get(field)

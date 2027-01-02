@@ -2799,6 +2799,12 @@ class MCPServerManager:
             )
         )
 
+    def end_oauth_discovery_cooldown(self, server_id: str) -> None:
+        """Make the next caller ask the vendor again instead of getting the last failure back."""
+        slot: Final = self.oauth_discovery_slot(server_id)
+        if slot is not None:
+            self._store_oauth_discovery_slot(replace(slot, retry_not_before=0.0))
+
     def _get_or_start_oauth_discovery_task(
         self,
         server: MCPServer,

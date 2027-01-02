@@ -160,7 +160,7 @@ const CASES: readonly Case[] = [
       },
       oauth2_flow: "client_credentials",
       oauth_flow_type: "m2m",
-      token_url: "https://idp/token",
+      token_url: undefined,
     },
   },
   {
@@ -182,7 +182,7 @@ const CASES: readonly Case[] = [
         token_endpoint_auth_method: "client_secret_basic",
         upstream_resource: "api://up",
       },
-      issuer: "https://idp",
+      issuer: undefined,
       oauth2_flow: "authorization_code",
       oauth_flow_type: "interactive",
       registration_url: undefined,
