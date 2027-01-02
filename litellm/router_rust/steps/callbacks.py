@@ -106,8 +106,8 @@ def _callbacks(host: "PythonHost") -> list[object]:  # mutable-ok: the process l
 
 
 def register_router_selector(host: "PythonHost", selector: CustomLogger) -> None:
-    """``_register_router_selector``: least-busy also counts calls as they start."""
-    if isinstance(selector, LeastBusyLoggingHandler):
+    """``_register_router_selector``: least-busy and latency-based routing also count calls as they start."""
+    if isinstance(selector, (LeastBusyLoggingHandler, LowestLatencyLoggingHandler)):
         if isinstance(host.callback_list("input_callback"), list):  # pyright: ignore[reportUnnecessaryIsInstance]  # a process list a user may have reassigned
             host.callbacks.add_litellm_input_callback(selector)
         else:

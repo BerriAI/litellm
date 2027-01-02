@@ -4,6 +4,7 @@
 #    the ModelResponse branch, so the raw timedelta used to leak into the
 #    latency list and break the Redis cache sync). Issue #33169.
 
+import asyncio
 import copy
 import json
 import sys
@@ -2175,3 +2176,183 @@ async def test_a_deployment_limited_to_zero_is_skipped_even_when_it_is_the_faste
     )
     assert selected is not None
     assert selected["model_info"]["id"] == "no-limit"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_latency_based_routing_avoids_busy_deployment_when_another_is_idle(sync_mode: bool) -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestLatencyLoggingHandler(router_cache=cache)
+    cache.set_cache(
+        key="busy-group_map",
+        value={
+            "fast": {"latency_normalized": [0.05]},
+            "idle": {"latency_normalized": [0.08]},
+        },
+    )
+    deployments: Final = [
+        {"model_name": "busy-group", "litellm_params": {"model": "openai/fast"}, "model_info": {"id": "fast"}},
+        {"model_name": "busy-group", "litellm_params": {"model": "openai/idle"}, "model_info": {"id": "idle"}},
+    ]
+
+    picked = (
+        handler.get_available_deployments(model_group="busy-group", healthy_deployments=deployments)
+        if sync_mode
+        else await handler.async_get_available_deployments(model_group="busy-group", healthy_deployments=deployments)
+    )
+    assert picked is not None and picked["model_info"]["id"] == "fast"
+
+    # Put 1 active request in flight on "fast": effective score becomes 0.05 * (1 + 1) = 0.10 > 0.08
+    call_kwargs: Final = {
+        "litellm_call_id": "call-in-flight-1",
+        "litellm_params": {"metadata": {"model_group": "busy-group"}, "model_info": {"id": "fast"}},
+    }
+    handler.log_pre_api_call("openai/fast", [], call_kwargs)
+
+    picked_busy = (
+        handler.get_available_deployments(model_group="busy-group", healthy_deployments=deployments)
+        if sync_mode
+        else await handler.async_get_available_deployments(model_group="busy-group", healthy_deployments=deployments)
+    )
+    assert picked_busy is not None and picked_busy["model_info"]["id"] == "idle"
+
+    # Once the active request finishes, "fast" wins again
+    response: Final = _chat_response(completion_tokens=1)
+    if sync_mode:
+        handler.log_success_event(call_kwargs, response, 0.0, 0.05)
+    else:
+        await handler.async_log_success_event(call_kwargs, response, 0.0, 0.05)
+
+    picked_after = (
+        handler.get_available_deployments(model_group="busy-group", healthy_deployments=deployments)
+        if sync_mode
+        else await handler.async_get_available_deployments(model_group="busy-group", healthy_deployments=deployments)
+    )
+    assert picked_after is not None and picked_after["model_info"]["id"] == "fast"
+
+
+@pytest.mark.asyncio
+async def test_latency_based_routing_streaming_ttft_accounts_for_in_flight() -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestLatencyLoggingHandler(router_cache=cache)
+    cache.set_cache(
+        key="stream-group_map",
+        value={
+            "fast": {"time_to_first_token_seconds": [0.10]},
+            "idle": {"time_to_first_token_seconds": [0.15]},
+        },
+    )
+    deployments: Final = [
+        {"model_name": "stream-group", "litellm_params": {"model": "openai/fast"}, "model_info": {"id": "fast"}},
+        {"model_name": "stream-group", "litellm_params": {"model": "openai/idle"}, "model_info": {"id": "idle"}},
+    ]
+    call_kwargs: Final = {
+        "litellm_call_id": "stream-call-1",
+        "litellm_params": {"metadata": {"model_group": "stream-group"}, "model_info": {"id": "fast"}},
+    }
+    handler.log_pre_api_call("openai/fast", [], call_kwargs)
+
+    picked: Final = await handler.async_get_available_deployments(
+        model_group="stream-group",
+        healthy_deployments=deployments,
+        request_kwargs={"stream": True},
+    )
+    assert picked is not None and picked["model_info"]["id"] == "idle"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_latency_based_routing_releases_in_flight_on_non_timeout_failure(sync_mode: bool) -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestLatencyLoggingHandler(router_cache=cache)
+    cache.set_cache(
+        key="fail-group_map",
+        value={
+            "fast": {"latency_normalized": [0.05]},
+            "idle": {"latency_normalized": [0.08]},
+        },
+    )
+    deployments: Final = [
+        {"model_name": "fail-group", "litellm_params": {"model": "openai/fast"}, "model_info": {"id": "fast"}},
+        {"model_name": "fail-group", "litellm_params": {"model": "openai/idle"}, "model_info": {"id": "idle"}},
+    ]
+    call_kwargs: Final = {
+        "litellm_call_id": "fail-call-1",
+        "exception": RuntimeError("boom"),
+        "litellm_params": {"metadata": {"model_group": "fail-group"}, "model_info": {"id": "fast"}},
+    }
+    handler.log_pre_api_call("openai/fast", [], call_kwargs)
+
+    during: Final = (
+        handler.get_available_deployments(model_group="fail-group", healthy_deployments=deployments)
+        if sync_mode
+        else await handler.async_get_available_deployments(model_group="fail-group", healthy_deployments=deployments)
+    )
+    assert during is not None and during["model_info"]["id"] == "idle"
+
+    if sync_mode:
+        handler.log_failure_event(call_kwargs, None, 0.0, 0.1)
+    else:
+        await handler.async_log_failure_event(call_kwargs, None, 0.0, 0.1)
+
+    after: Final = (
+        handler.get_available_deployments(model_group="fail-group", healthy_deployments=deployments)
+        if sync_mode
+        else await handler.async_get_available_deployments(model_group="fail-group", healthy_deployments=deployments)
+    )
+    assert after is not None and after["model_info"]["id"] == "fast"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("buffer", [0.0, 0.5], ids=["no-buffer", "buffer-0.5"])
+async def test_router_latency_spreads_concurrent_burst_across_idle_deployments(
+    monkeypatch: pytest.MonkeyPatch, buffer: float
+) -> None:
+    """Concurrent requests arriving before any finishes spread across all idle deployments (#62600)."""
+    deployments: Final = [
+        {
+            "model_name": "burst-model",
+            "litellm_params": {
+                "model": "openai/gpt-4o-mini",
+                "api_base": f"https://engine-{i}.example.com/v1",
+                "api_key": "sk-test",
+            },
+            "model_info": {"id": f"engine-{i}"},
+        }
+        for i in range(4)
+    ]
+    router: Final = Router(
+        model_list=deployments,
+        routing_strategy="latency-based-routing",
+        routing_strategy_args={"lowest_latency_buffer": buffer},
+        num_retries=0,
+    )
+
+    entered: Final[list[str]] = []
+    all_entered: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def fake_acompletion(*args: object, **kwargs: object) -> litellm.ModelResponse:
+        del args
+        model_id = str(kwargs["model_info"]["id"])  # type: ignore[index]
+        entered.append(model_id)
+        if len(entered) == 4:
+            all_entered.set()
+        await release.wait()
+        return _chat_response(completion_tokens=10)
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    tasks: Final = [
+        asyncio.create_task(
+            router.acompletion(
+                model="burst-model",
+                messages=[{"role": "user", "content": f"hi {i}"}],
+            )
+        )
+        for i in range(4)
+    ]
+    await asyncio.wait_for(all_entered.wait(), timeout=5.0)
+    assert set(entered) == {"engine-0", "engine-1", "engine-2", "engine-3"}
+    release.set()
+    await asyncio.gather(*tasks)
