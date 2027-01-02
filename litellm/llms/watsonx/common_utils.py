@@ -1,4 +1,5 @@
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
 from typing import Final, cast
 
 import httpx
@@ -7,6 +8,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm import verbose_logger
 from litellm.caching import InMemoryCache
+from litellm.litellm_core_utils.clientside_credential_handler import credentials_param_fields
 from litellm.litellm_core_utils.core_helpers import subscript
 from litellm.litellm_core_utils.prompt_templates import factory as ptf
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -88,6 +90,74 @@ def generate_watsonx_token(api_key: str | None, token: str | None) -> str:
 
 
 _generate_watsonx_token = generate_watsonx_token
+
+_HOST_API_KEY_ENV_VARS: Final = ("WX_API_KEY", "WATSONX_API_KEY", "WATSONX_APIKEY", "WATSONX_ZENAPIKEY")
+
+
+def reject_url_param(url: object, api_base: str | None) -> None:
+    if url and not api_base:
+        raise WatsonXAIError(
+            status_code=400,
+            message=(
+                "Error: watsonx does not take its endpoint from 'url'. Pass it as 'api_base=', or drop 'url' to use "
+                "WATSONX_URL."
+            ),
+        )
+
+
+def optional_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def credential_str(value: object) -> str | None:
+    if value is None or isinstance(value, str):
+        return value or None
+    raise WatsonXAIError(status_code=400, message="Error: a watsonx api key, token, or zen_api_key must be a string.")
+
+
+@dataclass(frozen=True, slots=True)
+class WatsonXCallAuth:
+    api_key: str | None
+    api_base: str | None
+    token: str | None
+    zen_api_key: str | None
+
+
+def with_watsonx_credentials(credentials: object, call: WatsonXCallAuth) -> WatsonXCallAuth:
+    fields: Final = credentials_param_fields(credentials)
+    api_base: Final = optional_str(fields.get("url")) or call.api_base
+    own: Final = WatsonXCallAuth(
+        api_key=credential_str(fields.get("apikey")) or credential_str(fields.get("api_key")),
+        api_base=api_base,
+        token=credential_str(fields.get("token")) or credential_str(fields.get("watsonx_token")),
+        zen_api_key=credential_str(fields.get("zen_api_key")),
+    )
+    if own.api_key is None and own.token is None and own.zen_api_key is None:
+        return replace(call, api_base=api_base)
+    return own
+
+
+def _is_host_api_key(api_key: str | None) -> bool:
+    return not api_key or any(get_secret_str(name) == api_key for name in _HOST_API_KEY_ENV_VARS)
+
+
+def _host_authorization() -> str | None:
+    env_token: Final = get_secret_str("WATSONX_TOKEN")
+    if env_token:
+        return f"Bearer {env_token}"
+    env_zen_api_key: Final = get_secret_str("WATSONX_ZENAPIKEY")
+    return f"ZenApiKey {env_zen_api_key}" if env_zen_api_key else None
+
+
+def watsonx_authorization_header(token: str | None, zen_api_key: str | None, api_key: str | None) -> str:
+    if token:
+        return f"Bearer {token}"
+    if zen_api_key:
+        return f"ZenApiKey {zen_api_key}"
+    host: Final = _host_authorization()
+    if host is not None and _is_host_api_key(api_key):
+        return host
+    return f"Bearer {generate_watsonx_token(api_key=api_key, token=None)}"
 
 
 def get_api_params(params: dict, model: str | None = None) -> WatsonXAPIParams:
@@ -253,24 +323,11 @@ class IBMWatsonXMixin:
             "Accept": "application/json",
         }
 
+        token: Final = credential_str(optional_params.pop("token", None))
+        zen_api_key: Final = credential_str(optional_params.pop("zen_api_key", None))
         if "Authorization" in headers:
             return {**default_headers, **headers}
-        token = cast(
-            str | None,
-            optional_params.get("token") or get_secret_str("WATSONX_TOKEN"),
-        )
-        zen_api_key: Final = cast(
-            str | None,
-            optional_params.pop("zen_api_key", None) or get_secret_str("WATSONX_ZENAPIKEY"),
-        )
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        elif zen_api_key:
-            headers["Authorization"] = f"ZenApiKey {zen_api_key}"
-        else:
-            token = generate_watsonx_token(api_key=api_key, token=token)
-            # build auth headers
-            headers["Authorization"] = f"Bearer {token}"
+        headers["Authorization"] = watsonx_authorization_header(token, zen_api_key, api_key)
         return {**default_headers, **headers}
 
     def _get_base_url(self, api_base: str | None) -> str:
@@ -300,54 +357,48 @@ class IBMWatsonXMixin:
 
     @staticmethod
     def get_watsonx_credentials(optional_params: dict, api_key: str | None, api_base: str | None) -> WatsonXCredentials:
-        api_key = (
+        call_params: Final = cast(  # cast-ok: the caller's optional_params dict is untyped, popped here as plain values
+            "dict[str, object]", optional_params
+        )
+        key: Final = (
             api_key
-            or optional_params.pop("apikey", None)
+            or optional_str(call_params.pop("apikey", None))
             or get_secret_str("WATSONX_APIKEY")
             or get_secret_str("WATSONX_API_KEY")
             or get_secret_str("WX_API_KEY")
             or get_secret_str("WATSONX_ZENAPIKEY")
         )
-
-        api_base = (
+        reject_url_param(call_params.pop("url", None), api_base)
+        base: Final = (
             api_base
-            or optional_params.pop(
-                "url",
-                optional_params.pop("api_base", optional_params.pop("base_url", None)),
-            )
+            or optional_str(call_params.pop("api_base", call_params.pop("base_url", None)))
             or get_secret_str("WATSONX_API_BASE")
             or get_secret_str("WATSONX_URL")
             or get_secret_str("WX_URL")
             or get_secret_str("WML_URL")
         )
-
-        wx_credentials: Final = optional_params.pop(
-            "wx_credentials",
-            optional_params.pop("watsonx_credentials", None),  # follow {provider}_credentials, same as vertex ai
+        auth: Final = with_watsonx_credentials(
+            call_params.pop("wx_credentials", call_params.pop("watsonx_credentials", None)),
+            WatsonXCallAuth(
+                api_key=key,
+                api_base=base,
+                token=credential_str(call_params.get("token")),
+                zen_api_key=credential_str(call_params.get("zen_api_key")),
+            ),
         )
-
-        token: str | None = None
-
-        if wx_credentials is not None:
-            api_base = wx_credentials.get("url", api_base)
-            api_key = wx_credentials.get("apikey", wx_credentials.get("api_key", api_key))
-            token = wx_credentials.get(
-                "token",
-                wx_credentials.get(
-                    "watsonx_token", None
-                ),  # follow format of {provider}_token, same as azure - e.g. 'azure_ad_token=..'
-            )
-        if api_key is None or not isinstance(api_key, str):
+        if auth.api_key is None and auth.token is None and auth.zen_api_key is None:
             raise WatsonXAIError(
                 status_code=401,
                 message="Error: Watsonx API key not set. Set WATSONX_API_KEY in environment variables or pass in as parameter - 'api_key='.",
             )
-        if api_base is None or not isinstance(api_base, str):
+        if auth.api_base is None:
             raise WatsonXAIError(
                 status_code=401,
                 message="Error: Watsonx API base not set. Set WATSONX_API_BASE in environment variables or pass in as parameter - 'api_base='.",
             )
-        return WatsonXCredentials(api_key=api_key, api_base=api_base, token=cast(str | None, token))
+        return WatsonXCredentials(
+            api_key=auth.api_key, api_base=auth.api_base, token=auth.token, zen_api_key=auth.zen_api_key
+        )
 
     def _prepare_payload(self, model: str, api_params: WatsonXAPIParams) -> dict[str, object]:
         payload: Final[dict[str, object]] = {}

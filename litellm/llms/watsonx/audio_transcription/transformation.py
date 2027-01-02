@@ -26,7 +26,7 @@ from ...base_llm.audio_transcription.transformation import (
 from ...openai.transcriptions.whisper_transformation import (
     OpenAIWhisperAudioTranscriptionConfig,
 )
-from ..common_utils import IBMWatsonXMixin
+from ..common_utils import IBMWatsonXMixin, WatsonXCallAuth, credential_str, with_watsonx_credentials
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -56,15 +56,16 @@ class IBMWatsonXAudioTranscriptionConfig(IBMWatsonXMixin, OpenAIWhisperAudioTran
 
         Removes Content-Type header so httpx can set multipart/form-data automatically.
         """
+        auth: Final = _call_auth(optional_params, api_key, api_base)
         result: Final = IBMWatsonXMixin.validate_environment(
             self,
             headers=headers,
             model=model,
             messages=messages,
-            optional_params=optional_params,
+            optional_params={**optional_params, "token": auth.token, "zen_api_key": auth.zen_api_key},
             litellm_params=litellm_params,
-            api_key=api_key,
-            api_base=api_base,
+            api_key=auth.api_key,
+            api_base=auth.api_base,
         )
         # Remove Content-Type so httpx sets multipart/form-data automatically
         result.pop("Content-Type", None)
@@ -151,7 +152,7 @@ class IBMWatsonXAudioTranscriptionConfig(IBMWatsonXMixin, OpenAIWhisperAudioTran
         Note: project_id or space_id is sent as form data, not as a query parameter
         """
         # Get base URL
-        url = self._get_base_url(api_base=api_base)
+        url = self._get_base_url(api_base=_call_auth(optional_params, api_key, api_base).api_base)
 
         # Add the audio transcription endpoint
         url = join_api_base(url, "ml/v1/audio/transcriptions")
@@ -206,3 +207,15 @@ class IBMWatsonXAudioTranscriptionConfig(IBMWatsonXMixin, OpenAIWhisperAudioTran
                 response[key] = value
 
         return response
+
+
+def _call_auth(optional_params: Mapping[str, object], api_key: str | None, api_base: str | None) -> WatsonXCallAuth:
+    return with_watsonx_credentials(
+        optional_params.get("wx_credentials", optional_params.get("watsonx_credentials")),
+        WatsonXCallAuth(
+            api_key=api_key,
+            api_base=api_base,
+            token=credential_str(optional_params.get("token")),
+            zen_api_key=credential_str(optional_params.get("zen_api_key")),
+        ),
+    )

@@ -33,6 +33,7 @@ from litellm.exceptions import (
     UnresolvablePreviousResponseError,
     is_stream_ttft_expiry,
 )
+from litellm.litellm_core_utils.clientside_credential_handler import credentials_param_carries_secret
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
@@ -96,6 +97,7 @@ class _CallerField:
     name: str
     blamed_for: _AnyFailure | _OnlyStatuses
     configured_as: tuple[str, ...] = ()
+    holds_credential: Callable[[object], bool] = bool
 
 
 _ANY_FAILURE: Final = _AnyFailure()
@@ -125,6 +127,12 @@ _VERTEX_FIELDS: Final = (
 )
 _AZURE_FIELDS: Final = (_CallerField("azure_ad_token", _AUTH_REJECTED), _CallerField("api_version", _NOT_FOUND))
 _OPENAI_FIELDS: Final = (_CallerField("organization", _AUTH_REJECTED),)
+_WATSONX_FIELDS: Final = (
+    _CallerField("token", _AUTH_REJECTED),
+    _CallerField("zen_api_key", _AUTH_REJECTED),
+    _CallerField("watsonx_credentials", _AUTH_REJECTED, ("wx_credentials",), credentials_param_carries_secret),
+    _CallerField("wx_credentials", _AUTH_REJECTED, ("watsonx_credentials",), credentials_param_carries_secret),
+)
 _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = MappingProxyType(
     {
         "bedrock": _AWS_FIELDS,
@@ -140,6 +148,8 @@ _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = Mapp
         "azure_ai": _AZURE_FIELDS,
         "openai": _OPENAI_FIELDS,
         "text-completion-openai": _OPENAI_FIELDS,
+        "watsonx": _WATSONX_FIELDS,
+        "watsonx_text": _WATSONX_FIELDS,
     }
 )
 
@@ -1115,7 +1125,7 @@ def is_caller_credential_failure(
     sent: Final = tuple(
         field
         for field in _CALLER_FIELDS_BY_PROVIDER.get(provider or "", ())
-        if _blamed(field.blamed_for, status) and call_params.get(field.name)
+        if _blamed(field.blamed_for, status) and field.holds_credential(call_params.get(field.name))
     )
     if not sent:
         return False

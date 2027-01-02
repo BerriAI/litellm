@@ -5031,6 +5031,8 @@ class TestIsRequestBodySafeBlocksEndpointTargetingFields:
             "s3_endpoint_url",
             "sagemaker_base_url",
             "deployment_url",
+            "watsonx_credentials",
+            "wx_credentials",
             "gigachat_auth_url",
         ],
     )
