@@ -1,7 +1,9 @@
 import json
+import os
 import signal
 import socket
 import stat
+import time
 from typing import Optional
 
 import pytest
@@ -57,6 +59,23 @@ def _silence_signal_handling(monkeypatch):
     monkeypatch.setattr(commands_module, "stream_log", lambda *a, **k: None)
 
 
+def _record_a_crashed_session_whose_pid_another_account_now_owns(monkeypatch, tmp_path, *, port_is_free: bool):
+    monkeypatch.setattr(process_module, "_command_line", lambda pid: None)
+    _config_path, _log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(monkeypatch, tmp_path)
+    write_backup(ClaudeBackupRecord(existed=True, content={"theme": "dark"}), backup_path)
+    claude_settings_path.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1234"}}))
+    write_pid_record(PidRecord(pid=4242, port=1234, config_path="c", log_path="l"), pid_record_path)
+
+    def _refuse(_pid: int, _sig: int) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr(process_module.os, "getsid", lambda pid: pid, raising=False)
+    monkeypatch.setattr(process_module.os, "killpg", _refuse, raising=False)
+    monkeypatch.setattr(process_module.os, "kill", _refuse)
+    monkeypatch.setattr(process_module, "is_port_available", lambda port: port_is_free)
+    return claude_settings_path, backup_path, pid_record_path
+
+
 class TestStartCommand:
     def setup_method(self):
         self.runner = CliRunner()
@@ -108,7 +127,7 @@ class TestStartCommand:
         write_pid_record(
             PidRecord(pid=123, port=4000, config_path=str(config_path), log_path="/tmp/proxy.log"), pid_record_path
         )
-        monkeypatch.setattr(commands_module, "is_running", lambda pid, port: True)
+        monkeypatch.setattr(commands_module, "is_running", lambda pid, port, starting: True)
 
         result = self.runner.invoke(start)
 
@@ -149,7 +168,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: fake_process)
         monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: terminate_calls.append(pid))
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: terminate_calls.append(proc.pid))
         monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
 
         captured = {}
@@ -187,6 +206,156 @@ class TestStartCommand:
         assert written_config["general_settings"]["master_key"] == "fixed-master-key"
         assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
 
+    def test_teardown_leaves_a_newer_sessions_settings_alone_after_stop_ran_elsewhere(self, monkeypatch, tmp_path):
+        config_path, log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(monkeypatch, tmp_path)
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        claude_settings_path.write_text(json.dumps({"theme": "dark"}))
+        _silence_signal_handling(monkeypatch)
+        stopped = []
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
+        monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: stopped.append(proc.pid))
+        monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
+        newer_settings = {"theme": "dark", "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:6000"}}
+        newer_backup = {"existed": True, "content": {"theme": "dark"}}
+
+        def stop_and_start_again_in_another_terminal(self, timeout=None):
+            write_pid_record(
+                PidRecord(pid=777, port=6000, config_path=str(config_path), log_path=str(log_path)), pid_record_path
+            )
+            backup_path.write_text(json.dumps(newer_backup))
+            claude_settings_path.write_text(json.dumps(newer_settings))
+            return True
+
+        monkeypatch.setattr("threading.Event.wait", stop_and_start_again_in_another_terminal)
+
+        result = self.runner.invoke(start)
+
+        assert result.exit_code == 0, result.output
+        assert stopped == [555]
+        assert json.loads(pid_record_path.read_text())["pid"] == 777
+        assert json.loads(backup_path.read_text()) == newer_backup
+        assert json.loads(claude_settings_path.read_text()) == newer_settings
+        assert "newer `lite autoroute start` now owns Claude Code settings" in result.output
+        assert "bind the now-free port 5483" in result.output
+
+    def test_teardown_skips_the_free_port_warning_when_a_newer_session_serves_the_same_port(
+        self, monkeypatch, tmp_path
+    ):
+        config_path, log_path, claude_settings_path, _backup_path, pid_record_path = _patch_paths(monkeypatch, tmp_path)
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        claude_settings_path.write_text(json.dumps({"theme": "dark"}))
+        _silence_signal_handling(monkeypatch)
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
+        monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: None)
+        monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
+
+        def stop_and_start_again_on_the_same_port(self, timeout=None):
+            write_pid_record(
+                PidRecord(pid=777, port=5483, config_path=str(config_path), log_path=str(log_path)),
+                pid_record_path,
+            )
+            return True
+
+        monkeypatch.setattr("threading.Event.wait", stop_and_start_again_on_the_same_port)
+
+        result = self.runner.invoke(start)
+
+        assert result.exit_code == 0, result.output
+        assert "newer `lite autoroute start` now owns Claude Code settings" in result.output
+        assert "now-free port" not in result.output
+
+    def test_start_points_to_stop_when_the_pid_record_names_no_possible_proxy(self, monkeypatch, tmp_path):
+        config_path, _log_path, _claude_settings_path, _backup_path, pid_record_path = _patch_paths(
+            monkeypatch, tmp_path
+        )
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        pid_record_path.write_text(json.dumps({"pid": 1, "port": 1234, "config_path": "c", "log_path": "l"}))
+
+        result = self.runner.invoke(start)
+
+        assert result.exit_code != 0
+        assert "names a pid of 1 or below" in result.output
+        assert "Run `lite autoroute stop` to clear it." in result.output
+
+    def test_teardown_still_restores_settings_when_the_pid_record_turned_unreadable(self, monkeypatch, tmp_path):
+        config_path, log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(monkeypatch, tmp_path)
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        claude_settings_path.write_text(json.dumps({"theme": "dark"}))
+        _silence_signal_handling(monkeypatch)
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
+        monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: None)
+        monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
+
+        def corrupt_the_pid_record(self, timeout=None):
+            pid_record_path.write_text("{not json")
+            return True
+
+        monkeypatch.setattr("threading.Event.wait", corrupt_the_pid_record)
+
+        result = self.runner.invoke(start)
+
+        assert result.exit_code == 0, result.output
+        assert not pid_record_path.exists()
+        assert not backup_path.exists()
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
+
+    def test_a_failed_startup_keeps_the_pid_record_a_newer_session_wrote_meanwhile(self, monkeypatch, tmp_path):
+        config_path, log_path, _claude_settings_path, _backup_path, pid_record_path = _patch_paths(
+            monkeypatch, tmp_path
+        )
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+
+        def stop_and_start_again_in_another_terminal(*args, **kwargs):
+            write_pid_record(
+                PidRecord(pid=777, port=6000, config_path=str(config_path), log_path=str(log_path)), pid_record_path
+            )
+            raise ProcessLaunchError("Ephemeral proxy exited early (code -15).")
+
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
+        monkeypatch.setattr(commands_module, "poll_liveliness", stop_and_start_again_in_another_terminal)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: None)
+        monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
+
+        result = self.runner.invoke(start)
+
+        assert result.exit_code != 0
+        assert json.loads(pid_record_path.read_text())["pid"] == 777
+
+    def test_teardown_after_stop_ran_elsewhere_says_settings_were_already_restored(self, monkeypatch, tmp_path):
+        config_path, _log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(monkeypatch, tmp_path)
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        claude_settings_path.write_text(json.dumps({"theme": "dark"}))
+        _silence_signal_handling(monkeypatch)
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
+        monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: None)
+        monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
+
+        def stop_in_another_terminal(self, timeout=None):
+            if backup_path.exists():
+                claude_settings_path.write_text(json.dumps(json.loads(backup_path.read_text())["content"]))
+                backup_path.unlink()
+                pid_record_path.unlink(missing_ok=True)
+            return True
+
+        monkeypatch.setattr("threading.Event.wait", stop_in_another_terminal)
+
+        result = self.runner.invoke(start)
+
+        assert result.exit_code == 0, result.output
+        assert "and restored Claude Code settings" not in result.output
+        assert "Claude Code settings were already restored" in result.output
+        assert "bind the now-free port 5483" in result.output
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
+
     def test_teardown_reports_clean_error_when_backup_is_corrupt(self, monkeypatch, tmp_path):
         """A corrupt backup at teardown time (e.g. a concurrent process wrote garbage to it) must
         not crash the whole command -- _restore_once in up.py handles the identical case in
@@ -200,7 +369,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: fake_process)
         monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: None)
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: None)
         monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
 
         def fake_wait(self, timeout=None):
@@ -230,7 +399,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: fake_process)
         monkeypatch.setattr(commands_module, "poll_liveliness", _raise_launch_error)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: terminate_calls.append(pid))
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: terminate_calls.append(proc.pid))
         monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
 
         result = self.runner.invoke(start)
@@ -265,7 +434,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
         monkeypatch.setattr(commands_module, interrupted_step, _hang_up_after_the_step)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: terminate_calls.append(pid))
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: terminate_calls.append(proc.pid))
         monkeypatch.setattr(commands_module, "stream_log", lambda *a, **k: None)
         monkeypatch.setattr(commands_module.atexit, "register", lambda *a, **k: None)
 
@@ -296,7 +465,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
         monkeypatch.setattr(commands_module, "poll_liveliness", _hang_up_then_interrupt)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: terminate_calls.append(pid))
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: terminate_calls.append(proc.pid))
         monkeypatch.setattr(commands_module, "install_statusline_script", lambda: pytest.fail("startup went on"))
 
         self.runner.invoke(start)
@@ -319,7 +488,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
         monkeypatch.setattr(commands_module, "write_claude_settings", _corrupt_the_backup_then_hang_up)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: None)
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: None)
 
         result = self.runner.invoke(start)
 
@@ -339,7 +508,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: fake_process)
         monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: terminate_calls.append(pid))
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: terminate_calls.append(proc.pid))
         monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
 
         result = self.runner.invoke(start)
@@ -365,7 +534,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: fake_process)
         monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: terminate_calls.append(pid))
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: terminate_calls.append(proc.pid))
         monkeypatch.setattr(commands_module, "install_statusline_script", boom)
         monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
 
@@ -391,7 +560,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=42424))
         monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: None)
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: None)
 
         mint_calls = []
 
@@ -433,7 +602,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=31313))
         monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: None)
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: None)
 
         def _fail_mint(n):
             raise AssertionError("a persisted master key must be reused, never re-minted")
@@ -466,7 +635,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=21212))
         monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: None)
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: None)
         monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fresh-minted-key")
 
         captured = {}
@@ -509,7 +678,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "launch_proxy", _fake_launch)
         monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: None)
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: None)
         monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
 
         captured = {}
@@ -589,7 +758,7 @@ class TestStopCommand:
         write_pid_record(PidRecord(pid=777, port=1234, config_path="c", log_path="l"), pid_record_path)
 
         terminate_calls = []
-        monkeypatch.setattr(commands_module, "is_running", lambda pid, port: True)
+        monkeypatch.setattr(commands_module, "is_running", lambda pid, port, starting: True)
         monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: terminate_calls.append(pid))
 
         result = self.runner.invoke(stop)
@@ -659,6 +828,163 @@ class TestStopCommand:
 
         assert result.exit_code != 0
         assert "invalid or unexpected JSON" in result.output
+
+    def test_clears_a_stale_pid_record_whose_pid_another_account_took_and_restores_settings(
+        self, monkeypatch, tmp_path
+    ):
+        claude_settings_path, backup_path, pid_record_path = (
+            _record_a_crashed_session_whose_pid_another_account_now_owns(monkeypatch, tmp_path, port_is_free=True)
+        )
+
+        result = self.runner.invoke(stop)
+
+        assert result.exit_code == 0, result.output
+        assert "Stopped leftover ephemeral proxy" not in result.output
+        assert "Restored" in result.output
+        assert not pid_record_path.exists()
+        assert not backup_path.exists()
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
+
+    def test_clears_a_pid_record_with_a_port_out_of_range_and_still_restores_settings(self, monkeypatch, tmp_path):
+        _config_path, _log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(
+            monkeypatch, tmp_path
+        )
+        write_backup(ClaudeBackupRecord(existed=True, content={"theme": "dark"}), backup_path)
+        claude_settings_path.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1234"}}))
+        pid_record_path.write_text(json.dumps({"pid": 4242, "port": 65536, "config_path": "c", "log_path": "l"}))
+
+        result = self.runner.invoke(stop)
+
+        assert result.exit_code == 0, result.output
+        assert "invalid or unexpected JSON" in result.output
+        assert not pid_record_path.exists()
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
+
+    def test_clears_a_pid_record_with_a_pid_past_the_c_int_range_and_still_restores_settings(self, monkeypatch, tmp_path):
+        _config_path, _log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(
+            monkeypatch, tmp_path
+        )
+        write_backup(ClaudeBackupRecord(existed=True, content={"theme": "dark"}), backup_path)
+        claude_settings_path.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1234"}}))
+        pid_record_path.write_text(
+            json.dumps({"pid": 2_147_483_648, "port": 1234, "config_path": "c", "log_path": "l"})
+        )
+
+        result = self.runner.invoke(stop)
+
+        assert result.exit_code == 0, result.output
+        assert "names a pid above 2147483647" in result.output
+        assert not pid_record_path.exists()
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
+
+    @pytest.mark.parametrize("recorded_pid", [1, 0, -1])
+    def test_never_signals_a_pid_record_naming_init_or_a_process_group_and_still_restores_settings(
+        self, monkeypatch, tmp_path, recorded_pid
+    ):
+        _config_path, _log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(
+            monkeypatch, tmp_path
+        )
+        write_backup(ClaudeBackupRecord(existed=True, content={"theme": "dark"}), backup_path)
+        claude_settings_path.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1234"}}))
+        pid_record_path.write_text(
+            json.dumps({"pid": recorded_pid, "port": 1234, "config_path": "c", "log_path": "l"})
+        )
+        signalled: list[tuple[int, int]] = []
+        monkeypatch.setattr(process_module.os, "killpg", lambda pgid, sig: signalled.append((pgid, sig)), raising=False)
+        monkeypatch.setattr(process_module.os, "kill", lambda pid, sig: signalled.append((pid, sig)))
+
+        result = self.runner.invoke(stop)
+
+        assert result.exit_code == 0, result.output
+        assert signalled == []
+        assert "names a pid of 1 or below" in result.output
+        assert not pid_record_path.exists()
+        assert not backup_path.exists()
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
+
+    def test_restores_settings_but_keeps_the_record_of_a_proxy_another_account_still_runs(self, monkeypatch, tmp_path):
+        claude_settings_path, backup_path, pid_record_path = (
+            _record_a_crashed_session_whose_pid_another_account_now_owns(monkeypatch, tmp_path, port_is_free=False)
+        )
+
+        result = self.runner.invoke(stop)
+
+        assert result.exit_code == 1
+        assert isinstance(result.exception, SystemExit)
+        assert "pid 4242: another account owns it and port 1234 is still in use" in result.output
+        assert f"If pid 4242 is no LiteLLM proxy, delete {commands_module.PID_RECORD_PATH} instead." in result.output
+        assert json.loads(pid_record_path.read_text())["pid"] == 4242
+        assert not backup_path.exists()
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
+
+    def test_never_signals_a_process_that_took_the_pid_even_while_another_program_holds_the_port(
+        self, monkeypatch, tmp_path
+    ):
+        _config_path, _log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(
+            monkeypatch, tmp_path
+        )
+        write_backup(ClaudeBackupRecord(existed=True, content={"theme": "dark"}), backup_path)
+        claude_settings_path.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1234"}}))
+        write_pid_record(PidRecord(pid=4242, port=1234, config_path="c", log_path="l"), pid_record_path)
+        signalled: list[int] = []
+
+        def _record(_pid: int, sig: int) -> None:
+            if sig != 0:
+                signalled.append(sig)
+
+        monkeypatch.setattr(process_module.os, "getsid", lambda pid: pid, raising=False)
+        monkeypatch.setattr(process_module.os, "killpg", _record, raising=False)
+        monkeypatch.setattr(process_module.os, "kill", _record)
+        monkeypatch.setattr(process_module, "_command_line", lambda pid: "-zsh")
+        monkeypatch.setattr(process_module, "is_port_available", lambda port: False)
+
+        result = self.runner.invoke(stop)
+
+        assert result.exit_code == 0, result.output
+        assert signalled == []
+        assert not pid_record_path.exists()
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
+
+    @pytest.mark.parametrize(
+        ("record_age_seconds", "port_is_free", "expected_signals"),
+        [(120, True, []), (120, False, [signal.SIGTERM]), (0, True, [signal.SIGTERM])],
+        ids=[
+            "stale_record_with_a_free_port_so_the_pid_went_to_another_process",
+            "port_in_use_so_the_proxy_still_runs",
+            "fresh_record_so_the_proxy_may_still_be_starting",
+        ],
+    )
+    def test_signals_a_recorded_pid_only_while_its_port_is_in_use_or_its_proxy_may_still_be_starting(
+        self, monkeypatch, tmp_path, record_age_seconds, port_is_free, expected_signals
+    ):
+        _config_path, _log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(
+            monkeypatch, tmp_path
+        )
+        write_backup(ClaudeBackupRecord(existed=True, content={"theme": "dark"}), backup_path)
+        claude_settings_path.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1234"}}))
+        write_pid_record(PidRecord(pid=4242, port=1234, config_path="c", log_path="l"), pid_record_path)
+        written_at = time.time() - record_age_seconds
+        os.utime(pid_record_path, (written_at, written_at))
+        signalled: list[int] = []
+
+        def _record_then_exit(_pid: int, sig: int) -> None:
+            if signal.SIGTERM in signalled:
+                raise ProcessLookupError
+            if sig != 0:
+                signalled.append(sig)
+
+        monkeypatch.setattr(process_module.os, "getsid", lambda pid: pid, raising=False)
+        monkeypatch.setattr(process_module.os, "killpg", _record_then_exit, raising=False)
+        monkeypatch.setattr(process_module.os, "kill", _record_then_exit)
+        monkeypatch.setattr(process_module, "is_port_available", lambda port: port_is_free)
+        monkeypatch.setattr(process_module, "_command_line", lambda pid: None)
+
+        result = self.runner.invoke(stop)
+
+        assert result.exit_code == 0, result.output
+        assert signalled == expected_signals
+        assert not pid_record_path.exists()
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
 
 
 class TestSubcommandNames:

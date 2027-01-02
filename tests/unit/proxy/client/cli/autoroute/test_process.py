@@ -1,10 +1,13 @@
+import json
 import locale
 import os
 import signal
 import socket
+import subprocess
 import sys
 import threading
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Final, Optional
 from unittest.mock import patch
@@ -17,6 +20,7 @@ from pydantic import TypeAdapter
 
 from litellm.proxy.client.cli.commands.autoroute import process as process_module
 from litellm.proxy.client.cli.commands.autoroute.process import (
+    pid_record_is_fresh,
     PidRecord,
     ProcessLaunchError,
     UpError,
@@ -27,6 +31,7 @@ from litellm.proxy.client.cli.commands.autoroute.process import (
     missing_proxy_runtime_modules,
     poll_liveliness,
     read_pid_record,
+    stop_launched_proxy,
     terminate,
     write_pid_record,
 )
@@ -518,6 +523,11 @@ class TestLaunchProxy:
         assert proxy_environment["SSL_CERT_FILE"] == "corp-ca.pem"
 
 
+@pytest.fixture
+def platform_shows_no_command(monkeypatch):
+    monkeypatch.setattr(process_module, "_command_line", lambda pid: None)
+
+
 def _raise_process_lookup(_pid: int) -> int:
     raise ProcessLookupError
 
@@ -610,6 +620,362 @@ def test_terminate_does_not_escalate_once_the_proxy_has_stopped(monkeypatch):
     assert [sig for sig in sent if sig != 0] == [signal.SIGTERM]
 
 
+_PROXY_ON_4321 = "/usr/bin/python3 -m litellm.proxy.proxy_cli --config /h/config.yaml --port 4321 --host 127.0.0.1"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+@pytest.mark.parametrize(
+    ("signal_answer", "command", "port_is_free", "expected"),
+    [
+        (None, _PROXY_ON_4321, True, True),
+        (None, "-zsh", False, False),
+        (None, _PROXY_ON_4321.replace("4321", "43210"), False, False),
+        (None, "/usr/bin/python3 -m http.server --port 4321", False, False),
+        (PermissionError, _PROXY_ON_4321, False, True),
+        (PermissionError, "/usr/sbin/sshd -D", False, False),
+    ],
+    ids=[
+        "proxy_still_starting_before_it_binds_its_port",
+        "own_shell_that_took_the_pid_while_another_program_holds_the_port",
+        "another_proxy_on_a_different_port",
+        "another_program_on_the_recorded_port",
+        "another_accounts_proxy_on_the_recorded_port",
+        "another_accounts_daemon_while_another_program_holds_the_port",
+    ],
+)
+def test_a_recorded_pid_counts_as_running_only_when_it_runs_the_proxy_on_the_recorded_port(
+    monkeypatch, signal_answer, command, port_is_free, expected
+):
+    def _answer(_pgid: int, _sig: int) -> None:
+        if signal_answer is not None:
+            raise signal_answer
+
+    monkeypatch.setattr(process_module.os, "getsid", lambda pid: pid)
+    monkeypatch.setattr(process_module.os, "killpg", _answer)
+    monkeypatch.setattr(process_module, "_command_line", lambda pid: command)
+    monkeypatch.setattr(process_module, "is_port_available", lambda port: port_is_free)
+
+    assert is_running(4242, 4321) is expected
+
+
+def _holds_within_30_seconds(condition: Callable[[], bool]) -> bool:
+    deadline: Final = time.monotonic() + 30
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return condition()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_the_command_line_names_a_live_process_and_nothing_for_a_zombie_or_a_gone_pid():
+    child = subprocess.Popen(
+        [sys.executable, "-I", "-c", "import time; time.sleep(120)", "autoroute-command-line-marker"],
+    )
+    try:
+        assert _holds_within_30_seconds(
+            lambda: "autoroute-command-line-marker" in (process_module._command_line(child.pid) or "")
+        )
+        child.kill()
+        assert _holds_within_30_seconds(
+            lambda: Path(f"/proc/{child.pid}/stat").read_text().split(") ", 1)[1][0] == "Z"
+        )
+
+        assert process_module._command_line(child.pid) is None
+    finally:
+        child.kill()
+        child.wait()
+    assert process_module._command_line(child.pid) is None
+
+
+@pytest.mark.parametrize(
+    ("stdout", "returncode", "expected"),
+    [
+        ("Ss   " + _PROXY_ON_4321 + "\n", 0, _PROXY_ON_4321),
+        ("Z    <defunct>\n", 0, None),
+        ("Ss   (python3.12)\n", 0, None),
+        ("", 1, None),
+    ],
+    ids=["live_proxy", "zombie", "another_accounts_process", "gone"],
+)
+def test_macos_reads_the_command_line_from_ps(monkeypatch, stdout, returncode, expected):
+    monkeypatch.setattr(process_module.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        process_module.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], returncode, stdout=stdout, stderr=""),
+    )
+
+    assert process_module._command_line(4242) == expected
+
+
+class _ProxyHeldUnreapedByAnotherLite:
+    """What `lite autoroute stop` sees while a `lite autoroute start` in another terminal still holds the proxy: SIGTERM
+    makes it exit, and from then on macOS refuses its group with EPERM while its zombie still accepts a signal by
+    pid."""
+
+    def __init__(self) -> None:
+        self.pid: Final = 4242
+        self.received: Final[list[tuple[str, int]]] = []
+        self._exited = False
+
+    def getsid(self, pid: int) -> int:
+        if self._exited:
+            raise ProcessLookupError
+        return pid
+
+    def killpg(self, _pgid: int, sig: int) -> None:
+        if sig != 0:
+            self.received.append(("group", sig))
+        if self._exited:
+            raise PermissionError
+        if sig == signal.SIGTERM:
+            self._exited = True
+
+    def kill(self, _pid: int, sig: int) -> None:
+        if sig != 0:
+            self.received.append(("pid", sig))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+def test_stop_from_another_terminal_treats_a_group_macos_refuses_after_sigterm_as_stopped(monkeypatch):
+    proxy = _ProxyHeldUnreapedByAnotherLite()
+    waits: list[float] = []
+    monkeypatch.setattr(process_module.os, "getsid", proxy.getsid)
+    monkeypatch.setattr(process_module.os, "killpg", proxy.killpg)
+    monkeypatch.setattr(process_module.os, "kill", proxy.kill)
+    monkeypatch.setattr(process_module.time, "sleep", waits.append)
+
+    terminate(proxy.pid, 4321, grace_period=5)
+
+    assert proxy.received == [("group", signal.SIGTERM)]
+    assert waits == []
+
+
+def _refuse(_pid: int, _sig: int) -> None:
+    raise PermissionError
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+@pytest.mark.parametrize(
+    ("session_of", "port_is_free", "expected"),
+    [
+        (lambda pid: pid, False, True),
+        (lambda pid: pid - 1, False, True),
+        (lambda pid: pid, True, False),
+        (lambda pid: pid - 1, True, False),
+    ],
+    ids=[
+        "live_proxy_group_still_holding_its_port",
+        "live_proxy_pid_still_holding_its_port",
+        "group_leader_that_took_a_dead_proxys_pid",
+        "process_that_took_a_dead_proxys_pid",
+    ],
+)
+def test_a_recorded_pid_this_user_may_not_signal_counts_as_running_only_while_the_proxy_port_is_held(
+    monkeypatch, platform_shows_no_command, session_of, port_is_free, expected
+):
+    monkeypatch.setattr(process_module.os, "getsid", session_of)
+    monkeypatch.setattr(process_module.os, "killpg", _refuse)
+    monkeypatch.setattr(process_module.os, "kill", _refuse)
+    monkeypatch.setattr(process_module, "is_port_available", lambda port: port_is_free)
+
+    assert is_running(4242, 4321) is expected
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+@pytest.mark.parametrize(
+    ("starting", "port_is_free", "expected"),
+    [(False, False, True), (False, True, False), (True, True, True)],
+    ids=["proxy_holding_its_port", "pid_reused_after_the_proxy_exited", "proxy_still_starting"],
+)
+def test_a_live_recorded_pid_this_user_may_signal_counts_as_running_only_while_the_port_is_in_use_or_it_is_starting(
+    monkeypatch, platform_shows_no_command, starting, port_is_free, expected
+):
+    monkeypatch.setattr(process_module.os, "getsid", lambda pid: pid)
+    monkeypatch.setattr(process_module.os, "killpg", lambda _pgid, _sig: None)
+    monkeypatch.setattr(process_module, "is_port_available", lambda port: port_is_free)
+
+    assert is_running(4242, 4321, starting=starting) is expected
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+def test_stop_shrugs_off_the_refused_sigkill_when_the_last_worker_exits_just_before_it(monkeypatch):
+    sent: list[int] = []
+
+    def _killpg(_pgid: int, sig: int) -> None:
+        if sig == signal.SIGKILL:
+            raise PermissionError
+        sent.append(sig)
+
+    monkeypatch.setattr(process_module.os, "getsid", lambda pid: pid)
+    monkeypatch.setattr(process_module.os, "killpg", _killpg)
+
+    terminate(4242, 4321, grace_period=0)
+
+    assert [sig for sig in sent if sig != 0] == [signal.SIGTERM]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+def test_stop_never_reports_a_live_proxy_this_user_may_not_signal_as_stopped(monkeypatch):
+    monkeypatch.setattr(process_module.os, "getsid", lambda pid: pid)
+    monkeypatch.setattr(process_module.os, "killpg", _refuse)
+
+    with pytest.raises(PermissionError):
+        terminate(4242, 4321, grace_period=0)
+
+
+class _ProxyThatExitsOnSigterm:
+    """A launched proxy that exits on SIGTERM and stays a zombie until polled, with the group answers the OS gives."""
+
+    def __init__(
+        self,
+        zombie_group_answer: Optional[type[OSError]],
+        reaped_group_answer: type[OSError],
+        worker_outlives_it_for: int = 0,
+    ) -> None:
+        self.pid: Final = 4242
+        self.received: Final[list[int]] = []
+        self._zombie_group_answer: Final = zombie_group_answer
+        self._reaped_group_answer: Final = reaped_group_answer
+        self._worker_probes_left = worker_outlives_it_for
+        self._state = "running"
+
+    def poll(self) -> Optional[int]:
+        if self._state == "running":
+            return None
+        self._state = "reaped"
+        return -signal.SIGTERM
+
+    def killpg(self, pgid: int, sig: int) -> None:
+        assert pgid == self.pid
+        if sig == signal.SIGKILL:
+            self.received.append(sig)
+        if self._state == "reaped" and self._worker_probes_left > 0:
+            self._worker_probes_left -= 1
+            if sig not in (0, signal.SIGKILL):
+                self.received.append(sig)
+            return
+        if self._state == "reaped":
+            raise self._reaped_group_answer
+        if self._state == "exited" and self._zombie_group_answer is not None:
+            raise self._zombie_group_answer
+        if sig not in (0, signal.SIGKILL):
+            self.received.append(sig)
+        if sig == signal.SIGTERM:
+            self._state = "exited"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+@pytest.mark.parametrize(
+    ("zombie_group_answer", "reaped_group_answer"),
+    [(PermissionError, ProcessLookupError), (None, ProcessLookupError), (PermissionError, PermissionError)],
+    ids=[
+        "macos_refuses_a_group_holding_only_the_zombie",
+        "linux_signals_a_group_holding_only_the_zombie",
+        "macos_refuses_a_group_holding_only_exited_workers_after_the_reap",
+    ],
+)
+def test_stopping_the_launched_proxy_neither_raises_nor_waits_out_the_grace_period_once_it_exits(
+    monkeypatch, zombie_group_answer, reaped_group_answer
+):
+    proxy = _ProxyThatExitsOnSigterm(zombie_group_answer, reaped_group_answer)
+    monkeypatch.setattr(process_module.os, "killpg", proxy.killpg)
+
+    stop_launched_proxy(proxy, grace_period=5)
+
+    assert proxy.received == [signal.SIGTERM]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+@pytest.mark.parametrize(
+    ("worker_outlives_it_for", "grace_period", "expected"),
+    [(2, 5.0, [signal.SIGTERM]), (1_000_000, 0.0, [signal.SIGTERM, signal.SIGKILL])],
+    ids=["worker_exits_within_the_grace_period", "worker_ignores_sigterm"],
+)
+def test_stopping_the_launched_proxy_keeps_after_a_worker_still_in_its_group_once_the_proxy_exits(
+    monkeypatch, worker_outlives_it_for, grace_period, expected
+):
+    proxy = _ProxyThatExitsOnSigterm(None, ProcessLookupError, worker_outlives_it_for=worker_outlives_it_for)
+    monkeypatch.setattr(process_module.os, "killpg", proxy.killpg)
+
+    stop_launched_proxy(proxy, grace_period=grace_period)
+
+    assert proxy.received == expected
+
+
+class _ProxyThatAlreadyExited:
+    def __init__(self) -> None:
+        self.pid: Final = 4242
+        self.attempted: Final[list[int]] = []
+
+    def poll(self) -> Optional[int]:
+        return 1
+
+    def killpg(self, _pgid: int, sig: int) -> None:
+        self.attempted.append(sig)
+        raise ProcessLookupError
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+def test_stopping_a_launched_proxy_that_already_exited_with_no_workers_left_sends_no_signal(monkeypatch):
+    proxy = _ProxyThatAlreadyExited()
+    monkeypatch.setattr(process_module.os, "killpg", proxy.killpg)
+
+    stop_launched_proxy(proxy, grace_period=5)
+
+    assert [sig for sig in proxy.attempted if sig != 0] == []
+
+
+class _ProxyWithoutItsOwnSession:
+    def __init__(self) -> None:
+        self.pid: Final = 4242
+        self.received: Final[list[int]] = []
+        self._returncode: Optional[int] = None
+
+    def poll(self) -> Optional[int]:
+        return self._returncode
+
+    def send_signal(self, sig: int) -> None:
+        self.received.append(sig)
+        self._returncode = 1
+
+
+def test_stopping_a_launched_proxy_that_has_no_session_of_its_own_signals_only_that_process(monkeypatch):
+    proxy = _ProxyWithoutItsOwnSession()
+    monkeypatch.setattr(process_module, "_STARTS_OWN_SESSION", False)
+    monkeypatch.setattr(process_module.os, "killpg", lambda *_: pytest.fail("signalled a group"), raising=False)
+
+    stop_launched_proxy(proxy, grace_period=5)
+
+    assert proxy.received == [signal.SIGTERM]
+
+
+class _ProxyThatExitsRightAfterTheFirstPoll:
+    def __init__(self) -> None:
+        self.pid: Final = 4242
+        self.attempted: Final[list[int]] = []
+        self._polls = 0
+
+    def poll(self) -> Optional[int]:
+        self._polls += 1
+        return None if self._polls == 1 else -signal.SIGTERM
+
+    def killpg(self, _pgid: int, sig: int) -> None:
+        self.attempted.append(sig)
+        raise PermissionError if self._polls == 1 else ProcessLookupError
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+def test_stopping_the_launched_proxy_shrugs_off_the_refusal_when_it_exits_between_the_check_and_the_signal(
+    monkeypatch,
+):
+    proxy = _ProxyThatExitsRightAfterTheFirstPoll()
+    monkeypatch.setattr(process_module.os, "killpg", proxy.killpg)
+
+    stop_launched_proxy(proxy, grace_period=5)
+
+    assert signal.SIGKILL not in proxy.attempted
+
+
 class TestPidRecordRoundTrip:
     def test_write_then_read_round_trips(self, tmp_path):
         path = tmp_path / "pid.json"
@@ -628,6 +994,41 @@ class TestPidRecordRoundTrip:
 
         with pytest.raises(UpError, match="invalid or unexpected JSON"):
             read_pid_record(path)
+
+    @pytest.mark.parametrize("recorded_pid", [1, 0, -1])
+    def test_read_refuses_a_pid_no_launched_proxy_can_have(self, tmp_path, recorded_pid):
+        path = tmp_path / "pid.json"
+        path.write_text(json.dumps({"pid": recorded_pid, "port": 4321, "config_path": "c", "log_path": "l"}))
+
+        with pytest.raises(UpError, match="names a pid of 1 or below"):
+            read_pid_record(path)
+
+    def test_read_refuses_a_pid_past_what_the_process_calls_take(self, tmp_path):
+        path = tmp_path / "pid.json"
+        path.write_text(json.dumps({"pid": 2_147_483_648, "port": 4321, "config_path": "c", "log_path": "l"}))
+
+        with pytest.raises(UpError, match="names a pid above 2147483647"):
+            read_pid_record(path)
+
+    @pytest.mark.parametrize("recorded_port", [0, 65536])
+    def test_read_refuses_a_port_no_proxy_can_listen_on(self, tmp_path, recorded_port):
+        path = tmp_path / "pid.json"
+        path.write_text(json.dumps({"pid": 123, "port": recorded_port, "config_path": "c", "log_path": "l"}))
+
+        with pytest.raises(UpError, match="invalid or unexpected JSON"):
+            read_pid_record(path)
+
+    @pytest.mark.parametrize(("age_seconds", "expected"), [(0, True), (120, False)], ids=["just_written", "stale"])
+    def test_a_record_counts_as_fresh_only_while_its_proxy_may_still_be_starting(self, tmp_path, age_seconds, expected):
+        path = tmp_path / "pid.json"
+        write_pid_record(PidRecord(pid=123, port=4321, config_path="c", log_path="l"), path)
+        written_at = time.time() - age_seconds
+        os.utime(path, (written_at, written_at))
+
+        assert pid_record_is_fresh(path) is expected
+
+    def test_a_missing_record_is_not_fresh(self, tmp_path):
+        assert pid_record_is_fresh(tmp_path / "missing.json") is False
 
     def test_clear_removes_an_existing_record(self, tmp_path):
         path = tmp_path / "pid.json"
@@ -650,19 +1051,15 @@ class TestPidRecordRoundTrip:
 
 
 class TestIsRunning:
-    def test_current_process_is_running(self):
-        assert is_running(os.getpid(), 4321) is True
+    def test_current_process_holding_the_port_is_running(self, platform_shows_no_command):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+
+            assert is_running(os.getpid(), listener.getsockname()[1]) is True
 
     def test_huge_unlikely_pid_is_not_running(self):
         assert is_running(2**30, 4321) is False
-
-    def test_permission_error_from_kill_is_treated_as_running(self, monkeypatch):
-        def fake_kill(pid: int, sig: int) -> None:
-            raise PermissionError("not permitted to signal this pid")
-
-        monkeypatch.setattr(process_module.os, "kill", fake_kill)
-
-        assert is_running(999, 4321) is True
 
 
 class TestPollLiveliness:

@@ -725,7 +725,7 @@ lite autoroute start
 
 Starts a local, throwaway litellm proxy on `127.0.0.1:5483` (override with `--port`), running the config `configure` generated, with a self-issued API key baked in (your real proxy key never leaves the generated config -- it only appears there, forwarding to your real proxy). Both the port and the key are stable across runs: the key is minted once, persisted inside the generated config, and reused by every later `start` (and carried forward when you re-run `configure`), so anything you configured against one session keeps working in the next. If the port is already taken, `start` refuses with a clear error instead of silently moving to another one. It waits for the ephemeral proxy to report healthy, then patches `~/.claude/settings.json` the same way `lite up` does, except with a static `ANTHROPIC_AUTH_TOKEN` env var instead of an `apiKeyHelper`, since this key is self-issued rather than something needing SSO refresh. Any `claude` session started afterward, from any terminal, routes through the ephemeral proxy.
 
-`lite autoroute start` runs in the foreground and streams the ephemeral proxy's own log file into your terminal, so you can watch its routing decisions -- which tier and model got picked for each request -- as you use Claude Code normally. Press Ctrl-C (or send SIGTERM) to stop it; this kills the child proxy process and restores your original Claude Code settings, in that order.
+`lite autoroute start` runs in the foreground and streams the ephemeral proxy's own log file into your terminal, so you can watch its routing decisions -- which tier and model got picked for each request -- as you use Claude Code normally. Press Ctrl-C (or send SIGTERM) to stop it; this stops the child proxy and its workers, then restores your original Claude Code settings, unless a newer `lite autoroute start` took them over meanwhile, in which case that session's settings are left alone.
 
 #### Recover From an Unclean Shutdown
 
@@ -733,7 +733,7 @@ Starts a local, throwaway litellm proxy on `127.0.0.1:5483` (override with `--po
 lite autoroute stop
 ```
 
-If the `lite autoroute start` process dies uncleanly -- `kill -9`, a crash -- rather than being stopped with Ctrl-C, `stop` is the manual recovery path: it kills any leftover ephemeral proxy process found via a recorded pid file and restores Claude Code's settings from whatever backup is on disk.
+If the `lite autoroute start` process dies uncleanly -- `kill -9`, a crash -- rather than being stopped with Ctrl-C, `stop` is the manual recovery path: it stops the leftover ephemeral proxy found via the recorded pid file, when that process still runs the proxy on the recorded port, and restores Claude Code's settings from whatever backup is on disk. A pid file naming a pid of 1 or below or above 2147483647, or a pid that another process took after the proxy exited, is cleared without signalling anything. When another account still runs the recorded proxy, `stop` restores the settings, keeps the pid file, and tells you to stop that proxy from its own account.
 
 #### Example
 
