@@ -5127,6 +5127,7 @@ class LlmProviders(str, Enum):
     STREAMLAKE = "streamlake"
     WALLY = "wally"
     HUAWEI_MAAS = "huawei_maas"
+    HIAPI = "hiapi"
     LYCEUM = "lyceum"
     COREWEAVE = "coreweave"
     SARVAM = "sarvam"
