@@ -107,6 +107,19 @@ exit 0
 """
 
 
+LINUX_SINGLE_ARGUMENT_LIMIT = 131072  # MAX_ARG_STRLEN (PAGE_SIZE * 32) in include/uapi/linux/binfmts.h, as of 2026-12
+
+ARGUMENT_LIMITED_NPX_STUB = f"""#!/bin/sh
+joined="$*"
+[ ${{#joined}} -gt {LINUX_SINGLE_ARGUMENT_LIMIT} ] && exit 249
+case "$1 $2" in
+    "prettier --check") shift 2; printf '%s\\n' "$@" >> "$STUB_RECORD_DIR/prettier" ;;
+    "eslint --no-warn-ignored") shift 3; printf '%s\\n' "$@" >> "$STUB_RECORD_DIR/eslint" ;;
+esac
+exit 0
+"""
+
+
 def _write_executable(path: Path, body: str) -> None:
     path.write_text(body)
     path.chmod(0o755)
@@ -250,6 +263,25 @@ def test_deleted_dashboard_file_still_triggers_dashboard_lint(tmp_path: Path) ->
     proc = _run(repo, bin_dir, {})
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "linting dashboard" in proc.stdout
+
+
+def test_a_dashboard_file_list_longer_than_one_argument_can_hold_is_still_linted(tmp_path: Path) -> None:
+    repo, bin_dir = _sandbox(tmp_path)
+    _write_executable(bin_dir / "npx", ARGUMENT_LIMITED_NPX_STUB)
+    record_dir = tmp_path / "record"
+    record_dir.mkdir()
+    dashboard = repo / "litellm" / "ui" / "litellm-dashboard"
+    names = tuple(f"src/long_list/{'argument_limit_' * 4}{index:04d}.ts" for index in range(1800))
+    (dashboard / "src" / "long_list").mkdir()
+    for name in names:
+        (dashboard / name).write_text("export {}\n")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    assert sum(len(name) + 1 for name in names) > LINUX_SINGLE_ARGUMENT_LIMIT
+    proc = _run(repo, bin_dir, {"STUB_RECORD_DIR": str(record_dir)})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    expected = sorted(("src/app.ts", *names))
+    assert sorted((record_dir / "prettier").read_text().split()) == expected
+    assert sorted((record_dir / "eslint").read_text().split()) == expected
 
 
 def test_nothing_staged_and_no_changes_is_an_explicit_no_op(tmp_path: Path) -> None:

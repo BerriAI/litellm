@@ -106,6 +106,7 @@ test_tree_pattern='^(tests/.*\.py|\.github/linters/ruff-tests\.toml|pyproject\.t
 spec_pattern='^(litellm/.*|enterprise/.*|pyproject\.toml|uv\.lock|litellm/ui/litellm-dashboard/(scripts/gen-api-types\.mjs|package\.json|package-lock\.json|src/lib/http/(schema|controlPlaneSchema)\.d\.ts))$'
 ui_prettier_pattern='^litellm/ui/litellm-dashboard/.*\.(js|jsx|ts|tsx|mjs|cjs|json|css|scss|md|mdx|yml|yaml|html)$'
 ui_eslint_pattern='^litellm/ui/litellm-dashboard/.*\.(js|jsx|ts|tsx|mjs|cjs)$'
+ui_paths_per_call=500
 
 litellm_py_files=$(scope_match "$litellm_py_pattern" | grep -Ev '^litellm/(enterprise|ui|vscode-extension|rust|proxy-extras|packaging|cli|scripts|runtime)/' || true)
 if [ -n "$(scope_match '^(litellm/proxy/mcp_server/|litellm/scripts/check_mcp_operation_boundary\.py)')" ]; then
@@ -181,10 +182,10 @@ $ui_eslint_files
 EOF
         cd litellm/ui/litellm-dashboard
         if [ ${#prettier_rel[@]} -gt 0 ]; then
-            npx prettier --check "${prettier_rel[@]}" || rc=1
+            printf '%s\0' "${prettier_rel[@]}" | xargs -0 -n "$ui_paths_per_call" npx prettier --check || rc=1
         fi
         if [ ${#eslint_rel[@]} -gt 0 ]; then
-            npx eslint --no-warn-ignored --pass-on-unpruned-suppressions "${eslint_rel[@]}" || rc=1
+            printf '%s\0' "${eslint_rel[@]}" | xargs -0 -n "$ui_paths_per_call" npx eslint --no-warn-ignored --pass-on-unpruned-suppressions || rc=1
         fi
         # Whole-folder lint budgets, exactly as the ui job runs them: the
         # counts are not diff-scoped, so a local pass here means the budget step will
