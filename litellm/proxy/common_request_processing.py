@@ -260,6 +260,7 @@ from litellm.proxy.common_utils.sse_keepalive import (
     wrap_sse_stream_with_keepalive_pings,
 )
 from litellm.proxy.dd_span_tagger import DDSpanTagger
+from litellm.proxy.dynamic_lanes import admit_chat
 from litellm.proxy.guardrails.auto_router_compression import arm_pre_call as _arm_auto_router_compression
 from litellm.proxy.guardrails.latency_added import CallBeside
 from litellm.proxy.hooks.model_capacity_native import NativeDynamicRateLimiter
@@ -4864,6 +4865,9 @@ class ProxyBaseLLMRequestProcessing:
             phase_event("litellm.request.pre_call_completed")
 
         await _check_dashboard_request_billing(self, user_api_key_dict, llm_router)
+        if route_type == "acompletion" and "dynamic_lane_allocation" in general_settings:
+            lane_model: Final = _REQUEST_FIELDS.validate_python(self.data).get("model")  # pyright: ignore[reportUnknownMemberType]  # validate the legacy request carrier
+            await admit_chat(request, lane_model, user_api_key_dict, proxy_config.dynamic_lane_routes)
 
         _post_call_guardrails_active: Final = self._has_post_call_guardrails()
 
