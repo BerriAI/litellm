@@ -5777,54 +5777,68 @@ class TestValidateEnvironmentTencent:
         assert "TENCENT_API_KEY" in result["missing_keys"]
 
 
-class TestVertexEmbeddingEncodingFormat:
-    """vertex_ai/gemini embeddings must accept encoding_format="float" — it's
-    the OpenAI SDK default and float lists are exactly what the vertex API
-    returns. Other values keep the unsupported-param behavior (drop with
-    drop_params, raise otherwise). Issue #33173."""
+GOOGLE_EMBEDDING_PROVIDERS: Final = ("vertex_ai", "gemini")
+UNSERVABLE_GOOGLE_ENCODING_FORMATS: Final = ("int8", ["float"])
 
-    def test_encoding_format_float_is_accepted_and_dropped(self):
-        optional_params = litellm.utils.get_optional_params_embeddings(
+
+@pytest.mark.parametrize("provider", GOOGLE_EMBEDDING_PROVIDERS)
+@pytest.mark.parametrize("drop_params", (False, True))
+@pytest.mark.parametrize("encoding_format", ("float", "base64"))
+def test_vertex_embedding_accepts_encoding_format_without_drop_warning(
+    caplog: pytest.LogCaptureFixture, provider: str, drop_params: bool, encoding_format: str
+) -> None:
+    with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+        optional_params: Final = get_optional_params_embeddings(
             model="gemini-embedding-001",
-            encoding_format="float",
-            custom_llm_provider="vertex_ai",
+            encoding_format=encoding_format,
+            dimensions=256,
+            custom_llm_provider=provider,
+            drop_params=drop_params,
         )
-        assert "encoding_format" not in optional_params
 
-    def test_encoding_format_float_accepted_for_gemini_provider(self):
-        optional_params = litellm.utils.get_optional_params_embeddings(
-            model="gemini-embedding-001",
-            encoding_format="float",
-            custom_llm_provider="gemini",
+    assert not any(message.startswith("Dropping unsupported params") for message in caplog.messages)
+    expected: Final = (
+        {"outputDimensionality": 256, "encoding_format": "base64"}
+        if encoding_format == "base64"
+        else {"outputDimensionality": 256}
+    )
+    assert optional_params == expected
+
+
+@pytest.mark.parametrize("provider", GOOGLE_EMBEDDING_PROVIDERS)
+@pytest.mark.parametrize("encoding_format", UNSERVABLE_GOOGLE_ENCODING_FORMATS)
+def test_vertex_embedding_rejects_unsupported_encoding_format(
+    monkeypatch: pytest.MonkeyPatch, provider: str, encoding_format: str | list[str]
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="encoding_format"):
+        get_optional_params_embeddings(
+            model="gemini-embedding-001", encoding_format=encoding_format, custom_llm_provider=provider
         )
-        assert "encoding_format" not in optional_params
 
-    def test_encoding_format_base64_still_rejected_without_drop_params(self):
-        with pytest.raises(Exception, match="To drop these, set `litellm\\.drop_params=True` or for proxy") as excinfo:
-            litellm.utils.get_optional_params_embeddings(
-                model="gemini-embedding-001",
-                encoding_format="base64",
-                custom_llm_provider="vertex_ai",
-            )
-        assert "encoding_format" in str(excinfo.value)
 
-    def test_encoding_format_base64_dropped_with_drop_params(self):
-        optional_params = litellm.utils.get_optional_params_embeddings(
-            model="gemini-embedding-001",
-            encoding_format="base64",
-            custom_llm_provider="vertex_ai",
+@pytest.mark.parametrize("provider", GOOGLE_EMBEDDING_PROVIDERS)
+@pytest.mark.parametrize("encoding_format", UNSERVABLE_GOOGLE_ENCODING_FORMATS)
+def test_vertex_embedding_warns_once_about_dropped_encoding_format_and_user(
+    caplog: pytest.LogCaptureFixture, provider: str, encoding_format: str | list[str]
+) -> None:
+    model: Final = f"vertex-embedding-warning-{type(encoding_format).__name__}"
+    with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+        optional_params: Final = get_optional_params_embeddings(
+            model=model,
+            user="test-user",
+            encoding_format=encoding_format,
+            dimensions=256,
+            custom_llm_provider=provider,
             drop_params=True,
         )
-        assert "encoding_format" not in optional_params
 
-    def test_dimensions_still_mapped(self):
-        optional_params = litellm.utils.get_optional_params_embeddings(
-            model="gemini-embedding-001",
-            encoding_format="float",
-            dimensions=256,
-            custom_llm_provider="vertex_ai",
-        )
-        assert optional_params.get("outputDimensionality") == 256
+    warnings: Final = tuple(message for message in caplog.messages if message.startswith("Dropping unsupported params"))
+    assert optional_params == {"outputDimensionality": 256}
+    assert len(warnings) == 1, warnings
+    assert "encoding_format" in warnings[0]
+    assert "user" in warnings[0]
 
 
 @pytest.mark.parametrize("provider", ["triton", "databricks"])

@@ -189,6 +189,9 @@ from litellm.llms.base_llm.base_model_iterator import (
     convert_model_response_to_streaming,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_attribution_headers
+from litellm.llms.base_llm.embedding.transformation import (
+    with_base64_embedding_result,  # pyright: ignore[reportUnusedImport]  # embedding is too complex to analyze
+)
 from litellm.llms.bedrock.chat.profile_thinking_retry import complete_with_profile_thinking_retry
 from litellm.llms.bedrock.chat.signed_thinking_retry import call_with_signed_thinking_retry
 from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
@@ -6735,6 +6738,13 @@ def embedding(
 
     if mock_response is not None:
         return mock_embedding(model=model, mock_response=mock_response)
+    google_base64: Final = (  # pyright: ignore[reportUnusedVariable]  # embedding is too complex to analyze
+        azure is not True
+        and custom_llm_provider in ("gemini", "vertex_ai")
+        and optional_params.get("encoding_format") == "base64"
+    )
+    if google_base64:
+        optional_params.pop("encoding_format")
     try:
         response: EmbeddingResponse | Coroutine[object, object, EmbeddingResponse] | None = None
 
@@ -7706,7 +7716,7 @@ def embedding(
 
         if response is None:
             raise LiteLLMUnknownProvider(model=model, custom_llm_provider=custom_llm_provider)
-        return response
+        return with_base64_embedding_result(response) if google_base64 else response
     except Exception as e:
         ## LOGGING
         litellm_logging_obj.post_call(

@@ -1,3 +1,4 @@
+from collections.abc import Coroutine
 from typing import Final, Literal
 
 import httpx
@@ -49,7 +50,7 @@ class VertexEmbedding(VertexBase):
         gemini_api_key: str | None = None,
         extra_headers: Mapping[str, str] | None = None,
         litellm_params: dict[str, object] | None = None,
-    ) -> EmbeddingResponse:
+    ) -> EmbeddingResponse | Coroutine[object, object, EmbeddingResponse]:
         if aembedding is True:
             return self.async_embedding(
                 model=model,
@@ -74,7 +75,6 @@ class VertexEmbedding(VertexBase):
             project_id=vertex_project,
             custom_llm_provider=custom_llm_provider,
         )
-        # Extract use_psc_endpoint_format from optional_params
         use_psc_endpoint_format: Final = optional_params.get("use_psc_endpoint_format", False)
 
         auth_header, api_base = self._get_token_and_url(

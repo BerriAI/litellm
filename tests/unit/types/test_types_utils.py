@@ -1406,3 +1406,26 @@ for model, fields in cases:
         [sys.executable, "-I", "-c", probe, root], capture_output=True, text=True, timeout=30
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_base64_embedding_response_from_dict_rows_serializes_in_a_fresh_interpreter() -> None:
+    probe: Final = """
+import sys
+from typing import Final
+
+sys.path.insert(0, sys.argv[1])
+from litellm.llms.base_llm.embedding.transformation import with_base64_embeddings
+from litellm.types.utils import EmbeddingResponse
+
+response: Final = EmbeddingResponse(
+    model="embedding-model",
+    data=[{"object": "embedding", "index": 0, "embedding": [0.5, -1.25]}],
+)
+encoded: Final = with_base64_embeddings(response)
+assert encoded.model_dump()["data"] == [{"object": "embedding", "index": 0, "embedding": "AAAAPwAAoL8="}]
+"""
+    root: Final = str(Path(__file__).resolve().parents[3])
+    result: Final = subprocess.run(
+        [sys.executable, "-I", "-c", probe, root], capture_output=True, text=True, timeout=90
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
