@@ -33,6 +33,7 @@ from litellm.proxy.realtime_endpoints.live_delegation import (
 from litellm.proxy.realtime_endpoints.sideband import (
     SIDEBAND_ATTACH_TIMEOUT_SECONDS,
     SidebandClientWebSocket,
+    SidebandJoined,
     end_call,
     join_sideband,
     run_detached,
@@ -131,7 +132,7 @@ async def _meter(
 async def _start_live_billing_sideband(session: _LiveSession, user_api_key_dict: UserAPIKeyAuth) -> bool:
     """Meter a WebRTC session from the proxy's own sideband, since its audio and usage bypass the proxy.
     False when the sideband could not join the session."""
-    return await join_sideband(
+    joined: Final = await join_sideband(
         _LIVE_SESSIONS_PATH,
         session.session_id,
         lambda client, metered_seconds: _meter(
@@ -146,6 +147,7 @@ async def _start_live_billing_sideband(session: _LiveSession, user_api_key_dict:
             ),
         ),
     )
+    return isinstance(joined, SidebandJoined)
 
 
 async def _requested_session(request: Request) -> tuple[Mapping[str, object], Mapping[str, object], str] | None:
