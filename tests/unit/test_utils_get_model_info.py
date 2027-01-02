@@ -34,6 +34,34 @@ def isolate_model_info_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     _invalidate_model_cost_lowercase_map()
 
 
+@pytest.mark.parametrize(
+    ("model", "provider", "expected"),
+    [
+        ("Local", "openai", ("openai/Local", "Local")),
+        ("openai/Local", "openai", ("openai/Local", "Local", "openai/openai/Local")),
+        (
+            "openai/openai/Local",
+            "openai",
+            ("openai/openai/Local", "openai/Local", "openai/openai/openai/Local", "Local"),
+        ),
+        (
+            "us-east-1/anthropic.local",
+            "bedrock_mantle",
+            (
+                "bedrock_mantle/us-east-1/anthropic.local",
+                "us-east-1/anthropic.local",
+                "bedrock_mantle/anthropic.local",
+                "anthropic.local",
+            ),
+        ),
+    ],
+)
+def test_catalog_lookup_visits_each_name_once_in_first_match_order(
+    model: str, provider: str, expected: tuple[str, ...]
+) -> None:
+    assert litellm.utils.potential_model_names_in_lookup_order(model, provider) == expected
+
+
 def test_get_model_info_simple_model_name():
     """
     tests if model name given, and model exists in model info - the object is returned
