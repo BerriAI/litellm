@@ -20,24 +20,21 @@ from litellm.llms.gemini.image_edit_references import (
     image_reference_parts,
     image_reference_urls,
 )
+from litellm.llms.gemini.image_params import (
+    GEMINI_IMAGE_EDIT_PARAMS,
+    gemini_image_config,
+    map_gemini_image_params,
+    raise_unsupported_image_param,
+)
 from litellm.llms.gemini.image_usage_transformation import transform_gemini_image_usage
 from litellm.llms.vertex_ai.common_utils import (
     get_vertex_base_url,
     vertex_top_level_request_fields,
 )
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexLLM
-from litellm.llms.vertex_ai.gemini_image_params import (
-    map_vertex_gemini_image_params,
-    raise_unsupported_image_param,
-    vertex_gemini_image_config,
-)
 from litellm.llms.vertex_ai.request_labels import caller_labels_header_names, vertex_request_label_fields
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.images.main import (
-    IMAGE_CONFIG_FIELDS,
-    ImageEditOptionalRequestParams,
-    UnsupportedImageParam,
-)
+from litellm.types.images.main import ImageEditOptionalRequestParams, UnsupportedImageParam
 from litellm.types.llms.vertex_ai import (
     GenerateContentResponseBody,
     HttpxContentType,
@@ -75,16 +72,7 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
     Uses generateContent API for Gemini models on Vertex AI
     """
 
-    SUPPORTED_PARAMS: list[str] = [
-        "n",
-        "size",
-        *IMAGE_CONFIG_FIELDS,
-        "aspectRatio",
-        "aspect_ratio",
-        "imageSize",
-        "image_size",
-        "images",
-    ]
+    SUPPORTED_PARAMS: tuple[str, ...] = GEMINI_IMAGE_EDIT_PARAMS
 
     def __init__(self) -> None:
         BaseImageEditConfig.__init__(self)
@@ -103,12 +91,12 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
         drop_params: bool,
     ) -> dict[str, object]:
         params: Final[Mapping[str, object]] = image_edit_optional_params
-        image_params: Final = map_vertex_gemini_image_params(params, model, drop_params)
+        image_params: Final = map_gemini_image_params(params, model, drop_params, "vertex_ai")
         if isinstance(image_params, UnsupportedImageParam):
-            raise_unsupported_image_param(image_params, model)
+            raise_unsupported_image_param(image_params, model, "vertex_ai")
         references: Final = image_reference_urls(params, drop_params)
         if isinstance(references, UnsupportedImageParam):
-            raise_unsupported_image_param(references, model)
+            raise_unsupported_image_param(references, model, "vertex_ai")
         return {
             **({"n": params["n"]} if "n" in params else {}),
             **image_params,
@@ -241,7 +229,7 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
         # Correct format for Vertex AI Gemini image editing
         contents: Final[dict[str, object]] = {"role": "USER", "parts": parts}
 
-        image_config: Final = vertex_gemini_image_config(image_edit_optional_request_params)
+        image_config: Final = gemini_image_config(image_edit_optional_request_params)
         generation_config: Final[dict[str, object]] = {
             "responseModalities": ["IMAGE"],
             **({"imageConfig": image_config} if image_config else {}),

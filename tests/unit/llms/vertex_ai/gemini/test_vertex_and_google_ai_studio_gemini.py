@@ -12407,19 +12407,19 @@ def test_gemini_image_generation_image_config_takes_precedence_over_size():
     assert mapped_params["imageConfig"] == explicit_image_config
 
 
-def test_gemini_image_generation_ignores_non_dict_image_config():
+def test_gemini_image_generation_refuses_a_non_dict_image_config_and_keeps_the_size_when_dropping():
     from litellm.llms.gemini.image_generation.transformation import GoogleImageGenConfig
 
-    mapped_params = GoogleImageGenConfig().map_openai_params(
-        non_default_params={
-            "size": "768x1376",
-            "imageConfig": "not-a-dict",
-        },
-        optional_params={},
-        model="gemini-3-pro-image-preview",
-        drop_params=False,
-    )
+    params: Final = {"size": "768x1376", "imageConfig": "not-a-dict"}
 
+    with pytest.raises(litellm.UnsupportedParamsError, match="`imageConfig` must be a JSON object"):
+        GoogleImageGenConfig().map_openai_params(
+            non_default_params=params, optional_params={}, model="gemini-3-pro-image-preview", drop_params=False
+        )
+
+    mapped_params: Final = GoogleImageGenConfig().map_openai_params(
+        non_default_params=params, optional_params={}, model="gemini-3-pro-image-preview", drop_params=True
+    )
     assert mapped_params["imageConfig"] == {"aspectRatio": "9:16", "imageSize": "1K"}
 
 

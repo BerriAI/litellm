@@ -1222,6 +1222,12 @@ OpenAIImageGenerationOptionalParams = Literal[
     "guidance",
     "steps",
     "imageConfig",
+    "image_config",
+    "aspectRatio",
+    "imageSize",
+    "image_size",
+    "tools",
+    "web_search_options",
 ]
 
 OpenAIImageEditOptionalParams = Literal[

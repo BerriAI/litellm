@@ -12,20 +12,22 @@ from litellm.images.utils import ImageEditRequestUtils
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.image_edit.transformation import BaseImageEditConfig
-from litellm.llms.gemini.common_utils import (
-    get_gemini_image_generation_config,
-    map_openai_image_params_to_gemini,
-)
+from litellm.llms.gemini.common_utils import get_gemini_image_generation_config
 from litellm.llms.gemini.empty_image_response import empty_image_response_error
 from litellm.llms.gemini.image_edit_references import (
     async_transform_with_image_references,
     image_reference_parts,
     image_reference_urls,
 )
+from litellm.llms.gemini.image_params import (
+    GEMINI_IMAGE_EDIT_PARAMS,
+    gemini_image_config,
+    map_gemini_image_params,
+    raise_unsupported_image_param,
+)
 from litellm.llms.gemini.image_usage_transformation import (
     transform_gemini_image_usage,
 )
-from litellm.llms.vertex_ai.gemini_image_params import raise_unsupported_image_param
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.images.main import ImageEditOptionalRequestParams, UnsupportedImageParam
 from litellm.types.llms.vertex_ai import GenerateContentResponseBody
@@ -55,7 +57,7 @@ def _json_body(response: _JsonResponse) -> object:
 
 class GeminiImageEditConfig(BaseImageEditConfig):
     DEFAULT_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta"
-    SUPPORTED_PARAMS: tuple[str, ...] = ("n", "size", "imageConfig", "images")
+    SUPPORTED_PARAMS: tuple[str, ...] = GEMINI_IMAGE_EDIT_PARAMS
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         return list(self.SUPPORTED_PARAMS)
@@ -70,17 +72,16 @@ class GeminiImageEditConfig(BaseImageEditConfig):
         drop_params: bool,
     ) -> dict[str, object]:
         params: Final[Mapping[str, object]] = image_edit_optional_params
+        image_params: Final = map_gemini_image_params(params, model, drop_params, "gemini")
+        if isinstance(image_params, UnsupportedImageParam):
+            raise_unsupported_image_param(image_params, model, "gemini")
         references: Final = image_reference_urls(params, drop_params)
         if isinstance(references, UnsupportedImageParam):
-            raise_unsupported_image_param(references, model, llm_provider="gemini")
+            raise_unsupported_image_param(references, model, "gemini")
+        image_config: Final = gemini_image_config(image_params)
         return {
-            **map_openai_image_params_to_gemini(
-                params={key: value for key, value in params.items() if key != "images"},
-                model=model,
-                supported_params=self.get_supported_openai_params(model),
-                drop_params=drop_params,
-                parse_image_config_string=True,
-            ),
+            **({"sampleCount": params["n"]} if "n" in params else {}),
+            **({"imageConfig": dict(image_config)} if image_config else {}),
             **({"images": references} if references else {}),
         }
 

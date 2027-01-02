@@ -15,18 +15,19 @@ from litellm.llms.gemini.common_utils import (
     map_gemini_image_tools_params,
 )
 from litellm.llms.gemini.empty_image_response import empty_image_response_error
+from litellm.llms.gemini.image_params import (
+    GEMINI_IMAGE_GENERATION_PARAMS,
+    gemini_image_config,
+    map_gemini_image_params,
+    raise_unsupported_image_param,
+)
 from litellm.llms.gemini.image_usage_transformation import transform_gemini_image_usage
 from litellm.llms.vertex_ai.common_utils import get_vertex_base_url, pop_vertex_request_labels
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexLLM
-from litellm.llms.vertex_ai.gemini_image_params import (
-    map_vertex_gemini_image_params,
-    raise_unsupported_image_param,
-    vertex_gemini_image_config,
-)
 from litellm.llms.vertex_ai.request_labels import caller_labels_header_names
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.images.main import IMAGE_CONFIG_FIELDS, UnsupportedImageParam
-from litellm.types.llms.openai import AllMessageValues
+from litellm.types.images.main import UnsupportedImageParam
+from litellm.types.llms.openai import AllMessageValues, OpenAIImageGenerationOptionalParams
 from litellm.types.utils import (
     ImageObject,
     ImageResponse,
@@ -60,24 +61,8 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
         BaseImageGenerationConfig.__init__(self)
         VertexLLM.__init__(self)
 
-    def get_supported_openai_params(self, model: str) -> list:
-        """
-        Gemini image generation supported parameters
-
-        Includes native Gemini imageConfig params (aspectRatio, imageSize)
-        in both camelCase and snake_case variants.
-        """
-        return [
-            "n",
-            "size",
-            *IMAGE_CONFIG_FIELDS,
-            "aspectRatio",
-            "aspect_ratio",
-            "imageSize",
-            "image_size",
-            "tools",
-            "web_search_options",
-        ]
+    def get_supported_openai_params(self, model: str) -> list[OpenAIImageGenerationOptionalParams]:
+        return list(GEMINI_IMAGE_GENERATION_PARAMS)
 
     def get_request_count(self, model: str, optional_params: Mapping[str, object]) -> int:
         return image_request_count(optional_params.get("n"), model=model, llm_provider="vertex_ai")
@@ -94,9 +79,9 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
     ) -> dict[str, object]:
         requested: Final = _JSON_OBJECT.validate_python(non_default_params)
         params: Final = {key: value for key, value in requested.items() if key not in optional_params}
-        image_params: Final = map_vertex_gemini_image_params(params, model, drop_params)
+        image_params: Final = map_gemini_image_params(params, model, drop_params, "vertex_ai")
         if isinstance(image_params, UnsupportedImageParam):
-            raise_unsupported_image_param(image_params, model)
+            raise_unsupported_image_param(image_params, model, "vertex_ai")
         return map_gemini_image_tools_params(
             requested,
             {**({"n": params["n"]} if "n" in params else {}), **image_params},
@@ -214,7 +199,7 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
         generation_config: Final[dict[str, object]] = {"responseModalities": ["IMAGE"]}
 
         params: Final = _JSON_OBJECT.validate_python(optional_params)
-        image_config: Final = vertex_gemini_image_config(params)
+        image_config: Final = gemini_image_config(params)
         if image_config:
             generation_config["imageConfig"] = image_config
 

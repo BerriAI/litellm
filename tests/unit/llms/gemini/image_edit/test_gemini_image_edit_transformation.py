@@ -85,22 +85,6 @@ class TestGeminiImageEditTransformation:
 
         assert mapped["imageConfig"] == {"aspectRatio": "16:9", "imageSize": "1K"}
 
-    def test_map_openai_params_rejects_malformed_form_image_config_json(
-        self,
-    ) -> None:
-        optional_params: Dict[str, object] = {
-            "imageConfig": "{bad",
-        }
-
-        with pytest.raises(litellm.UnsupportedParamsError) as exc_info:
-            self.config.map_openai_params(
-                image_edit_optional_params=optional_params,  # type: ignore[arg-type]
-                model="gemini-3-pro-image-preview",
-                drop_params=False,
-            )
-
-        assert "`imageConfig` must be valid JSON" in str(exc_info.value)
-
     def test_transform_image_edit_request(self) -> None:
         image_bytes = b"fake_image_data"
         image = BytesIO(image_bytes)
@@ -132,7 +116,7 @@ class TestGeminiImageEditTransformation:
         assert generation_config["imageConfig"]["aspectRatio"] == "16:9"
         assert generation_config["imageConfig"]["imageSize"] == "2K"
 
-    def test_transform_image_edit_request_omits_image_size_for_gemini_25(self) -> None:
+    def test_transform_image_edit_request_sends_the_image_size_as_asked_for_gemini_25(self) -> None:
         image = BytesIO(b"fake_image_data")
         optional_params = {
             "imageConfig": {"aspectRatio": "16:9", "imageSize": "2K"},
@@ -147,9 +131,7 @@ class TestGeminiImageEditTransformation:
             headers={},
         )
 
-        assert request_body["generationConfig"]["imageConfig"] == {
-            "aspectRatio": "16:9"
-        }
+        assert request_body["generationConfig"]["imageConfig"] == {"aspectRatio": "16:9", "imageSize": "2K"}
 
     def test_transform_image_edit_request_multiple_images(self) -> None:
         image_one = BytesIO(b"image_one")
@@ -458,4 +440,118 @@ def test_gemini_edit_rejects_json_images_it_cannot_send_unless_dropping_params(i
 
     assert _sent_gemini_edit_generation_config(images=images, drop_params=True) == {
         "response_modalities": ["IMAGE", "TEXT"]
+    }
+
+
+_GEMINI_IMAGE_ROUTES: Final = ("gemini/gemini-3.1-flash-image", "vertex_ai/gemini-3.1-flash-image")
+
+
+def _sent_edit_request(model: str, **params: object) -> Mapping[str, object]:
+    sent: Final[list[httpx.Request]] = []  # mutable-ok: MockTransport hands each request to a callback
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=dict(_EDITED_IMAGE_REPLY))
+
+    litellm.image_edit(
+        model=model,
+        image=BytesIO(b"\x89PNG\r\n\x1a\nimage"),
+        prompt="mountains",
+        api_key="test-key",
+        api_base="https://google.invalid/v1beta",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(reply))),
+        **params,
+    )
+    return _SENT_BODY.validate_json(sent[0].content)
+
+
+def _sent_edit_image_config(model: str, **params: object) -> object:
+    return _SENT_BODY.validate_python(_sent_edit_request(model, **params)["generationConfig"]).get("imageConfig")
+
+
+@pytest.mark.parametrize("model", _GEMINI_IMAGE_ROUTES)
+@pytest.mark.parametrize(
+    ("param", "value"),
+    (
+        ("size", "not-a-size"),
+        ("imageConfig", "{bad"),
+        ("imageConfig", "[1, 2]"),
+        ("imageConfig", '"16:9"'),
+        ("imageConfig", "null"),
+        ("background", "transparent"),
+        ("output_compression", 50),
+        ("output_compression", "50"),
+    ),
+)
+def test_gemini_edit_refuses_a_value_gemini_cannot_use_unless_dropping_params(
+    model: str, param: str, value: object
+) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError, match=f"`{param}`"):
+        _sent_edit_request(model, **{param: value})
+
+    assert _sent_edit_image_config(model, **{param: value}, drop_params=True) is None
+
+
+@pytest.mark.parametrize("model", _GEMINI_IMAGE_ROUTES)
+@pytest.mark.parametrize(
+    ("param", "value"),
+    (("background", "auto"), ("background", "opaque"), ("output_compression", 100), ("output_compression", "100")),
+)
+def test_gemini_edit_leaves_out_an_openai_default_that_changes_nothing(model: str, param: str, value: object) -> None:
+    request: Final = _sent_edit_request(model, **{param: value})
+
+    assert param not in str(request)
+    assert "imageConfig" not in _SENT_BODY.validate_python(request["generationConfig"])
+
+
+@pytest.mark.parametrize("model", _GEMINI_IMAGE_ROUTES)
+@pytest.mark.parametrize(
+    ("params", "image_config"),
+    (
+        ({"size": "2048x2048", "imageConfig[aspectRatio]": "9:16"}, {"aspectRatio": "9:16", "imageSize": "2K"}),
+        ({"size": "2048x2048", "imageConfig": '{"aspectRatio": "9:16"}'}, {"aspectRatio": "9:16", "imageSize": "2K"}),
+        ({"aspect_ratio": "9:16"}, {"aspectRatio": "9:16"}),
+        ({"size": "2048x2048", "image_size": "4K"}, {"aspectRatio": "1:1", "imageSize": "4K"}),
+    ),
+)
+def test_gemini_edit_merges_size_image_config_and_flat_settings(
+    model: str, params: Mapping[str, object], image_config: object
+) -> None:
+    assert _sent_edit_image_config(model, **params) == image_config
+
+
+@pytest.mark.parametrize("model", ("gemini/gemini-unlisted-image", "vertex_ai/gemini-unlisted-image"))
+@pytest.mark.parametrize(
+    ("params", "image_config"),
+    (
+        ({"aspect_ratio": "banana"}, None),
+        ({"imageConfig[aspectRatio]": "banana", "imageConfig[imageSize]": "2K"}, {"imageSize": "2K"}),
+        ({"size": "2048x2048", "image_size": "3K"}, {"aspectRatio": "1:1", "imageSize": "2K"}),
+    ),
+)
+def test_gemini_edit_drops_an_aspect_ratio_or_image_size_gemini_cannot_take_under_drop_params(
+    model: str, params: Mapping[str, object], image_config: object
+) -> None:
+    assert _sent_edit_image_config(model, **params, drop_params=True) == image_config
+
+
+@pytest.mark.parametrize("model", ("gemini/gemini-listed-image", "vertex_ai/gemini-listed-image"))
+def test_gemini_edit_drops_a_setting_the_models_cost_map_row_does_not_list_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": model.split("/", 1)[0],
+            "mode": "image_generation",
+            "gemini_image_aspect_ratios": ["1:1"],
+            "gemini_image_sizes": ["1K"],
+            "gemini_supports_custom_image_size": False,
+        },
+    )
+
+    assert _sent_edit_image_config(model, aspect_ratio="1:8", image_size="1K", drop_params=True) == {"imageSize": "1K"}
+    assert _sent_edit_image_config(model, aspect_ratio="1:1", image_size="1536x1024", drop_params=True) == {
+        "aspectRatio": "1:1"
     }

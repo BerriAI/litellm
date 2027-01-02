@@ -13,17 +13,20 @@ from litellm.llms.gemini.common_utils import (
     get_gemini_image_generation_config,
     get_gemini_image_web_search_requests,
     map_gemini_image_tools_params,
-    map_openai_image_params_to_gemini,
 )
 from litellm.llms.gemini.empty_image_response import empty_image_response_error
+from litellm.llms.gemini.image_params import (
+    GEMINI_IMAGE_GENERATION_PARAMS,
+    gemini_image_config,
+    map_gemini_image_params,
+    raise_unsupported_image_param,
+)
 from litellm.llms.gemini.image_usage_transformation import (
     transform_gemini_image_usage,
 )
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.llms.openai import (
-    AllMessageValues,
-    OpenAIImageGenerationOptionalParams,
-)
+from litellm.types.images.main import UnsupportedImageParam
+from litellm.types.llms.openai import AllMessageValues, OpenAIImageGenerationOptionalParams
 from litellm.types.utils import ImageObject, ImageResponse
 
 if TYPE_CHECKING:
@@ -46,7 +49,7 @@ class GoogleImageGenConfig(BaseImageGenerationConfig):
     DEFAULT_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta"
 
     def get_supported_openai_params(self, model: str) -> list[OpenAIImageGenerationOptionalParams]:
-        return ["n", "size", "imageConfig", "tools", "web_search_options"]
+        return list(GEMINI_IMAGE_GENERATION_PARAMS)
 
     def get_native_response_format(self, model: str) -> Literal["b64_json"]:
         return "b64_json"
@@ -58,14 +61,18 @@ class GoogleImageGenConfig(BaseImageGenerationConfig):
         model: str,
         drop_params: bool,
     ) -> dict[str, object]:
-        mapped_params: Final = map_openai_image_params_to_gemini(
-            params=non_default_params,
-            model=model,
-            supported_params=self.get_supported_openai_params(model),
-            drop_params=drop_params,
-            optional_params=optional_params,
+        params: Final = {key: value for key, value in non_default_params.items() if key not in optional_params}
+        image_params: Final = map_gemini_image_params(params, model, drop_params, "gemini")
+        if isinstance(image_params, UnsupportedImageParam):
+            raise_unsupported_image_param(image_params, model, "gemini")
+        image_config: Final = gemini_image_config(image_params)
+        return map_gemini_image_tools_params(
+            non_default_params,
+            {
+                **({"sampleCount": params["n"]} if "n" in params else {}),
+                **({"imageConfig": dict(image_config)} if image_config else {}),
+            },
         )
-        return map_gemini_image_tools_params(non_default_params, mapped_params)
 
     def get_request_count(self, model: str, optional_params: Mapping[str, object]) -> int:
         return image_request_count(optional_params.get("sampleCount"), model=model, llm_provider="gemini")
