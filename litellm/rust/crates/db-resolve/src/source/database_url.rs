@@ -1,13 +1,12 @@
 //! The operator's URL, parsed once into the decoded fields a client that takes fields reads.
 
 use litellm_secret_value::SecretValue;
-use percent_encoding::percent_decode_str;
 use std::path::PathBuf;
 use url::{Host, Url};
 
 use crate::{
     Error,
-    source::{Key, Query, Setting, WrittenUrl},
+    source::{Key, Query, Setting, WrittenUrl, written::decode},
     tls::{Requested, Server},
 };
 
@@ -93,7 +92,7 @@ impl Target {
             Some(Host::Ipv6(address)) => address.to_string(),
             None => String::new(),
         };
-        let username = percent_decode(url.username());
+        let username = decode(url.username());
         if (names_no_server && query.get(Key::Host).is_none()) || username.is_empty() {
             return Err(Error::Incomplete { setting });
         }
@@ -103,17 +102,13 @@ impl Target {
             username,
             password: url
                 .password()
-                .map(percent_decode)
+                .map(decode)
                 .filter(|password| !password.is_empty())
                 .map(SecretValue::new),
-            database: Some(percent_decode(url.path().trim_start_matches('/')))
+            database: Some(decode(url.path().trim_start_matches('/')))
                 .filter(|database| !database.is_empty()),
         })
     }
-}
-
-fn percent_decode(text: &str) -> String {
-    percent_decode_str(text).decode_utf8_lossy().into_owned()
 }
 
 #[cfg(test)]

@@ -1844,6 +1844,43 @@ class TestStripPrismaQueryParams:
 
         assert self._query(cleaned) == {"sslmode": "verify-full", "sslrootcert": "/ca.pem"}
 
+    @pytest.mark.parametrize("rest", ["@[::1/db", "@[::1/db?sslmode=require", "@a:5433,[::1/db", "\uff20db/x"])
+    def test_a_url_nothing_can_parse_is_refused_without_echoing_the_password(self, rest: str) -> None:
+        secret: Final = "-".join(("not", "a", "real", "value"))
+        with pytest.raises(ValueError, match="names a server libpq cannot read") as refused:
+            ProxyExtrasDBManager._strip_prisma_query_params("".join(("postgresql://", "u", ":", secret, rest)))
+
+        assert secret not in str(refused.value)
+
+    @pytest.mark.parametrize("query", ["", "?connect_timeout=3"])
+    def test_a_password_with_a_raw_hash_reaches_psycopg_whole(self, query: str) -> None:
+        url: Final = "".join(("postgresql://", "u", ":", "pa", query, "#ss", "@writer:5433/db"))
+
+        assert ProxyExtrasDBManager._strip_prisma_query_params(url) == url
+
+    @pytest.mark.parametrize(
+        "server, expected",
+        [
+            ("u@a:5433,b:5434/db?", {"user": "u", "host": "a,b", "port": "5433,5434", "dbname": "db"}),
+            ("u@[fe80::1%25eth0]:5433/db?", {"user": "u", "host": "fe80::1%eth0", "port": "5433", "dbname": "db"}),
+            ("u@%2FRun%2Fpg/db?", {"user": "u", "host": "/Run/pg", "dbname": "db"}),
+            ("u@/db?host=/run/pg&", {"user": "u", "host": "/run/pg", "dbname": "db"}),
+            ("writer/db?", {"host": "writer", "dbname": "db"}),
+        ],
+        ids=["several hosts", "ipv6 zone", "socket path as host", "socket and no host", "no user"],
+    )
+    def test_a_url_only_libpq_reads_reaches_psycopg_without_prismas_keys(
+        self, server: str, expected: dict[str, str]
+    ) -> None:
+        cleaned: Final = ProxyExtrasDBManager._strip_prisma_query_params(f"postgresql://{server}connection_limit=5")
+
+        assert conninfo_to_dict(cleaned) == expected
+
+    def test_a_keyword_connection_string_reaches_psycopg_as_written(self) -> None:
+        conninfo: Final = "host=writer user=u dbname=db application_name=//[a"
+
+        assert ProxyExtrasDBManager._strip_prisma_query_params(conninfo) == conninfo
+
     def test_prisma_only_params_are_dropped_and_plain_urls_pass_through(self):
         url = "postgresql://u:p@pooler:6543/db?schema=tenant&pgbouncer=true&connection_limit=5&connect_timeout=3"
 
@@ -1854,6 +1891,55 @@ class TestStripPrismaQueryParams:
             ProxyExtrasDBManager._strip_prisma_query_params("postgresql://u:p@writer/db")
             == "postgresql://u:p@writer/db"
         )
+
+    def test_without_litellm_only_a_url_without_a_query_passes_through(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setitem(sys.modules, "litellm.rust_bridge._rust", None)
+        url: Final = "postgresql://postgres@127.0.0.1:5432/sql_work_budget"
+
+        assert ProxyExtrasDBManager._strip_prisma_query_params(url) == url
+        with pytest.raises(ImportError):
+            ProxyExtrasDBManager._strip_prisma_query_params(f"{url}?sslmode=require")
+
+    @pytest.mark.parametrize(
+        ("login", "passes"),
+        [
+            ("role:a%40b$c", True),
+            ("role:a:b", True),
+            ("role:a%2Fb%3ac", True),
+            ("role:a@b", False),
+            ("role:a b", False),
+            ("role:a%4zb", False),
+            ("role@corp:a", False),
+        ],
+    )
+    def test_without_litellm_a_login_that_has_to_be_encoded_is_refused(
+        self, login: str, passes: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setitem(sys.modules, "litellm.rust_bridge._rust", None)
+        url: Final = "".join(("postgresql://", login, "@127.0.0.1:5432/db"))
+
+        if passes:
+            assert ProxyExtrasDBManager._strip_prisma_query_params(url) == url
+            return
+        with pytest.raises(ImportError):
+            ProxyExtrasDBManager._strip_prisma_query_params(url)
+
+    @pytest.mark.parametrize("url", ["postgresql://role@writer/a@b", "postgresql://writer/a@b"])
+    def test_without_litellm_an_at_sign_in_the_database_is_not_a_login(
+        self, url: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setitem(sys.modules, "litellm.rust_bridge._rust", None)
+
+        assert ProxyExtrasDBManager._strip_prisma_query_params(url) == url
+
+    def test_without_litellm_a_malformed_server_is_refused_without_the_url(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setitem(sys.modules, "litellm.rust_bridge._rust", None)
+        url: Final = "".join(("postgresql://", "role:", "credential-value", "@[::1/db"))
+
+        with pytest.raises(ValueError, match=r"^(?!.*credential-value)"):
+            ProxyExtrasDBManager._strip_prisma_query_params(url)
 
 
 class TestBuildRequestLogIndexes:

@@ -4,6 +4,8 @@ use crate::Setting;
 pub enum Error {
     #[error("{setting} is not a URL the database pool can read")]
     Url { setting: Setting },
+    #[error("the database URL for migrations names a server libpq cannot read")]
+    LibpqServer,
     #[error("{setting} uses unsupported scheme '{scheme}', the database must be PostgreSQL")]
     Scheme { setting: Setting, scheme: String },
     #[error("{setting} must name a host and a user")]

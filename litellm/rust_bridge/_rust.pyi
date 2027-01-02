@@ -2338,6 +2338,7 @@ class DatabaseEndpoint:
     ) -> Future[DatabaseEndpoint]: ...
 
 def quaint_url(url: str, setting: str, resolve_root_cert: Callable[[str, str, int], str]) -> str: ...
+def libpq_url(url: str) -> str: ...
 
 @final
 class RustDatabase:
@@ -2987,6 +2988,7 @@ __all__ = [
     "jwt_is_jwt",
     "jwt_presents_claims",
     "jwt_unverified_claims",
+    "libpq_url",
     "messages",
     "messages_optional_params",
     "ocr",
