@@ -272,7 +272,7 @@ async def test_prisma_and_the_rust_pool_judge_a_tls_database_the_documented_way(
     rust_outcome: RustPoolOutcome,
 ) -> None:
     with _database_behind_tls(tmp_path, certificate, mode, ciphers) as (_, configured):
-        url: Final = translate_libpq_ssl_params(configured)
+        url: Final = translate_libpq_ssl_params(configured, "DATABASE_URL")
 
         assert (await _prisma_connects(url), await _rust_pool(url)) == (prisma_connects, rust_outcome)
 

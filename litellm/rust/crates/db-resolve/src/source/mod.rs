@@ -9,3 +9,4 @@ mod written;
 pub(crate) use database_url::{DEFAULT_PORT, DatabaseUrl, Target};
 pub(crate) use query::{Key, Query, SslModeText};
 pub use setting::Setting;
+pub(crate) use written::WrittenUrl;

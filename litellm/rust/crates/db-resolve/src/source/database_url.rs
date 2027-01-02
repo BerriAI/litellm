@@ -7,7 +7,7 @@ use url::{Host, Url};
 
 use crate::{
     Error,
-    source::{Key, Query, Setting, written::WrittenUrl},
+    source::{Key, Query, Setting, WrittenUrl},
     tls::{Requested, Server},
 };
 

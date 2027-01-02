@@ -2,6 +2,7 @@ mod endpoint;
 mod error;
 mod location;
 mod probe;
+pub mod quaint;
 mod settings;
 mod source;
 mod tls;

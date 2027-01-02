@@ -957,7 +957,8 @@ def test_token_refresh_params_keep_the_prisma_tls_dialect_but_not_the_schema():
 
 def test_token_refresh_keeps_verify_ca_chain_only_for_the_native_pool() -> None:
     translated: Final = translate_libpq_ssl_params(
-        "postgresql://u:TOKEN@db.example.com:5432/litellm_db?sslmode=verify-ca&sslrootcert=/certs/root.pem"
+        "postgresql://u@db.example.com:5432/litellm_db?sslmode=verify-ca&sslrootcert=/certs/root.pem",
+        "DATABASE_URL",
     )
     assert dict(token_refresh_params_from_url(translated)) == {
         "sslmode": "require",
@@ -1136,7 +1137,9 @@ def test_root_cert_resolver_receives_the_urls_host_and_default_port():
         return f"/pinned/{host}/{port}{cert_path}"
 
     url: Final = translate_libpq_ssl_params(
-        "postgresql://u:p@db.example.com/litellm_db?sslmode=verify-full&sslrootcert=/certs/bundle.pem", resolver
+        "postgresql://u@db.example.com/litellm_db?sslmode=verify-full&sslrootcert=/certs/bundle.pem",
+        "DATABASE_URL",
+        resolver,
     )
 
     assert ("sslcert", "/pinned/db.example.com/5432/certs/bundle.pem") in _params(url)
@@ -1199,6 +1202,43 @@ def test_prisma_native_ssl_url_is_left_untouched(monkeypatch):
     _apply()
 
     assert os.environ["DATABASE_URL"] == url
+
+
+@pytest.mark.parametrize("userinfo", ["", "@", ":word@"], ids=["none", "empty", "password only"])
+def test_prisma_verifies_the_server_when_the_url_names_no_user(userinfo: str) -> None:
+    url: Final = f"postgresql://{userinfo}db.example.com:5432/litellm_db?sslmode=verify-full&sslrootcert=/certs/ca.pem"
+
+    translated: Final = translate_libpq_ssl_params(url, "DATABASE_URL", lambda path, _host, _port: path)
+
+    assert dict(_params(translated)) == {"sslmode": "require", "sslcert": "/certs/ca.pem", "sslaccept": "strict"}
+
+
+def test_a_url_the_pool_cannot_read_still_verifies_the_server() -> None:
+    translated: Final = translate_libpq_ssl_params(
+        "postgresql://u@a:5433,b:5434/litellm_db?sslmode=verify-full", "DIRECT_URL"
+    )
+
+    assert dict(_params(translated)) == {"sslmode": "require", "sslaccept": "strict"}
+
+
+def test_a_server_no_ca_can_be_pinned_against_raises_without_the_url() -> None:
+    password: Final = "word"
+    url: Final = f"postgresql://u:{password}@[db]/litellm_db?sslrootcert=/certs/ca.pem"
+
+    with pytest.raises(ValueError, match="DIRECT_URL") as raised:
+        translate_libpq_ssl_params(url, "DIRECT_URL")
+
+    assert password not in str(raised.value)
+
+
+def test_an_error_while_pinning_a_ca_reaches_the_caller() -> None:
+    def unreadable(path: str, _host: str, _port: int) -> str:
+        raise PermissionError(path)
+
+    with pytest.raises(PermissionError, match=r"/certs/ca\.pem"):
+        translate_libpq_ssl_params(
+            "postgresql://u@db.example.com/litellm_db?sslrootcert=/certs/ca.pem", "DATABASE_URL", unreadable
+        )
 
 
 def test_libpq_ssl_translation_covers_direct_url_and_read_replica(monkeypatch):

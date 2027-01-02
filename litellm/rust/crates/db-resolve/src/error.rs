@@ -26,4 +26,6 @@ pub enum Expected {
     Boolean,
     #[strum(serialize = "a port number")]
     Port,
+    #[strum(serialize = "one host and an optional port number")]
+    Server,
 }

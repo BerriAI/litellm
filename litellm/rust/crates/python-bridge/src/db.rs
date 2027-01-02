@@ -70,6 +70,40 @@ impl Observer for PythonEvents {
     }
 }
 
+fn resolve_error(error: litellm_db_resolve::Error) -> PyErr {
+    PyValueError::new_err(litellm_error::Report::new(&error).to_string())
+}
+
+/// The url quaint, and so Prisma, connects with for `url`, read from the variable `setting` names: libpq's TLS
+/// settings moved into the keys quaint reads, with each CA `sslrootcert` names handed to
+/// `resolve_root_cert(path, host, port)` first. Every other setting keeps its value, and
+/// everything outside the query stays as the operator wrote it.
+#[pyfunction]
+pub(crate) fn quaint_url(
+    url: &str,
+    setting: &str,
+    resolve_root_cert: &Bound<'_, PyAny>,
+) -> PyResult<String> {
+    let setting = setting
+        .parse::<Setting>()
+        .map_err(|_| PyValueError::new_err(format!("{setting} is not a database url setting")))?;
+    let Some(unpinned) =
+        litellm_db_resolve::quaint::rewrite(setting, url).map_err(resolve_error)?
+    else {
+        return Ok(url.to_owned());
+    };
+    let sslcerts = unpinned
+        .root_certs
+        .iter()
+        .map(|root| {
+            resolve_root_cert
+                .call1((&root.path, &root.host, root.port))?
+                .extract::<String>()
+        })
+        .collect::<PyResult<Vec<String>>>()?;
+    Ok(unpinned.pin(sslcerts).expose().to_owned())
+}
+
 /// The Rust pool's endpoint for the url Prisma connects with.
 #[pyclass(frozen, name = "DatabaseEndpoint")]
 pub(crate) struct DatabaseEndpoint(ConnectOptions);
@@ -108,7 +142,7 @@ impl DatabaseEndpoint {
         crate::execution::run_async_value(py, async move {
             let (endpoint, ignored) = litellm_db_resolve::interpret(source, &url, &overlay)
                 .await
-                .map_err(|error| PyValueError::new_err(error.to_string()))?;
+                .map_err(resolve_error)?;
             for ignored in &ignored {
                 tracing::warn!(
                     "Database setting {} is ignored by the native pool: {}",
