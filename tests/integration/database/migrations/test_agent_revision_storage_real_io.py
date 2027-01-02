@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final, TypeAlias
 
@@ -9,7 +10,7 @@ import psycopg
 import pytest
 from litellm_proxy_extras.prisma_toolchain import prisma_migrate_deploy_timeout, run_prisma
 from psycopg import sql
-from psycopg.errors import CheckViolation, UniqueViolation
+from psycopg.errors import CheckViolation, LockNotAvailable, UniqueViolation
 
 _EXTRAS: Final = Path(__file__).resolve().parents[4] / "litellm/proxy-extras/litellm_proxy_extras"
 _MIGRATION: Final = "20261219000000_agent_revisions"
@@ -156,3 +157,34 @@ def test_history_storage_accepts_every_real_transition_and_refuses_the_rest(tmp_
         connection.execute((_EXTRAS / migrations.name / _RECOVERY / "migration.sql").read_bytes())
         kept: Final = "SELECT id FROM \"LiteLLM_AgentRevision\" WHERE resource_id = 'agent' ORDER BY id"
         assert connection.execute(kept).fetchall() == [("first-proposal",), ("second-proposal",), ("version-2",)]
+
+
+def _apply_history_migration() -> None:
+    with psycopg.connect(os.environ["DATABASE_URL"]) as connection:
+        connection.execute((_EXTRAS / "migrations" / _MIGRATION / "migration.sql").read_bytes())
+
+
+def test_agent_reads_keep_answering_while_the_history_migration_waits_for_a_slow_query(tmp_path: Path) -> None:
+    schema, migrations = tmp_path / "schema.prisma", tmp_path / "migrations"
+    shutil.copyfile(_EXTRAS / schema.name, schema)
+    shutil.copytree(_EXTRAS / migrations.name, migrations, ignore=shutil.ignore_patterns(_MIGRATION, _RECOVERY))
+    _deploy(schema)
+    agents: Final = 'SELECT count(*) FROM "LiteLLM_AgentsTable"'
+    with (
+        psycopg.connect(os.environ["DATABASE_URL"]) as slow_query,
+        psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as reader,
+        ThreadPoolExecutor(max_workers=1) as upgrade,
+    ):
+        slow_query.execute(agents)
+        reader.execute("SET statement_timeout = '3s'")
+        migration: Final = upgrade.submit(_apply_history_migration)
+        reads = 0
+        while not migration.done():
+            assert reader.execute(agents).fetchall() == [(0,)]
+            reads += 1
+        assert reads > 0
+        with pytest.raises(LockNotAvailable, match="canceling statement due to lock timeout"):
+            migration.result()
+        slow_query.rollback()
+        _apply_history_migration()
+        assert reader.execute('SELECT version FROM "LiteLLM_AgentsTable"').fetchall() == []

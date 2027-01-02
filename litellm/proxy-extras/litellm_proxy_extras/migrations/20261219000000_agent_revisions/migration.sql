@@ -1,5 +1,24 @@
 SET LOCAL lock_timeout = '10s';
 
+-- A queued ACCESS EXCLUSIVE request blocks every new read of the table, so wait in short tries that let reads through.
+DO $$
+BEGIN
+    FOR try IN 1..20 LOOP
+        BEGIN
+            SET LOCAL lock_timeout = '200ms';
+            LOCK TABLE "LiteLLM_AgentsTable" IN ACCESS EXCLUSIVE MODE;
+            EXIT;
+        EXCEPTION WHEN lock_not_available THEN
+            IF try = 20 THEN
+                RAISE;
+            END IF;
+            PERFORM pg_sleep(0.3);
+        END;
+    END LOOP;
+END $$;
+
+SET LOCAL lock_timeout = '10s';
+
 ALTER TABLE "LiteLLM_AgentsTable" ADD COLUMN IF NOT EXISTS "version" INTEGER NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS "LiteLLM_AgentRevision" (
