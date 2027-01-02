@@ -2137,6 +2137,7 @@ def responses(
                 request_kwargs=request_kwargs,
             )
 
+        named_model: Final = model
         model, custom_llm_provider = _resolve_model_provider_for_responses(
             model=model,
             custom_llm_provider=custom_llm_provider,
@@ -2284,7 +2285,7 @@ def responses(
         _file_search_dispatch: Final = _responses_try_dispatch_emulated_file_search(
             tools=tools,
             input=input,
-            model=model,
+            model=named_model,
             responses_api_provider_config=responses_api_provider_config,
             use_chat_completions_api=use_chat_completions_api,
             include=include,
@@ -2339,6 +2340,7 @@ def responses(
                 extra_headers=effective_extra_headers,
                 request_kwargs={
                     **chat_kwargs,
+                    "model": named_model,
                     "extra_body": extra_body,
                     "timeout": timeout if timeout is not None else request_timeout,
                     "allowed_openai_params": allowed_openai_params,

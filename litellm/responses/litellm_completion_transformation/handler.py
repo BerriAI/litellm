@@ -370,6 +370,7 @@ class LiteLLMCompletionTransformationHandler:
                     **request_kwargs,
                     **litellm_completion_request,
                     **with_caller_message_count(request_kwargs, responses_input_message_count(input)),
+                    "model": request_kwargs.get("model", model),
                     "_skip_responses_api_bridge": True,
                 },
             )
@@ -471,6 +472,7 @@ class LiteLLMCompletionTransformationHandler:
             **request_kwargs,
             **completion_request,
             **with_caller_message_count(request_kwargs, caller_message_count),
+            "model": request_kwargs.get("model", completion_request["model"]),
             "_skip_responses_api_bridge": True,
         }
         _log_full_tool_names(request_kwargs, responses_api_request, request_input)

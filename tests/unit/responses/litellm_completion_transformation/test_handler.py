@@ -2059,3 +2059,35 @@ async def test_async_bridged_string_input_keeps_the_chat_message_count_on_the_in
         assert anthropic_messages_route.call_count == provider_calls
     finally:
         await _settle_post_response_work()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tools", [None, [{"type": "file_search", "vector_store_ids": ["vs_1"]}]], ids=["no_tools", "file_search"]
+)
+@pytest.mark.parametrize(
+    ("named", "sent_model"),
+    [
+        pytest.param({"model": "anthropic/claude-opus-5-5"}, "claude-opus-5-5", id="deployment_named_like_an_alias"),
+        pytest.param({"model": "claude-opus-5-5", "custom_llm_provider": "anthropic"}, "claude-opus-5.5", id="alias"),
+    ],
+)
+async def test_bridged_responses_ask_for_the_model_that_completion_asks_for(
+    monkeypatch: pytest.MonkeyPatch,
+    anthropic_messages_route: respx.Route,
+    named: dict[str, str],
+    sent_model: str,
+    tools: list[dict[str, object]] | None,
+) -> None:
+    monkeypatch.setattr(litellm, "model_alias_map", {"claude-opus-5-5": "claude-opus-5.5"})
+
+    try:
+        litellm.completion(**named, messages=[{"role": "user", "content": "hi"}])
+        litellm.responses(**named, input="hi", tools=tools)
+        await litellm.aresponses(**named, input="hi", tools=tools)
+
+        assert [json.loads(call.request.content)["model"] for call in anthropic_messages_route.calls] == [
+            sent_model
+        ] * 3
+    finally:
+        await _settle_post_response_work()
