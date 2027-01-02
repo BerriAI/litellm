@@ -40,6 +40,7 @@ _ENTRA_CONFIG = TokenExchangeConfig(
     audience="ignored-in-entra-obo",
     resource="https://ignored.example.com",
     subject_token_type="urn:ietf:params:oauth:token-type:jwt",
+    requested_token_type="urn:ietf:params:oauth:token-type:access_token",
     client_id="cid",
     client_secret=SecretStr("csec"),
     scopes=("api://target-api/.default",),
@@ -89,6 +90,28 @@ async def test_exchange_emits_token_and_sends_rfc8693_form():
     }
     # client_secret_post is the default: creds in the body, no client-auth header
     assert post.headers[0] == {}
+
+
+@pytest.mark.asyncio
+async def test_requested_token_type_is_sent_when_configured():
+    config = _CONFIG.model_copy(update={"requested_token_type": "urn:ietf:params:oauth:token-type:access_token"})
+    post = _RecordingPost({"access_token": "exchanged", "expires_in": 3600})
+    result = await OboTokenExchanger(post, clock=_Clock()).exchange("caller-jwt", _spec(config), config)
+    assert isinstance(result, Ok)
+    _, form = post.calls[0]
+    assert form["requested_token_type"] == "urn:ietf:params:oauth:token-type:access_token"
+
+
+@pytest.mark.asyncio
+async def test_requested_token_type_is_part_of_the_cache_key():
+    post = _RecordingPost({"access_token": "x", "expires_in": 3600})
+    exchanger = OboTokenExchanger(post, clock=_Clock())
+    with_type = _CONFIG.model_copy(update={"requested_token_type": "urn:ietf:params:oauth:token-type:access_token"})
+    await exchanger.exchange("jwt", _SERVER, _CONFIG)
+    await exchanger.exchange("jwt", _SERVER, with_type)
+    assert len(post.calls) == 2
+    _, second_form = post.calls[1]
+    assert second_form["requested_token_type"] == "urn:ietf:params:oauth:token-type:access_token"
 
 
 @pytest.mark.asyncio
