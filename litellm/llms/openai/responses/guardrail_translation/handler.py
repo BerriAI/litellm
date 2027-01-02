@@ -47,7 +47,7 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass
-from functools import partial
+from functools import partial, reduce
 from itertools import accumulate, chain, count, groupby, repeat
 from types import MappingProxyType
 from typing import (
@@ -105,6 +105,11 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
 from litellm.llms.openai.responses.guardrail_translation.tool_merge import (
     append_returned_tools,
     merge_guardrailed_tools,
+)
+from litellm.llms.openai.responses.guardrail_translation.web_search_calls import (
+    is_sent_web_search_call,
+    web_search_call_texts,
+    web_search_call_with_texts,
 )
 from litellm.responses.additional_tools import additional_tools_in_input, additional_tools_items
 from litellm.responses.litellm_completion_transformation.compaction_items import (
@@ -482,9 +487,28 @@ def _rewritten_compaction_item(item: Mapping[str, object], rewritten: object) ->
     return {**item, "encrypted_content": with_compaction_summary(encrypted_content, summary)}
 
 
+def _row_texts(row: object) -> tuple[str, ...] | None:
+    content: Final = stream_item_field(row, "content")
+    if isinstance(content, str):
+        return (content,)
+    parts: Final = as_object_list(content)
+    if parts is None:
+        return None
+    texts: Final = tuple(text for part in parts if isinstance(text := stream_item_field(part, "text"), str))
+    return texts if len(texts) == len(parts) else None
+
+
+def _rewritten_search_item(item: Mapping[str, object], rewritten: object) -> Mapping[str, object] | None:
+    texts: Final = _row_texts(rewritten)
+    fields: Final = None if texts is None else web_search_call_with_texts(item, texts)
+    return None if fields is None else {**item, **fields}
+
+
 def _rewritten_input_item(item: Mapping[str, object], rewritten: object) -> Mapping[str, object] | None:
     if compaction_summary(item) is not None:
         return _rewritten_compaction_item(item, rewritten)
+    if is_sent_web_search_call(item):
+        return _rewritten_search_item(item, rewritten)
     field: Final = _item_rewrite_field(item)
     if field is None or not isinstance(rewritten, Mapping):
         return None
@@ -1297,6 +1321,165 @@ def _texts_by_tool_row(
     )
 
 
+def _hosted_search_text(
+    search: Mapping[str, object], rows_of: Callable[[Mapping[str, object]], Sequence[object] | None]
+) -> str | None:
+    rows: Final = rows_of(search) or ()
+    content: Final = stream_item_field(rows[0], "content") if len(rows) == 1 else None
+    return content if isinstance(content, str) else None
+
+
+def _row_parts(row: Mapping[str, object]) -> tuple[object, ...]:
+    content: Final = row.get("content")
+    if isinstance(content, str):
+        return ({"type": "text", "text": content},)
+    return tuple(as_object_list(content) or ())
+
+
+@dataclass(frozen=True, slots=True)
+class _KeptPart:
+    part: object
+
+
+@dataclass(frozen=True, slots=True)
+class _SearchPart:
+    search: Mapping[str, object]
+    texts: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _SearchSplitRow:
+    row: AllMessageValues
+    original: AllMessageValues
+    segments: tuple[_KeptPart | _SearchPart, ...]
+
+    @property
+    def merged(self) -> bool:
+        return not (isinstance(stream_item_field(self.original, "content"), str) and len(self.segments) == 1)
+
+
+def _single_item_rows(handler: "OpenAIResponsesHandler", item: Mapping[str, object]) -> Sequence[object] | None:
+    return handler.get_structured_messages({"input": [item]})
+
+
+def _segment_parts(segment: _KeptPart | _SearchPart) -> tuple[object, ...]:
+    if isinstance(segment, _KeptPart):
+        return (segment.part,)
+    return tuple({"type": "text", "text": text} for text in segment.texts)
+
+
+def _search_split_row(
+    row: AllMessageValues,
+    row_index: int,
+    searches_by_part: Mapping[tuple[int, int], Mapping[str, object]],
+) -> _SearchSplitRow:
+    segments: Final = tuple(
+        _SearchPart(
+            searches_by_part[(row_index, part_index)], web_search_call_texts(searches_by_part[(row_index, part_index)])
+        )
+        if (row_index, part_index) in searches_by_part
+        else _KeptPart(part)
+        for part_index, part in enumerate(_row_parts(row))
+    )
+    parts: Final = tuple(chain.from_iterable(map(_segment_parts, segments)))
+    return _SearchSplitRow(
+        row=cast(  # cast-ok: a row whose hosted web search parts are the searches' scanned text values
+            "AllMessageValues", {**row, "content": list(parts)}
+        ),
+        original=row,
+        segments=segments,
+    )
+
+
+def _search_split_rows(
+    messages: Sequence[AllMessageValues],
+    input_data: "str | ResponseInputParam",
+    rows_of: Callable[[Mapping[str, object]], Sequence[object] | None],
+) -> Mapping[int, _SearchSplitRow]:
+    if isinstance(input_data, str):
+        return MappingProxyType({})
+    searches: Final = tuple(
+        (hosted, item)
+        for item in input_data
+        if is_sent_web_search_call(item) and (hosted := _hosted_search_text(item, rows_of)) is not None
+    )
+    located_parts: Final = chain.from_iterable(
+        ((row_index, part_index, part) for part_index, part in enumerate(_row_parts(row)))
+        for row_index, row in enumerate(messages)
+        if stream_item_field(row, "role") == "assistant"
+    )
+
+    def matched(
+        state: tuple[int, tuple[tuple[int, int, Mapping[str, object]], ...]], located: tuple[int, int, object]
+    ) -> tuple[int, tuple[tuple[int, int, Mapping[str, object]], ...]]:
+        position, found = state
+        row_index, part_index, part = located
+        if position < len(searches) and stream_item_field(part, "text") == searches[position][0]:
+            return position + 1, (*found, (row_index, part_index, searches[position][1]))
+        return state
+
+    _, found = reduce(matched, located_parts, (0, ()))
+    searches_by_part: Final = MappingProxyType(
+        {(row_index, part_index): search for row_index, part_index, search in found}
+    )
+    return MappingProxyType(
+        {
+            row_index: _search_split_row(messages[row_index], row_index, searches_by_part)
+            for row_index in dict.fromkeys(row_index for row_index, _, _ in found)
+        }
+    )
+
+
+def _rejoined_segment(
+    segment: _KeptPart | _SearchPart,
+    parts: Sequence[object],
+    rows_of: Callable[[Mapping[str, object]], Sequence[object] | None],
+) -> object | None:
+    if isinstance(segment, _KeptPart):
+        return parts[0]
+    texts: Final = tuple(text for part in parts if isinstance(text := stream_item_field(part, "text"), str))
+    fields: Final = web_search_call_with_texts(segment.search, texts) if len(texts) == len(parts) else None
+    hosted: Final = None if fields is None else _hosted_search_text({**segment.search, **fields}, rows_of)
+    return None if hosted is None else {"type": "text", "text": hosted}
+
+
+def _rejoined_search_row(
+    returned: AllMessageValues,
+    split: _SearchSplitRow,
+    rows_of: Callable[[Mapping[str, object]], Sequence[object] | None],
+) -> AllMessageValues:
+    parts: Final = _row_parts(returned)
+    widths: Final = tuple(len(_segment_parts(segment)) for segment in split.segments)
+    if len(parts) != sum(widths):
+        return returned
+    starts: Final = tuple(accumulate(widths, initial=0))
+    rejoined: Final = tuple(
+        _rejoined_segment(segment, parts[start : start + width], rows_of)
+        for segment, start, width in zip(split.segments, starts, widths, strict=False)
+    )
+    if any(part is None for part in rejoined):
+        return returned
+    return cast(  # cast-ok: the guardrail's row with each search's pieces folded back into its hosted search text
+        "AllMessageValues", {**returned, "content": list(rejoined)}
+    )
+
+
+def _with_merged_search_rows_rejoined(
+    rows: Sequence[AllMessageValues],
+    *,
+    splits: Sequence[_SearchSplitRow | None],
+    rows_of: Callable[[Mapping[str, object]], Sequence[object] | None],
+) -> Sequence[AllMessageValues]:
+    if len(rows) != len(splits):
+        return rows
+    return [
+        _rejoined_search_row(row, split, rows_of)
+        if split is not None and split.merged and row != split.original
+        else row
+        for row, split in zip(rows, splits, strict=True)
+    ]
+
+
 def _is_string_tool_row(message: Mapping[str, object]) -> bool:
     return message.get("role") == "tool" and isinstance(message.get("content"), str)
 
@@ -1310,10 +1493,13 @@ def _split_into_text_parts(message: AllMessageValues, texts: tuple[str, ...]) ->
 
 
 def _with_split_rows_restored(
-    rows: Sequence[AllMessageValues], split_rows: Sequence[tuple[AllMessageValues, AllMessageValues]]
+    rows: Sequence[AllMessageValues], scoped_rows: Sequence[tuple[AllMessageValues, AllMessageValues]]
 ) -> Sequence[AllMessageValues]:
     if not isinstance(rows, list):
         return rows
+    if len(rows) == len(scoped_rows):
+        return [original if row == split else row for row, (split, original) in zip(rows, scoped_rows, strict=True)]
+    split_rows: Final = tuple((split, original) for split, original in scoped_rows if split is not original)
     return [next((original for split, original in split_rows if row == split), row) for row in rows]
 
 
@@ -1330,6 +1516,15 @@ def _assignable(item: object) -> _SupportsSetItem:
     if isinstance(item, _SupportsSetItem):
         return item
     raise TypeError(f"'{type(item).__name__}' object does not support item assignment")
+
+
+def _write_back_search_texts(item: Mapping[str, object], texts: Sequence[str], guardrail_name: str | None) -> None:
+    rewritten: Final = web_search_call_with_texts(item, texts)
+    if rewritten is None:
+        raise unappliable_request_rewrite(guardrail_name)
+    target: Final = _assignable(item)
+    for key, value in rewritten.items():
+        target[key] = value
 
 
 def _summarized_encrypted_content(item: Mapping[str, object]) -> str | None:
@@ -1716,16 +1911,33 @@ class OpenAIResponsesHandler(BaseTranslation):
         structured_messages: Final = self.get_structured_messages({**data, "input": chat_input})
         all_messages: Final = structured_messages or []
         texts_by_tool_row: Final = _texts_by_tool_row(all_messages, chat_input)
+        search_rows_of: Final = partial(_single_item_rows, self)
+        search_split_rows: Final[Mapping[int, _SearchSplitRow]] = (
+            _search_split_rows(all_messages, chat_input, search_rows_of)
+            if tool_calls_in_guardrail_scope(guardrail_to_apply)
+            else MappingProxyType({})
+        )
         scoped_indices: Final = tuple(
             index
             for index in scoped_structured_message_indices(
                 all_messages, scan_only_tool_results=scan_only, skip_system=skip_system, skip_tool=skip_tool
             )
             if not _is_textless_tool_row(all_messages[index], texts_by_tool_row.get(index))
+            and (index not in search_split_rows or _row_parts(search_split_rows[index].row))
         )
         split_rows: Final = tuple(
-            (_split_into_text_parts(all_messages[index], texts_by_tool_row.get(index, ())), all_messages[index])
+            (
+                search_split_rows[index].row
+                if index in search_split_rows
+                else _split_into_text_parts(all_messages[index], texts_by_tool_row.get(index, ())),
+                all_messages[index],
+            )
             for index in scoped_indices
+        )
+        rejoin_merged_search_rows: Final = partial(
+            _with_merged_search_rows_rejoined,
+            splits=tuple(search_split_rows.get(index) for index in scoped_indices),
+            rows_of=search_rows_of,
         )
         scoped_structured_messages: Final = [split for split, _ in split_rows] if structured_messages else None
         raw_tools: Final = data.get("tools")
@@ -1748,6 +1960,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             skip_system=skip_system,
             skip_tool=skip_tool,
             scan_only=scan_only,
+            scan_search_texts=tool_calls_in_guardrail_scope(guardrail_to_apply),
         )
         history_tool_call_items: Final = (
             tuple((item_idx, item) for item_idx, item in enumerate(input_data) if _is_tool_call_input_item(item))
@@ -1785,7 +1998,8 @@ class OpenAIResponsesHandler(BaseTranslation):
             structured_messages or (),
             scoped_indices,
             scoped_structured_messages,
-            tuple((split, original) for split, original in split_rows if split is not original),
+            split_rows,
+            rejoin_merged_search_rows,
             guardrail_to_apply,
             guardrailed_inputs,
         )
@@ -1829,6 +2043,19 @@ class OpenAIResponsesHandler(BaseTranslation):
         if isinstance(input_data, str):
             data["input"] = input_texts[0]  # rebind-ok: data is an out-param
             return
+        search_indices: Final = tuple(
+            dict.fromkeys(idx for idx, _ in extracted.task_mappings if is_sent_web_search_call(input_data[idx]))
+        )
+        for search_idx in search_indices:
+            _write_back_search_texts(
+                input_data[search_idx],
+                tuple(
+                    text
+                    for text, (idx, _) in zip(input_texts, extracted.task_mappings, strict=True)
+                    if idx == search_idx
+                ),
+                guardrail_to_apply.guardrail_name,
+            )
         await self._apply_guardrail_responses_to_input(
             messages=input_data,
             responses=input_texts,
@@ -1844,6 +2071,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         skip_system: bool = False,
         skip_tool: bool = False,
         scan_only: bool = False,
+        scan_search_texts: bool = False,
     ) -> _ExtractedInputs:
         instructions: Final = scannable_instructions(data, skip_system=skip_system or scan_only)
         texts_to_check: Final[list[str]] = [] if instructions is None else [instructions]
@@ -1863,6 +2091,11 @@ class OpenAIResponsesHandler(BaseTranslation):
                 texts_to_check.append(input_data)
         else:
             for msg_idx, message in enumerate(input_data):
+                if is_sent_web_search_call(message):
+                    for text_idx, text in enumerate(web_search_call_texts(message) if scan_search_texts else ()):
+                        texts_to_check.append(text)
+                        task_mappings.append((msg_idx, text_idx))
+                    continue
                 if role_out_of_guardrail_scope(
                     _input_item_role(message),
                     skip_system_message=skip_system,
@@ -1894,13 +2127,14 @@ class OpenAIResponsesHandler(BaseTranslation):
         scoped_indices: Sequence[int],
         scoped_structured_messages: Sequence[AllMessageValues] | None,
         split_rows: Sequence[tuple[AllMessageValues, AllMessageValues]],
+        rejoin_merged_search_rows: Callable[[Sequence[AllMessageValues]], Sequence[AllMessageValues]],
         guardrail_to_apply: "CustomGuardrail",
         guardrailed_inputs: GenericGuardrailAPIInputs,
     ) -> _RequestFields | None:
         returned: Final = guardrailed_inputs.get("structured_messages")
         if returned is None or returned is scoped_structured_messages:
             return None
-        guardrailed: Final = _with_split_rows_restored(returned, split_rows)
+        guardrailed: Final = rejoin_merged_search_rows(_with_split_rows_restored(returned, split_rows))
         covers_full_request: Final = len(scoped_indices) == len(structured_messages) or (
             guardrail_to_apply.structured_messages_cover_full_request() and len(guardrailed) == len(structured_messages)
         )
@@ -2019,6 +2253,8 @@ class OpenAIResponsesHandler(BaseTranslation):
             msg_idx = cast(int, mapping[0])
             content_idx_optional = cast(int | None, mapping[1])
             item = messages[msg_idx]
+            if is_sent_web_search_call(item):
+                continue
 
             encrypted_content = _summarized_encrypted_content(item)
             if encrypted_content is not None:
