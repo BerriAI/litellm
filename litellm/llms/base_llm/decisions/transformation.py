@@ -842,6 +842,9 @@ class BaseDecisionsConfig(ABC):
     def refused_drop_params(self, error: Exception) -> bool:
         return False
 
+    def asks_for_drop_params(self, error: Exception) -> bool:
+        return False
+
     @staticmethod
     def _first_secret(names: tuple[str, ...]) -> str | None:
         return next((value for value in (get_secret_str(name) for name in names) if value), None)
@@ -884,6 +887,10 @@ class BaseDecisionsConfig(ABC):
 
     def signs_with_aws(self, api_base: str) -> bool:
         return False
+
+    def broken_session_stop_url(self, error: httpx.HTTPError, api_base: str) -> str | None:
+        """The URL that ends the provider session a failed call was pinned to, when a fresh session can answer it."""
+        return None
 
     def sign_request(
         self,

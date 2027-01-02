@@ -52,6 +52,7 @@ from ..openai.common_utils import (
     openai_default_sync_http_client,
     upstream_error_response,
 )
+from .chat.gpt_transformation import azure_strict_response_format_update
 from .common_utils import (
     AzureOpenAIError,
     BaseAzureLLM,
@@ -219,6 +220,13 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                 )
 
                 data: dict[str, object] = {"model": None, "messages": messages, **optional_params}
+                data.update(
+                    azure_strict_response_format_update(
+                        model,
+                        data,
+                        litellm_params,  # pyright: ignore[reportUnknownArgumentType]  # this handler takes litellm_params untyped
+                    )
+                )
             elif litellm.AzureOpenAIGPT5Config.is_model_gpt_5_model(model=litellm_params.get("base_model") or model):
                 data = litellm.AzureOpenAIGPT5Config().transform_request(
                     model=model,

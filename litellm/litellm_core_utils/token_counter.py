@@ -3061,26 +3061,29 @@ def _format_object_parameters(parameters: Mapping[str, object], indent: int) -> 
 
 
 def _format_type(props: object, indent: int) -> str:
-    if not isinstance(props, Mapping):
+    schema: Final = as_str_mapping(props)
+    if schema is None:
         return "any"
-    type: Final = props.get("type")
-    enum: Final = props.get("enum")
+    type: Final = schema.get("type")
+    enum: Final = as_object_list(schema.get("enum"))
     if type == "string":
-        if isinstance(enum, list):
+        if enum is not None:
             return " | ".join([f'"{item}"' for item in enum])
         return "string"
     elif type == "array":
-        return f"{_format_type(props.get('items'), indent)}[]"
+        return f"{_format_type(schema.get('items'), indent)}[]"
     elif type == "object":
-        return f"{{\n{_format_object_parameters(props, indent + 2)}\n}}"
+        return f"{{\n{_format_object_parameters(schema, indent + 2)}\n}}"
     elif type in ["integer", "number"]:
-        if isinstance(enum, list):
+        if enum is not None:
             return " | ".join([f'"{item}"' for item in enum])
         return "number"
     elif type == "boolean":
         return "boolean"
     elif type == "null":
         return "null"
+    elif enum:
+        return " | ".join([f'"{item}"' if isinstance(item, str) else str(item) for item in enum])
     else:
         # This is a guess, as an empty string doesn't yield the expected token count
         return "any"

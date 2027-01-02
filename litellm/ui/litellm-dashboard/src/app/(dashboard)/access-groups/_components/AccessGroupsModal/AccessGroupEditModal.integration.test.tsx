@@ -1,15 +1,16 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
 import { fireEvent, renderWithProviders, screen, waitFor, within } from "../../../../../../tests/test-utils";
+import { ApiError } from "@/lib/http/client";
 import { AccessGroupEditModal } from "./AccessGroupEditModal";
 import { AccessGroupResponse } from "@/app/(dashboard)/hooks/accessGroups/useAccessGroups";
 import { NO_MCP_SERVERS_SENTINEL } from "@/components/mcp_tools/constants";
 import * as networking from "@/components/networking";
 
-const mutate = vi.fn();
+const mutateAsync = vi.fn();
 
 vi.mock("@/app/(dashboard)/hooks/accessGroups/useEditAccessGroup", () => ({
-  useEditAccessGroup: () => ({ mutate, isPending: false }),
+  useEditAccessGroup: () => ({ mutateAsync, isPending: false }),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/agents/useAgents", () => ({
@@ -85,7 +86,8 @@ const renderModal = (data: AccessGroupResponse = accessGroup) =>
 
 const save = async (user: User) => user.click(screen.getByRole("button", { name: "Save Changes" }));
 
-const variables = () => mutate.mock.calls.at(-1)?.[0] as { accessGroupId: string; params: Record<string, unknown> };
+const variables = () =>
+  mutateAsync.mock.calls.at(-1)?.[0] as { accessGroupId: string; params: Record<string, unknown> };
 
 const pickVectorStore = async (user: User, label: string) => {
   await screen.findByLabelText("Old store (store-old)");
@@ -97,6 +99,7 @@ const pickVectorStore = async (user: User, label: string) => {
 describe("AccessGroupEditModal submit payload", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mutateAsync.mockResolvedValue({});
     vi.mocked(networking.fetchMCPToolsets).mockResolvedValue([]);
     vi.mocked(networking.vectorStoreListCall).mockResolvedValue({
       data: [
@@ -124,9 +127,9 @@ describe("AccessGroupEditModal submit payload", () => {
 
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
 
-    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
     expect(variables().accessGroupId).toBe("ag-1");
     expect(variables().params).toStrictEqual({
       access_group_name: "Engineering",
@@ -148,7 +151,7 @@ describe("AccessGroupEditModal submit payload", () => {
     await user.click(screen.getByLabelText("skill-select"));
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.access_skill_names).toStrictEqual(["old-plugin", "private-plugin"]);
     expect(variables().params.access_agent_ids).toBeUndefined();
   });
@@ -162,7 +165,7 @@ describe("AccessGroupEditModal submit payload", () => {
     await user.click(screen.getByLabelText("skill-clear"));
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.access_skill_names).toStrictEqual([]);
   });
 
@@ -175,7 +178,7 @@ describe("AccessGroupEditModal submit payload", () => {
     await pickVectorStore(user, "New store (store-new)");
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.access_vector_store_ids).toStrictEqual(["store-old", "store-new"]);
     expect(variables().params.access_skill_names).toBeUndefined();
   });
@@ -201,7 +204,7 @@ describe("AccessGroupEditModal submit payload", () => {
     await screen.findByLabelText("Old store (store-old)");
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.access_vector_store_ids).toStrictEqual(["store-old"]);
   });
 
@@ -215,7 +218,7 @@ describe("AccessGroupEditModal submit payload", () => {
     await pickVectorStore(user, "New store (store-new)");
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.access_vector_store_ids).toStrictEqual(["retired-store", "store-old", "store-new"]);
   });
 
@@ -228,7 +231,7 @@ describe("AccessGroupEditModal submit payload", () => {
     await user.click(within(await screen.findByLabelText("Old store (store-old)")).getByRole("button"));
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.access_vector_store_ids).toStrictEqual([]);
   });
 
@@ -242,7 +245,7 @@ describe("AccessGroupEditModal submit payload", () => {
     await user.click(screen.getByRole("tab", { name: /General Info/ }));
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params).toStrictEqual({
       access_group_name: "Engineering",
       description: "Engineers",
@@ -261,7 +264,7 @@ describe("AccessGroupEditModal submit payload", () => {
 
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.description).toBe("");
   });
 
@@ -274,7 +277,7 @@ describe("AccessGroupEditModal submit payload", () => {
     fireEvent.change(nameInput, { target: { value: "  Padded  " } });
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.access_group_name).toBe("  Padded  ");
   });
 
@@ -285,7 +288,7 @@ describe("AccessGroupEditModal submit payload", () => {
 
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params).not.toHaveProperty("access_group_id");
     expect(variables().params).not.toHaveProperty("created_at");
     expect(variables().params).not.toHaveProperty("assigned_team_ids");
@@ -301,17 +304,28 @@ describe("AccessGroupEditModal submit payload", () => {
     await save(user);
 
     expect(await screen.findByText("Please enter the access group name")).toBeInTheDocument();
-    expect(mutate).not.toHaveBeenCalled();
+    expect(mutateAsync).not.toHaveBeenCalled();
   });
 
-  it("does not save when Enter is pressed in the name field", async () => {
+  it("submits once when Enter is pressed in the name field and locks duplicate Enter presses", async () => {
     const user = setup();
+    let resolveEdit: () => void = () => {};
+    mutateAsync.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveEdit = resolve;
+        }),
+    );
     renderModal();
     const nameInput = await screen.findByDisplayValue("Engineering");
 
     await user.type(nameInput, "{Enter}");
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
 
-    expect(mutate).not.toHaveBeenCalled();
+    await user.type(nameInput, "{Enter}");
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+
+    resolveEdit();
   });
 
   it("sends the edited tool checklist as mcp_tool_permissions, an emptied one as an explicit []", async () => {
@@ -324,7 +338,7 @@ describe("AccessGroupEditModal submit payload", () => {
     await user.click(await screen.findByRole("checkbox", { name: "read_file" }));
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.mcp_tool_permissions).toStrictEqual({ "srv-1": [] });
   });
 
@@ -341,7 +355,7 @@ describe("AccessGroupEditModal submit payload", () => {
     await user.click(within(chip).getByRole("button"));
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.access_mcp_server_ids).toStrictEqual([]);
   });
 
@@ -354,7 +368,7 @@ describe("AccessGroupEditModal submit payload", () => {
     expect(screen.queryByText(NO_MCP_SERVERS_SENTINEL)).not.toBeInTheDocument();
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.access_mcp_server_ids).toStrictEqual([NO_MCP_SERVERS_SENTINEL]);
   });
 
@@ -376,7 +390,7 @@ describe("AccessGroupEditModal submit payload", () => {
     await user.click(within(screen.getByLabelText("Server 7")).getByRole("button"));
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.access_mcp_server_ids).toStrictEqual(
       manyServers.map((s) => s.server_id).filter((id) => id !== "srv-7"),
     );
@@ -391,7 +405,62 @@ describe("AccessGroupEditModal submit payload", () => {
     await user.click(await screen.findByLabelText("model-select"));
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.access_model_names).toStrictEqual(["gpt-4"]);
+  });
+
+  it("blocks Cancel, close button, and Escape while saving", async () => {
+    const user = setup();
+    const onCancel = vi.fn();
+    let resolveEdit: () => void = () => {};
+    mutateAsync.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveEdit = resolve;
+        }),
+    );
+
+    renderWithProviders(<AccessGroupEditModal visible accessGroup={accessGroup} onCancel={onCancel} />);
+    await screen.findByDisplayValue("Engineering");
+
+    const saveButton = screen.getByRole("button", { name: "Save Changes" });
+    const cancelButton = screen.getByRole("button", { name: "Cancel" });
+    await user.click(saveButton);
+
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(saveButton).toBeDisabled();
+    expect(saveButton).toHaveAttribute("aria-busy", "true");
+    expect(cancelButton).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /close/i })).not.toBeInTheDocument();
+
+    await user.keyboard("{Escape}");
+    expect(onCancel).not.toHaveBeenCalled();
+
+    resolveEdit();
+    await waitFor(() => expect(onCancel).toHaveBeenCalledTimes(1));
+  });
+
+  it("maps server field errors to Group Name and renders unmapped errors inline while preserving edits", async () => {
+    const user = setup();
+    mutateAsync.mockRejectedValueOnce(
+      new ApiError("Validation failed", 422, {
+        detail: [{ loc: ["body", "access_group_name"], msg: "Duplicate access group name" }],
+      }),
+    );
+
+    renderModal();
+    const nameInput = await screen.findByDisplayValue("Engineering");
+    fireEvent.change(nameInput, { target: { value: "Existing Group" } });
+    await save(user);
+
+    expect(await screen.findByText("Duplicate access group name")).toBeInTheDocument();
+    expect(nameInput).toHaveAttribute("aria-invalid", "true");
+    expect(nameInput).toHaveValue("Existing Group");
+
+    mutateAsync.mockRejectedValueOnce(new ApiError("Database offline", 500, { detail: "Database offline" }));
+    await save(user);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Database offline");
+    expect(nameInput).toHaveValue("Existing Group");
   });
 });

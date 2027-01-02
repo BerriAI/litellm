@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 import sys
+from collections.abc import Mapping
 from typing import Final
 
 import httpx2 as httpx
@@ -1207,3 +1208,75 @@ def test_azure_gets_replayed_thinking_blocks_without_text_offset() -> None:
     sent: Final = assistant_turn_sent_upstream("azure/claude", api_version="2024-10-21")
 
     assert sent == {**TURN, "thinking_blocks": [FIRST, SECOND]}
+
+
+_DESCRIBED_REF_SCHEMA: Final = {
+    "type": "object",
+    "properties": {"address": {"$ref": "#/$defs/Address", "description": "Head office"}},
+    "$defs": {"Address": {"type": "object", "properties": {"city": {"type": "string"}}}},
+}
+
+
+def _strict_described_ref_params() -> dict[str, object]:
+    return {
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "company", "strict": True, "schema": copy.deepcopy(_DESCRIBED_REF_SCHEMA)},
+        }
+    }
+
+
+def _sent_address_schema(request: Mapping[str, object]) -> object:
+    node: object = request
+    for key in ("response_format", "json_schema", "schema", "properties", "address"):
+        assert isinstance(node, Mapping)
+        node = node[key]
+    return node
+
+
+@pytest.mark.parametrize("config", [AzureOpenAIConfig(), AzureOpenAIGPT5Config()])
+def test_azure_moves_a_strict_described_ref_under_any_of(config: AzureOpenAIConfig) -> None:
+    request: Final = config.transform_request(
+        model="gpt-5",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=_strict_described_ref_params(),
+        litellm_params={"custom_llm_provider": "azure"},
+        headers={},
+    )
+
+    assert _sent_address_schema(request) == {"anyOf": [{"$ref": "#/$defs/Address"}], "description": "Head office"}
+
+
+@pytest.mark.parametrize(
+    "model, litellm_params, expected",
+    [
+        (
+            "my-deployment",
+            {"base_model": "azure/gpt-4o"},
+            {"anyOf": [{"$ref": "#/$defs/Address"}], "description": "Head office"},
+        ),
+        ("DeepSeek-V3.2", {}, {"$ref": "#/$defs/Address", "description": "Head office"}),
+        ("my-deployment", {}, {"$ref": "#/$defs/Address", "description": "Head office"}),
+        ("gpt-4o", {"base_model": "DeepSeek-V3.2"}, {"$ref": "#/$defs/Address", "description": "Head office"}),
+        ("gpt-4o", {"base_model": "azure/o3-mini"}, {"$ref": "#/$defs/Address", "description": "Head office"}),
+    ],
+    ids=(
+        "base-model-names-openai",
+        "other-model",
+        "unknown-deployment",
+        "base-model-names-other-model",
+        "base-model-names-o-series",
+    ),
+)
+def test_azure_moves_a_strict_described_ref_only_for_a_deployment_known_to_serve_an_openai_model(
+    model: str, litellm_params: dict[str, object], expected: dict[str, object]
+) -> None:
+    request: Final = AzureOpenAIConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=_strict_described_ref_params(),
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert _sent_address_schema(request) == expected

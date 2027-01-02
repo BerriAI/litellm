@@ -106,6 +106,15 @@ _AWS_FIELDS: Final = (
     *(_CallerField(name, _ANY_FAILURE) for name in sorted(AWS_CREDENTIAL_KWARGS_KEYS - {"aws_region_name"})),
     _CallerField("aws_region_name", _NOT_FOUND),
 )
+_AWS_FIELDS_TEXTRACT_OCR_IGNORES: Final = frozenset(
+    {
+        "aws_bedrock_control_plane_endpoint",
+        "aws_bedrock_project_id",
+        "aws_bedrock_runtime_endpoint",
+        "aws_session_tags",
+    }
+)
+_TEXTRACT_FIELDS: Final = tuple(field for field in _AWS_FIELDS if field.name not in _AWS_FIELDS_TEXTRACT_OCR_IGNORES)
 _VERTEX_FIELDS: Final = (
     _CallerField("vertex_credentials", _AUTH_REJECTED_OR_NOT_FOUND, ("vertex_ai_credentials",)),
     _CallerField("vertex_ai_credentials", _AUTH_REJECTED_OR_NOT_FOUND, ("vertex_credentials",)),
@@ -123,6 +132,7 @@ _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = Mapp
         "sagemaker": _AWS_FIELDS,
         "sagemaker_chat": _AWS_FIELDS,
         "sagemaker_nova": _AWS_FIELDS,
+        "aws_textract": _TEXTRACT_FIELDS,
         "vertex_ai": _VERTEX_FIELDS,
         "vertex_ai_beta": _VERTEX_FIELDS,
         "azure": _AZURE_FIELDS,

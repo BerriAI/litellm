@@ -22,12 +22,14 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 )
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     flatten_combinators_and_drop_non_python_regex_patterns,
+    strict_response_format_update,
     tool_with_sanitized_parameters,
 )
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     chat_completion_prompt_cache_breakpoints_for_wire,
     without_prompt_cache_breakpoints,
 )
+from litellm.litellm_core_utils.token_counter import is_openai_model
 from litellm.llms.base_llm.base_utils import map_developer_role_to_system_role
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.chat.gpt_reasoning_transformation import GPT_REASONING_SERIES_MARKERS, is_chat_latest_name
@@ -53,6 +55,23 @@ else:
 
 
 _NO_TOOLS_UPDATE: Final[Mapping[str, object]] = MappingProxyType({})
+_NO_RESPONSE_FORMAT_UPDATE: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def azure_strict_response_format_update(
+    model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
+) -> Mapping[str, object]:
+    """
+    Only a deployment whose base_model, or else its name, is an OpenAI model that LiteLLM does not route as
+    Azure o-series gets the rewrite, since the o-series and the other models Azure serves may read the schema
+    differently.
+    """
+    base_model: Final = litellm_params.get("base_model")
+    served_model: Final = base_model if isinstance(base_model, str) and base_model else model
+    is_rewritten: Final = is_openai_model(served_model) and not litellm.AzureOpenAIO1Config().is_o_series_model(
+        served_model
+    )
+    return strict_response_format_update(optional_params) if is_rewritten else _NO_RESPONSE_FORMAT_UPDATE
 
 
 def sanitized_tools_update(optional_params: Mapping[str, object]) -> Mapping[str, object]:
@@ -324,6 +343,7 @@ class AzureOpenAIConfig(BaseConfig):
             "messages": azure_messages,
             **request_params,
             **sanitized_tools_update(optional_params),
+            **azure_strict_response_format_update(model, optional_params, litellm_params),
         }
 
     @staticmethod

@@ -2534,6 +2534,9 @@ async def test_wrap_chat_stream_disconnect_after_mid_stream_fallback_exposes_fal
     class _FakeCore:
         enable_mid_stream_fallback_continuation: bool = False
 
+        def stream_policy(self, *_args: object) -> Mapping[str, object]:
+            return {}
+
         def __init__(self, fallback_stream: object) -> None:
             self._fallback_stream: Final = fallback_stream
 

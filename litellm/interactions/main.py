@@ -362,7 +362,10 @@ def create(
             kwargs=kwargs,
             model=agent or model,
             optional_params=dict(optional_params),
-            litellm_params={"litellm_call_id": litellm_call_id},
+            litellm_params={
+                "litellm_call_id": litellm_call_id,
+                **interactions_api_config.get_cost_litellm_params(litellm_params),
+            },
             custom_llm_provider=custom_llm_provider,
         )
 

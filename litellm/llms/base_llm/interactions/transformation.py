@@ -122,6 +122,9 @@ class BaseInteractionsAPIConfig(ABC):
             raise ValueError("api_base is required")
         return api_base
 
+    def get_cost_litellm_params(self, litellm_params: GenericLiteLLMParams) -> Mapping[str, str]:
+        return {}
+
     def transform_top_level_request_fields(
         self,
         request_fields: Mapping[str, object] | None,

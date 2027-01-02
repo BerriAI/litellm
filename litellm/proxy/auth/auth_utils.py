@@ -64,6 +64,7 @@ from litellm.llms.sap.credentials import (
 )
 from litellm.llms.watsonx.passthrough.transformation import (
     select_watsonx_pass_through_deployment,
+    watsonx_pass_through_equal_model_groups,
     watsonx_pass_through_model_group,
 )
 from litellm.proxy._types import *
@@ -3872,10 +3873,41 @@ def get_model_from_request(
                 request_query_params or {},
                 route.removeprefix("/watsonx/"),
                 with_named_credential,
+                watsonx_pass_through_key_allowed_model_group(request),
             )
         )
 
     return model
+
+
+WATSONX_PASS_THROUGH_KEY_ALLOWED_MODEL_GROUP: Final = "litellm.watsonx_pass_through_key_allowed_model_group"
+WATSONX_PASS_THROUGH_MODEL_BUDGETS_PENDING: Final = "litellm.watsonx_pass_through_model_budgets_pending"
+
+
+def watsonx_pass_through_key_allowed_model_group(request: Request | None) -> str | None:
+    """The model group the key check chose for this request among equally matching watsonx deployments,
+    when the key is not allowed the first of them. Auth and the handler both read it, so they check and
+    use the same deployment.
+    """
+    if request is None:
+        return None
+    chosen: Final[object] = request.scope.get(WATSONX_PASS_THROUGH_KEY_ALLOWED_MODEL_GROUP)
+    return chosen if isinstance(chosen, str) else None
+
+
+def watsonx_pass_through_other_equal_model_groups(
+    request_data: Mapping[str, object], route: str, request: Request | None, llm_router: Router | None
+) -> tuple[str, ...]:
+    """The model groups that match a `/watsonx` request as well as the first pick, without that pick."""
+    if request is None or not route.startswith("/watsonx/"):
+        return ()
+    return watsonx_pass_through_equal_model_groups(
+        llm_router,
+        request_data,
+        request.query_params,
+        route.removeprefix("/watsonx/"),
+        with_named_credential,
+    )[1:]
 
 
 _HandlerModelKind: TypeAlias = Literal["completion", "image_generation", "image_edit", "path"]

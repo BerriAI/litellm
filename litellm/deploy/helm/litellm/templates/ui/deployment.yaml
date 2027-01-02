@@ -45,7 +45,7 @@ spec:
         {{- include "litellm.podLabels" (dict "podLabels" . "componentName" "ui") | nindent 8 }}
         {{- end }}
     spec:
-      serviceAccountName: {{ include "litellm.ui.serviceAccountName" . }}
+      serviceAccountName: {{ include "litellm.ui.serviceAccountName" . | include "litellm.stringScalar" }}
       automountServiceAccountToken: {{ .Values.serviceAccounts.ui.automount }}
       {{- with .Values.ui.podSecurityContext }}
       securityContext:

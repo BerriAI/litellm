@@ -11834,7 +11834,7 @@ async def _run_common_checks(
         llm_router=llm_router,
         proxy_logging_obj=MagicMock(),
         valid_token=valid_token or UserAPIKeyAuth(token="test-token"),
-        request=MagicMock(spec=Request),
+        request=MagicMock(spec=Request, scope={}),
     )
 
 

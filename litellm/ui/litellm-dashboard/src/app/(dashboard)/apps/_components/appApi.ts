@@ -53,5 +53,3 @@ export const loadAppResources = (resourceType: AppResourceType, offset = 0): Pro
 
 export const loadApps = (offset = 0): Promise<App[]> =>
   loadAppPages((query) => fetchClient.GET("/management/v1/apps", { params: { query } }), offset);
-
-export { appSpend } from "./appBudgetPresentation";

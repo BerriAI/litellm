@@ -64,6 +64,7 @@ _SHARE_OF_CALL_TIMEOUT: Final = 0.25
 _DROP_PARAMS: Final = "drop_params"
 _PER_REQUEST_HEADERS: Final = frozenset({"traceparent", "tracestate", "baggage", "x-request-id"})
 _ERROR_STATUS_FLOOR: Final = 400
+_BAD_REQUEST_STATUS: Final = 400
 _LITELLM_DROP_PARAMS_HINT: Final = "litellm.drop_params"
 _RELAYED_BY_LITELLM: Final = "litellm."
 _Slotted = TypeVar("_Slotted")
@@ -412,6 +413,9 @@ class _LiteLLMProxyHop(BaseDecisionsConfig):
             and _DROP_PARAMS in error.message
             and _LITELLM_DROP_PARAMS_HINT not in error.message
         )
+
+    def asks_for_drop_params(self, error: Exception) -> bool:
+        return getattr(error, "status_code", None) == _BAD_REQUEST_STATUS and _LITELLM_DROP_PARAMS_HINT in str(error)
 
     def supports_box_questions(
         self, model: str, custom_llm_provider: str, headers: Mapping[str, str], deployment_flag: bool | None

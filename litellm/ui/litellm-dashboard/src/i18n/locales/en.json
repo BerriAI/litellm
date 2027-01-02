@@ -8069,7 +8069,8 @@
       "title": "Edit Access Group",
       "cancel": "Cancel",
       "save": "Save Changes",
-      "success": "Access group updated successfully"
+      "success": "Access group updated successfully",
+      "failed": "Failed to update access group"
     }
   },
   "skillSelector": {
@@ -17025,9 +17026,6 @@
     "retryAfter": "Retry After: {{value}}s",
     "tagFilteringEnabled": "Tag Filtering: Enabled",
     "fallbacks": "Fallbacks:"
-  },
-  "labeledField": {
-    "copy": "Copy {{label}}"
   },
   "guardrailSelector": {
     "premiumOnly": "Setting guardrails is a premium feature.",

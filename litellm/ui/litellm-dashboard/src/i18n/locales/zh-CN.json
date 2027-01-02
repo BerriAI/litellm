@@ -7771,7 +7771,8 @@
       "title": "编辑访问组",
       "cancel": "取消",
       "save": "保存更改",
-      "success": "访问组更新成功"
+      "success": "访问组更新成功",
+      "failed": "更新访问组失败"
     }
   },
   "skillSelector": {
@@ -16714,9 +16715,6 @@
     "retryAfter": "重试间隔：{{value}} 秒",
     "tagFilteringEnabled": "标签筛选：已启用",
     "fallbacks": "回退模型："
-  },
-  "labeledField": {
-    "copy": "复制{{label}}"
   },
   "guardrailSelector": {
     "premiumOnly": "设置护栏是高级版功能。",
