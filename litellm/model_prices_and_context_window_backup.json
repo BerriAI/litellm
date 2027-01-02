@@ -163602,7 +163602,8 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "databricks/system.ai.claude-haiku-5-5": {
         "cache_creation_input_token_cost": 1.2502e-07,
@@ -163658,7 +163659,8 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "databricks/system.ai.claude-opus-4-5": {
         "cache_creation_input_token_cost": 6.25002e-06,
@@ -163681,7 +163683,8 @@
         "supports_output_config": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "databricks/system.ai.claude-opus-4-6": {
         "cache_creation_input_token_cost": 6.25002e-06,
@@ -163698,13 +163701,15 @@
         "output_dbu_cost_per_token": 0.00035714,
         "prompt_cache_min_tokens": 4096.0,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
+        "supports_adaptive_thinking": true,
         "supports_anthropic_thinking_payload": true,
         "supports_assistant_prefill": false,
         "supports_function_calling": true,
         "supports_legacy_thinking": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "databricks/system.ai.claude-opus-4-7": {
         "cache_creation_input_token_cost": 6.25002e-06,
@@ -163841,7 +163846,8 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "databricks/system.ai.claude-sonnet-4-6": {
         "cache_creation_input_token_cost": 3.74997e-06,
@@ -163858,13 +163864,15 @@
         "output_dbu_cost_per_token": 0.00021429,
         "prompt_cache_min_tokens": 1024.0,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
+        "supports_adaptive_thinking": true,
         "supports_anthropic_thinking_payload": true,
         "supports_assistant_prefill": false,
         "supports_function_calling": true,
         "supports_legacy_thinking": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "databricks/system.ai.claude-sonnet-5": {
         "cache_creation_input_token_cost": 2.49998e-06,
@@ -164069,6 +164077,7 @@
         "supports_audio_input": true,
         "supports_function_calling": true,
         "supports_prompt_caching": true,
+        "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_video_input": true,
         "supports_vision": true
@@ -164284,6 +164293,7 @@
         "supports_audio_input": true,
         "supports_function_calling": true,
         "supports_prompt_caching": true,
+        "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_video_input": true,
         "supports_vision": true
