@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.router_deprecated import renamed_router_param
 
 if TYPE_CHECKING:
@@ -33,7 +34,9 @@ def _deployment_labels(deployment: "Deployment") -> _DeploymentLabels:
     return _DeploymentLabels(
         model_name=model_name,
         model_id=deployment.model_info.id,
-        api_base=litellm.get_api_base(model=model_name, optional_params=litellm_params) or "",
+        api_base=mask_api_base_credentials(
+            litellm.get_api_base(model=model_name, optional_params=litellm_params) or ""
+        ),
         api_provider=_api_provider(litellm_params.get("model") or "", litellm_params.get("custom_llm_provider")),
     )
 

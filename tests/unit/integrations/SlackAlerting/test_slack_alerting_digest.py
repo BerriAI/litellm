@@ -14,6 +14,7 @@ import unittest
 from datetime import datetime, timedelta
 
 
+from litellm import Router
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.proxy._types import AlertType
 from litellm.types.integrations.slack_alerting import AlertTypeConfig
@@ -57,6 +58,199 @@ class TestDigestMode(unittest.IsolatedAsyncioTestCase):
         # Count should be 5
         bucket = list(self.slack_alerting.digest_buckets.values())[0]
         self.assertEqual(bucket["count"], 5)
+
+    async def test_a_slow_response_digest_keeps_deployments_differing_only_by_credentials_apart(self):
+        url_password = "pass" + "word-" + "x" * 8
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "gateway",
+                    "litellm_params": {
+                        "model": "openai/gpt-5.6",
+                        "api_base": f"https://{team}:{url_password}@gateway.test/v1",
+                        "api_key": "test-key",
+                    },
+                    "model_info": {"id": team},
+                }
+                for team in ("team-a", "team-b")
+            ]
+        )
+        slack_alerting = SlackAlerting(
+            alerting=["slack"],
+            alert_types=[AlertType.llm_too_slow],
+            alerting_threshold=1,
+            alert_type_config={"llm_too_slow": {"digest": True, "digest_interval": 0}},
+        )
+        slack_alerting.update_values(llm_router=router)
+        slack_alerting.periodic_started = True
+        started = datetime(2026, 1, 1)
+        for team in ("team-a", "team-b", "team-a"):
+            await slack_alerting.response_taking_too_long_callback(
+                {
+                    "model": "openai/gpt-5.6",
+                    "messages": "hi",
+                    "litellm_params": {
+                        "api_base": "https://*****@gateway.test/v1",
+                        "metadata": {"model_info": {"id": team}},
+                    },
+                },
+                None,
+                started,
+                started + timedelta(seconds=5),
+            )
+        digested = sorted((entry["api_base"], entry["count"]) for entry in slack_alerting.digest_buckets.values())
+        await slack_alerting._flush_digest_buckets()
+        texts = [item["payload"]["text"] for item in slack_alerting.log_queue]
+
+        self.assertEqual(digested, [("https://*****@gateway.test/v1", 1), ("https://*****@gateway.test/v1", 2)])
+        self.assertEqual([url_password in text for text in texts], [False, False])
+
+    async def test_a_slow_response_alert_names_the_url_the_call_went_to(self):
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "gpt",
+                    "litellm_params": {"model": "openai/gpt-5.6", "api_key": "test-key"},
+                    "model_info": {"id": "openai-default"},
+                }
+            ]
+        )
+        slack_alerting = SlackAlerting(alerting=["slack"], alert_types=[AlertType.llm_too_slow], alerting_threshold=1)
+        slack_alerting.update_values(llm_router=router)
+        slack_alerting.periodic_started = True
+        started = datetime(2026, 1, 1)
+
+        await slack_alerting.response_taking_too_long_callback(
+            {
+                "model": "openai/gpt-5.6",
+                "messages": "hi",
+                "litellm_params": {
+                    "api_base": "https://api.openai.com/v1/",
+                    "metadata": {"model_info": {"id": "openai-default"}},
+                },
+            },
+            None,
+            started,
+            started + timedelta(seconds=5),
+        )
+        texts = [item["payload"]["text"] for item in slack_alerting.log_queue]
+
+        self.assertEqual(len(texts), 1)
+        self.assertIn("API Base: `https://api.openai.com/v1/`", texts[0])
+
+    async def test_slow_responses_to_deployments_sharing_one_credentialed_url_share_a_digest(self):
+        url_password = "pass" + "word-" + "x" * 8
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "gateway",
+                    "litellm_params": {
+                        "model": "openai/gpt-5.6",
+                        "api_base": f"https://user:{url_password}@gateway.test/v1",
+                        "api_key": f"test-key-{deployment_id}",
+                    },
+                    "model_info": {"id": deployment_id},
+                }
+                for deployment_id in ("shared-a", "shared-b")
+            ]
+        )
+        slack_alerting = SlackAlerting(
+            alerting=["slack"],
+            alert_types=[AlertType.llm_too_slow],
+            alerting_threshold=1,
+            alert_type_config={"llm_too_slow": {"digest": True, "digest_interval": 0}},
+        )
+        slack_alerting.update_values(llm_router=router)
+        slack_alerting.periodic_started = True
+        started = datetime(2026, 1, 1)
+        for deployment_id in ("shared-a", "shared-b"):
+            await slack_alerting.response_taking_too_long_callback(
+                {
+                    "model": "openai/gpt-5.6",
+                    "messages": "hi",
+                    "litellm_params": {
+                        "api_base": "https://*****@gateway.test/v1",
+                        "metadata": {"model_info": {"id": deployment_id}},
+                    },
+                },
+                None,
+                started,
+                started + timedelta(seconds=5),
+            )
+
+        self.assertEqual(
+            [(entry["api_base"], entry["count"]) for entry in slack_alerting.digest_buckets.values()],
+            [("https://*****@gateway.test/v1", 2)],
+        )
+
+    async def test_without_a_router_slow_responses_share_a_digest_only_when_they_called_the_same_credentialed_url(self):
+        url_password = "pass" + "word-" + "x" * 8
+        other_password = "pass" + "word-" + "y" * 8
+        slack_alerting = SlackAlerting(
+            alerting=["slack"],
+            alert_types=[AlertType.llm_too_slow],
+            alerting_threshold=1,
+            alert_type_config={"llm_too_slow": {"digest": True, "digest_interval": 0}},
+        )
+        slack_alerting.periodic_started = True
+        started = datetime(2026, 1, 1)
+        for deployment_id, password in (("shared-a", url_password), ("shared-b", url_password), ("twin", other_password)):
+            await slack_alerting.response_taking_too_long_callback(
+                {
+                    "model": "openai/gpt-5.6",
+                    "messages": "hi",
+                    "litellm_params": {
+                        "api_base": "https://*****@gateway.test/v1",
+                        "metadata": {"model_info": {"id": deployment_id}},
+                    },
+                    "additional_args": {"api_base": f"https://user:{password}@gateway.test/v1"},
+                },
+                None,
+                started,
+                started + timedelta(seconds=5),
+            )
+        digested = sorted((entry["api_base"], entry["count"]) for entry in slack_alerting.digest_buckets.values())
+        await slack_alerting._flush_digest_buckets()
+        texts = [item["payload"]["text"] for item in slack_alerting.log_queue]
+
+        self.assertEqual(digested, [("https://*****@gateway.test/v1", 1), ("https://*****@gateway.test/v1", 2)])
+        self.assertEqual([url_password in text or other_password in text for text in texts], [False, False])
+
+    async def test_slow_responses_to_one_deployment_get_a_digest_per_called_url(self):
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "gateway",
+                    "litellm_params": {"model": "openai/gpt-5.6", "api_base": "https://gw.test/v1", "api_key": "test-key"},
+                    "model_info": {"id": "plain-gateway"},
+                }
+            ]
+        )
+        slack_alerting = SlackAlerting(
+            alerting=["slack"],
+            alert_types=[AlertType.llm_too_slow],
+            alerting_threshold=1,
+            alert_type_config={"llm_too_slow": {"digest": True, "digest_interval": 0}},
+        )
+        slack_alerting.update_values(llm_router=router)
+        slack_alerting.periodic_started = True
+        started = datetime(2026, 1, 1)
+        called_urls = ("https://gw.test/v1/", "https://gw.test/v1/responses", "https://gw.test/v1")
+        for called_url in called_urls:
+            await slack_alerting.response_taking_too_long_callback(
+                {
+                    "model": "openai/gpt-5.6",
+                    "messages": "hi",
+                    "litellm_params": {"api_base": called_url, "metadata": {"model_info": {"id": "plain-gateway"}}},
+                },
+                None,
+                started,
+                started + timedelta(seconds=5),
+            )
+
+        self.assertEqual(
+            sorted(entry["api_base"] for entry in slack_alerting.digest_buckets.values()), sorted(called_urls)
+        )
 
     async def test_different_models_get_separate_digests(self):
         """Different models should produce separate digest entries."""

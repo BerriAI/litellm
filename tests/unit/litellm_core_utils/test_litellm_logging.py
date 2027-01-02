@@ -55,6 +55,7 @@ from litellm._logging import format_base64_size, session_id_var, trace_id_var, v
 from litellm._service_logger import ServiceLogging
 from litellm._version import version as litellm_version
 from litellm.caching.caching import Cache, DualCache
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import (
     FAILED_PROMPT_TOKEN_ESTIMATE_KEY,
     KUBERNETES_POD_ROUTING_KEY,
@@ -86,7 +87,9 @@ from litellm.litellm_core_utils.litellm_logging import (
     StandardLoggingPayloadSetup,
     _extract_response_obj_and_hidden_params,
     _get_status_fields,
+    _hidden_params_for_callbacks,
     get_standard_logging_object_payload,
+    mask_api_base_credentials,
     set_callbacks,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
@@ -906,6 +909,296 @@ def test_get_masked_api_base(logging_obj):
     masked_api_base = logging_obj._get_masked_api_base(api_base)
     assert masked_api_base == "https://api.openai.com/v1"
     assert type(masked_api_base) == str
+
+
+_URL_PASSWORD: Final = "pass" + "word-" + "x" * 8
+
+
+@pytest.mark.parametrize(
+    ("api_base", "masked"),
+    [
+        pytest.param(
+            f"https://user:{_URL_PASSWORD}@host.test/v1", "https://*****@host.test/v1", id="user_and_password"
+        ),
+        pytest.param(f"https://{_URL_PASSWORD}@host.test/v1", "https://*****@host.test/v1", id="token_as_username"),
+        pytest.param(
+            f"https://user:{_URL_PASSWORD}@host.test/v1?key=abcdefgh",
+            "https://*****@host.test/v1?key=*****efgh",
+            id="userinfo_and_key_query",
+        ),
+        pytest.param("https://host.test/v1", "https://host.test/v1", id="no_userinfo"),
+        pytest.param("https://host.test/v1/a@b", "https://host.test/v1/a@b", id="at_sign_in_the_path"),
+        pytest.param("http://[::1]:8000/v1", "http://[::1]:8000/v1", id="ipv6_host_and_port"),
+        pytest.param("http://vllm:8000/v1/a@b", "http://vllm:8000/v1/a@b", id="single_label_host_and_port"),
+        pytest.param(
+            f"https://user:ab/{_URL_PASSWORD}@host.test/v1",
+            "https://*****@host.test/v1",
+            id="unencoded_slash_in_password",
+        ),
+        pytest.param("", "", id="empty"),
+        pytest.param("https://*****@host.test/v1", "https://*****@host.test/v1", id="already_masked"),
+        pytest.param(
+            "https://user:\u0664\u0665\u0666/x@host.test/v1",
+            "https://*****@host.test/v1",
+            id="non_ascii_digits_in_password",
+        ),
+        pytest.param(
+            "https://host.test/v1?key=*****efg", "https://host.test/v1?key=*****efg", id="masked_key_without_its_slash"
+        ),
+        pytest.param(
+            "https://host.test/v1?key=*****abcdefgh",
+            "https://host.test/v1?key=*****efgh",
+            id="raw_key_starting_with_the_mask",
+        ),
+    ],
+)
+def test_mask_api_base_credentials_hides_the_userinfo_and_a_key_query(api_base: str, masked: str) -> None:
+    assert (mask_api_base_credentials(api_base), mask_api_base_credentials(masked)) == (masked, masked)
+
+
+class _LoggedCallRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.logged.put_nowait(kwargs)
+
+
+_OPENAI_ANSWER: Final = {
+    "id": "chatcmpl-userinfo",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "gpt-5.6",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+_OPENAI_STREAM: Final = (
+    b'data: {"id":"chatcmpl-userinfo","object":"chat.completion.chunk","created":1,"model":"gpt-5.6",'
+    b'"choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}\n\n'
+    b'data: {"id":"chatcmpl-userinfo","object":"chat.completion.chunk","created":1,"model":"gpt-5.6",'
+    b'"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],'
+    b'"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\n'
+    b"data: [DONE]\n\n"
+)
+
+
+def test_callback_hidden_params_for_a_url_without_credentials_show_headers_written_after_logging_starts() -> None:
+    hidden_params: Final[dict[str, object]] = {"api_base": "https://host.test/v1"}
+
+    shown: Final = _hidden_params_for_callbacks(hidden_params)
+    hidden_params["additional_headers"] = {"x-ratelimit-api_key-remaining-requests": 99}
+
+    assert cast(dict[str, object], shown).get("additional_headers") == {"x-ratelimit-api_key-remaining-requests": 99}
+
+
+_OPENAI_TEXT_ANSWER: Final = {
+    "id": "cmpl-userinfo",
+    "object": "text_completion",
+    "created": 1,
+    "model": "gpt-5.6",
+    "choices": [{"index": 0, "text": "ok", "finish_reason": "stop", "logprobs": None}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+
+@pytest.mark.asyncio
+async def test_a_text_completion_callback_gets_the_hidden_params_api_base_without_its_userinfo_password(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    recorder: Final = _LoggedCallRecorder()
+    api_base: Final = f"https://user:{_URL_PASSWORD}@host.test/v1"
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    respx_mock.post(host="host.test", path="/v1/completions").mock(
+        return_value=httpx.Response(200, json=_OPENAI_TEXT_ANSWER)
+    )
+
+    response: Final = await litellm.atext_completion(
+        model="text-completion-openai/gpt-5.6", api_base=api_base, api_key="test-key", prompt="hi"
+    )
+    logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+
+    callback_metadata: Final = cast(dict[str, dict[str, object]], logged["litellm_params"])["metadata"]
+    assert (getattr(callback_metadata["hidden_params"], "api_base", None), response._hidden_params["api_base"]) == (
+        "https://*****@host.test/v1",
+        api_base,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])
+async def test_the_logged_call_holds_no_userinfo_password_from_the_api_base(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    recorder: Final = _LoggedCallRecorder()
+    api_base: Final = f"https://user:{_URL_PASSWORD}@host.test/v1"
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "log_raw_request_response", True)
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    respx_mock.post(host="host.test", path="/v1/chat/completions").mock(
+        return_value=httpx.Response(200, content=_OPENAI_STREAM, headers={"content-type": "text/event-stream"})
+        if stream
+        else httpx.Response(200, json=_OPENAI_ANSWER)
+    )
+
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-5.6",
+        api_base=api_base,
+        api_key="test-key",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+    )
+    if stream:
+        async for _ in response:
+            pass
+    logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+
+    payload: Final = cast(StandardLoggingPayload, logged["standard_logging_object"])
+    raw_request: Final = cast(dict[str, str], logged["raw_request_typed_dict"])
+    callback_metadata: Final = cast(dict[str, dict[str, dict[str, str]]], logged["litellm_params"])["metadata"]
+    assert (
+        payload["api_base"],
+        payload["hidden_params"]["api_base"],
+        raw_request["raw_request_api_base"].rstrip("/"),
+        callback_metadata["hidden_params"]["api_base"],
+        response._hidden_params["api_base"],
+    ) == (
+        "https://*****@host.test/v1",
+        "https://*****@host.test/v1",
+        "https://*****@host.test/v1",
+        "https://*****@host.test/v1",
+        api_base,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_cache_hit_logs_the_api_base_without_its_userinfo_password(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    recorder: Final = _LoggedCallRecorder()
+    cache: Final = Cache(type="local")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "cache", cache)
+    respx_mock.post(host="host.test", path="/v1/chat/completions").respond(200, json=_OPENAI_ANSWER)
+
+    async def cache_written() -> None:
+        while not cast(InMemoryCache, cache.cache).cache_dict:
+            await asyncio.sleep(0)
+
+    async def logged_call() -> tuple[bool, str, str]:
+        _ = await litellm.acompletion(
+            model="openai/gpt-5.6",
+            api_base=f"https://user:{_URL_PASSWORD}@host.test/v1",
+            api_key="test-key",
+            messages=[{"role": "user", "content": "hi"}],
+            caching=True,
+        )
+        logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+        payload: Final = cast(StandardLoggingPayload, logged["standard_logging_object"])
+        callback_params: Final = cast(dict[str, str], logged["litellm_params"])
+        return payload["cache_hit"] is True, payload["api_base"], callback_params["api_base"].rstrip("/")
+
+    provider_call: Final = await logged_call()
+    await asyncio.wait_for(cache_written(), timeout=10)
+    assert [provider_call, await logged_call()] == [
+        (False, "https://*****@host.test/v1", "https://*****@host.test/v1"),
+        (True, "https://*****@host.test/v1", "https://*****@host.test/v1"),
+    ]
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_failed_retry_looks_up_model_info_at_its_own_server_not_one_an_earlier_attempt_recorded(
+    respx_mock: respx.MockRouter,
+) -> None:
+    routing_metadata: Final = {"deployment": "ollama_chat/retry-probe"}
+    logging_obj: Final = LitellmLogging(
+        model="ollama_chat/retry-probe",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=time.time(),
+        litellm_call_id="retry-probe",
+        function_id="retry-probe",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={"api_base": "http://server-a.test:11434", "metadata": dict(routing_metadata)},
+        optional_params={},
+        custom_llm_provider="ollama_chat",
+    )
+    logging_obj.record_call_target("http://server-a.test:11434", None, {})
+    logging_obj.update_environment_variables(
+        litellm_params={"api_base": "http://server-b.test:11434", "metadata": dict(routing_metadata)},
+        optional_params={},
+        custom_llm_provider="ollama_chat",
+    )
+    server_a: Final = respx_mock.post("http://server-a.test:11434/api/show").respond(
+        json={"template": "", "model_info": {}}
+    )
+    server_b: Final = respx_mock.post("http://server-b.test:11434/api/show").respond(
+        json={"template": "", "model_info": {}}
+    )
+    failed_at: Final = datetime_unit_test(2026, 1, 1)
+
+    get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj={},
+        start_time=failed_at,
+        end_time=failed_at,
+        logging_obj=logging_obj,
+        status="failure",
+        original_exception=litellm.APIConnectionError(
+            message="server-b refused the connection", llm_provider="ollama_chat", model="retry-probe"
+        ),
+    )
+
+    assert (server_a.call_count, server_b.call_count) == (0, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_model_info_lookup_reaches_the_api_base_with_its_userinfo_while_the_log_masks_it(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    recorder: Final = _LoggedCallRecorder()
+    authorized: Final = httpx.BasicAuth("user", _URL_PASSWORD)._auth_header
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    lookups: Final = respx_mock.post(host="ollama-userinfo.test", path="/api/show").mock(
+        side_effect=lambda request: (
+            httpx.Response(200, json={"template": "", "model_info": {"llama.context_length": 4096}})
+            if request.headers.get("authorization") == authorized
+            else httpx.Response(401)
+        )
+    )
+    respx_mock.post(host="ollama-userinfo.test", path="/api/chat").respond(
+        200,
+        json={
+            "model": "userinfo-probe",
+            "done": True,
+            "prompt_eval_count": 3,
+            "eval_count": 2,
+            "message": {"role": "assistant", "content": "hi"},
+        },
+    )
+
+    await litellm.acompletion(
+        model="ollama_chat/userinfo-probe",
+        api_base=f"http://user:{_URL_PASSWORD}@ollama-userinfo.test:11434",
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+
+    payload: Final = cast(StandardLoggingPayload, logged["standard_logging_object"])
+    model_info: Final = cast(dict[str, object], payload["model_map_information"]["model_map_value"])
+    assert (
+        payload["api_base"],
+        model_info["max_input_tokens"],
+        {call.response.status_code for call in lookups.calls},
+    ) == ("http://*****@ollama-userinfo.test:11434/api/chat", 4096, {200})
 
 
 @pytest.mark.parametrize("no_upstream_call", [False, True])

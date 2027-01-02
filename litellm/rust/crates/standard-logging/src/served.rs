@@ -32,18 +32,64 @@ pub fn reconstruct_model_name(
     model.to_owned()
 }
 
-/// `mask_api_base_credentials(api_base)`: a `key=` query value is cut down to its last four
-/// characters.
-pub fn mask_api_base_credentials(api_base: &str) -> String {
-    let Some(at) = api_base.find("key=") else {
-        return api_base.to_owned();
+/// `mask_url_userinfo(url)`: the credentials in a URL's userinfo, username and password both,
+/// become `*****`, keeping `@` and the host. An authority that holds no `@` and is not a host and
+/// port has an unencoded `/`, `?` or `#` in its password, so everything up to the last `@` of the
+/// URL is the userinfo. A URL with no `://`, or whose authority is a host and port, is returned
+/// as it is, an `@` in its path included.
+pub fn mask_url_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
     };
-    let tail_start = api_base
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let searched = if authority.contains('@') || is_host_and_port(authority) {
+        authority
+    } else {
+        rest
+    };
+    match searched.rfind('@') {
+        Some(userinfo_end) => format!("{scheme}://*****{}", &rest[userinfo_end..]),
+        None => url.to_owned(),
+    }
+}
+
+/// `_HOST_AND_PORT.fullmatch(authority)`: a bracketed IPv6 literal or a host with no `:`, `[` or
+/// `]`, then an optional `:` and digits.
+fn is_host_and_port(authority: &str) -> bool {
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(bracketed) => match bracketed.split_once(']') {
+            Some((_, after)) => ("", after),
+            None => return false,
+        },
+        None => authority
+            .find(':')
+            .map_or((authority, ""), |colon| authority.split_at(colon)),
+    };
+    !host.contains(['[', ']'])
+        && (port.is_empty()
+            || port
+                .strip_prefix(':')
+                .is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_digit())))
+}
+
+/// `mask_api_base_credentials(api_base)`: the userinfo is masked by [`mask_url_userinfo`], then a
+/// `key=` query value is cut down to its last four characters, unless it already is `*****` and
+/// at most four more characters, which is what that cut leaves.
+pub fn mask_api_base_credentials(api_base: &str) -> String {
+    let masked = mask_url_userinfo(api_base);
+    let Some(at) = masked.find("key=") else {
+        return masked;
+    };
+    let key_value = &masked[at + 4..];
+    if key_value.starts_with("*****") && key_value.chars().count() <= 9 {
+        return masked;
+    }
+    let tail_start = masked
         .char_indices()
         .rev()
         .nth(3)
         .map_or(0, |(start, _)| start);
-    format!("{}*****{}", &api_base[..at + 4], &api_base[tail_start..])
+    format!("{}*****{}", &masked[..at + 4], &masked[tail_start..])
 }
 
 /// `StandardLoggingPayloadSetup.strip_trailing_slash(api_base)`: a run of trailing slashes ending
@@ -154,6 +200,10 @@ mod tests {
         assert_eq!(reconstruct_model_name(model, provider, deployment), logged);
     }
 
+    fn url_password() -> String {
+        ["pass", "word-", &"x".repeat(8)].concat()
+    }
+
     #[rstest]
     #[case::none(None, "")]
     #[case::one_slash(Some("https://api.anthropic.com/"), "https://api.anthropic.com")]
@@ -166,11 +216,39 @@ mod tests {
         Some("https://g.test/v1?key=credential-value"),
         "https://g.test/v1?key=*****alue"
     )]
+    #[case::user_and_password(Some("https://user:{password}@h.test/v1"), "https://*****@h.test/v1")]
+    #[case::token_as_username(Some("https://secret@h.test/v1"), "https://*****@h.test/v1")]
+    #[case::userinfo_and_a_key(
+        Some("https://user:{password}@h.test/v1?key=abcdefgh"),
+        "https://*****@h.test/v1?key=*****efgh"
+    )]
+    #[case::at_sign_in_the_path(Some("https://h.test/v1/a@b"), "https://h.test/v1/a@b")]
+    #[case::ipv6_host_and_port(Some("http://[::1]:8000/v1"), "http://[::1]:8000/v1")]
+    #[case::single_label_host_and_port(Some("http://vllm:8000/v1/a@b"), "http://vllm:8000/v1/a@b")]
+    #[case::unencoded_slash_in_password(
+        Some("https://user:ab/{password}@h.test/v1"),
+        "https://*****@h.test/v1"
+    )]
+    #[case::empty(Some(""), "")]
+    #[case::already_masked(Some("https://*****@h.test/v1"), "https://*****@h.test/v1")]
+    #[case::non_ascii_digits_in_password(
+        Some("https://user:\u{664}\u{665}\u{666}/x@h.test/v1"),
+        "https://*****@h.test/v1"
+    )]
+    #[case::masked_key_without_its_slash(
+        Some("https://h.test/v1?key=*****efg"),
+        "https://h.test/v1?key=*****efg"
+    )]
+    #[case::raw_key_starting_with_the_mask(
+        Some("https://h.test/v1?key=*****abcdefgh"),
+        "https://h.test/v1?key=*****efgh"
+    )]
     fn the_api_base_is_masked_then_loses_its_trailing_slash(
         #[case] sent_to: Option<&str>,
         #[case] logged: &str,
     ) {
-        assert_eq!(api_base(sent_to), logged);
+        let sent_to = sent_to.map(|url| url.replace("{password}", &url_password()));
+        assert_eq!(api_base(sent_to.as_deref()), logged);
     }
 
     #[rstest]

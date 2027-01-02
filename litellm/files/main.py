@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.call_kwargs import logging_obj_of
 from litellm.litellm_core_utils.core_helpers import float_of, require_attributes
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.llms.azure.common_utils import get_azure_credentials
 from litellm.llms.azure.files.handler import AzureOpenAIFilesAPI
 from litellm.llms.base_llm.files.transformation import BaseFilesConfig
@@ -1080,7 +1081,7 @@ def file_content_streaming(
 
     logged_litellm_params: Final = logging_obj.model_call_details.get("litellm_params", {}) or {}
     if optional_params.api_base is not None:
-        logged_litellm_params["api_base"] = optional_params.api_base
+        logged_litellm_params["api_base"] = mask_api_base_credentials(optional_params.api_base)
     logging_obj.model_call_details["litellm_params"] = logged_litellm_params
 
     def _wrap_streaming_result(

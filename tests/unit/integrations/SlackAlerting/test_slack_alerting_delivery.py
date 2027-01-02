@@ -310,7 +310,7 @@ async def test_slow_response_alert_names_the_azure_api_base_and_reaches_the_webh
         end_time=start + datetime.timedelta(seconds=150),
     )
 
-    assert helper_result == (150.0, "chatgpt-v-3", _AZURE_BASE, str(messages)[:100])
+    assert helper_result == (150.0, "chatgpt-v-3", _AZURE_BASE, None, str(messages)[:100])
 
     slow_message: Final = (
         f"`Responses are slow - 150.0s response time > Alerting threshold: 100s`\nAPI Base: `{_AZURE_BASE}`"

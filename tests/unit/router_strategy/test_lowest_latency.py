@@ -545,6 +545,63 @@ async def test_unusable_ttft_samples_fall_back_to_recorded_latency():
     assert metadata["_latency_per_deployment"] == {FAST_API_BASE: 0.1, SLOW_API_BASE: 5.0}
 
 
+@pytest.mark.asyncio
+async def test_the_logged_deployment_latencies_name_each_api_base_without_its_userinfo():
+    url_password: Final = "pass" + "word-" + "x" * 8
+    cache: Final = DualCache()
+    handler: Final = LowestLatencyLoggingHandler(router_cache=cache)
+    cache.set_cache(
+        key=f"{MODEL_GROUP}_map",
+        value={FAST_TTFT_ID: {"latency_normalized": [0.1]}, SLOW_TTFT_ID: {"latency_normalized": [5.0]}},
+    )
+    metadata: Final[dict[str, object]] = {}
+
+    await handler.async_get_available_deployments(
+        model_group=MODEL_GROUP,
+        healthy_deployments=[
+            {
+                "model_info": {"id": FAST_TTFT_ID},
+                "litellm_params": {"api_base": f"https://team-a:{url_password}@gateway.example.test/v1"},
+            },
+            {
+                "model_info": {"id": SLOW_TTFT_ID},
+                "litellm_params": {"api_base": f"https://team-b:{url_password}@gateway.example.test/v1"},
+            },
+        ],
+        request_kwargs={"stream": False, "metadata": metadata},
+    )
+
+    assert metadata["_latency_per_deployment"] == {
+        f"https://*****@gateway.example.test/v1 ({FAST_TTFT_ID})": 0.1,
+        f"https://*****@gateway.example.test/v1 ({SLOW_TTFT_ID})": 5.0,
+    }
+
+
+
+@pytest.mark.asyncio
+async def test_the_logged_deployment_latencies_keep_deployments_differing_only_by_a_key_query_apart():
+    cache: Final = DualCache()
+    handler: Final = LowestLatencyLoggingHandler(router_cache=cache)
+    cache.set_cache(
+        key=f"{MODEL_GROUP}_map",
+        value={FAST_TTFT_ID: {"latency_normalized": [0.1]}, SLOW_TTFT_ID: {"latency_normalized": [5.0]}},
+    )
+    metadata: Final[dict[str, object]] = {}
+
+    await handler.async_get_available_deployments(
+        model_group=MODEL_GROUP,
+        healthy_deployments=[
+            {"model_info": {"id": FAST_TTFT_ID}, "litellm_params": {"api_base": "https://gateway.example.test/v1?key=a-1234"}},
+            {"model_info": {"id": SLOW_TTFT_ID}, "litellm_params": {"api_base": "https://gateway.example.test/v1?key=b-1234"}},
+        ],
+        request_kwargs={"stream": False, "metadata": metadata},
+    )
+
+    assert metadata["_latency_per_deployment"] == {
+        f"https://gateway.example.test/v1?key=*****1234 ({FAST_TTFT_ID})": 0.1,
+        f"https://gateway.example.test/v1?key=*****1234 ({SLOW_TTFT_ID})": 5.0,
+    }
+
 def _latency_router(routing_strategy_args: dict) -> Router:
     return Router(
         model_list=[

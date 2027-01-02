@@ -7,13 +7,14 @@ import json
 import random
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 import respx
+from prometheus_client import REGISTRY
 from prometheus_client.samples import Sample
 
 import litellm
@@ -2904,6 +2905,51 @@ async def test_a_logger_overriding_the_state_setters_with_their_four_labels_keep
     assert deployment_counter_value("litellm_deployment_total_requests", "dep-1") == 2.0
     assert after_the_routed_failure == {"gpt-5.4-mini": 1.0, "prod-chat": 2.0}
     assert deployment_states_by_name("dep-1") == {"gpt-5.4-mini": 0.0, "prod-chat": 2.0}
+
+
+@pytest.fixture
+def _isolated_prometheus_registry() -> Iterator[None]:
+    def unregister_all() -> None:
+        for collector in tuple(REGISTRY._collector_to_names):
+            REGISTRY.unregister(collector)
+
+    unregister_all()
+    yield
+    unregister_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_isolated_prometheus_registry")
+async def test_router_cooldown_event_callback_labels_the_cooldown_with_the_masked_api_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url_password: Final = "pass" + "word-" + "x" * 8
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "callbacks", [PrometheusLogger()])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "userinfo-gpt",
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_key": "test-key",
+                    "api_base": f"https://user:{url_password}@host.test/v1",
+                },
+                "model_info": {"id": "userinfo-deployment"},
+            }
+        ]
+    )
+
+    await router_cooldown_event_callback(
+        ctx=RoutingContext(router), deployment_id="userinfo-deployment", exception_status="429", cooldown_time=60.0
+    )
+
+    cooled_down: Final = next(
+        metric for metric in REGISTRY.collect() if metric.name == "litellm_deployment_cooled_down"
+    )
+    assert {sample.labels["api_base"] for sample in cooled_down.samples if sample.name.endswith("_total")} == {
+        "https://*****@host.test/v1"
+    }
 
 
 @pytest.fixture

@@ -29,6 +29,7 @@ use litellm_cost::receipt::{Breakdown, Receipt};
 use litellm_host::interceptors::Cost;
 use litellm_python_compat::{datetime::milliseconds, number::round, repr::float_repr};
 use litellm_router_core::RouterResponse;
+use litellm_standard_logging::mask_url_userinfo;
 use serde_json::{Map, Value};
 
 use crate::{
@@ -358,9 +359,14 @@ fn error_provider_headers(headers: &[(String, String)]) -> Vec<(String, String)>
     out.0
 }
 
-/// The api base without its query, which could carry a secret, as Python's `split("?")[0]`.
+/// The api base with its userinfo masked and without its query, both of which could carry a
+/// secret, as Python's `mask_url_userinfo(api_base).split("?")[0]`.
 fn api_base(base: &str) -> String {
-    base.split('?').next().unwrap_or_default().to_owned()
+    mask_url_userinfo(base)
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// The call's details on a served response, `now` being when its head is written.
@@ -791,11 +797,26 @@ mod tests {
         assert_eq!(error_provider_headers(&pairs(headers)), pairs(expected));
     }
 
+    fn url_password() -> String {
+        ["pass", "word-", &"x".repeat(8)].concat()
+    }
+
     #[rstest]
     #[case::no_query("https://a.test/v1", "https://a.test/v1")]
     #[case::a_query_with_a_secret("https://a.test/v1?key=s", "https://a.test/v1")]
+    #[case::userinfo_and_a_query(
+        "https://user:{password}@a.test/v1?key=s",
+        "https://*****@a.test/v1"
+    )]
+    #[case::unencoded_question_mark_in_password(
+        "https://user:ab?{password}@a.test/v1",
+        "https://*****@a.test/v1"
+    )]
     fn an_api_base_goes_out_without_its_query(#[case] base: &str, #[case] expected: &str) {
-        assert_eq!(api_base(base), expected);
+        assert_eq!(
+            api_base(&base.replace("{password}", &url_password())),
+            expected
+        );
     }
 
     /// A call of `call_type` that `d1` served, its response a stream when `stream` says so.

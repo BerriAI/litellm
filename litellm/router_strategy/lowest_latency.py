@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.core_helpers import (
     safe_divide_seconds,
     subscript,
 )
+from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.litellm_core_utils.token_counter import deployment_input_tokens, deployment_input_tokens_async
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET
 from litellm.responses.utils import ResponseAPILoggingUtils
@@ -46,6 +47,11 @@ class RoutingArgs(LiteLLMPydanticObjectBase):
     lowest_latency_buffer: float = 0
     max_latency_list_size: int = 10
     ttft_percentile: float | None = Field(default=None, gt=0, le=1)
+
+
+def _latency_label(api_base: str, deployment_id: object) -> str:
+    masked: Final = mask_api_base_credentials(api_base)
+    return masked if masked == api_base else f"{masked} ({deployment_id})"
 
 
 def _average_latency(samples: Sequence[float]) -> float:
@@ -866,8 +872,8 @@ class LowestLatencyLoggingHandler(CustomLogger):
             # We use _latency_per_deployment to log to langfuse, slack - this is not used to make a decision on routing
             # this helps a user to debug why the router picked a specfic deployment      #
             _deployment_api_base = _deployment.get("litellm_params", {}).get("api_base", "")
-            if _deployment_api_base is not None:
-                _latency_per_deployment[_deployment_api_base] = selected_latency
+            if isinstance(_deployment_api_base, str):
+                _latency_per_deployment[_latency_label(_deployment_api_base, item)] = selected_latency
             # -------------- #
             # End of Debugging Logic
             # -------------- #

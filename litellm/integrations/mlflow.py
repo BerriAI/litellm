@@ -303,13 +303,18 @@ class MlflowLogger(CustomLogger):
                 }
             )
         else:
+            from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
+
             litellm_params: Final = require_get(kwargs.get("litellm_params", {}))
+            sent_api_base: Final[object] = litellm_params.get("api_base")
             attributes.update(
                 {
                     "model": kwargs.get("model"),
                     "cache_hit": kwargs.get("cache_hit"),
                     "custom_llm_provider": kwargs.get("custom_llm_provider"),
-                    "api_base": litellm_params.get("api_base"),
+                    "api_base": mask_api_base_credentials(sent_api_base)
+                    if isinstance(sent_api_base, str)
+                    else sent_api_base,
                     "response_cost": kwargs.get("response_cost"),
                 }
             )

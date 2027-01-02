@@ -22,6 +22,19 @@ def _deployment(**litellm_params: object) -> Mapping[str, object]:  # kwargs-ok:
     }
 
 
+@pytest.mark.asyncio
+async def test_the_routing_metadata_names_the_api_base_without_its_userinfo_while_the_call_keeps_it() -> None:
+    url_password: Final = "pass" + "word-" + "x" * 8
+    api_base: Final = f"https://user:{url_password}@host.test/v1"
+    host: Final = ScriptedHost()
+    core: Final = rust_core(host, model_list=[_deployment(api_base=api_base)], num_retries=0)
+
+    await complete(core)
+
+    (call,) = host.calls_to("acompletion")
+    assert (call.kwargs["api_base"], metadata_of(call.kwargs)["api_base"]) == (api_base, "https://*****@host.test/v1")
+
+
 @pytest.mark.parametrize("blank", [None, ""])
 @pytest.mark.parametrize("key", ["api_key", "api_base", "base_url", "organization"])
 @pytest.mark.asyncio

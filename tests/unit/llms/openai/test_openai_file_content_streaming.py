@@ -1,11 +1,17 @@
-import pytest
-from typing import AsyncIterator, Iterator, cast
+import asyncio
+from typing import AsyncIterator, Final, Iterator, cast
 
+import pytest
+import respx
+
+import litellm
 from litellm.files import main as files_main
 from litellm.files.streaming import FileContentStreamingResponse
 from litellm.files.types import FileContentStreamingResult
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.openai.openai import OpenAIFilesAPI
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.types.utils import StandardLoggingPayload
 
 
 @pytest.mark.asyncio
@@ -121,6 +127,53 @@ async def test_afile_content_streaming_builds_standard_logging_object_on_complet
     assert (
         captured_standard_logging_object["hidden_params"]["api_base"]
         == "https://api.openai.com/v1"
+    )
+
+
+class _LoggedCallRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.logged.put_nowait(kwargs)
+
+    async def async_log_stream_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.logged.put_nowait(kwargs)
+
+
+@pytest.mark.asyncio
+async def test_afile_content_streaming_logs_the_api_base_without_its_userinfo_password(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    recorder: Final = _LoggedCallRecorder()
+    password: Final = "pass" + "word-" + "y" * 8
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    respx_mock.get(host="api.openai.com", path="/v1/files/file-abc123/content").respond(200, content=b"hello")
+
+    stream_result: Final = cast(
+        FileContentStreamingResult,
+        await files_main.afile_content(
+            file_id="file-abc123",
+            custom_llm_provider="openai",
+            api_key="sk-test",
+            api_base=f"https://user:{password}@api.openai.com/v1",
+            stream=True,
+        ),
+    )
+    chunks: Final = [chunk async for chunk in cast(AsyncIterator[bytes], stream_result.stream_iterator)]
+    logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+    payload: Final = cast(StandardLoggingPayload, logged["standard_logging_object"])
+
+    assert (b"".join(chunks), payload["api_base"], payload["hidden_params"]["api_base"]) == (
+        b"hello",
+        "https://*****@api.openai.com/v1",
+        "https://*****@api.openai.com/v1",
     )
 
 

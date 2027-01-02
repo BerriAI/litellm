@@ -167,6 +167,23 @@ def _mock_mlflow_modules():
     }
 
 
+def test_mlflow_attributes_show_the_api_base_without_its_userinfo() -> None:
+    url_password: Final = "pass" + "word-" + "x" * 8
+    with patch.dict("sys.modules", _mock_mlflow_modules()):
+        from litellm.integrations.mlflow import MlflowLogger
+
+        attributes: Final = MlflowLogger()._extract_attributes(
+            {
+                "litellm_call_id": "unsent-call",
+                "call_type": "completion",
+                "model": "gpt-5.6",
+                "litellm_params": {"api_base": f"https://user:{url_password}@host.test/v1"},
+            }
+        )
+
+    assert attributes["api_base"] == "https://*****@host.test/v1"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 async def test_mlflow_embedding_call_starts_embedding_span(use_async: bool) -> None:

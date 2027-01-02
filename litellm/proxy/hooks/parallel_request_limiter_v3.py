@@ -2986,6 +2986,7 @@ def _mirror_ratelimit_response_into_logging_payload(
     ``hidden_params.additional_headers`` and the response object's
     ``_hidden_params.additional_headers`` (when the latter is a dict).
     """
+    callback_hidden: Final = _callback_metadata_hidden_params(kwargs)
     if not isinstance(kwargs, dict):
         return
 
@@ -3014,6 +3015,23 @@ def _mirror_ratelimit_response_into_logging_payload(
             additional_headers=existing if isinstance(existing, dict) else {},
             statuses=statuses,
         )
+
+    readable_callback_hidden: Final = as_str_mapping(callback_hidden)
+    if (
+        isinstance(callback_hidden, dict)
+        and readable_callback_hidden is not None
+        and callback_hidden is not response_hidden
+    ):
+        callback_hidden["additional_headers"] = _merge_ratelimit_statuses_into_additional_headers(
+            additional_headers=dict(as_str_mapping(readable_callback_hidden.get("additional_headers")) or {}),
+            statuses=statuses,
+        )
+
+
+def _callback_metadata_hidden_params(kwargs: object) -> object:
+    litellm_params: Final = (as_str_mapping(kwargs) or {}).get("litellm_params")
+    metadata: Final = (as_str_mapping(litellm_params) or {}).get("metadata")
+    return (as_str_mapping(metadata) or {}).get("hidden_params")
 
 
 def rate_limit_window_size() -> int:
