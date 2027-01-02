@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { v4 as uuidv4 } from "uuid";
 import { toast } from "@/lib/toast";
 import {
   buildMcpOAuthAuthorizeUrl,
@@ -199,7 +200,7 @@ export const useMcpOAuthFlow = ({
 
       const verifier = generateCodeVerifier();
       const challenge = await generateCodeChallenge(verifier);
-      const state = crypto.randomUUID();
+      const state = uuidv4();
 
       const client = registeredClient ?? getRegisteredOAuthClient(credentials);
       const scopeString = Array.isArray(credentials.scopes)
@@ -307,6 +308,8 @@ export const useMcpOAuthFlow = ({
     // an edit-page authorization. Bail out without clearing RESULT_KEY so the matching
     // instance can still process it.
     if (flowState?.flowSource !== flowSource) {
+      // A partial view cannot start a sign-in, so one the whole view left is dropped, not exchanged by a later form.
+      if (flowSource === "edit-partial-view" && flowState?.flowSource === "edit") clearStoredFlow();
       processingRef.current = false;
       return;
     }

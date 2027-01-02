@@ -3,6 +3,7 @@ import math
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeAlias
+from urllib.parse import unquote_to_bytes
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
@@ -12,16 +13,16 @@ from litellm.llms.base_llm.image_generation.transformation import BaseImageGener
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
-    get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # shared HTTP factory lacks typed params
-    get_httpx_client,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # shared HTTP factory is private
 )
 from litellm.llms.replicate.common_utils import (
     ReplicateError,
     async_replicate_download,
     async_wait_for_replicate_prediction,
     replicate_api_base,
+    replicate_async_httpx_client,
     replicate_auth_headers,
     replicate_download,
+    replicate_httpx_client,
     replicate_output_urls,
     replicate_positive_int,
     replicate_prediction_failure,
@@ -30,7 +31,7 @@ from litellm.llms.replicate.common_utils import (
     wait_for_replicate_prediction,
 )
 from litellm.types.llms.openai import AllMessageValues, OpenAIImageGenerationOptionalParams
-from litellm.types.utils import ImageObject, ImageResponse, LlmProviders
+from litellm.types.utils import ImageObject, ImageResponse
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -50,22 +51,24 @@ def _aspect_ratio(size: object) -> Mapping[str, str]:
     return MappingProxyType({"aspect_ratio": f"{int(width_text) // divisor}:{int(height_text) // divisor}"})
 
 
+_IMAGE_OUTPUT_PREFIXES: Final = ("http://", "https://", "data:image/")
+
+
+def _inline_b64(url: str) -> str | None:
+    if not url.startswith("data:"):
+        return None
+    media_type, _, payload = url.partition(",")
+    return payload if media_type.endswith(";base64") else base64.b64encode(unquote_to_bytes(payload)).decode()
+
+
 _NATIVE_INPUT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
-
-
-def _get_replicate_httpx_client(ssl_verify: object) -> HTTPHandler:
-    return get_httpx_client(params={"ssl_verify": ssl_verify})
-
-
-def _get_replicate_async_httpx_client(ssl_verify: object) -> AsyncHTTPHandler:
-    return get_async_httpx_client(llm_provider=LlmProviders.REPLICATE, params={"ssl_verify": ssl_verify})
 
 
 class ReplicateImageGenerationConfig(BaseImageGenerationConfig):
     def __init__(
         self,
-        sync_client_factory: Callable[[object], HTTPHandler] = _get_replicate_httpx_client,
-        async_client_factory: Callable[[object], AsyncHTTPHandler] = _get_replicate_async_httpx_client,
+        sync_client_factory: Callable[[object], HTTPHandler] = replicate_httpx_client,
+        async_client_factory: Callable[[object], AsyncHTTPHandler] = replicate_async_httpx_client,
     ) -> None:
         self._sync_client_factory: Final = sync_client_factory
         self._async_client_factory: Final = async_client_factory
@@ -142,7 +145,7 @@ class ReplicateImageGenerationConfig(BaseImageGenerationConfig):
         failure: Final = replicate_prediction_failure(prediction)
         if failure is not None:
             raise ReplicateError(status_code=raw_response.status_code, message=failure, headers=raw_response.headers)
-        urls: Final = replicate_output_urls(prediction.get("output"))
+        urls: Final = replicate_output_urls(prediction.get("output"), _IMAGE_OUTPUT_PREFIXES)
         if not urls:
             raise ReplicateError(
                 status_code=raw_response.status_code,
@@ -159,10 +162,10 @@ class ReplicateImageGenerationConfig(BaseImageGenerationConfig):
         return {"size": f"{width}x{height}"} if width is not None and height is not None else {}
 
     @staticmethod
-    def _image_objects(urls: tuple[str, ...], contents: tuple[bytes, ...] | None) -> tuple[ImageObject, ...]:
+    def _image_objects(urls: tuple[str, ...], contents: tuple[str, ...] | None) -> tuple[ImageObject, ...]:
         if contents is None:
             return tuple(ImageObject(url=url, b64_json=None) for url in urls)
-        return tuple(ImageObject(url=None, b64_json=base64.b64encode(content).decode()) for content in contents)
+        return tuple(ImageObject(url=None, b64_json=content) for content in contents)
 
     def transform_image_generation_response(
         self,
@@ -215,12 +218,18 @@ class ReplicateImageGenerationConfig(BaseImageGenerationConfig):
         )
 
     @staticmethod
-    def _download(client: HTTPHandler, url: str) -> bytes:
-        return replicate_download(client, url).content
+    def _download(client: HTTPHandler, url: str) -> str:
+        inline: Final = _inline_b64(url)
+        return base64.b64encode(replicate_download(client, url).content).decode() if inline is None else inline
 
     @staticmethod
-    async def _async_download(client: AsyncHTTPHandler, url: str) -> bytes:
-        return (await async_replicate_download(client, url)).content
+    async def _async_download(client: AsyncHTTPHandler, url: str) -> str:
+        inline: Final = _inline_b64(url)
+        return (
+            base64.b64encode((await async_replicate_download(client, url)).content).decode()
+            if inline is None
+            else inline
+        )
 
     def get_error_class(
         self, error_message: str, status_code: int, headers: _ImageHeaders | httpx.Headers

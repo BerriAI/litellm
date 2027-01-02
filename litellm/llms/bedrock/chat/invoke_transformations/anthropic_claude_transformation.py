@@ -1,4 +1,5 @@
 from collections.abc import Callable, Mapping
+from functools import partial
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
@@ -8,7 +9,8 @@ import litellm
 from litellm.anthropic_beta_gated_fields import strip_beta_gated_request_body
 from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers
 from litellm.constants import DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_mapping
+from litellm.cost.shared.guardrail_cost import object_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.factory import (
     convert_to_anthropic_image_obj,
 )
@@ -36,16 +38,18 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_chat_uses_native_structured_output,
     bedrock_cleaned_output_schema,
     bedrock_native_output_retry_requested,
+    bedrock_supports_per_turn_effort,
     bedrock_supports_tool_search,
+    declared_bedrock_prompt_cache_ttl,
     deployment_model_info,
     get_anthropic_beta_from_headers,
     normalize_bedrock_opus_output_config_effort,
     normalize_custom_field_on_tools,
     normalize_tool_input_schema_types_for_bedrock_invoke,
-    requests_opt_in_native_output,
     strip_bedrock_routing_prefix,
     strip_unsupported_bedrock_invoke_output_config_keys,
     tools_without_eager_input_streaming,
+    with_bedrock_cache_controls,
 )
 from litellm.types.llms.anthropic import (
     ANTHROPIC_BETA_HEADER_VALUES,
@@ -66,10 +70,26 @@ else:
 
 _NON_DEFAULT_PARAMS: Final = TypeAdapter(Mapping[str, object])
 _LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
+_DECODED_JSON: Final = TypeAdapter(object)
+
+
+def _without_ttl(cache_control: object) -> object:
+    fields: Final = as_str_mapping(cache_control)
+    return cache_control if fields is None else {key: value for key, value in fields.items() if key != "ttl"}
 
 
 def _anthropic_config_max_tokens() -> int | None:
     return litellm.AnthropicConfig.max_tokens
+
+
+def _bedrock_tool_search_tool(tool: Mapping[str, object]) -> Mapping[str, object]:
+    match tool.get("type"):
+        case "tool_search_tool_regex_20251119":
+            return {**tool, "type": "tool_search_tool_regex"}
+        case "tool_search_tool_bm25_20251119":
+            return {**tool, "type": "tool_search_tool_bm25"}
+        case _:
+            return tool
 
 
 class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
@@ -125,7 +145,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
     def custom_llm_provider(self) -> str | None:
         return "bedrock"
 
-    def should_strip_billing_metadata(self) -> bool:
+    def should_strip_malformed_billing_metadata(self) -> bool:
         return True
 
     def inlines_remote_media(self, media: RemoteMedia) -> bool:
@@ -150,17 +170,10 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
     def chat_uses_native_structured_output(
         self, model: str, request_params: Mapping[str, object], model_info: Mapping[str, object] | None
     ) -> bool:
-        return bedrock_chat_uses_native_structured_output(
-            model,
-            will_think=self.will_think(model, "bedrock", request_params),
-            thinking_requested=self.is_thinking_requested(request_params),
-            model_info=model_info,
-        )
+        return bedrock_chat_uses_native_structured_output(model, "bedrock", model_info)
 
-    def uses_opt_in_native_output(
-        self, model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
-    ) -> bool:
-        return requests_opt_in_native_output(model, optional_params, deployment_model_info(litellm_params))
+    def native_output_route_model(self, model: str) -> str:
+        return model
 
     def uses_native_output(
         self, model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
@@ -171,8 +184,8 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: dict[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
     ) -> dict:
@@ -222,7 +235,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         return mapped_params
 
     @staticmethod
-    def _clamp_adaptive_reasoning_effort_for_bedrock(model: str, params: dict) -> None:
+    def _clamp_adaptive_reasoning_effort_for_bedrock(model: str, params: dict[str, object]) -> None:
         """Lower ``reasoning_effort`` to the Bedrock effort ceiling before mapping.
 
         Bedrock's adaptive Claude models accept the OpenAI-style
@@ -246,10 +259,10 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         self,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
-    ) -> dict:
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        headers: dict[str, object],
+    ) -> dict[str, object]:
         _anthropic_request: Final = self._build_bedrock_anthropic_request_base(
             model=model,
             messages=messages,
@@ -279,8 +292,42 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
                 drop_params=litellm_params.get("drop_params"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # litellm_params is the base signature's bare dict
                 model=model,
                 provider="bedrock_invoke",
+                supports_per_turn_effort=bedrock_supports_per_turn_effort(model, litellm_params),
             )
         )
+
+    def transform_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        request: Mapping[str, object],
+        model: str,
+        litellm_params: Mapping[str, object],
+    ) -> Mapping[str, object]:
+        unguarded: Final = AnthropicConfig.transform_extra_body(
+            self, extra_body=extra_body, request=request, model=model, litellm_params=litellm_params
+        )
+        stripped: Final = strip_beta_gated_request_body(
+            {**request, **unguarded},
+            {},
+            drop_params=litellm_params.get("drop_params"),
+            model=model,
+            provider="bedrock_invoke",
+            supports_per_turn_effort=bedrock_supports_per_turn_effort(model, litellm_params),
+        )
+        return self._with_cache_ttl_opt_out(
+            {key: stripped[key] for key in unguarded if key in stripped}, litellm_params
+        )
+
+    @staticmethod
+    def _with_cache_ttl_opt_out(
+        fields: Mapping[str, object], litellm_params: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        if (
+            "cache_control" not in fields
+            or declared_bedrock_prompt_cache_ttl(deployment_model_info(litellm_params)) is not False
+        ):
+            return fields
+        return {**fields, "cache_control": _without_ttl(fields["cache_control"])}
 
     @property
     def uses_async_transform_request(self) -> bool:
@@ -290,9 +337,9 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         self,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        headers: dict[str, object],
     ) -> dict:
         return self.transform_request(
             model=model,
@@ -336,9 +383,9 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         self,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        headers: dict[str, object],
     ) -> dict:
         filtered_params = {k: v for k, v in optional_params.items() if k not in self.aws_authentication_params}
         output_config: Final = filtered_params.get("output_config")
@@ -371,16 +418,18 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         anthropic_request.pop("stream", None)
         model_info: Final = deployment_model_info(_LITELLM_PARAMS.validate_python(litellm_params))
         apply_bedrock_invoke_structured_output(
-            model=model,
+            model=self.native_output_route_model(model),
             request_body=anthropic_request,
             model_info=model_info,
-            chat_uses_native_output=lambda: self.chat_uses_native_structured_output(
-                model, _NON_DEFAULT_PARAMS.validate_python(filtered_params), model_info
-            ),
+            custom_llm_provider=self.custom_llm_provider or "bedrock",
         )
         strip_unsupported_bedrock_invoke_output_config_keys(
-            model=model,
+            model=(
+                self._effort_capability_model(model, litellm_params) if "output_config" in anthropic_request else None
+            )
+            or model,
             request_body=anthropic_request,
+            accepts_effort=partial(self.effort_accepted_after_transform, model, litellm_params),
         )
         if "anthropic_version" not in anthropic_request:
             anthropic_request["anthropic_version"] = self.anthropic_version
@@ -391,14 +440,19 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         outbound_tools: Final = tools_without_eager_input_streaming(anthropic_request)
         if outbound_tools is not None:
             anthropic_request["tools"] = outbound_tools
-        return anthropic_request
+        if declared_bedrock_prompt_cache_ttl(model_info) is not False:
+            return anthropic_request
+        without_ttls: Final = with_bedrock_cache_controls(anthropic_request, _without_ttl)
+        if "cache_control" not in without_ttls:
+            return dict(without_ttls)
+        return {**without_ttls, "cache_control": _without_ttl(without_ttls["cache_control"])}
 
     def _compute_bedrock_invoke_beta_headers(
         self,
         model: str,
         messages: list[AllMessageValues],
         optional_params: dict,
-        headers: dict,
+        headers: dict[str, object],
         thinking: AnthropicThinkingParam | None,
         history_holds_tool_search: bool,
     ) -> list[str]:
@@ -442,7 +496,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         )
         return sorted(user_beta_set.union(set(auto_beta_list)))
 
-    def _convert_document_url_sources_to_base64(self, anthropic_request: dict) -> None:
+    def _convert_document_url_sources_to_base64(self, anthropic_request: Mapping[str, object]) -> None:
         """
         Bedrock Invoke does not accept document URL sources. Convert to base64 payloads.
         """
@@ -481,7 +535,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
                     "data": image_chunk["data"],
                 }
 
-    def _normalize_bedrock_tool_search_tools(self, optional_params: dict) -> dict[str, object]:
+    def _normalize_bedrock_tool_search_tools(self, optional_params: dict[str, object]) -> dict[str, object]:
         """
         Convert tool search entries to the format supported by the Bedrock Invoke API.
         """
@@ -489,22 +543,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         if not tools or not isinstance(tools, list):
             return optional_params
 
-        normalized_tools: Final = []
-        for tool in tools:
-            tool_type = tool.get("type")
-            if tool_type == "tool_search_tool_bm25_20251119":
-                # Bedrock Invoke does not support the BM25 variant, so skip it.
-                continue
-            if tool_type == "tool_search_tool_regex_20251119":
-                normalized_tool = tool.copy()
-                normalized_tool["type"] = "tool_search_tool_regex"
-                normalized_tool["name"] = normalized_tool.get("name", "tool_search_tool_regex")
-                normalized_tools.append(normalized_tool)
-                continue
-            normalized_tools.append(tool)
-
-        optional_params["tools"] = normalized_tools
-        return optional_params
+        return {**optional_params, "tools": [_bedrock_tool_search_tool(tool) for tool in tools]}
 
     def transform_response(
         self,
@@ -512,10 +551,10 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         raw_response: httpx.Response,
         model_response: ModelResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
+        request_data: dict[str, object],
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         encoding: "Tokenizer | None",
         api_key: str | None = None,
         json_mode: bool | None = None,
@@ -534,7 +573,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             api_key=api_key,
             json_mode=json_mode,
         )
-        body: Final = object_mapping(raw_response.json()) or {}
+        body: Final = object_mapping(_DECODED_JSON.validate_python(raw_response.json())) or {}
         trace: Final = object_mapping(body.get(BEDROCK_INVOKE_TRACE_FIELD))
         if trace is not None:
             setattr(response, BEDROCK_INVOKE_TRACE_FIELD, trace)

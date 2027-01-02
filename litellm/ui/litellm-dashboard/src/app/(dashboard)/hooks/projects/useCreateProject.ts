@@ -1,51 +1,13 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { getProxyBaseUrl, getGlobalLitellmHeaderName, deriveErrorMessage, handleError } from "@/components/networking";
+import { apiClient } from "@/components/networking";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import type { components } from "@/lib/http/schema";
 import { ProjectResponse, projectKeys } from "./useProjects";
 
-// ── Types ────────────────────────────────────────────────────────────────────
+type SchemaNewProjectRequest = components["schemas"]["NewProjectRequest"];
 
-export interface ProjectCreateParams {
-  project_alias?: string;
-  description?: string;
-  team_id: string;
-  models?: string[];
-  max_budget?: number;
-  blocked?: boolean;
-  guardrails?: string[];
-  metadata?: Record<string, unknown>;
-  model_rpm_limit?: Record<string, number>;
-  model_tpm_limit?: Record<string, number>;
-  model_itpm_limit?: Record<string, number>;
-  model_otpm_limit?: Record<string, number>;
-}
-
-// ── Fetch function ───────────────────────────────────────────────────────────
-
-const createProject = async (accessToken: string, params: ProjectCreateParams): Promise<ProjectResponse> => {
-  const baseUrl = getProxyBaseUrl();
-  const url = `${baseUrl}/project/new`;
-
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      [getGlobalLitellmHeaderName()]: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(params),
-  });
-
-  if (!response.ok) {
-    const errorData = await response.json();
-    const errorMessage = deriveErrorMessage(errorData);
-    handleError(errorMessage);
-    throw new Error(errorMessage);
-  }
-
-  return response.json();
-};
-
-// ── Hook ─────────────────────────────────────────────────────────────────────
+export type ProjectCreateParams = Pick<SchemaNewProjectRequest, "team_id"> &
+  Partial<Omit<SchemaNewProjectRequest, "team_id">>;
 
 export const useCreateProject = () => {
   const { accessToken } = useAuthorized();
@@ -56,7 +18,10 @@ export const useCreateProject = () => {
       if (!accessToken) {
         throw new Error("Access token is required");
       }
-      return createProject(accessToken, params);
+      return apiClient.post<ProjectResponse>("/project/new", {
+        accessToken,
+        body: params,
+      });
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: projectKeys.all });

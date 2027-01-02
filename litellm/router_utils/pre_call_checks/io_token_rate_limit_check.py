@@ -20,6 +20,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
+from itertools import zip_longest
 from types import MappingProxyType
 from typing import Any, Final
 
@@ -31,9 +32,9 @@ from litellm import token_counter
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_router_logger
 from litellm._uuid import uuid
-from litellm.constants import NO_MAX_TOKENS_TPM_RESERVATION_FRACTION
+from litellm.constants import IMAGE_CALL_TYPES, NO_MAX_TOKENS_TPM_RESERVATION_FRACTION
 from litellm.litellm_core_utils.attempt_settlement import current_attempt_id, release_in_background, released
-from litellm.litellm_core_utils.core_helpers import coerce_token_limit
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, coerce_token_limit
 from litellm.litellm_core_utils.internal_call_metadata import (
     IO_TOKEN_ATTEMPT_KEY,
     IO_TOKEN_RESERVATION_ID_KEY,
@@ -47,10 +48,13 @@ from litellm.litellm_core_utils.token_counter import deployment_openai_model, of
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.redis.stores.router_usage import MAX_INCREMENT, ROUTER_USAGE_TARGET, RouterUsage, UsageCounter
 from litellm.types.router import RouterErrors
+from litellm.types.utils import Usage
 from litellm.utils import get_utc_datetime
 
 _MODEL_INFO_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _STASHED_COUNTER: Final[TypeAdapter[UsageCounter]] = TypeAdapter(UsageCounter)
+_FAILED_ATTEMPT_USAGES: Final = TypeAdapter(tuple[tuple[Usage, float], ...])
+_FAILED_ATTEMPT_DEPLOYMENTS: Final = TypeAdapter(tuple[str | None, ...])
 
 RoutingArgsTTL: Final = 60
 
@@ -193,7 +197,7 @@ def _tokenizer_and_served_models(deployment: object) -> tuple[str, str]:
     return deployment_openai_model(deployment) or served, served
 
 
-def _estimate_input_tokens(request_kwargs: dict[str, Any] | None, model: str = "") -> int:
+def _estimate_input_tokens(request_kwargs: Mapping[str, Any] | None, model: str = "") -> int:
     if not request_kwargs:
         return 0
     messages: Final = request_kwargs.get("messages")
@@ -289,6 +293,9 @@ def _otpm_reservation(
     return default if from_deployment is None else min(from_deployment, default)
 
 
+TPM_COUNTS_CACHED_TOKENS_KEY: Final = "tpm_counts_cached_tokens"
+
+
 def _usage_field(container: object, name: str) -> object:
     if is_str_keyed_mapping(container):
         return container.get(name)
@@ -301,7 +308,136 @@ def _cached_prompt_tokens(usage: object) -> int:
         _usage_field(_usage_field(usage, "input_tokens_details"), "cached_tokens"),
         _usage_field(usage, "cache_read_input_tokens"),
     )
-    return next((int(tokens) for tokens in reported if isinstance(tokens, int | float) and tokens), 0)
+    return next(
+        (int(tokens) for tokens in reported if isinstance(tokens, int | float) and 0 < tokens < float("inf")), 0
+    )
+
+
+def model_info_with_tpm_counts_cached_tokens(
+    deployment_params: Mapping[str, object],
+    model_info: Mapping[str, object],
+) -> Mapping[str, object]:
+    configured: Final = {key: value for key, value in model_info.items() if key != TPM_COUNTS_CACHED_TOKENS_KEY}
+    if deployment_params.get(TPM_COUNTS_CACHED_TOKENS_KEY) is False:
+        return {**configured, TPM_COUNTS_CACHED_TOKENS_KEY: False}
+    return configured
+
+
+def carries_tpm_counts_cached_tokens(metadata: object) -> bool:
+    return _usage_field(_usage_field(metadata, "model_info"), TPM_COUNTS_CACHED_TOKENS_KEY) is not None
+
+
+def _cache_reads_every_report_agrees_on(usage: object) -> int:
+    reported: Final = tuple(
+        tokens
+        for tokens in (
+            _usage_field(_usage_field(usage, "prompt_tokens_details"), "cached_tokens"),
+            _usage_field(_usage_field(usage, "input_tokens_details"), "cached_tokens"),
+            _usage_field(usage, "cache_read_input_tokens"),
+        )
+        if tokens is not None
+    )
+    counts: Final = tuple(
+        int(tokens)
+        for tokens in reported
+        if isinstance(tokens, int | float) and not isinstance(tokens, bool) and 0 <= tokens < float("inf")
+    )
+    return min(counts) if counts and len(counts) == len(reported) else 0
+
+
+def _prompt_tokens_holding_cache_reads(usage: object) -> object:
+    prompt_tokens: Final = _usage_field(usage, "prompt_tokens")
+    if prompt_tokens is not None or _usage_field(usage, "input_tokens_details") is None:
+        return prompt_tokens
+    return _usage_field(usage, "input_tokens")
+
+
+def _cache_reads_of(reported_usage: object) -> int:
+    usage: Final = _readable_openai_shaped_usage(reported_usage)
+    cached: Final = _cache_reads_every_report_agrees_on(usage)
+    prompt_tokens: Final = _prompt_tokens_holding_cache_reads(usage)
+    if isinstance(prompt_tokens, int | float) and cached > prompt_tokens:
+        return 0
+    return cached if _total_holds_the_prompt(usage, prompt_tokens) else 0
+
+
+def cache_read_tokens(kwargs: Mapping[str, object], response_obj: object) -> int:
+    logged: Final = _usage_field(_usage_field(kwargs.get("standard_logging_object"), "metadata"), "usage_object")
+    if logged is None:
+        return _cache_reads_of(_extract_response_usage(response_obj))
+    carried: Final = sum(_cache_reads_of(usage) for usage, _ in _failed_attempts_left_off_this_deployment(kwargs))
+    return max(0, _cache_reads_of(logged) - carried)
+
+
+def _readable_openai_shaped_usage(usage: object) -> object:
+    try:
+        return _openai_shaped_usage(usage)
+    except (TypeError, ValueError):
+        return None
+
+
+def _token_count(usage: object, *fields: str) -> int | None:
+    return next(
+        (tokens for tokens in (_usage_field(usage, field) for field in fields) if type(tokens) is int and tokens >= 0),
+        None,
+    )
+
+
+def _total_holds_the_prompt(usage: object, prompt_tokens: object) -> bool:
+    total: Final = _token_count(usage, "total_tokens")
+    output: Final = _token_count(usage, "completion_tokens", "output_tokens")
+    prompt: Final = _token_count({"prompt_tokens": prompt_tokens}, "prompt_tokens")
+    if total is None or output is None or prompt is None:
+        return False
+    return total >= prompt + output
+
+
+def _leaves_cache_reads_out(model_info: object) -> bool:
+    return _usage_field(model_info, TPM_COUNTS_CACHED_TOKENS_KEY) is False
+
+
+def _counted_when_they_failed(fields: Mapping[str, object]) -> bool:
+    return fields.get("call_type") in IMAGE_CALL_TYPES
+
+
+def _failed_attempts_left_off_this_deployment(kwargs: object) -> tuple[tuple[Usage, float], ...]:
+    fields: Final = as_str_mapping(kwargs) or {}
+    carried: Final = _FAILED_ATTEMPT_USAGES.validate_python(fields.get("failed_attempts_billed_on_success", ()))
+    if _counted_when_they_failed(fields):
+        return carried
+    served_by: Final = _FAILED_ATTEMPT_DEPLOYMENTS.validate_python(
+        fields.get("failed_attempt_deployments_billed_on_success", ())
+    )
+    counting: Final = _usage_field(fields.get("standard_logging_object"), "model_id")
+    return tuple(
+        attempt
+        for attempt, deployment in zip_longest(carried, served_by[: len(carried)])
+        if attempt is not None and (deployment is None or deployment != str(counting))
+    )
+
+
+def failed_attempt_tokens_left_off_this_deployment(kwargs: object) -> int:
+    return sum(usage.total_tokens for usage, _ in _failed_attempts_left_off_this_deployment(kwargs))
+
+
+def deployment_tpm_tokens(kwargs: Mapping[str, object], response_obj: object, total_tokens: int) -> int:
+    litellm_params: Final = kwargs.get("litellm_params")
+    counted_id: Final = _usage_field(kwargs.get("standard_logging_object"), "model_id")
+    attempt_model_infos: Final = (
+        _usage_field(_usage_field(litellm_params, "litellm_metadata"), "model_info"),
+        _usage_field(_usage_field(litellm_params, "metadata"), "model_info"),
+    )
+    if counted_id is None or not any(
+        _usage_field(info, "id") == counted_id and _leaves_cache_reads_out(info) for info in attempt_model_infos
+    ):
+        return total_tokens
+    return max(0, total_tokens - cache_read_tokens(kwargs, response_obj))
+
+
+def response_tpm_tokens(kwargs: Mapping[str, object], response_obj: object, total_tokens: int) -> int:
+    if not _leaves_cache_reads_out(_usage_field(kwargs.get("litellm_params"), "model_info")):
+        return total_tokens
+    return max(0, total_tokens - cache_read_tokens({}, response_obj))
 
 
 def _get_usage_tokens(usage: object) -> tuple[int, int, int]:
@@ -319,8 +455,9 @@ def _get_usage_tokens(usage: object) -> tuple[int, int, int]:
 
 
 def _extract_response_usage(response_obj: object) -> object:
-    if isinstance(response_obj, dict):
-        return response_obj.get("usage")
+    response: Final = _as_mutable_mapping(response_obj)
+    if response is not None:
+        return response.get("usage")
     return getattr(response_obj, "usage", None)
 
 
@@ -395,8 +532,12 @@ def _reservation(
 
 
 def _stash_reservation_in_metadata(request: _IoTokenRateLimitRequest | None, reservation: Mapping[str, object]) -> None:
-    metadata: Final = None if request is None or not request.kwargs else request.kwargs.get(request.metadata_channel)
-    if isinstance(metadata, dict):
+    metadata: Final = (
+        None
+        if request is None or not request.kwargs
+        else _as_mutable_mapping(request.kwargs.get(request.metadata_channel))
+    )
+    if metadata is not None:
         metadata.update(reservation)
         metadata[IO_TOKEN_ATTEMPT_KEY] = current_attempt_id()
 
@@ -577,8 +718,8 @@ async def _increment_with_rollback(
 @with_service_target(ROUTER_USAGE_TARGET)
 def io_token_pre_call_check(
     usage: RouterUsage,
-    deployment: dict,
-) -> dict | None:
+    deployment: dict[str, object],
+) -> dict[str, object] | None:
     itpm_limit, otpm_limit = get_deployment_io_token_limits(deployment)
     if itpm_limit is None and otpm_limit is None:
         return deployment
@@ -641,8 +782,8 @@ def io_token_pre_call_check(
 @with_service_target(ROUTER_USAGE_TARGET)
 async def async_io_token_pre_call_check(
     usage: RouterUsage,
-    deployment: dict,
-) -> dict | None:
+    deployment: dict[str, object],
+) -> dict[str, object] | None:
     itpm_limit, otpm_limit = get_deployment_io_token_limits(deployment)
     if itpm_limit is None and otpm_limit is None:
         return deployment
@@ -652,7 +793,7 @@ async def async_io_token_pre_call_check(
     if request is not None and request.opens_responses_socket:
         _stash_reservation_in_metadata(
             request,
-            await async_admit_io_token_turn(usage, deployment, get_utc_datetime()),
+            await async_admit_io_token_turn(usage, deployment, get_utc_datetime(), request_kwargs),
         )
         return deployment
     _model, served_model = _tokenizer_and_served_models(deployment)
@@ -749,11 +890,60 @@ async def _raise_if_at_limit(usage: RouterUsage, counter: UsageCounter, limit: i
         raise _rate_limit_error(limit_label, limit, count)
 
 
+async def _turn_itpm_tokens(
+    deployment: Mapping[str, object],
+    limit: int,
+    turn_params: Mapping[str, object] | None,
+) -> int:
+    tokenizer_model, _ = _tokenizer_and_served_models(deployment)
+    turn_input: Final = (
+        MappingProxyType({"input": turn_params.get("input")})
+        if turn_params and turn_params.get("generate") is not False
+        else None
+    )
+    estimated_input: Final = await offload_token_count(_estimate_input_tokens)(turn_input, model=tokenizer_model)
+    return _reservation_value(estimated_input, limit)
+
+
+async def _raise_if_turn_input_passes_itpm(
+    usage: RouterUsage,
+    counter: UsageCounter,
+    limit: int,
+    deployment: Mapping[str, object],
+    turn_params: Mapping[str, object] | None,
+) -> None:
+    turn_tokens: Final = await _turn_itpm_tokens(deployment, limit, turn_params)
+    count: Final = await usage.shared_or_local(counter) or 0
+    with_turn: Final = count + turn_tokens
+    if with_turn <= limit:
+        return
+    refusal: Final = _rate_limit_error("ITPM", limit, with_turn)
+    refusal.deployment_has_itpm_room = count < limit  # pyright: ignore[reportAttributeAccessIssue]  # read by the router's refusal handling
+    raise refusal
+
+
+@with_service_target(ROUTER_USAGE_TARGET)
+async def async_socket_turn_misses_itpm_room(
+    usage: RouterUsage,
+    deployment: Mapping[str, object],
+    now: datetime,
+    turn_params: Mapping[str, object],
+) -> bool:
+    configured: Final = dict(deployment)
+    itpm_limit, _ = get_deployment_io_token_limits(configured)
+    counters: Final = _get_counters(configured, now.strftime("%H-%M"))
+    if itpm_limit is None or counters is None:
+        return False
+    count: Final = await usage.shared_or_local(counters[0]) or 0
+    return count < itpm_limit and count + await _turn_itpm_tokens(configured, itpm_limit, turn_params) > itpm_limit
+
+
 @with_service_target(ROUTER_USAGE_TARGET)
 async def async_admit_io_token_turn(
     usage: RouterUsage,
     deployment: Mapping[str, object],
     now: datetime,
+    turn_params: Mapping[str, object] | None,
 ) -> Mapping[str, object]:
     configured: Final = dict(deployment)
     itpm_limit, otpm_limit = get_deployment_io_token_limits(configured)
@@ -763,7 +953,8 @@ async def async_admit_io_token_turn(
     if counters is None:
         return MappingProxyType({})
     itpm_counter, otpm_counter = counters
-    await _raise_if_at_limit(usage, itpm_counter, itpm_limit, "ITPM")
+    if itpm_limit is not None:
+        await _raise_if_turn_input_passes_itpm(usage, itpm_counter, itpm_limit, configured, turn_params)
     await _raise_if_at_limit(usage, otpm_counter, otpm_limit, "OTPM")
     return _reservation(
         0, 0, itpm_counter if itpm_limit is not None else None, otpm_counter if otpm_limit is not None else None

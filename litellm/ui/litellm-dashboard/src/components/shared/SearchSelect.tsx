@@ -37,8 +37,15 @@ interface SearchSelectProps {
   inputId?: string;
   allowClear?: boolean;
   customValue?: CustomValue;
+  inputValue?: string;
+  onInputChange?: (typed: string) => void;
   reservedValues?: readonly string[];
   "aria-label"?: string;
+  "aria-invalid"?: boolean;
+  "aria-describedby"?: string;
+  "aria-required"?: boolean;
+  onBlur?: React.FocusEventHandler<HTMLInputElement>;
+  ref?: React.Ref<HTMLInputElement>;
   id?: string;
 }
 
@@ -64,8 +71,15 @@ export function SearchSelect({
   inputId,
   allowClear = true,
   customValue,
+  inputValue,
+  onInputChange,
   reservedValues = [],
   "aria-label": ariaLabel,
+  "aria-invalid": ariaInvalid,
+  "aria-describedby": ariaDescribedBy,
+  "aria-required": ariaRequired,
+  onBlur,
+  ref,
   id,
 }: SearchSelectProps) {
   const [query, setQuery] = useState("");
@@ -84,16 +98,28 @@ export function SearchSelect({
     <Combobox
       items={items}
       value={selected}
-      onValueChange={(item: SearchSelectOption | null) => onValueChange(item?.value ?? null)}
+      inputValue={inputValue}
+      onValueChange={(item: SearchSelectOption | null, details) => {
+        if (onInputChange && details.reason === "escape-key") return;
+        onValueChange(item?.value ?? null);
+      }}
       isItemEqualToValue={(a: SearchSelectOption, b: SearchSelectOption) => a.value === b.value}
       itemToStringLabel={(item: SearchSelectOption) => item.label}
       filter={matchesQuery}
-      onInputValueChange={setQuery}
+      onInputValueChange={(text, details) => {
+        setQuery(text);
+        if (details.reason === "input-change") onInputChange?.(text);
+      }}
       disabled={disabled}
     >
       <ComboboxInput
+        ref={ref}
         id={id ?? inputId}
         aria-label={ariaLabel}
+        aria-invalid={ariaInvalid}
+        aria-describedby={ariaDescribedBy}
+        aria-required={ariaRequired}
+        onBlur={onBlur}
         placeholder={placeholder}
         showClear={allowClear && value != null && value !== ""}
         className={`h-8 w-full text-sm ${className ?? ""}`}

@@ -19,7 +19,8 @@ import queue
 import re
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, cast
@@ -28,28 +29,33 @@ from unittest.mock import Mock, patch
 import httpx
 import pytest
 import respx
+import time_machine
 
 import litellm
 from litellm import Router
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap, model_cost_inputs
+from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
 from litellm.litellm_core_utils.ptu_pricing import ptu_config_error
-from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
-from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.proxy.utils import create_model_info_response
+from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
+from litellm.proxy.utils import _estimated_input_cost, create_model_info_response
 from litellm.router_api import ChangeSet
+from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import _honors_one_hour_cache_ttl
 from litellm.types.router import (
     Deployment,
+    DeploymentModelListingInfo,
     DeploymentTypedDict,
     LiteLLM_Params,
     LiteLLMParamsTypedDict,
     ModelInfo,
 )
 from litellm.utils import (
+    get_model_cost_key,
     reapply_runtime_model_cost_registrations,
 )
-from litellm.litellm_core_utils.model_cost_table import publish
-
+from tests.unit.conftest import BEDROCK_TTL_PROBE, ONE_HOUR_CACHE_WRITE_PRICE
 
 _COPILOT_TOKEN_EXPIRES_AT: Final = 4_102_444_800
 
@@ -414,6 +420,667 @@ async def test_discovery_preserves_input_overrides_and_survives_outages(monkeypa
     publish(litellm.model_cost)
 
 
+@pytest.fixture
+def openrouter_settings_cleared(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    for env_var in ("OPENROUTER_API_BASE", "OPENROUTER_API_KEY", "OR_API_KEY"):
+        monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setattr(litellm, "api_base", None)
+    monkeypatch.setattr(litellm, "openrouter_key", None)
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    yield
+    changed_in_place()
+
+
+def _openrouter_catalog_response(request: httpx.Request) -> httpx.Response:
+    assert request.url.path.endswith("/models/user")
+    return httpx.Response(
+        200,
+        json={
+            "data": [
+                {"id": "vendor/capped", "context_length": 4096, "top_provider": {"max_completion_tokens": 1024}},
+                {"id": "vendor/uncapped", "context_length": 8192, "top_provider": {"max_completion_tokens": None}},
+            ]
+        },
+    )
+
+
+def _openrouter_deployment(
+    model_name: str, model: str, deployment_id: str, **model_info: int | None
+) -> DeploymentTypedDict:
+    return {
+        "model_name": model_name,
+        "litellm_params": {"model": model, "api_key": "openrouter-key"},
+        "model_info": {"id": deployment_id, **model_info},
+    }
+
+
+async def _refresh_against(
+    router: Router, respond: Callable[[httpx.Request], httpx.Response | Awaitable[httpx.Response]]
+) -> None:
+    handler: Final = AsyncHTTPHandler()
+    await handler.client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        handler.client = client
+        await router.arefresh_model_info(client=handler)
+
+
+def _group_limits(router: Router, model_group: str) -> tuple[int | None, int | None]:
+    group: Final = router.get_model_group_info(model_group)
+    assert group is not None
+    return group.max_input_tokens, group.max_output_tokens
+
+
+PUBLISHED_OPENROUTER_LIMITS: Final = (
+    ("vendor/capped", (4096, 1024)),
+    ("vendor/capped:nitro", (4096, 1024)),
+    ("vendor/uncapped", (8192, None)),
+    ("vendor/unlisted", (None, None)),
+)
+
+
+@pytest.mark.parametrize(("catalog_id", "expected"), PUBLISHED_OPENROUTER_LIMITS)
+async def test_openrouter_named_deployment_shows_the_limits_the_catalog_publishes(
+    catalog_id: str, expected: tuple[int | None, int | None], openrouter_settings_cleared: None
+) -> None:
+    router: Final = Router(model_list=[_openrouter_deployment("named", f"openrouter/{catalog_id}", "named-id")])
+
+    await _refresh_against(router, _openrouter_catalog_response)
+
+    assert _group_limits(router, "named") == expected
+
+
+@pytest.mark.parametrize(("catalog_id", "expected"), PUBLISHED_OPENROUTER_LIMITS)
+async def test_openrouter_wildcard_deployment_shows_the_limits_of_each_concrete_model(
+    catalog_id: str, expected: tuple[int | None, int | None], openrouter_settings_cleared: None
+) -> None:
+    router: Final = Router(model_list=[_openrouter_deployment("openrouter/*", "openrouter/*", "wild-id")])
+
+    await _refresh_against(router, _openrouter_catalog_response)
+
+    assert _group_limits(router, f"openrouter/{catalog_id}") == expected
+
+
+async def test_discovered_model_info_without_a_model_keeps_answering_for_the_deployment_itself(
+    openrouter_settings_cleared: None,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            _openrouter_deployment("named", "openrouter/vendor/capped", "named-id"),
+            _openrouter_deployment("openrouter/*", "openrouter/*", "wild-id"),
+        ]
+    )
+
+    await _refresh_against(router, _openrouter_catalog_response)
+
+    own_limits: Final = {"max_tokens": 1024, "max_input_tokens": 4096, "max_output_tokens": 1024}
+    registry: Final = router.registry()
+    assert registry.discovered_model_info("named-id") == own_limits
+    assert registry.discovered_model_info("named-id", "openrouter/vendor/uncapped") == own_limits
+    assert registry.discovered_model_info("wild-id") == {}
+    assert registry.discovered_model_info("wild-id", "openrouter/vendor/capped") == own_limits
+
+
+async def test_operator_model_info_beats_the_openrouter_catalog(openrouter_settings_cleared: None) -> None:
+    router: Final = Router(
+        model_list=[
+            _openrouter_deployment("named", "openrouter/vendor/capped", "named-id", max_input_tokens=100),
+            _openrouter_deployment("openrouter/*", "openrouter/*", "wild-id", max_output_tokens=50),
+        ]
+    )
+
+    await _refresh_against(router, _openrouter_catalog_response)
+
+    assert _group_limits(router, "named") == (100, 1024)
+    assert _group_limits(router, "openrouter/vendor/capped") == (4096, 50)
+
+
+@pytest.mark.parametrize(
+    ("deployment", "model_group"),
+    (
+        (("named", "openrouter/vendor/capped", "named-id"), "named"),
+        (("openrouter/*", "openrouter/*", "wild-id"), "openrouter/vendor/capped"),
+    ),
+)
+async def test_openrouter_catalog_beats_a_cost_map_row_for_a_listed_model(
+    deployment: tuple[str, str, str], model_group: str, openrouter_settings_cleared: None
+) -> None:
+    litellm.model_cost["openrouter/vendor/capped"] = {
+        "litellm_provider": "openrouter",
+        "mode": "chat",
+        "max_input_tokens": 1,
+        "max_output_tokens": 2,
+        "input_cost_per_token": 0.001,
+        "output_cost_per_token": 0.002,
+    }
+    changed_in_place()
+    router: Final = Router(model_list=[_openrouter_deployment(*deployment)])
+
+    await _refresh_against(router, _openrouter_catalog_response)
+
+    assert _group_limits(router, model_group) == (4096, 1024)
+
+
+async def test_a_wildcard_models_request_time_info_reads_its_catalog_row_over_the_cost_map(
+    openrouter_settings_cleared: None,
+) -> None:
+    litellm.model_cost["openrouter/vendor/capped"] = {
+        "litellm_provider": "openrouter",
+        "mode": "chat",
+        "max_input_tokens": 1,
+        "max_output_tokens": 2,
+        "input_cost_per_token": 0.001,
+        "output_cost_per_token": 0.002,
+    }
+    changed_in_place()
+    router: Final = Router(model_list=[_openrouter_deployment("openrouter/*", "openrouter/*", "wild-id")])
+
+    await _refresh_against(router, _openrouter_catalog_response)
+
+    registry: Final = router.registry()
+    routed_copies: Final = registry.deployments("openrouter/vendor/capped", source="wildcard")
+    request_time_infos: Final = (
+        *(
+            registry.router_model_info(deployment=dict(routed), received_model_name="openrouter/vendor/capped")
+            for routed in routed_copies
+        ),
+        registry.router_model_info(deployment=None, received_model_name="openrouter/vendor/capped", id="wild-id"),
+    )
+    assert [(info["max_input_tokens"], info["max_output_tokens"]) for info in request_time_infos] == [
+        (4096, 1024),
+        (4096, 1024),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("deployment", "model_group"),
+    (
+        (("named", "openrouter/vendor/unlisted", "named-id"), "named"),
+        (("openrouter/*", "openrouter/*", "wild-id"), "openrouter/vendor/unlisted"),
+    ),
+)
+async def test_openrouter_cost_map_row_stays_for_a_model_the_catalog_does_not_list(
+    deployment: tuple[str, str, str], model_group: str, openrouter_settings_cleared: None
+) -> None:
+    litellm.model_cost["openrouter/vendor/unlisted"] = {
+        "litellm_provider": "openrouter",
+        "mode": "chat",
+        "max_input_tokens": 1,
+        "max_output_tokens": 2,
+        "input_cost_per_token": 0.001,
+        "output_cost_per_token": 0.002,
+    }
+    changed_in_place()
+    router: Final = Router(model_list=[_openrouter_deployment(*deployment)])
+
+    await _refresh_against(router, _openrouter_catalog_response)
+
+    assert _group_limits(router, model_group) == (1, 2)
+
+
+async def test_openrouter_group_takes_the_widest_published_limit_with_no_cost_data(
+    openrouter_settings_cleared: None,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            _openrouter_deployment("group", "openrouter/vendor/capped", "capped-id"),
+            _openrouter_deployment("group", "openrouter/vendor/uncapped", "uncapped-id"),
+        ]
+    )
+
+    await _refresh_against(router, _openrouter_catalog_response)
+
+    assert _group_limits(router, "group") == (8192, 1024)
+
+
+async def test_openrouter_deployments_on_one_key_share_one_catalog_fetch(openrouter_settings_cleared: None) -> None:
+    router: Final = Router(
+        model_list=[
+            _openrouter_deployment("first", "openrouter/vendor/capped", "first-id"),
+            _openrouter_deployment("second", "openrouter/vendor/uncapped", "second-id"),
+            _openrouter_deployment("openrouter/*", "openrouter/*", "wild-id"),
+        ]
+    )
+    requests: Final[list[httpx.Request]] = []
+
+    async def respond_slowly(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        await asyncio.sleep(0.05)
+        return _openrouter_catalog_response(request)
+
+    await _refresh_against(router, respond_slowly)
+
+    assert len(requests) == 1
+    assert _group_limits(router, "first") == (4096, 1024)
+    assert _group_limits(router, "second") == (8192, None)
+    assert _group_limits(router, "openrouter/vendor/capped") == (4096, 1024)
+
+
+@pytest.mark.parametrize(
+    ("deployment", "model_group"),
+    (
+        (("named", "openrouter/vendor/capped", "named-id"), "named"),
+        (("openrouter/*", "openrouter/*", "wild-id"), "openrouter/vendor/capped"),
+    ),
+)
+async def test_an_openrouter_catalog_outage_keeps_the_last_published_limits(
+    deployment: tuple[str, str, str], model_group: str, openrouter_settings_cleared: None
+) -> None:
+    router: Final = Router(model_list=[_openrouter_deployment(*deployment)])
+
+    with time_machine.travel("2026-07-15T10:17:00Z", tick=False) as traveller:
+        await _refresh_against(router, _openrouter_catalog_response)
+        traveller.shift(MODEL_INFO_REFRESH_SECONDS + 1)
+        await _refresh_against(router, lambda request: httpx.Response(503))
+        traveller.shift(MODEL_INFO_REFRESH_SECONDS + 1)
+        await _refresh_against(router, lambda request: httpx.Response(503))
+
+        assert _group_limits(router, model_group) == (4096, 1024)
+
+
+@pytest.mark.parametrize(
+    ("deployment", "model_group"),
+    (
+        (("named", "openrouter/vendor/capped", "named-id"), "named"),
+        (("openrouter/*", "openrouter/*", "wild-id"), "openrouter/vendor/capped"),
+    ),
+)
+async def test_a_model_dropped_from_the_openrouter_catalog_loses_its_limits(
+    deployment: tuple[str, str, str], model_group: str, openrouter_settings_cleared: None
+) -> None:
+    router: Final = Router(model_list=[_openrouter_deployment(*deployment)])
+
+    await _refresh_against(router, _openrouter_catalog_response)
+    router.cache.in_memory_cache.flush_cache()
+    await _refresh_against(router, lambda request: httpx.Response(200, json={"data": []}))
+
+    assert _group_limits(router, model_group) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("edited_params", "edited_model_info", "expected"),
+    (
+        ({"tpm": 5000}, {}, (4096, 1024)),
+        ({}, {"max_output_tokens": 512}, (4096, 512)),
+        ({"api_base": "https://relay.test/api/v1"}, {}, (None, None)),
+    ),
+)
+async def test_editing_an_openrouter_deployment_keeps_its_limits_while_it_reaches_the_same_backend(
+    edited_params: Mapping[str, object],
+    edited_model_info: Mapping[str, object],
+    expected: tuple[int | None, int | None],
+    openrouter_settings_cleared: None,
+) -> None:
+    router: Final = Router(model_list=[_openrouter_deployment("named", "openrouter/vendor/capped", "named-id")])
+    await _refresh_against(router, _openrouter_catalog_response)
+
+    _ = router.upsert_deployment(
+        Deployment.model_validate(
+            {
+                "model_name": "named",
+                "litellm_params": {"model": "openrouter/vendor/capped", "api_key": "openrouter-key", **edited_params},
+                "model_info": {"id": "named-id", **edited_model_info},
+            }
+        )
+    )
+
+    assert _group_limits(router, "named") == expected
+
+
+@pytest.mark.parametrize("edited_id", ("capped-id", "uncapped-id"))
+async def test_editing_one_openrouter_deployment_keeps_the_other_deployments_limits(
+    edited_id: str, openrouter_settings_cleared: None
+) -> None:
+    deployments: Final = (
+        _openrouter_deployment("capped", "openrouter/vendor/capped", "capped-id"),
+        _openrouter_deployment("uncapped", "openrouter/vendor/uncapped", "uncapped-id"),
+    )
+    router: Final = Router(model_list=list(deployments))
+    await _refresh_against(router, _openrouter_catalog_response)
+    edited: Final = next(deployment for deployment in deployments if deployment["model_info"]["id"] == edited_id)
+
+    _ = router.upsert_deployment(
+        Deployment.model_validate({**edited, "litellm_params": {**edited["litellm_params"], "tpm": 5000}})
+    )
+
+    assert (_group_limits(router, "capped"), _group_limits(router, "uncapped")) == ((4096, 1024), (8192, None))
+
+
+async def test_openrouter_discovery_without_a_key_makes_no_call(openrouter_settings_cleared: None) -> None:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "named", "litellm_params": {"model": "openrouter/vendor/capped"}},
+            {"model_name": "openrouter/*", "litellm_params": {"model": "openrouter/*"}},
+        ]
+    )
+    responder: Final = Mock(side_effect=_openrouter_catalog_response)
+
+    await _refresh_against(router, responder)
+
+    assert responder.call_count == 0
+    assert _group_limits(router, "named") == (None, None)
+
+
+async def test_openrouter_discovery_skips_a_caller_credentials_deployment(
+    openrouter_settings_cleared: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "environment-key")
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "byok",
+                "litellm_params": {"model": "openrouter/vendor/capped", "use_clientside_credentials": True},
+            }
+        ]
+    )
+    responder: Final = Mock(side_effect=_openrouter_catalog_response)
+
+    await _refresh_against(router, responder)
+
+    assert responder.call_count == 0
+    assert _group_limits(router, "byok") == (None, None)
+
+
+async def test_openrouter_discovery_sends_the_secret_behind_an_oidc_key_to_the_configured_base(
+    openrouter_settings_cleared: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("LITELLM_OIDC_ALLOWED_CREDENTIAL_DIRS", str(tmp_path))
+    token: Final = tmp_path / "token"
+    token.write_text("openrouter-secret")
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "named",
+                "litellm_params": {
+                    "model": "openrouter/vendor/capped",
+                    "api_base": "https://openrouter.test/tenant/v1",
+                    "api_key": f"oidc/file/{token}",
+                },
+            }
+        ]
+    )
+    requests: Final[list[httpx.Request]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _openrouter_catalog_response(request)
+
+    await _refresh_against(router, respond)
+
+    assert [str(request.url) for request in requests] == ["https://openrouter.test/tenant/v1/models/user"]
+    assert requests[0].headers["authorization"] == "Bearer openrouter-secret"
+    assert _group_limits(router, "named") == (4096, 1024)
+
+
+async def test_openrouter_discovery_uses_the_key_from_the_environment(
+    openrouter_settings_cleared: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "environment-key")
+    router: Final = Router(
+        model_list=[{"model_name": "named", "litellm_params": {"model": "openrouter/vendor/capped"}}]
+    )
+    authorizations: Final[list[str | None]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        authorizations.append(request.headers.get("Authorization"))
+        return _openrouter_catalog_response(request)
+
+    await _refresh_against(router, respond)
+
+    assert authorizations == ["Bearer environment-key"]
+
+
+def _deployment_reaching_openrouter_through(
+    base_source: str, api_base: str, monkeypatch: pytest.MonkeyPatch
+) -> DeploymentTypedDict:
+    if base_source == "litellm.api_base":
+        monkeypatch.setattr(litellm, "api_base", api_base)
+    if base_source == "OPENROUTER_API_BASE":
+        monkeypatch.setenv("OPENROUTER_API_BASE", api_base)
+    deployment_base: Final = {"api_base": api_base} if base_source == "deployment" else {}
+    return {"model_name": "named", "litellm_params": {"model": "openrouter/vendor/capped", **deployment_base}}
+
+
+@pytest.mark.parametrize("base_source", ("deployment", "litellm.api_base", "OPENROUTER_API_BASE"))
+@pytest.mark.parametrize(
+    ("api_base", "expected_authorizations"),
+    (
+        ("https://openrouter.ai/api/v1", ("Bearer environment-key",)),
+        ("https://elsewhere.test/api/v1", ()),
+    ),
+)
+async def test_openrouter_discovery_sends_the_environment_key_only_to_openrouter(
+    base_source: str,
+    api_base: str,
+    expected_authorizations: tuple[str, ...],
+    openrouter_settings_cleared: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "environment-key")
+    router: Final = Router(model_list=[_deployment_reaching_openrouter_through(base_source, api_base, monkeypatch)])
+    authorizations: Final[list[str | None]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        authorizations.append(request.headers.get("Authorization"))
+        return _openrouter_catalog_response(request)
+
+    await _refresh_against(router, respond)
+
+    assert tuple(authorizations) == expected_authorizations
+
+
+async def test_a_wildcard_on_another_provider_is_still_not_discovered(openrouter_settings_cleared: None) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "hosted/*",
+                "litellm_params": {
+                    "model": "hosted_vllm/*",
+                    "api_base": "https://backend.test/v1",
+                    "api_key": "local-key",
+                },
+            }
+        ]
+    )
+    responder: Final = Mock(return_value=httpx.Response(200, json={"data": []}))
+
+    await _refresh_against(router, responder)
+
+    assert responder.call_count == 0
+    assert router.registry().group("hosted/model", field="listing_info") is None
+
+
+async def test_openrouter_wildcard_listing_info_shows_each_concrete_models_limits(
+    openrouter_settings_cleared: None,
+) -> None:
+    router: Final = Router(model_list=[_openrouter_deployment("openrouter/*", "openrouter/*", "wild-id")])
+
+    await _refresh_against(router, _openrouter_catalog_response)
+
+    listing_info: Final = router.registry().group("openrouter/vendor/capped", field="listing_info")
+    assert listing_info == DeploymentModelListingInfo(cost_map_keys=(), max_input_tokens=4096, max_output_tokens=1024)
+    assert router.registry().group("openrouter/vendor/unlisted", field="listing_info") is None
+
+
+async def test_openrouter_wildcard_listing_info_skips_a_name_its_requests_do_not_route_to_it(
+    openrouter_settings_cleared: None,
+) -> None:
+    router: Final = Router(model_list=[_openrouter_deployment("openrouter/*", "openrouter/*", "wild-id")])
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": [{"id": "openai/gpt-4o", "context_length": 4096}]})
+
+    await _refresh_against(router, respond)
+
+    assert router.registry().group("openrouter/openai/gpt-4o", field="listing_info") is not None
+    assert router.registry().group("openai/gpt-4o", field="listing_info") is None
+
+
+async def test_a_team_openrouter_wildcard_listing_info_shows_each_concrete_models_limits(
+    openrouter_settings_cleared: None,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "team-wild-name",
+                "litellm_params": {"model": "openrouter/*", "api_key": "openrouter-key"},
+                "model_info": {"id": "team-wild-id", "team_id": "team-1", "team_public_model_name": "openrouter/*"},
+            }
+        ]
+    )
+
+    await _refresh_against(router, _openrouter_catalog_response)
+
+    listing_info: Final = router.registry().group("openrouter/vendor/capped", field="listing_info", team_id="team-1")
+    assert listing_info == DeploymentModelListingInfo(cost_map_keys=(), max_input_tokens=4096, max_output_tokens=1024)
+
+
+def _team_openrouter_wildcard(team_id: str, api_key: str) -> DeploymentTypedDict:
+    return {
+        "model_name": f"{team_id}-wild-name",
+        "litellm_params": {"model": "openrouter/*", "api_key": api_key},
+        "model_info": {"id": f"{team_id}-wild-id", "team_id": team_id, "team_public_model_name": "openrouter/*"},
+    }
+
+
+def _catalog_per_key(request: httpx.Request) -> httpx.Response:
+    context_length, max_completion_tokens = {
+        "Bearer key-one": (4096, 1024),
+        "Bearer key-two": (2048, 512),
+        "Bearer key-global": (1024, 256),
+    }[request.headers["authorization"]]
+    return httpx.Response(
+        200,
+        json={
+            "data": [
+                {
+                    "id": "vendor/capped",
+                    "context_length": context_length,
+                    "top_provider": {"max_completion_tokens": max_completion_tokens},
+                }
+            ]
+        },
+    )
+
+
+async def test_each_team_lists_the_limits_of_its_own_openrouter_wildcard(openrouter_settings_cleared: None) -> None:
+    router: Final = Router(
+        model_list=[
+            _team_openrouter_wildcard("team-1", "key-one"),
+            _team_openrouter_wildcard("team-2", "key-two"),
+            {
+                "model_name": "openrouter/*",
+                "litellm_params": {"model": "openrouter/*", "api_key": "key-global"},
+                "model_info": {"id": "global-wild-id"},
+            },
+        ]
+    )
+
+    await _refresh_against(router, _catalog_per_key)
+
+    listed: Final = {
+        team_id: router.registry().group("openrouter/vendor/capped", field="listing_info", team_id=team_id)
+        for team_id in ("team-1", "team-2", "team-without-a-wildcard", None)
+    }
+    assert listed == {
+        "team-1": DeploymentModelListingInfo(cost_map_keys=(), max_input_tokens=4096, max_output_tokens=1024),
+        "team-2": DeploymentModelListingInfo(cost_map_keys=(), max_input_tokens=2048, max_output_tokens=512),
+        "team-without-a-wildcard": DeploymentModelListingInfo(
+            cost_map_keys=(), max_input_tokens=1024, max_output_tokens=256
+        ),
+        None: DeploymentModelListingInfo(cost_map_keys=(), max_input_tokens=1024, max_output_tokens=256),
+    }
+
+
+async def test_a_team_wildcard_under_the_public_wildcard_name_lists_its_limits_only_to_its_team(
+    openrouter_settings_cleared: None,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "openrouter/*",
+                "litellm_params": {"model": "openrouter/*", "api_key": "key-global"},
+                "model_info": {"id": "global-wild-id"},
+            },
+            {**_team_openrouter_wildcard("team-1", "key-one"), "model_name": "openrouter/*"},
+        ]
+    )
+
+    await _refresh_against(router, _catalog_per_key)
+
+    listed: Final = {
+        team_id: router.registry().group("openrouter/vendor/capped", field="listing_info", team_id=team_id)
+        for team_id in ("team-1", "team-2", None)
+    }
+    global_limits: Final = DeploymentModelListingInfo(cost_map_keys=(), max_input_tokens=1024, max_output_tokens=256)
+    assert listed == {
+        "team-1": DeploymentModelListingInfo(cost_map_keys=(), max_input_tokens=4096, max_output_tokens=1024),
+        "team-2": global_limits,
+        None: global_limits,
+    }
+
+
+async def test_openrouter_wildcard_listing_info_keeps_the_operator_limit(openrouter_settings_cleared: None) -> None:
+    router: Final = Router(
+        model_list=[_openrouter_deployment("openrouter/*", "openrouter/*", "wild-id", max_output_tokens=50)]
+    )
+
+    await _refresh_against(router, _openrouter_catalog_response)
+
+    listing_info: Final = router.registry().group("openrouter/vendor/capped", field="listing_info")
+    assert listing_info == DeploymentModelListingInfo(cost_map_keys=(), max_input_tokens=4096, max_output_tokens=50)
+
+
+def _priced_deployment(model_id: str, provider: str | None) -> dict[str, object]:
+    return {
+        "model_name": "lit-priced-group",
+        "litellm_params": {"model": "openai/lit-priced-backend", "api_key": "fake-key"},
+        "model_info": {"id": model_id, "input_cost_per_token": 1e-6}
+        | ({} if provider is None else {"litellm_provider": provider}),
+    }
+
+
+def test_a_model_list_build_keeps_the_name_index_through_its_deployments(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    removed, *_ = litellm.model_cost
+    register_model: Final = litellm.register_model
+    found_after_a_deployment_registers: Final[dict[str, str | None]] = {}
+
+    def swap_a_key_in_by_hand_after_the_first_deployment_registers(
+        model_cost: Mapping[str, object], **kwargs: object
+    ) -> object:
+        if "lit-build-first" in litellm.model_cost and removed in litellm.model_cost:
+            assert get_model_cost_key(removed.upper()) == removed
+            del litellm.model_cost[removed]
+            *_, last = litellm.model_cost
+            last_row: Final = litellm.model_cost.pop(last)
+            litellm.model_cost["Lit-Swapped-During-The-Build"] = {"litellm_provider": "openai", "mode": "chat"}
+            litellm.model_cost[last] = last_row
+        registered: Final = register_model(model_cost=model_cost, **kwargs)
+        found: Final = get_model_cost_key("lit-swapped-during-the-build")
+        found_after_a_deployment_registers.update({key: found for key in model_cost if key.startswith("lit-build-")})
+        return registered
+
+    monkeypatch.setattr(litellm, "register_model", swap_a_key_in_by_hand_after_the_first_deployment_registers)
+
+    Router(model_list=[_priced_deployment("lit-build-first", None), _priced_deployment("lit-build-second", None)])
+
+    assert get_model_cost_key("LIT-BUILD-SECOND") == "lit-build-second"
+    assert found_after_a_deployment_registers == {"lit-build-first": None, "lit-build-second": None}
+    register_model({"lit-registered-after-the-build": {"litellm_provider": "openai", "mode": "chat"}})
+    assert get_model_cost_key("lit-swapped-during-the-build") == "Lit-Swapped-During-The-Build"
+
+
+def test_a_deployment_that_drops_its_provider_on_a_model_list_replace_leaves_that_providers_keys() -> None:
+    registered_first: Final = _priced_deployment("lit-provider-kept", "azure")
+    router: Final = Router(model_list=[registered_first, _priced_deployment("lit-provider-dropped", "azure")])
+    assert "lit-provider-dropped" in model_cost_inputs.keys_in(litellm.model_cost, "azure")
+
+    router.set_model_list([registered_first, _priced_deployment("lit-provider-dropped", None)])
+
+    assert "lit-provider-dropped" not in model_cost_inputs.keys_in(litellm.model_cost, "azure")
+
+
 def test_should_not_pollute_shared_key_with_zero_cost_pricing():
     """
     When deployment A has input_cost_per_token=0 and deployment B has no
@@ -544,22 +1211,29 @@ def test_should_not_pollute_shared_key_with_custom_nonzero_pricing():
 
 
 @pytest.mark.parametrize(
-    "flag",
+    ("flag", "reported_flag"),
     [
-        "supports_regex_lookaround",
-        "supports_assistant_prefill",
-        "supports_sampling_params",
-        "supports_continuation",
-        "supports_bedrock_native_structured_output_by_default",
+        ("supports_regex_lookaround", "supports_regex_lookaround"),
+        ("supports_assistant_prefill", "supports_assistant_prefill"),
+        ("supports_sampling_params", "supports_sampling_params"),
+        ("supports_continuation", "supports_continuation"),
+        (
+            "supports_bedrock_native_structured_output_by_default",
+            "supports_bedrock_native_structured_output_by_default",
+        ),
+        (
+            "bedrock_supports_native_structured_output_by_default_v2",
+            "supports_bedrock_native_structured_output_by_default",
+        ),
     ],
 )
-def test_capability_flag_stays_on_the_deployment_that_set_it(flag: str) -> None:
+def test_capability_flag_stays_on_the_deployment_that_set_it(flag: str, reported_flag: str) -> None:
     """A deployment's capability override must not land on the shared
     ``{provider}/{model}`` key, or every sibling deployment of that model would inherit it."""
     backend_model = "bedrock/us.xai.grok-4.6"
     deploy_id = "grok-deploy-keep-regex"
 
-    builtin_flag = litellm.get_model_info(model=backend_model).get(flag)
+    builtin_flag = litellm.get_model_info(model=backend_model).get(reported_flag)
     model_keys = {
         deploy_id: litellm.model_cost.get(deploy_id),
         backend_model: copy.deepcopy(litellm.model_cost.get(backend_model)),
@@ -576,7 +1250,7 @@ def test_capability_flag_stays_on_the_deployment_that_set_it(flag: str) -> None:
         )
 
         assert litellm.model_cost[deploy_id][flag] is (not builtin_flag)
-        assert litellm.get_model_info(model=backend_model).get(flag) is builtin_flag
+        assert litellm.get_model_info(model=backend_model).get(reported_flag) is builtin_flag
     finally:
         _restore_model_cost_entries(model_keys)
 
@@ -638,6 +1312,217 @@ def test_pdf_opt_out_on_one_deployment_does_not_block_its_sibling(respx_mock: re
         _restore_model_cost_entries(model_keys)
 
 
+_TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"
+_FAKE_AWS: Final = MappingProxyType(
+    {"aws_access_key_id": "AKIAEXAMPLE", "aws_secret_access_key": "fake-secret", "aws_region_name": "us-east-1"}
+)
+_BEDROCK_REPLIES: Final = MappingProxyType(
+    {
+        "converse": {
+            "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            "metrics": {"latencyMs": 1},
+        },
+        "invoke": {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": BEDROCK_TTL_PROBE,
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        },
+    }
+)
+
+
+class _SuccessEvents(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()  # pyright: ignore[reportUnknownMemberType]  # CustomLogger's untyped init
+        self.events: Final[list[Mapping[str, object]]] = []  # mutable-ok: success callbacks append each event
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):  # pyright: ignore[reportMissingParameterType]  # CustomLogger's untyped hook
+        self.events.append(kwargs)
+
+
+@pytest.mark.parametrize(
+    ("sibling_flag", "base_row", "map_keeps_ttl"),
+    [
+        pytest.param(False, ONE_HOUR_CACHE_WRITE_PRICE, True, id="opt-out-beside-a-model-the-map-gives-a-ttl"),
+        pytest.param(True, {}, False, id="opt-in-beside-a-model-the-map-gives-no-ttl"),
+    ],
+)
+@pytest.mark.parametrize("flagged_first", [True, False], ids=["flagged-first", "flagged-last"])
+@pytest.mark.asyncio
+async def test_a_bedrock_prompt_cache_ttl_flag_stays_on_the_deployment_that_set_it(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    sibling_flag: bool,
+    base_row: Mapping[str, object],
+    map_keeps_ttl: bool,
+    flagged_first: bool,
+) -> None:
+    from litellm.proxy.proxy_server import _get_proxy_model_info
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    map_bedrock_rows(
+        {
+            BEDROCK_TTL_PROBE: {**base_row, "supports_prompt_caching": True},
+            f"us.{BEDROCK_TTL_PROBE}": {"supports_prompt_caching": True},
+        }
+    )
+    sent: Final[dict[str, Mapping[str, object]]] = {}  # mutable-ok: the mock transport records each route's body
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        route: Final = request.url.path.rsplit("/", 1)[-1]
+        sent[route] = json.loads(request.content)
+        return httpx.Response(200, json=_BEDROCK_REPLIES[route])
+
+    respx_mock.post(url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/.*").mock(side_effect=reply)
+    events: Final = _SuccessEvents()
+    monkeypatch.setattr(litellm, "callbacks", [events])
+    unflagged: Final = {
+        "model_name": "converse-unflagged",
+        "litellm_params": {"model": f"bedrock/converse/us.{BEDROCK_TTL_PROBE}", **_FAKE_AWS},
+        "model_info": {"id": "converse-unflagged"},
+    }
+    flagged: Final = {
+        "model_name": "invoke-flagged",
+        "litellm_params": {"model": f"bedrock/invoke/us.{BEDROCK_TTL_PROBE}", **_FAKE_AWS},
+        "model_info": {"id": "invoke-flagged", _TTL_FLAG: sibling_flag},
+    }
+    saved_entries: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (
+            "converse-unflagged",
+            "invoke-flagged",
+            f"bedrock/converse/us.{BEDROCK_TTL_PROBE}",
+            f"bedrock/invoke/us.{BEDROCK_TTL_PROBE}",
+        )
+    }
+    try:
+        router: Final = Router(model_list=[flagged, unflagged] if flagged_first else [unflagged, flagged])
+        for name in ("converse-unflagged", "invoke-flagged"):
+            await router.acompletion(
+                model=name,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": [
+                            {"type": "text", "text": "You are terse.", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+                        ],
+                    },
+                    {"role": "user", "content": "hi"},
+                ],
+                max_tokens=8,
+            )
+        for _ in range(200):
+            if len(events.events) == 2:
+                break
+            await asyncio.sleep(0.05)
+        pin_verdicts: Final = {
+            event["standard_logging_object"]["model_id"]: _honors_one_hour_cache_ttl(
+                event["standard_logging_object"], event["litellm_params"]
+            )
+            for event in events.events
+        }
+        listed_flags: Final = {
+            deployment["model_name"]: _get_proxy_model_info(model=copy.deepcopy(deployment))["model_info"].get(_TTL_FLAG)
+            for deployment in router.get_model_list() or []
+        }
+    finally:
+        _restore_model_cost_entries(saved_entries)
+
+    assert sent["converse"]["system"][-1]["cachePoint"] == (
+        {"type": "default", "ttl": "1h"} if map_keeps_ttl else {"type": "default"}
+    )
+    assert sent["invoke"]["system"][0]["cache_control"] == (
+        {"type": "ephemeral", "ttl": "1h"} if sibling_flag else {"type": "ephemeral"}
+    )
+    assert pin_verdicts == {"converse-unflagged": map_keeps_ttl, "invoke-flagged": sibling_flag}
+    assert listed_flags == {"converse-unflagged": None, "invoke-flagged": sibling_flag}
+
+
+@pytest.mark.parametrize(
+    ("backend_model", "sibling_model_info", "detail", "expected_part_levels", "expected_request_level"),
+    (
+        ("gemini/gemini-3.1-flash-image-preview", {"gemini_supports_media_resolution": True}, "original", (), None),
+        (
+            "gemini/gemini-4-neon",
+            {"gemini_supports_media_resolution": False},
+            "original",
+            ("MEDIA_RESOLUTION_ULTRA_HIGH",),
+            None,
+        ),
+        ("gemini/gemini-2.5-flash", {"gemini_supports_global_media_resolution": False}, "high", (), "MEDIA_RESOLUTION_HIGH"),
+    ),
+    ids=("true-sibling-keeps-the-default", "false-sibling-keeps-ultra-high", "global-false-sibling-keeps-request-wide"),
+)
+def test_a_media_resolution_flag_on_one_gemini_deployment_leaves_its_sibling_on_the_price_map(
+    respx_mock: respx.MockRouter,
+    backend_model: str,
+    sibling_model_info: Mapping[str, bool],
+    detail: str,
+    expected_part_levels: tuple[str, ...],
+    expected_request_level: str | None,
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://generativelanguage\.googleapis\.com/.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+            },
+        )
+    )
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("qa-flagged", "qa-plain", backend_model)
+    }
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "flagged",
+                    "litellm_params": {"model": backend_model, "api_key": "fake-key"},
+                    "model_info": {"id": "qa-flagged", **sibling_model_info},
+                },
+                {
+                    "model_name": "plain",
+                    "litellm_params": {"model": backend_model, "api_key": "fake-key"},
+                    "model_info": {"id": "qa-plain"},
+                },
+            ],
+        )
+
+        router.completion(
+            model="plain",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "What is in this image?"},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": detail},
+                        },
+                    ],
+                }
+            ],
+        )
+
+        sent: Final = json.loads(route.calls.last.request.read())
+        part_levels: Final = tuple(
+            part["media_resolution"]["level"] for part in sent["contents"][0]["parts"] if "media_resolution" in part
+        )
+        assert part_levels == expected_part_levels
+        assert sent.get("generationConfig", {}).get("mediaResolution") == expected_request_level
+    finally:
+        _restore_model_cost_entries(model_keys)
+
+
 @pytest.mark.parametrize(
     ("catalog_flag", "sibling_flag", "shared_flag"),
     ((True, False, True), (True, "true", True), (None, True, True)),
@@ -649,7 +1534,7 @@ def test_a_sibling_box_questions_flag_reaches_the_shared_key_only_as_true(
     backend_model: Final = "perplexity/box-isolation-check"
     catalog_row: Final = {
         "litellm_provider": "perplexity",
-        "mode": "evaluation",
+        "mode": "decisions",
         **({} if catalog_flag is None else {"supports_box_questions": catalog_flag}),
     }
     model_keys: Final = {
@@ -679,6 +1564,52 @@ def test_a_sibling_box_questions_flag_reaches_the_shared_key_only_as_true(
         _restore_model_cost_entries(model_keys)
 
 
+@pytest.mark.parametrize(
+    ("catalog_flag", "sibling_flag", "shared_flag"),
+    ((True, False, True), (None, True, True)),
+    ids=("false-keeps-catalog-true", "true-reaches-shared"),
+)
+def test_a_sibling_thinking_binding_flag_reaches_the_shared_key_only_as_true(
+    catalog_flag: bool | None, sibling_flag: bool, shared_flag: bool
+) -> None:
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+
+    backend_model: Final = "anthropic/binding-isolation-check"
+    catalog_row: Final = {
+        "litellm_provider": "anthropic",
+        "mode": "chat",
+        **({} if catalog_flag is None else {"supports_thinking_block_binding": catalog_flag}),
+    }
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("unflagged-id", "sibling-id", backend_model)
+    }
+    litellm.model_cost[backend_model] = catalog_row
+    publish(litellm.model_cost)
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "binding-isolation",
+                    "litellm_params": {"model": backend_model},
+                    "model_info": {"id": "unflagged-id"},
+                },
+                {
+                    "model_name": "binding-isolation",
+                    "litellm_params": {"model": backend_model},
+                    "model_info": {"id": "sibling-id", "supports_thinking_block_binding": sibling_flag},
+                },
+            ],
+        )
+
+        assert (
+            AnthropicModelInfo.supports_model_capability(backend_model, "supports_thinking_block_binding", "anthropic")
+            is shared_flag
+        )
+        assert litellm.model_cost["sibling-id"]["supports_thinking_block_binding"] is sibling_flag
+    finally:
+        _restore_model_cost_entries(model_keys)
+
+
 def _box_flag_deployment(
     backend_model: str, model_id: str, flag: bool | None, custom_llm_provider: str | None = None
 ) -> DeploymentTypedDict:
@@ -701,6 +1632,136 @@ def _live_box_router(backend_model: str, deployments: tuple[tuple[str, bool | No
         yield router
     finally:
         router.retire()
+
+
+@pytest.mark.parametrize("opted_out_prefix", ["bedrock/", ""], ids=["prefixed", "unprefixed-model-name"])
+def test_a_bedrock_native_output_opt_out_leaves_its_sibling_on_native_output(opted_out_prefix: str) -> None:
+    from litellm.llms.bedrock.common_utils import bedrock_chat_uses_native_structured_output
+
+    bare_model: Final = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+    backend_model: Final = f"bedrock/{bare_model}"
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("opted-out-id", "sibling-id", bare_model, backend_model)
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "native-opt-out",
+                    "litellm_params": {"model": f"{opted_out_prefix}{bare_model}", "aws_region_name": "us-east-1"},
+                    "model_info": {"id": "opted-out-id", "supports_native_structured_output": False},
+                },
+                {
+                    "model_name": "native-default",
+                    "litellm_params": {"model": backend_model, "aws_region_name": "us-east-1"},
+                    "model_info": {"id": "sibling-id"},
+                },
+            ],
+        )
+
+        assert bedrock_chat_uses_native_structured_output(bare_model, "bedrock", {"id": "sibling-id"}) is True
+    finally:
+        _restore_model_cost_entries(model_keys)
+
+
+@pytest.mark.parametrize(
+    ("model", "opted_in_prefix"),
+    [
+        ("arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/sibling-opt-in", "bedrock/"),
+        ("us.amazon.nova-lite-v1:0", "bedrock/"),
+        ("us.amazon.nova-lite-v1:0", ""),
+    ],
+    ids=["profile-arn-without-base-model", "named-model", "unprefixed-model-name"],
+)
+def test_a_bedrock_native_output_opt_in_stays_on_its_own_deployment(model: str, opted_in_prefix: str) -> None:
+    from litellm.llms.bedrock.common_utils import bedrock_chat_uses_native_structured_output
+
+    backend_model: Final = f"bedrock/{model}"
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("opted-in-id", "plain-id", model, backend_model)
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "native-opt-in",
+                    "litellm_params": {"model": f"{opted_in_prefix}{model}", "aws_region_name": "us-east-1"},
+                    "model_info": {"id": "opted-in-id", "supports_native_structured_output": True},
+                },
+                {
+                    "model_name": "plain",
+                    "litellm_params": {"model": backend_model, "aws_region_name": "us-east-1"},
+                    "model_info": {"id": "plain-id"},
+                },
+            ],
+        )
+
+        assert bedrock_chat_uses_native_structured_output(model, "bedrock", {"id": "plain-id"}) is False
+        assert (
+            bedrock_chat_uses_native_structured_output(
+                model, "bedrock", {"id": "opted-in-id", "supports_native_structured_output": True}
+            )
+            is True
+        )
+    finally:
+        _restore_model_cost_entries(model_keys)
+
+
+def test_a_bedrock_deployment_leaves_the_batch_native_output_choice_of_its_model_as_the_map_set_it() -> None:
+    from litellm.llms.bedrock.common_utils import bedrock_batch_record_takes_native_output
+
+    profile: Final = "us.anthropic.claude-batch-isolation-check"
+    backend_model: Final = f"bedrock/{profile}"
+    response_format: Final = {"type": "json_schema", "json_schema": {"name": "out", "schema": {"type": "object"}}}
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("batch-isolation-id", profile, backend_model)
+    }
+    litellm.model_cost[profile] = {
+        "litellm_provider": "bedrock",
+        "mode": "chat",
+        "supports_native_structured_output": False,
+        "bedrock_supports_native_structured_output_by_default_v2": True,
+    }
+    publish(litellm.model_cost)
+    try:
+        before_router: Final = bedrock_batch_record_takes_native_output(f"invoke/{profile}", response_format)
+        Router(
+            model_list=[
+                {
+                    "model_name": "batch-isolation",
+                    "litellm_params": {"model": backend_model, "aws_region_name": "us-east-1"},
+                    "model_info": {"id": "batch-isolation-id"},
+                },
+            ],
+        )
+
+        assert bedrock_batch_record_takes_native_output(f"invoke/{profile}", response_format) is before_router
+    finally:
+        _restore_model_cost_entries(model_keys)
+
+
+def test_an_anthropic_native_output_opt_out_still_reaches_its_own_calls() -> None:
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+    bare_model: Final = "claude-sonnet-4-5-20250929"
+    backend_model: Final = f"anthropic/{bare_model}"
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("anthropic-opted-out-id", bare_model, backend_model)
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "anthropic-opt-out",
+                    "litellm_params": {"model": backend_model, "api_key": "fake-key"},
+                    "model_info": {"id": "anthropic-opted-out-id", "supports_native_structured_output": False},
+                },
+            ],
+        )
+
+        assert AnthropicConfig().uses_native_structured_output(bare_model) is False
+    finally:
+        _restore_model_cost_entries(model_keys)
 
 
 @pytest.mark.parametrize(
@@ -931,6 +1992,14 @@ def test_token_count_settings_stay_on_the_deployment_that_set_them() -> None:
         "token_count_tool_framing": 3,
         "token_count_responses_framing": 5,
         "token_count_responses_tool_framing": 2,
+        "token_count_user_turn_framing": 4,
+        "token_count_tool_call_framing": 6,
+        "token_count_host_rendered_tool_framing": 4,
+        "token_count_thinking_framing": 4,
+        "token_count_non_thinking_framing": 6,
+        "token_count_thinking_on_by_default": True,
+        "token_count_thinking_switches": ["reasoning_effort"],
+        "token_count_responses_thinking_switches": ["reasoning.enabled"],
     }
     builtin: Final = {field: cost_map_entry(backend_model).get(field) for field in configured}
     assert all(builtin[field] != value for field, value in configured.items()), builtin
@@ -1174,8 +2243,8 @@ def test_bedrock_deployment_inherits_invoked_profile_around_custom_prices(
     registration_path: str,
     service_tier: str,
 ) -> None:
-    from litellm.cost_calculator import completion_cost
-    from litellm.types.utils import ModelResponse, Usage, PromptTokensDetailsWrapper
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
     model: Final = "openai.gpt-5.6-sol"
     profile: Final = f"us.{model}"
@@ -1254,8 +2323,8 @@ def test_bedrock_deployment_keeps_custom_prices_when_profile_lookup_fails(
     override: str | None,
     reload: bool,
 ) -> None:
-    from litellm.cost_calculator import completion_cost
-    from litellm.types.utils import ModelResponse, Usage, PromptTokensDetailsWrapper
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
     model: Final = "anthropic.unmapped-profile-pricing-test"
     profile: Final = (
@@ -1297,7 +2366,7 @@ def test_bedrock_deployment_keeps_custom_prices_when_profile_lookup_fails(
     router: Final = Router(model_list=[deployment.to_json(exclude_none=True)])
     if reload:
         router.replay_model_cost_registrations()
-    inherit_configured: Final = known_model and not explicit_base
+    inherit_configured: Final = known_model and (not explicit_base or catalog_entry is None)
     tier_rates: Final = inherit_configured and service_tier != "default"
     input_rate: Final = configured_prices[f"input_cost_per_token_{service_tier}"] if tier_rates else 0.01
     output_rate: Final = configured_prices[f"output_cost_per_token_{service_tier}"] if tier_rates else 0.02
@@ -1327,6 +2396,1068 @@ def test_bedrock_deployment_keeps_custom_prices_when_profile_lookup_fails(
         assert {
             key: value for key, value in litellm.model_cost[model].items() if key in configured_prices
         } == configured_prices
+
+
+@pytest.mark.parametrize(
+    ("loaded", "upserted", "arn_deployment_id"),
+    (
+        (("model_id", "arn"), (), "by-arn-deployment"),
+        (("arn", "model_id"), (), "by-arn-deployment"),
+        (("arn",), ("model_id",), "by-arn-deployment"),
+        (("arn",), ("model_id",), "by-model-id-deployment"),
+    ),
+    ids=("model_id_first", "arn_first", "model_id_added_later", "arn_edited_into_model_id"),
+)
+def test_bedrock_model_id_deployment_prices_the_same_beside_an_arn_deployment_of_its_profile(
+    monkeypatch: pytest.MonkeyPatch,
+    loaded: tuple[str, ...],
+    upserted: tuple[str, ...],
+    arn_deployment_id: str,
+) -> None:
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
+
+    model: Final = "anthropic.arn-sibling-profile-pricing-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/arn-sibling-test"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            model: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.03,
+                "output_cost_per_token": 0.04,
+                "cache_read_input_token_cost": 0.001,
+            },
+        },
+    )
+    deployments: Final = MappingProxyType(
+        {
+            "arn": Deployment(
+                model_name="by-arn",
+                litellm_params=LiteLLM_Params(model=f"bedrock/{profile}"),
+                model_info=ModelInfo(id=arn_deployment_id),
+            ),
+            "model_id": Deployment(
+                model_name="by-model-id",
+                litellm_params=LiteLLM_Params(model=f"bedrock/converse/{model}", model_id=profile),
+                model_info=ModelInfo(
+                    id="by-model-id-deployment", input_cost_per_token=0.01, output_cost_per_token=0.02
+                ),
+            ),
+        }
+    )
+    router: Final = Router(model_list=[deployments[name].to_json(exclude_none=True) for name in loaded])
+    for name in upserted:
+        router.upsert_deployment(deployments[name])
+    assert router.registry().has_deployment("by-model-id-deployment")
+    assert router.registry().has_deployment(arn_deployment_id)
+    assert completion_cost(
+        model=model,
+        completion_response=ModelResponse(
+            model=model,
+            usage=Usage(
+                prompt_tokens=100,
+                completion_tokens=3,
+                total_tokens=103,
+                prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=80),
+            ),
+        ),
+        custom_llm_provider="bedrock",
+        custom_pricing=True,
+        router_model_id="by-model-id-deployment",
+    ) == pytest.approx(20 * 0.01 + 80 * 0.001 + 3 * 0.02)
+
+
+@pytest.mark.parametrize(
+    ("profile_row", "field"),
+    (
+        ({"mode": "chat", "cache_read_input_token_cost": 0.005}, "cache_read_input_token_cost"),
+        (
+            {"input_cost_per_token": 0.05, "output_cost_per_token": 0.06, "cache_read_input_token_cost": 0.005},
+            "cache_read_input_token_cost",
+        ),
+        ({"mode": "image_generation", "output_cost_per_image": 0.09}, "output_cost_per_image"),
+    ),
+    ids=("cache_price_only", "no_mode", "image_price_only"),
+)
+def test_bedrock_model_id_deployment_takes_the_price_its_profile_row_declares(
+    monkeypatch: pytest.MonkeyPatch, profile_row: dict[str, object], field: str
+) -> None:
+    model: Final = "anthropic.priced-profile-row-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/priced-row-test"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            model: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.03,
+                "output_cost_per_token": 0.04,
+                "cache_read_input_token_cost": 0.001,
+                "output_cost_per_image": 0.06,
+            },
+            f"bedrock/{profile}": {"litellm_provider": "bedrock", **profile_row},
+        },
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "by-model-id",
+                "litellm_params": {"model": f"bedrock/converse/{model}", "model_id": profile},
+                "model_info": {
+                    "id": "priced-profile-deployment",
+                    "input_cost_per_token": 0.01,
+                    "output_cost_per_token": 0.02,
+                },
+            }
+        ]
+    )
+    assert router.registry().has_deployment("priced-profile-deployment")
+    assert litellm.model_cost["priced-profile-deployment"][field] == profile_row[field]
+
+
+def test_bedrock_model_id_deployment_bills_tokens_at_base_rates_its_profile_row_leaves_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import ModelResponse, Usage
+
+    model: Final = "anthropic.cache-only-profile-row-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/cache-only-row-test"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            model: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.03,
+                "output_cost_per_token": 0.04,
+            },
+            f"bedrock/{profile}": {"litellm_provider": "bedrock", "mode": "chat", "cache_read_input_token_cost": 0.005},
+        },
+    )
+    Router(
+        model_list=[
+            {
+                "model_name": "by-model-id",
+                "litellm_params": {"model": f"bedrock/converse/{model}", "model_id": profile},
+                "model_info": {"id": "cache-only-profile-deployment"},
+            }
+        ]
+    )
+    assert completion_cost(
+        model=model,
+        completion_response=ModelResponse(
+            model=model, usage=Usage(prompt_tokens=100, completion_tokens=3, total_tokens=103)
+        ),
+        custom_llm_provider="bedrock",
+        custom_pricing=True,
+        router_model_id="cache-only-profile-deployment",
+    ) == pytest.approx(100 * 0.03 + 3 * 0.04)
+
+
+@pytest.mark.parametrize("custom_pricing", (False, True))
+@pytest.mark.parametrize("profile_mode", (None, "chat"))
+@pytest.mark.parametrize("route", ("", "converse/"))
+def test_bedrock_model_id_deployment_bills_cached_tokens_at_the_served_model_cache_price_its_profile_row_leaves_out(
+    monkeypatch: pytest.MonkeyPatch, profile_mode: str | None, route: str, custom_pricing: bool
+) -> None:
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
+
+    model: Final = "anthropic.priced-profile-cache-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/priced-profile-cache-test"
+    profile_row: Final = {"litellm_provider": "bedrock", "input_cost_per_token": 0.01, "output_cost_per_token": 0.02}
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            model: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.03,
+                "output_cost_per_token": 0.04,
+                "cache_read_input_token_cost": 0.001,
+            },
+            f"bedrock/{profile}": {**profile_row, "mode": profile_mode} if profile_mode else profile_row,
+        },
+    )
+    Router(
+        model_list=[
+            {
+                "model_name": "by-model-id",
+                "litellm_params": {"model": f"bedrock/{route}{model}", "model_id": profile},
+                "model_info": {"id": "priced-profile-cache-deployment"},
+            }
+        ]
+    )
+    assert completion_cost(
+        model=model,
+        completion_response=ModelResponse(
+            model=model,
+            usage=Usage(
+                prompt_tokens=100,
+                completion_tokens=3,
+                total_tokens=103,
+                prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=80),
+            ),
+        ),
+        custom_llm_provider="bedrock",
+        custom_pricing=custom_pricing,
+        router_model_id="priced-profile-cache-deployment",
+        optional_params={"model_id": profile},
+    ) == pytest.approx(20 * 0.01 + 80 * 0.001 + 3 * 0.02)
+
+
+def test_bedrock_model_id_deployment_bills_cached_tokens_at_the_cache_price_its_profile_row_declares_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
+
+    model: Final = "anthropic.cache-only-profile-price-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/cache-only-price-test"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            model: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.03,
+                "output_cost_per_token": 0.04,
+                "cache_read_input_token_cost": 0.003,
+            },
+            f"bedrock/{profile}": {"litellm_provider": "bedrock", "cache_read_input_token_cost": 0.001},
+        },
+    )
+    Router(
+        model_list=[
+            {
+                "model_name": "by-model-id",
+                "litellm_params": {"model": f"bedrock/converse/{model}", "model_id": profile},
+                "model_info": {"id": "cache-only-profile-price-deployment"},
+            }
+        ]
+    )
+    assert completion_cost(
+        model=model,
+        completion_response=ModelResponse(
+            model=model,
+            usage=Usage(
+                prompt_tokens=100,
+                completion_tokens=3,
+                total_tokens=103,
+                prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=80),
+            ),
+        ),
+        custom_llm_provider="bedrock",
+        router_model_id="cache-only-profile-price-deployment",
+        optional_params={"model_id": profile},
+    ) == pytest.approx(20 * 0.03 + 80 * 0.001 + 3 * 0.04)
+
+
+@pytest.mark.parametrize(
+    ("profile_row", "registered_price", "flat_input_price"),
+    (
+        ({"input_cost_per_token": 0.01, "output_cost_per_token": 0.02}, None, 0.01),
+        ({"output_cost_per_token": 0.02}, 0.05, 0.05),
+    ),
+    ids=("profile_row_flat_price", "registered_flat_price"),
+)
+def test_bedrock_model_id_deployment_bills_a_long_prompt_at_the_flat_input_price_over_the_served_model_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+    profile_row: dict[str, float],
+    registered_price: float | None,
+    flat_input_price: float,
+) -> None:
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import ModelResponse, Usage
+
+    model: Final = "anthropic.flat-price-over-threshold-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/flat-over-threshold-test"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            model: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.03,
+                "input_cost_per_token_above_200k_tokens": 0.06,
+                "output_cost_per_token": 0.04,
+            },
+            f"bedrock/{profile}": {"litellm_provider": "bedrock", **profile_row},
+        },
+    )
+    if registered_price is not None:
+        litellm.register_model(
+            {model: {"litellm_provider": "bedrock", "input_cost_per_token": registered_price}},
+            persist_across_reloads=False,
+        )
+    Router(
+        model_list=[
+            {
+                "model_name": "by-model-id",
+                "litellm_params": {"model": f"bedrock/converse/{model}", "model_id": profile},
+                "model_info": {"id": "flat-over-threshold-deployment"},
+            }
+        ]
+    )
+    assert completion_cost(
+        model=model,
+        completion_response=ModelResponse(
+            model=model, usage=Usage(prompt_tokens=300_000, completion_tokens=3, total_tokens=300_003)
+        ),
+        custom_llm_provider="bedrock",
+        router_model_id="flat-over-threshold-deployment",
+        optional_params={"model_id": profile},
+    ) == pytest.approx(300_000 * flat_input_price + 3 * 0.02)
+
+
+@pytest.mark.parametrize("arn_deployment", ("listed first", "listed last", "absent"))
+def test_bedrock_deployment_with_its_profile_as_base_model_bills_the_served_model_cache_price_beside_an_arn_deployment(
+    monkeypatch: pytest.MonkeyPatch, arn_deployment: str
+) -> None:
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
+
+    model: Final = "anthropic.profile-base-model-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/base-model-test"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            model: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.03,
+                "output_cost_per_token": 0.04,
+                "cache_read_input_token_cost": 0.001,
+            },
+        },
+    )
+    by_model_id: Final = {
+        "model_name": "by-model-id",
+        "litellm_params": {"model": f"bedrock/converse/{model}", "model_id": profile},
+        "model_info": {
+            "id": "profile-base-model-deployment",
+            "base_model": f"bedrock/{profile}",
+            "input_cost_per_token": 0.01,
+            "output_cost_per_token": 0.02,
+        },
+    }
+    by_arn: Final = {
+        "model_name": "by-arn",
+        "litellm_params": {"model": f"bedrock/{profile}"},
+        "model_info": {"id": "profile-arn-deployment"},
+    }
+
+    def cost() -> float:
+        return completion_cost(
+            model=model,
+            completion_response=ModelResponse(
+                model=model,
+                usage=Usage(
+                    prompt_tokens=100,
+                    completion_tokens=3,
+                    total_tokens=103,
+                    prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=80),
+                ),
+            ),
+            custom_llm_provider="bedrock",
+            custom_pricing=True,
+            router_model_id="profile-base-model-deployment",
+        )
+
+    model_list: Final = {
+        "listed first": [by_arn, by_model_id],
+        "listed last": [by_model_id, by_arn],
+        "absent": [by_model_id],
+    }[arn_deployment]
+    router: Final = Router(model_list=model_list)
+    assert router.registry().has_deployment("profile-base-model-deployment")
+    assert cost() == pytest.approx(20 * 0.01 + 80 * 0.001 + 3 * 0.02)
+
+
+@pytest.mark.parametrize(
+    ("arn_route", "base_model_route"),
+    (("", ""), ("converse/", "converse/"), ("invoke/", "invoke/"), ("", "converse/"), ("converse/", "")),
+)
+def test_bedrock_deployment_with_its_profile_as_unpriced_base_model_bills_served_model_rates_beside_an_arn_deployment(
+    monkeypatch: pytest.MonkeyPatch, arn_route: str, base_model_route: str
+) -> None:
+    model: Final = "anthropic.profile-unpriced-base-model-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/unpriced-base-model-test"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            model: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.03,
+                "output_cost_per_token": 0.04,
+            },
+        },
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "by-arn",
+                "litellm_params": {"model": f"bedrock/{arn_route}{profile}"},
+                "model_info": {"id": "unpriced-profile-arn-deployment"},
+            },
+            {
+                "model_name": "by-base-model",
+                "litellm_params": {"model": f"bedrock/converse/{model}", "model_id": profile},
+                "model_info": {
+                    "id": "unpriced-profile-base-model-deployment",
+                    "base_model": f"bedrock/{base_model_route}{profile}",
+                },
+            },
+        ]
+    )
+
+    response: Final = router.completion(
+        model="by-base-model",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response=litellm.ModelResponse(
+            model=model, usage=litellm.Usage(prompt_tokens=100, completion_tokens=3, total_tokens=103)
+        ),
+    )
+
+    assert isinstance(response, litellm.ModelResponse)
+    assert response._hidden_params["response_cost"] == pytest.approx(100 * 0.03 + 3 * 0.04)
+
+
+@respx.mock
+def test_a_custom_rate_at_a_threshold_no_pricing_field_declares_is_billed_and_stays_off_the_wire() -> None:
+    rates: Final = {
+        "input_cost_per_token": 0.01,
+        "output_cost_per_token": 0.02,
+        "input_cost_per_token_above_256k_tokens": 0.03,
+        "output_cost_per_token_above_256k_tokens": 0.04,
+    }
+    upstream: Final = respx.post("https://tiered.example/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "tiered",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 300_000, "completion_tokens": 10, "total_tokens": 300_010},
+            },
+        )
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "tiered",
+                "litellm_params": {
+                    "model": "openai/tiered",
+                    "api_key": "sk-test",
+                    "api_base": "https://tiered.example/v1",
+                    **rates,
+                },
+                "model_info": {"id": "undeclared-threshold-deployment"},
+            }
+        ]
+    )
+
+    response: Final = router.completion(model="tiered", messages=[{"role": "user", "content": "hi"}])
+
+    assert isinstance(response, litellm.ModelResponse)
+    assert response._hidden_params["response_cost"] == pytest.approx(300_000 * 0.03 + 10 * 0.04)
+    assert json.loads(upstream.calls.last.request.content) == {
+        "model": "tiered",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+
+
+@pytest.mark.parametrize("arn_deployment", ("listed first", "listed last", "absent"))
+def test_bedrock_profile_row_keyed_by_the_bare_arn_prices_model_id_and_base_model_deployments_in_any_load_order(
+    monkeypatch: pytest.MonkeyPatch, arn_deployment: str
+) -> None:
+    model: Final = "anthropic.bare-arn-row-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/bare-arn-row-test"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            model: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.03,
+                "output_cost_per_token": 0.04,
+            },
+            profile: {"litellm_provider": "bedrock", "input_cost_per_token": 0.01, "output_cost_per_token": 0.02},
+        },
+    )
+    by_arn: Final = {
+        "model_name": "by-arn",
+        "litellm_params": {"model": f"bedrock/{profile}"},
+        "model_info": {"id": "bare-row-arn"},
+    }
+    profile_deployments: Final = [
+        {
+            "model_name": "by-model-id",
+            "litellm_params": {"model": f"bedrock/converse/{model}", "model_id": profile},
+            "model_info": {"id": "bare-row-model-id"},
+        },
+        {
+            "model_name": "by-base-model",
+            "litellm_params": {"model": f"bedrock/converse/{model}", "model_id": profile},
+            "model_info": {"id": "bare-row-base-model", "base_model": f"bedrock/{profile}"},
+        },
+    ]
+    router: Final = Router(
+        model_list={
+            "listed first": [by_arn, *profile_deployments],
+            "listed last": [*profile_deployments, by_arn],
+            "absent": profile_deployments,
+        }[arn_deployment]
+    )
+
+    def bill(model_group: str) -> float:
+        response: Final = router.completion(
+            model=model_group,
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response=litellm.ModelResponse(
+                model=model, usage=litellm.Usage(prompt_tokens=100, completion_tokens=3, total_tokens=103)
+            ),
+        )
+        assert isinstance(response, litellm.ModelResponse)
+        return response._hidden_params["response_cost"]
+
+    group: Final = router.get_model_group_info("by-model-id")
+    assert group is not None
+    assert (group.input_cost_per_token, group.output_cost_per_token) == pytest.approx((0.01, 0.02))
+    assert bill("by-model-id") == pytest.approx(100 * 0.01 + 3 * 0.02)
+    assert bill("by-base-model") == pytest.approx(100 * 0.01 + 3 * 0.02)
+
+
+@pytest.mark.parametrize("arn_deployment", ("listed first", "listed last", "absent"))
+@pytest.mark.parametrize("base_model_route", ("bedrock/", ""))
+@pytest.mark.parametrize("route", ("bedrock/", "bedrock/converse/"))
+def test_bedrock_base_model_naming_a_profile_arn_priced_by_its_bare_row_bills_and_estimates_at_the_profile_prices(
+    monkeypatch: pytest.MonkeyPatch, route: str, base_model_route: str, arn_deployment: str
+) -> None:
+    model: Final = "anthropic.prefixed-arn-row-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/prefixed-arn-row-test"
+    base_model: Final = f"{base_model_route}{profile}"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **_bedrock_served_model_cost(model),
+            profile: {"litellm_provider": "bedrock", "input_cost_per_token": 0.01, "output_cost_per_token": 0.02},
+        },
+    )
+    by_arn: Final = {
+        "model_name": "by-arn",
+        "litellm_params": {"model": f"bedrock/{profile}"},
+        "model_info": {"id": "prefixed-arn-row-arn"},
+    }
+    by_base_model: Final = {
+        "model_name": "by-base-model",
+        "litellm_params": {"model": f"{route}{model}"},
+        "model_info": {"id": "prefixed-arn-row-base-model", "base_model": base_model},
+    }
+    router: Final = Router(
+        model_list={
+            "listed first": [by_arn, by_base_model],
+            "listed last": [by_base_model, by_arn],
+            "absent": [by_base_model],
+        }[arn_deployment]
+    )
+
+    assert _mock_completion(router, "by-base-model", model) == pytest.approx(100 * 0.01 + 3 * 0.02)
+    assert _estimated_input_cost(
+        {"model": f"{route}{model}", "custom_llm_provider": "bedrock", "call_type": "completion"},
+        100,
+        "prefixed-arn-row-base-model",
+        base_model,
+    ) == pytest.approx(100 * 0.01)
+
+
+@pytest.mark.parametrize(
+    "profile_prices",
+    ({"input_cost_per_token": 0.01, "output_cost_per_token": 0.02}, {"cache_read_input_token_cost": 0.005}),
+    ids=("input and output prices", "cache read price only"),
+)
+@pytest.mark.parametrize("base_model_route", ("bedrock/", ""))
+@pytest.mark.parametrize("with_model_id", (True, False))
+def test_bedrock_base_model_naming_a_partly_priced_profile_bills_like_any_other_base_model(
+    monkeypatch: pytest.MonkeyPatch,
+    profile_prices: dict[str, float],
+    base_model_route: str,
+    with_model_id: bool,
+) -> None:
+    model: Final = "anthropic.partial-profile-row-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/partial-row-test"
+    plain_base_model: Final = "partial-profile-row-plain-name"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **_bedrock_served_model_cost(model),
+            profile: {"litellm_provider": "bedrock", "mode": "chat", **profile_prices},
+            plain_base_model: {"litellm_provider": "bedrock", "mode": "chat", **profile_prices},
+        },
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "by-plain-base-model",
+                "litellm_params": {"model": f"bedrock/converse/{model}"},
+                "model_info": {"id": "partial-row-plain-base-model", "base_model": plain_base_model},
+            },
+            {
+                "model_name": "by-base-model",
+                "litellm_params": {
+                    "model": f"bedrock/converse/{model}",
+                    **({"model_id": profile} if with_model_id else {}),
+                },
+                "model_info": {"id": "partial-row-base-model", "base_model": f"{base_model_route}{profile}"},
+            },
+        ]
+    )
+
+    plain_bill: Final = _mock_completion(router, "by-plain-base-model", model, cached_tokens=50)
+    assert plain_bill > 0
+    assert _mock_completion(router, "by-base-model", model, cached_tokens=50) == pytest.approx(plain_bill)
+
+
+@pytest.mark.parametrize("limited_first", (True, False))
+def test_a_token_limit_on_a_bedrock_profile_arn_deployment_stays_off_its_converse_sibling(
+    monkeypatch: pytest.MonkeyPatch, limited_first: bool
+) -> None:
+    model: Final = "anthropic.arn-limit-spread-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/limit-spread-test"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **_bedrock_served_model_cost(model),
+            profile: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.01,
+                "output_cost_per_token": 0.02,
+            },
+        },
+    )
+    limited: Final = {
+        "model_name": "limited",
+        "litellm_params": {"model": f"bedrock/{profile}"},
+        "model_info": {"id": "limit-spread-limited", "max_input_tokens": 10},
+    }
+    siblings: Final = [
+        {
+            "model_name": "open",
+            "litellm_params": {"model": f"bedrock/converse/{profile}"},
+            "model_info": {"id": "limit-spread-open"},
+        },
+        {
+            "model_name": "by-base-model",
+            "litellm_params": {"model": f"bedrock/converse/{model}"},
+            "model_info": {"id": "limit-spread-base-model", "base_model": f"bedrock/{profile}"},
+        },
+    ]
+    router: Final = Router(
+        model_list=[limited, *siblings] if limited_first else [*siblings, limited], enable_pre_call_checks=True
+    )
+    long_prompt: Final = [{"role": "user", "content": " ".join(["word"] * 200)}]
+
+    with pytest.raises(litellm.ContextWindowExceededError):
+        router.completion(model="limited", messages=long_prompt, mock_response="ok")
+    assert isinstance(router.completion(model="open", messages=long_prompt, mock_response="ok"), litellm.ModelResponse)
+    assert _mock_completion(router, "by-base-model", model) == pytest.approx(100 * 0.01 + 3 * 0.02)
+
+
+def _bedrock_served_model_cost(model: str) -> dict[str, object]:
+    return {
+        **litellm.model_cost,
+        model: {
+            "litellm_provider": "bedrock",
+            "mode": "chat",
+            "input_cost_per_token": 0.03,
+            "output_cost_per_token": 0.04,
+            "cache_read_input_token_cost": 0.001,
+        },
+    }
+
+
+def _mock_completion(router: Router, model_group: str, model: str, cached_tokens: int = 0) -> float:
+    from litellm.types.utils import PromptTokensDetailsWrapper
+
+    response: Final = router.completion(
+        model=model_group,
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response=litellm.ModelResponse(
+            model=model,
+            usage=litellm.Usage(
+                prompt_tokens=100,
+                completion_tokens=3,
+                total_tokens=103,
+                prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=cached_tokens),
+            ),
+        ),
+    )
+    assert isinstance(response, litellm.ModelResponse)
+    return response._hidden_params["response_cost"]
+
+
+@pytest.mark.parametrize("base_model_field", ("model_info", "litellm_params"))
+def test_bedrock_deployment_with_its_unpriced_profile_as_base_model_shows_served_prices_on_every_surface(
+    monkeypatch: pytest.MonkeyPatch, base_model_field: str
+) -> None:
+    from litellm.proxy.proxy_server import get_litellm_model_info
+    from litellm.proxy.spend_tracking.budget_reservation import estimate_request_max_cost
+    from litellm.proxy.utils import _estimated_input_cost
+
+    model: Final = "anthropic.unpriced-profile-surfaces-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/surfaces-test"
+    base_model: Final = f"bedrock/{profile}"
+    monkeypatch.setattr(litellm, "model_cost", _bedrock_served_model_cost(model))
+    router: Final = Router(
+        model_list=[
+            {"model_name": "by-arn", "litellm_params": {"model": base_model}, "model_info": {"id": "surfaces-arn"}},
+            {
+                "model_name": "by-model-id",
+                "litellm_params": {"model": f"bedrock/converse/{model}", "model_id": profile},
+                "model_info": {"id": "surfaces-model-id"},
+            },
+            {
+                "model_name": "by-base-model",
+                "litellm_params": {
+                    "model": f"bedrock/converse/{model}",
+                    "model_id": profile,
+                    **({"base_model": base_model} if base_model_field == "litellm_params" else {}),
+                },
+                "model_info": {
+                    "id": "surfaces-base-model",
+                    **({"base_model": base_model} if base_model_field == "model_info" else {}),
+                },
+            },
+        ]
+    )
+
+    def surfaces(model_group: str, deployment_id: str, deployment_base_model: str | None) -> tuple[float, ...]:
+        group: Final = router.registry().group(model_group)
+        deployment: Final = router.registry().deployment(deployment_id)
+        assert group is not None and deployment is not None
+        model_info: Final = get_litellm_model_info(deployment.to_json(exclude_none=True))
+        max_cost: Final = estimate_request_max_cost(
+            {"model": model_group, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100},
+            "/chat/completions",
+            router,
+        )
+        assert max_cost is not None
+        return (
+            group.input_cost_per_token or 0.0,
+            group.output_cost_per_token or 0.0,
+            cast(float, model_info.get("input_cost_per_token")),
+            cast(float, model_info.get("output_cost_per_token")),
+            max_cost,
+            _estimated_input_cost(
+                {"model": f"bedrock/converse/{model}", "custom_llm_provider": "bedrock", "call_type": "completion"},
+                100,
+                deployment_id,
+                deployment_base_model,
+            ),
+        )
+
+    served: Final = surfaces("by-model-id", "surfaces-model-id", None)
+    assert served[:4] == pytest.approx((0.03, 0.04, 0.03, 0.04))
+    assert served[5] == pytest.approx(100 * 0.03)
+    assert surfaces("by-base-model", "surfaces-base-model", base_model) == pytest.approx(served)
+
+
+@pytest.mark.parametrize("base_model_route", ("bedrock/", ""))
+def test_bedrock_deployment_with_a_priced_profile_as_base_model_shows_the_profile_prices_on_every_surface(
+    monkeypatch: pytest.MonkeyPatch, base_model_route: str
+) -> None:
+    from litellm.proxy.proxy_server import get_litellm_model_info
+    from litellm.proxy.spend_tracking.budget_reservation import estimate_request_max_cost
+
+    model: Final = "anthropic.priced-profile-surfaces-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/priced-surfaces-test"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **_bedrock_served_model_cost(model),
+            profile: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.01,
+                "output_cost_per_token": 0.02,
+            },
+        },
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "by-base-model",
+                "litellm_params": {"model": f"bedrock/converse/{model}"},
+                "model_info": {"id": "priced-surfaces-base-model", "base_model": f"{base_model_route}{profile}"},
+            },
+            {
+                "model_name": "by-custom-price",
+                "litellm_params": {
+                    "model": f"bedrock/converse/{model}",
+                    "input_cost_per_token": 0.01,
+                    "output_cost_per_token": 0.02,
+                },
+                "model_info": {"id": "priced-surfaces-custom-price"},
+            },
+        ]
+    )
+
+    def max_cost(model_group: str) -> float | None:
+        return estimate_request_max_cost(
+            {"model": model_group, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100},
+            "/chat/completions",
+            router,
+        )
+
+    group: Final = router.registry().group("by-base-model")
+    deployment: Final = router.registry().deployment("priced-surfaces-base-model")
+    assert group is not None and deployment is not None
+    model_info: Final = get_litellm_model_info(deployment.to_json(exclude_none=True))
+
+    assert (group.input_cost_per_token, group.output_cost_per_token) == pytest.approx((0.01, 0.02))
+    assert (model_info.get("input_cost_per_token"), model_info.get("output_cost_per_token")) == pytest.approx(
+        (0.01, 0.02)
+    )
+    assert max_cost("by-base-model") == pytest.approx(max_cost("by-custom-price"))
+
+
+@pytest.mark.parametrize("arn_deployment", (True, False))
+def test_bedrock_unpriced_profile_as_base_model_keeps_the_served_region_price(
+    monkeypatch: pytest.MonkeyPatch, arn_deployment: bool
+) -> None:
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import ModelResponse, Usage
+
+    model: Final = "anthropic.govcloud-profile-test"
+    profile: Final = "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:application-inference-profile/govcloud-test"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            model: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.01,
+                "output_cost_per_token": 0.02,
+            },
+            f"bedrock/us-gov-west-1/{model}": {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.03,
+                "output_cost_per_token": 0.04,
+            },
+        },
+    )
+    if arn_deployment:
+        Router(model_list=[{"model_name": "by-arn", "litellm_params": {"model": f"bedrock/{profile}"}}])
+
+    def cost(base_model: str | None) -> float:
+        response: Final = ModelResponse(
+            model=model, usage=Usage(prompt_tokens=100, completion_tokens=3, total_tokens=103)
+        )
+        response._hidden_params = {"region_name": "us-gov-west-1"}
+        return completion_cost(
+            model=model, completion_response=response, custom_llm_provider="bedrock", base_model=base_model
+        )
+
+    assert cost(None) == pytest.approx(100 * 0.03 + 3 * 0.04)
+    assert cost(f"bedrock/{profile}") == pytest.approx(cost(None))
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    (
+        ("openai/served-beside-unpriced-base-model-test", "openai/unpriced-base-model-test"),
+        (
+            "bedrock/converse/anthropic.served-beside-unpriced-base-model-test",
+            "bedrock/anthropic.unpriced-base-model-test",
+        ),
+    ),
+    ids=("openai", "bedrock_non_arn"),
+)
+def test_deployment_whose_base_model_is_an_unpriced_row_other_than_a_bedrock_arn_bills_that_row(
+    monkeypatch: pytest.MonkeyPatch, model: str, base_model: str
+) -> None:
+    provider: Final = model.split("/", 1)[0]
+    served: Final = model.rsplit("/", 1)[-1]
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            served: {
+                "litellm_provider": provider,
+                "mode": "chat",
+                "input_cost_per_token": 0.03,
+                "output_cost_per_token": 0.04,
+            },
+            base_model: {"litellm_provider": provider, "mode": "chat"},
+        },
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "by-base-model",
+                "litellm_params": {"model": model, "api_key": "sk-test"},
+                "model_info": {"id": "unpriced-row-base-model-deployment", "base_model": base_model},
+            }
+        ]
+    )
+
+    assert _mock_completion(router, "by-base-model", served) == 0.0
+
+
+@pytest.mark.parametrize("profile_mode", ({}, {"mode": "image_edit"}), ids=("no_mode", "image_edit_mode"))
+def test_bedrock_profile_row_outside_chat_mode_bills_its_declared_prices_with_registered_served_prices(
+    monkeypatch: pytest.MonkeyPatch, profile_mode: dict[str, object]
+) -> None:
+    model: Final = "anthropic.non-chat-profile-request-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/non-chat-request-test"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            f"bedrock/{profile}": {
+                "litellm_provider": "bedrock",
+                **profile_mode,
+                "input_cost_per_token": 0.05,
+                "cache_read_input_token_cost": 0.005,
+            },
+        },
+    )
+    litellm.register_model(
+        {
+            model: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.03,
+                "output_cost_per_token": 0.04,
+            }
+        },
+        persist_across_reloads=False,
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "by-model-id",
+                "litellm_params": {"model": f"bedrock/converse/{model}", "model_id": profile},
+                "model_info": {"id": "non-chat-profile-deployment"},
+            }
+        ]
+    )
+
+    assert _mock_completion(router, "by-model-id", model, cached_tokens=80) == pytest.approx(
+        20 * 0.03 + 80 * 0.005 + 3 * 0.04
+    )
+
+
+def test_bedrock_model_id_deployment_bills_a_zero_price_its_profile_row_declares(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
+
+    model: Final = "anthropic.zero-price-profile-row-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/zero-price-row-test"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **_bedrock_served_model_cost(model),
+            f"bedrock/{profile}": {"litellm_provider": "bedrock", "mode": "chat", "cache_read_input_token_cost": 0},
+        },
+    )
+    Router(
+        model_list=[
+            {
+                "model_name": "by-model-id",
+                "litellm_params": {"model": f"bedrock/converse/{model}", "model_id": profile},
+                "model_info": {
+                    "id": "zero-price-profile-deployment",
+                    "input_cost_per_token": 0.01,
+                    "output_cost_per_token": 0.02,
+                },
+            }
+        ]
+    )
+
+    assert completion_cost(
+        model=model,
+        completion_response=ModelResponse(
+            model=model,
+            usage=Usage(
+                prompt_tokens=100,
+                completion_tokens=3,
+                total_tokens=103,
+                prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=80),
+            ),
+        ),
+        custom_llm_provider="bedrock",
+        custom_pricing=True,
+        router_model_id="zero-price-profile-deployment",
+    ) == pytest.approx(20 * 0.01 + 3 * 0.02)
+
+
+def test_bedrock_deployment_with_a_zero_priced_profile_as_base_model_bills_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = "anthropic.zero-priced-profile-base-model-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/zero-priced-base-model-test"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **_bedrock_served_model_cost(model),
+            f"bedrock/{profile}": {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0,
+                "output_cost_per_token": 0,
+            },
+        },
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "by-base-model",
+                "litellm_params": {"model": f"bedrock/converse/{model}", "model_id": profile},
+                "model_info": {"id": "zero-priced-profile-base-model-deployment", "base_model": f"bedrock/{profile}"},
+            }
+        ]
+    )
+
+    assert _mock_completion(router, "by-base-model", model) == 0.0
 
 
 def test_partial_custom_pricing_inherits_builtin_cache_pricing():
@@ -1635,7 +3766,7 @@ def test_router_completion_uses_backend_ultrafast_long_context_rates() -> None:
 
 
 @pytest.mark.parametrize("ptu_enabled", (True, False))
-def test_ptu_service_tier_pricing_is_disabled_only_when_attribution_is_enabled(
+def test_ptu_service_tier_traffic_is_billed_per_token_only_when_attribution_is_off(
     monkeypatch: pytest.MonkeyPatch, ptu_enabled: bool
 ) -> None:
     model_id: Final = f"ptu-tier-deployment-{ptu_enabled}"
@@ -1660,15 +3791,6 @@ def test_ptu_service_tier_pricing_is_disabled_only_when_attribution_is_enabled(
                 }
             ]
         )
-        registered: Final = litellm.model_cost[model_id]
-        tier_fields: Final = tuple(
-            field for field in _TIER_BACKEND_ENTRY if field.endswith(SERVICE_TIER_COST_KEY_SUFFIXES)
-        )
-        if ptu_enabled:
-            assert all(field not in registered for field in tier_fields)
-        else:
-            assert all(field in registered for field in tier_fields)
-
         response: Final = router.completion(
             model=f"ptu-tier-model-{ptu_enabled}",
             messages=[{"role": "user", "content": "ptu service tier pricing"}],
@@ -1775,7 +3897,7 @@ def test_custom_pricing_field_denylist_covers_all_builtin_pricing_fields():
 
     from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfoBase
 
-    pricing_markers = ("cost", "price", "uplift", "vector_size", "tiered_pricing")
+    pricing_markers = ("cost", "price", "uplift", "multiplier", "vector_size", "tiered_pricing")
     builtin_pricing_fields = {
         name for name in typing.get_type_hints(ModelInfoBase) if any(marker in name for marker in pricing_markers)
     }
@@ -1786,6 +3908,84 @@ def test_custom_pricing_field_denylist_covers_all_builtin_pricing_fields():
         "ModelInfoBase pricing fields missing from CustomPricingLiteLLMParams; "
         f"these would leak into shared backend keys: {uncovered}"
     )
+
+
+@pytest.mark.parametrize(
+    "own_pricing",
+    [
+        pytest.param({}, id="discount-only"),
+        pytest.param({"input_cost_per_token": 4e-6}, id="with-input-rate"),
+        pytest.param({"input_cost_per_token_priority": 9e-6}, id="with-priority-rate"),
+        pytest.param({"regional_processing_uplift_multiplier_eu": 1.1}, id="with-uplift"),
+    ],
+)
+@pytest.mark.parametrize("window, discount", [("2h", 0.75), ("8h", 0.5)])
+@pytest.mark.parametrize("discounted_first", [True, False], ids=["discounted-first", "discounted-last"])
+@pytest.mark.asyncio
+async def test_background_window_discount_stays_on_the_deployment_that_set_it(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    discounted_first: bool,
+    window: str,
+    discount: float,
+    own_pricing: Mapping[str, float],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    backend_model: Final = "openai/window-discount-shared"
+    deployments: Final = {
+        "window-discounted": {f"background_completion_window_discount_multiplier_{window}": discount, **own_pricing},
+        "window-plain": {},
+    }
+    saved_entries: Final = {key: copy.deepcopy(litellm.model_cost.get(key)) for key in (backend_model, *deployments)}
+    respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "resp_window",
+                "object": "response",
+                "created_at": 1,
+                "status": "completed",
+                "model": "window-discount-shared",
+                "output": [],
+                "usage": {"input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100},
+            },
+        )
+    )
+    try:
+        litellm.model_cost[backend_model] = {
+            "litellm_provider": "openai",
+            "mode": "responses",
+            "input_cost_per_token": 4e-6,
+            "output_cost_per_token": 8e-6,
+        }
+        publish(litellm.model_cost)
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": name,
+                    "litellm_params": {"model": backend_model, "api_key": "<API_KEY>"},
+                    "model_info": {"id": name, **deployments[name]},
+                }
+                for name in sorted(deployments, reverse=not discounted_first)
+            ]
+        )
+        request: Final = {
+            "input": "hi",
+            "background": True,
+            "background_options": {"completion_window": window},
+        }
+
+        plain: Final = await router.aresponses(model="window-plain", **request)
+        sdk: Final = await litellm.aresponses(model=backend_model, api_key="<API_KEY>", **request)
+        discounted: Final = await router.aresponses(model="window-discounted", **request)
+
+        standard_cost: Final = 1000 * 4e-6 + 100 * 8e-6
+        assert plain._hidden_params["response_cost"] == pytest.approx(standard_cost)
+        assert sdk._hidden_params["response_cost"] == pytest.approx(standard_cost)
+        assert discounted._hidden_params["response_cost"] == pytest.approx(standard_cost * discount)
+    finally:
+        _restore_model_cost_entries(saved_entries)
 
 
 def test_tiered_pricing_override_isolated_from_sibling_via_model_info_lookup():
@@ -2001,7 +4201,7 @@ def test_add_deployment_does_not_leak_custom_metadata_to_shared_backend_key():
 
 def test_shared_backend_model_info_keeps_schema_fields_and_drops_the_rest():
     """Unit test of the whitelist helper: cost-map schema fields survive,
-    custom pricing overrides and per-deployment metadata do not.
+    custom pricing overrides, token and rate limits, and per-deployment metadata do not.
     """
     from litellm.types.utils import shared_backend_model_info
 
@@ -2010,6 +4210,10 @@ def test_shared_backend_model_info_keeps_schema_fields_and_drops_the_rest():
             "mode": "chat",
             "litellm_provider": "openai",
             "max_tokens": 128000,
+            "max_input_tokens": 64000,
+            "max_output_tokens": 16000,
+            "tpm": 1234,
+            "rpm": 56,
             "supports_vision": True,
             "supported_endpoints": ["/v1/responses"],
             "use_openai_responses_path": True,
@@ -2026,7 +4230,6 @@ def test_shared_backend_model_info_keeps_schema_fields_and_drops_the_rest():
     assert filtered == {
         "mode": "chat",
         "litellm_provider": "openai",
-        "max_tokens": 128000,
         "supports_vision": True,
         "supported_endpoints": ["/v1/responses"],
         "use_openai_responses_path": True,
@@ -2155,72 +4358,755 @@ def test_token_limits_stay_on_the_deployment_that_set_them(override_first: bool)
         litellm.get_model_info.cache_clear()
 
 
-def test_unknown_backend_token_limits_still_fill_the_shared_key() -> None:
-    backend_model: Final = "hosted_vllm/somelab.lit4544-unmapped-token-limits"
-    first_id: Final = "unknown-token-limit-first-deployment"
-    second_id: Final = "unknown-token-limit-second-deployment"
-    token_fields: Final = ("max_input_tokens", "max_output_tokens", "max_tokens")
-    first_limits: Final = {"max_input_tokens": 4321, "max_output_tokens": 987, "max_tokens": 987}
-    second_limits: Final = {"max_input_tokens": 1234, "max_output_tokens": 456, "max_tokens": 456}
+_TOKEN_LIMIT_FIELDS: Final = ("max_input_tokens", "max_output_tokens", "max_tokens")
+_NO_TOKEN_LIMITS: Final = MappingProxyType(dict.fromkeys(_TOKEN_LIMIT_FIELDS))
+_UNMAPPED_BACKEND: Final = "hosted_vllm/somelab.lit4544-unmapped-token-limits"
+
+
+def _token_limits(model_info: Mapping[str, object]) -> Mapping[str, object]:
+    return {field: model_info.get(field) for field in _TOKEN_LIMIT_FIELDS}
+
+
+def _unmapped_deployment(name: str, model_id: str, **model_info: object) -> DeploymentTypedDict:
+    return {
+        "model_name": name,
+        "litellm_params": {"model": _UNMAPPED_BACKEND, "api_key": "fake-key"},
+        "model_info": {"id": model_id, **model_info},
+    }
+
+
+@pytest.mark.parametrize("capped_first", [True, False], ids=["capped-first", "capped-last"])
+def test_unmapped_backend_token_limits_stay_on_the_deployment_that_set_them(capped_first: bool) -> None:
+    capped_limits: Final = {"max_input_tokens": 4321, "max_output_tokens": 987, "max_tokens": 987}
+    capped: Final = _unmapped_deployment("unmapped-capped", "unmapped-capped-deployment", **capped_limits)
+    plain: Final = _unmapped_deployment("unmapped-plain", "unmapped-plain-deployment")
     model_keys: Final = {
-        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (backend_model, first_id, second_id)
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (_UNMAPPED_BACKEND, "unmapped-capped-deployment", "unmapped-plain-deployment")
     }
     try:
-        Router(
-            model_list=[
-                {
-                    "model_name": "unknown-token-limit-first",
-                    "litellm_params": {"model": backend_model, "api_key": "fake-key"},
-                    "model_info": {"id": first_id, **first_limits},
-                },
-                {
-                    "model_name": "unknown-token-limit-second",
-                    "litellm_params": {"model": backend_model, "api_key": "fake-key"},
-                    "model_info": {"id": second_id, **second_limits},
-                },
-            ]
-        )
+        registry: Final = Router(model_list=[capped, plain] if capped_first else [plain, capped]).registry()
+        litellm.get_model_info.cache_clear()
 
-        assert {
-            field: (litellm.model_cost.get(backend_model) or {}).get(field) for field in token_fields
-        } == second_limits
-        assert {field: litellm.get_model_info(first_id).get(field) for field in token_fields} == first_limits
-        assert {field: litellm.get_model_info(second_id).get(field) for field in token_fields} == second_limits
+        assert _token_limits(litellm.get_model_info(_UNMAPPED_BACKEND)) == _NO_TOKEN_LIMITS
+        assert (
+            _token_limits(
+                registry.router_model_info(
+                    deployment=None, received_model_name="unmapped-plain", id="unmapped-plain-deployment"
+                )
+            )
+            == _NO_TOKEN_LIMITS
+        )
+        assert (
+            _token_limits(
+                registry.router_model_info(
+                    deployment=None, received_model_name="unmapped-capped", id="unmapped-capped-deployment"
+                )
+            )
+            == capped_limits
+        )
     finally:
         _restore_model_cost_entries(model_keys)
         litellm.get_model_info.cache_clear()
 
 
-def test_unknown_backend_token_limit_updates_when_deployment_is_upserted() -> None:
-    backend_model: Final = "hosted_vllm/somelab.lit4544-token-limit-update"
-    model_id: Final = "unknown-token-limit-updated-deployment"
-    model_keys: Final = {key: copy.deepcopy(litellm.model_cost.get(key)) for key in (backend_model, model_id)}
+def test_an_unmapped_deployment_reports_max_tokens_from_its_own_limits_and_its_sibling_none() -> None:
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (_UNMAPPED_BACKEND, "unmapped-capped-deployment", "unmapped-plain-deployment")
+    }
     try:
-        deployment: Final = Deployment(
-            model_name="unknown-token-limit-update",
-            litellm_params=LiteLLM_Params(
-                model=backend_model,
-                api_base="https://unknown-model.test/v1",
-                api_key="fake-key",
-            ),
-            model_info=ModelInfo(id=model_id, max_output_tokens=999),
-        )
-        router: Final = Router(model_list=[deployment.to_json()])
-        assert (litellm.model_cost.get(backend_model) or {}).get("max_output_tokens") == 999
-
-        router.upsert_deployment(
-            Deployment(
-                model_name="unknown-token-limit-update",
-                litellm_params=LiteLLM_Params(
-                    model=backend_model,
-                    api_base="https://unknown-model.test/v1",
-                    api_key="fake-key",
+        registry: Final = Router(
+            model_list=[
+                _unmapped_deployment(
+                    "unmapped-capped", "unmapped-capped-deployment", max_input_tokens=60, max_output_tokens=30
                 ),
-                model_info=ModelInfo(id=model_id, max_output_tokens=1500),
-            )
+                _unmapped_deployment("unmapped-plain", "unmapped-plain-deployment"),
+            ]
+        ).registry()
+
+        def reported_max_tokens(name: str) -> object:
+            return registry.router_model_info(deployment=None, received_model_name=name, id=f"{name}-deployment")[
+                "max_tokens"
+            ]
+
+        assert (reported_max_tokens("unmapped-capped"), reported_max_tokens("unmapped-plain")) == (30, None)
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "written, listed", [("1.5", 1), ("1e9", 1_000_000_000)], ids=["decimal-string", "exponent-string"]
+)
+def test_a_deployments_numeric_string_limit_is_listed_as_the_number_it_spells(written: str, listed: int) -> None:
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (_UNMAPPED_BACKEND, "unmapped-string-limit-deployment")
+    }
+    try:
+        registry: Final = Router(
+            model_list=[
+                _unmapped_deployment(
+                    "unmapped-string-limit",
+                    "unmapped-string-limit-deployment",
+                    max_input_tokens=written,
+                    max_output_tokens=written,
+                )
+            ]
+        ).registry()
+
+        listing: Final = registry.group("unmapped-string-limit", field="listing_info")
+
+        assert listing is not None
+        assert (listing.max_input_tokens, listing.max_output_tokens) == (listed, listed)
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+def test_unmapped_backend_deployments_with_different_limits_each_keep_their_own() -> None:
+    first_limits: Final = {"max_input_tokens": 4321, "max_output_tokens": 987, "max_tokens": 987}
+    second_limits: Final = {"max_input_tokens": 1234, "max_output_tokens": 456, "max_tokens": 456}
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (_UNMAPPED_BACKEND, "unmapped-first-deployment", "unmapped-second-deployment")
+    }
+    try:
+        Router(
+            model_list=[
+                _unmapped_deployment("unmapped-first", "unmapped-first-deployment", **first_limits),
+                _unmapped_deployment("unmapped-second", "unmapped-second-deployment", **second_limits),
+            ]
+        )
+        litellm.get_model_info.cache_clear()
+
+        assert _token_limits(litellm.get_model_info(_UNMAPPED_BACKEND)) == _NO_TOKEN_LIMITS
+        assert _token_limits(litellm.get_model_info("unmapped-first-deployment")) == first_limits
+        assert _token_limits(litellm.get_model_info("unmapped-second-deployment")) == second_limits
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+def test_unmapped_backend_token_limit_updates_on_its_own_deployment_when_upserted() -> None:
+    model_id: Final = "unmapped-token-limit-updated-deployment"
+    model_keys: Final = {key: copy.deepcopy(litellm.model_cost.get(key)) for key in (_UNMAPPED_BACKEND, model_id)}
+
+    def deployment(max_output_tokens: int) -> Deployment:
+        return Deployment(
+            model_name="unmapped-token-limit-update",
+            litellm_params=LiteLLM_Params(
+                model=_UNMAPPED_BACKEND, api_base="https://unknown-model.test/v1", api_key="fake-key"
+            ),
+            model_info=ModelInfo(id=model_id, max_output_tokens=max_output_tokens),
         )
 
-        assert (litellm.model_cost.get(backend_model) or {}).get("max_output_tokens") == 1500
+    try:
+        router: Final = Router(model_list=[deployment(999).to_json()])
+        router.apply(ChangeSet(upsert=[deployment(1500)]))
+        litellm.get_model_info.cache_clear()
+
+        assert (
+            router.registry().router_model_info(
+                deployment=None, received_model_name="unmapped-token-limit-update", id=model_id
+            )["max_output_tokens"]
+            == 1500
+        )
+        assert litellm.get_model_info(_UNMAPPED_BACKEND)["max_output_tokens"] is None
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+def test_deleting_one_of_two_unmapped_deployments_leaves_no_limit_on_the_shared_key() -> None:
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (_UNMAPPED_BACKEND, "unmapped-deleted-deployment", "unmapped-kept-deployment")
+    }
+    try:
+        router: Final = Router(
+            model_list=[
+                _unmapped_deployment("unmapped-deleted", "unmapped-deleted-deployment", max_output_tokens=777),
+                _unmapped_deployment("unmapped-kept", "unmapped-kept-deployment"),
+            ]
+        )
+        router.apply(ChangeSet(delete=["unmapped-deleted-deployment"]))
+        litellm.get_model_info.cache_clear()
+
+        assert litellm.get_max_tokens(_UNMAPPED_BACKEND) is None
+        assert (
+            router.registry().router_model_info(
+                deployment=None, received_model_name="unmapped-kept", id="unmapped-kept-deployment"
+            )["max_tokens"]
+            is None
+        )
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.parametrize("own_limit", [30, "30", 30.0, "3e1"], ids=["int", "quoted", "decimal", "exponent-string"])
+def test_modify_params_clamps_max_tokens_to_each_unmapped_deployments_own_limit(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, own_limit: object
+) -> None:
+    api_base: Final = "http://localhost:12362/v1"
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-clamped",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "unmapped",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    monkeypatch.setattr(litellm, "modify_params", True)
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (_UNMAPPED_BACKEND, "unmapped-clamped-deployment", "unmapped-unclamped-deployment")
+    }
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "unmapped-clamped",
+                    "litellm_params": {"model": _UNMAPPED_BACKEND, "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {"id": "unmapped-clamped-deployment", "max_output_tokens": own_limit},
+                },
+                {
+                    "model_name": "unmapped-unclamped",
+                    "litellm_params": {"model": _UNMAPPED_BACKEND, "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {"id": "unmapped-unclamped-deployment"},
+                },
+            ]
+        )
+        messages: Final = [{"role": "user", "content": "hi"}]
+
+        router.completion(model="unmapped-clamped", messages=messages, max_tokens=4000)
+        router.completion(model="unmapped-unclamped", messages=messages, max_tokens=4000)
+
+        assert [json.loads(call.request.content)["max_tokens"] for call in route.calls] == [30, 4000]
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.parametrize("own_limit", [None, 30], ids=["no-own-limit", "own-limit"])
+def test_modify_params_clamps_a_self_hosted_namesake_of_a_catalog_model_by_the_catalog(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, own_limit: int | None
+) -> None:
+    api_base: Final = "http://localhost:12364/v1"
+    backend_model: Final = "hosted_vllm/gpt-4.1-mini"
+    catalog_max_output_tokens: Final = litellm.get_max_tokens("gpt-4.1-mini")
+    assert catalog_max_output_tokens is not None
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-namesake",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "gpt-4.1-mini",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    monkeypatch.setattr(litellm, "modify_params", True)
+    namesake: Final = {
+        "model_name": "namesake",
+        "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+        "model_info": {"id": "namesake-deployment"}
+        if own_limit is None
+        else {"id": "namesake-deployment", "max_output_tokens": own_limit},
+    }
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (backend_model, "namesake-deployment")
+    }
+    try:
+        router: Final = Router(model_list=[namesake])
+
+        router.completion(
+            model="namesake", messages=[{"role": "user", "content": "hi"}], max_tokens=catalog_max_output_tokens * 2
+        )
+
+        assert json.loads(route.calls[0].request.content)["max_tokens"] == catalog_max_output_tokens
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+def test_modify_params_clamps_an_unmapped_hugging_face_deployment_to_its_own_limit_over_the_hub_context_size(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api_base: Final = "http://localhost:12366"
+    hub_model: Final = "litellm-test/unmapped-hf-routing-model"
+    backend_model: Final = f"huggingface/{hub_model}"
+    respx_mock.get(f"https://huggingface.co/{hub_model}/raw/main/config.json").mock(
+        return_value=httpx.Response(status_code=200, json={"max_position_embeddings": 131072})
+    )
+    route: Final = respx_mock.post(url__regex=rf"{api_base}.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-hf",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": hub_model,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    monkeypatch.setattr(litellm, "modify_params", True)
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (backend_model, "hf-own-deployment")
+    }
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "hf-own",
+                    "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {"id": "hf-own-deployment", "max_output_tokens": 45},
+                }
+            ]
+        )
+
+        router.completion(model="hf-own", messages=[{"role": "user", "content": "hi"}], max_tokens=200000)
+
+        assert json.loads(route.calls[0].request.content)["max_tokens"] == 45
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "own_limits",
+    [{"max_output_tokens": 300}, {"max_input_tokens": 8000, "max_output_tokens": 300}],
+    ids=["output-limit", "input-and-output-limits"],
+)
+@pytest.mark.parametrize(
+    "litellm_params, model_name, requested, same_name_deployment",
+    [
+        ({"model": "hosted_vllm/*"}, "hosted_vllm/*", "hosted_vllm/acme-wild-routing-model", None),
+        (
+            {"model": "hosted_vllm/*"},
+            "hosted_vllm/*",
+            "hosted_vllm/acme-wild-routing-model",
+            "hosted_vllm/acme-wild-routing-model",
+        ),
+        (
+            {"model": "acme-unmapped-compat-routing-model", "custom_llm_provider": "openai"},
+            "compat-capped",
+            "compat-capped",
+            None,
+        ),
+    ],
+    ids=["wildcard", "wildcard-beside-a-plain-same-name-deployment", "provider-set-apart-from-the-name"],
+)
+def test_modify_params_clamps_a_wildcard_or_provider_set_deployment_to_its_own_limit(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    own_limits: dict[str, int],
+    litellm_params: dict[str, str],
+    model_name: str,
+    requested: str,
+    same_name_deployment: str | None,
+) -> None:
+    api_base: Final = "http://localhost:12367/v1"
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-own-limit",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "unmapped",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    monkeypatch.setattr(litellm, "modify_params", True)
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (
+            "hosted_vllm/*",
+            "hosted_vllm/acme-wild-routing-model",
+            "openai/acme-unmapped-compat-routing-model",
+            "acme-unmapped-compat-routing-model",
+            "own-limit-deployment",
+            "same-name-deployment",
+        )
+    }
+    same_name: Final = (
+        []
+        if same_name_deployment is None
+        else [
+            {
+                "model_name": "same-name-plain",
+                "litellm_params": {"model": same_name_deployment, "api_base": api_base, "api_key": "fake-key"},
+                "model_info": {"id": "same-name-deployment"},
+            }
+        ]
+    )
+    try:
+        router: Final = Router(
+            model_list=[
+                *same_name,
+                {
+                    "model_name": model_name,
+                    "litellm_params": {**litellm_params, "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {"id": "own-limit-deployment", **own_limits},
+                },
+            ]
+        )
+
+        router.completion(model=requested, messages=[{"role": "user", "content": "hi"}], max_tokens=5000)
+
+        assert json.loads(route.calls[0].request.content)["max_tokens"] == 300
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+def test_modify_params_clamps_to_a_deployments_own_limit_on_a_listed_model_whose_row_has_only_an_input_window() -> None:
+    from litellm.litellm_core_utils.token_counter import get_modified_max_tokens
+
+    catalog_key: Final = "acme-window-routing-test-model"
+    model: Final = f"cohere_chat/{catalog_key}"
+    litellm.register_model(
+        {catalog_key: {"litellm_provider": "cohere_chat", "max_input_tokens": 128000, "mode": "chat"}}
+    )
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (catalog_key, model, "window-deployment")
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "window",
+                    "litellm_params": {"model": model, "api_key": "fake-key"},
+                    "model_info": {"id": "window-deployment", "max_output_tokens": 4096},
+                }
+            ]
+        )
+
+        assert (
+            get_modified_max_tokens(
+                model=model,
+                base_model=model,
+                messages=[{"role": "user", "content": "hi"}],
+                user_max_tokens=100000,
+                buffer_perc=None,
+                buffer_num=None,
+                deployment_model_info={"id": "window-deployment", "max_output_tokens": 4096},
+            )
+            == 4096
+        )
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+def test_modify_params_keeps_the_limit_main_found_under_the_bare_name_for_a_deployment_served_by_another_provider() -> (
+    None
+):
+    from litellm.litellm_core_utils.token_counter import get_modified_max_tokens
+
+    catalog_key: Final = "acme-resolved-routing-test-model"
+    model: Final = f"openai/{catalog_key}"
+    litellm.register_model({catalog_key: {"litellm_provider": "openai", "max_output_tokens": 16384, "mode": "chat"}})
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (catalog_key, model, f"replicate/{model}", "resolved-deployment")
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "resolved",
+                    "litellm_params": {"model": model, "custom_llm_provider": "replicate", "api_key": "fake-key"},
+                    "model_info": {"id": "resolved-deployment", "max_output_tokens": 500000},
+                }
+            ]
+        )
+
+        assert (
+            get_modified_max_tokens(
+                model=model,
+                base_model=model,
+                messages=[{"role": "user", "content": "hi"}],
+                user_max_tokens=10000000,
+                buffer_perc=None,
+                buffer_num=None,
+                deployment_model_info={"id": "resolved-deployment", "max_output_tokens": 500000},
+                custom_llm_provider="replicate",
+            )
+            == 16384
+        )
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.parametrize("custom_llm_provider", [None, "gmi"], ids=["chat-route", "route-passing-the-provider"])
+def test_modify_params_clamps_to_a_deployments_own_limit_where_its_listed_row_has_none_and_a_bare_name_does(
+    custom_llm_provider: str | None,
+) -> None:
+    from litellm.litellm_core_utils.token_counter import get_modified_max_tokens
+
+    bare_key: Final = "acme-vendor/acme-bare-limit-routing-model"
+    model: Final = f"gmi/{bare_key}"
+    litellm.register_model(
+        {
+            bare_key: {"litellm_provider": "openai", "max_output_tokens": 64000, "mode": "chat"},
+            model: {"litellm_provider": "gmi", "max_input_tokens": 128000, "mode": "chat"},
+        }
+    )
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (bare_key, model, "bare-limit-deployment")
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "bare-limit",
+                    "litellm_params": {"model": model, "api_key": "fake-key"},
+                    "model_info": {"id": "bare-limit-deployment", "max_output_tokens": 77},
+                }
+            ]
+        )
+
+        assert (
+            get_modified_max_tokens(
+                model=model,
+                base_model=model,
+                messages=[{"role": "user", "content": "hi"}],
+                user_max_tokens=10000000,
+                buffer_perc=None,
+                buffer_num=None,
+                deployment_model_info={"id": "bare-limit-deployment", "max_output_tokens": 77},
+                custom_llm_provider=custom_llm_provider,
+            )
+            == 77
+        )
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+def test_modify_params_leaves_max_tokens_alone_where_main_found_no_catalog_limit_to_clamp_to() -> None:
+    from litellm.litellm_core_utils.token_counter import get_modified_max_tokens
+
+    model: Final = "bedrock/converse/us.anthropic.claude-3-7-sonnet-20250219-v1:0"
+
+    assert (
+        get_modified_max_tokens(
+            model=model,
+            base_model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            user_max_tokens=16000,
+            buffer_perc=None,
+            buffer_num=None,
+        )
+        == 16000
+    )
+
+
+@pytest.mark.parametrize("own_limit", [0, -5], ids=["zero", "negative"])
+def test_drop_params_ignores_a_zai_deployments_own_limit_of_zero_or_below(
+    respx_mock: respx.MockRouter, own_limit: int
+) -> None:
+    api_base: Final = "http://localhost:12369/api/paas/v4"
+    backend_model: Final = "zai/glm-nonpositive-routing-test-model"
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-zai-nonpositive",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "glm-nonpositive-routing-test-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    model_keys: Final = {key: copy.deepcopy(litellm.model_cost.get(key)) for key in (backend_model, "zai-nonpositive")}
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "zai-nonpositive",
+                    "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {"id": "zai-nonpositive", "max_output_tokens": own_limit},
+                }
+            ]
+        )
+
+        router.completion(
+            model="zai-nonpositive",
+            messages=[{"role": "user", "content": "hi"}],
+            max_completion_tokens=500,
+            drop_params=True,
+        )
+
+        assert json.loads(route.calls[0].request.content)["max_tokens"] == 500
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+def test_drop_params_drops_an_oversized_max_completion_tokens_on_a_zai_wildcard_with_its_own_limit(
+    respx_mock: respx.MockRouter,
+) -> None:
+    api_base: Final = "http://localhost:12368/api/paas/v4"
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-zai-wildcard",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "glm-wildcard-routing-test-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in ("zai/*", "zai/glm-wildcard-routing-test-model", "zai-wildcard-deployment")
+    }
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "zai/*",
+                    "litellm_params": {"model": "zai/*", "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {"id": "zai-wildcard-deployment", "max_output_tokens": 1024},
+                }
+            ]
+        )
+
+        router.completion(
+            model="zai/glm-wildcard-routing-test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            max_completion_tokens=100000,
+            drop_params=True,
+        )
+
+        assert "max_tokens" not in json.loads(route.calls[0].request.content)
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.parametrize("with_plain_sibling", [False, True], ids=["alone", "beside-a-plain-sibling"])
+def test_drop_params_keeps_an_oversized_max_completion_tokens_off_an_unmapped_zai_deployment_with_its_own_limit(
+    respx_mock: respx.MockRouter, with_plain_sibling: bool
+) -> None:
+    api_base: Final = "http://localhost:12365/api/paas/v4"
+    backend_model: Final = "zai/glm-unmapped-routing-test-model"
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-zai",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "glm-unmapped-routing-test-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    capped: Final = {
+        "model_name": "zai-capped",
+        "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+        "model_info": {"id": "zai-capped-deployment", "max_output_tokens": 32768},
+    }
+    plain: Final = {
+        "model_name": "zai-plain",
+        "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+        "model_info": {"id": "zai-plain-deployment"},
+    }
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (backend_model, "zai-capped-deployment", "zai-plain-deployment")
+    }
+    try:
+        router: Final = Router(model_list=[capped, plain] if with_plain_sibling else [capped])
+
+        router.completion(
+            model="zai-capped",
+            messages=[{"role": "user", "content": "hi"}],
+            max_completion_tokens=200000,
+            drop_params=True,
+        )
+
+        assert "max_tokens" not in json.loads(route.calls[0].request.content)
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+_SHARED_BACKEND: Final = "openai/gpt-6-astra-law"
+
+
+def _ratelimit_headers(response: litellm.ModelResponse) -> Mapping[str, object]:
+    sent: Final = response._hidden_params.get("additional_headers") or {}
+    return {name: value for name, value in sent.items() if name.startswith("x-ratelimit-limit")}
+
+
+@pytest.mark.parametrize("team_model_first", [True, False], ids=["team-first", "team-last"])
+async def test_a_team_models_rate_limits_leave_another_group_on_its_backend_model_alone(team_model_first: bool) -> None:
+    team_model: Final = {
+        "model_name": "team-astra",
+        "litellm_params": {"model": _SHARED_BACKEND, "api_key": "fake-key", "mock_response": "hi"},
+        "model_info": {"id": "team-astra-deployment", "team_id": "team-a", "tpm": 1234, "rpm": 56},
+    }
+    admin_model: Final = {
+        "model_name": "admin-astra",
+        "litellm_params": {"model": _SHARED_BACKEND, "api_key": "fake-key", "mock_response": "hi"},
+        "model_info": {"id": "admin-astra-deployment"},
+    }
+    catalog_rate_limits: Final = {
+        field: litellm.get_model_info(_SHARED_BACKEND).get(field) for field in ("tpm", "rpm")
+    }
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (_SHARED_BACKEND, "gpt-6-astra-law", "team-astra-deployment", "admin-astra-deployment")
+    }
+    try:
+        router: Final = Router(model_list=[team_model, admin_model] if team_model_first else [admin_model])
+        if not team_model_first:
+            router.apply(ChangeSet(upsert=[Deployment(**team_model)]))
+        litellm.get_model_info.cache_clear()
+        messages: Final = [{"role": "user", "content": "hi"}]
+
+        admin_group: Final = router.registry().group("admin-astra")
+        team_group: Final = router.registry().group("team-astra")
+        assert admin_group is not None and team_group is not None
+        assert (admin_group.tpm, admin_group.rpm) == (None, None)
+        assert (team_group.tpm, team_group.rpm) == (1234, 56)
+        assert _ratelimit_headers(await router.acompletion(model="admin-astra", messages=messages)) == {}
+        team_call: Final = await router.acompletion(
+            model="team-astra", messages=messages, metadata={"user_api_key_team_id": "team-a"}
+        )
+        assert _ratelimit_headers(team_call) == {
+            "x-ratelimit-limit-tokens": 1234,
+            "x-ratelimit-limit-requests": 56,
+        }
+        assert {field: litellm.get_model_info(_SHARED_BACKEND).get(field) for field in ("tpm", "rpm")} == (
+            catalog_rate_limits
+        )
     finally:
         _restore_model_cost_entries(model_keys)
         litellm.get_model_info.cache_clear()
@@ -2664,7 +5550,10 @@ def test_a_custom_priced_chat_pin_request_leaves_its_unpinned_sibling_on_respons
     assert (chat_route.call_count, responses_route.call_count) == (1, 1)
 
 
-def test_a_prefixed_deployment_override_leaves_the_shared_row_limits_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("provider", ["openai", "azure_ai"])
+def test_a_prefixed_deployment_override_leaves_the_shared_row_limits_alone(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
     """A deployment that names its provider twice, in ``custom_llm_provider`` and in the model, registers
     under its own key, so its ``max_input_tokens`` override stays off the row its siblings read."""
     _register_routing_test_row(monkeypatch, "responses")
@@ -2675,8 +5564,8 @@ def test_a_prefixed_deployment_override_leaves_the_shared_row_limits_alone(monke
             {
                 "model_name": "small-window",
                 "litellm_params": {
-                    "model": "openai/routing-test-model",
-                    "custom_llm_provider": "openai",
+                    "model": f"{provider}/routing-test-model",
+                    "custom_llm_provider": provider,
                     "api_key": "sk-test",
                 },
                 "model_info": {"id": "small-window-id", "max_input_tokens": 10},
@@ -2687,12 +5576,59 @@ def test_a_prefixed_deployment_override_leaves_the_shared_row_limits_alone(monke
     assert litellm.model_cost["routing-test-model"] == shared_before
 
 
-@pytest.mark.parametrize("pins", [("chat", "responses"), ("responses", "chat")], ids=["chat first", "responses first"])
-def test_an_unmapped_model_routes_the_same_whichever_pin_registers_first(
-    monkeypatch: pytest.MonkeyPatch, pins: tuple[str, str]
+def test_a_served_id_deployments_window_stays_off_the_wildcard_request_for_that_id() -> None:
+    """An OpenAI-compatible server's own ``openai/`` id is what ``openai/*`` lists and routes, so a separate
+    deployment of that id capping its window keeps the cap to itself."""
+    catalog_window: Final = 1000
+    litellm.register_model(
+        {
+            "routing-test-model": {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "max_input_tokens": catalog_window,
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 2e-06,
+            }
+        }
+    )
+    served_id: Final = "openai/openai/routing-test-model"
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "<API_KEY>"},
+                "model_info": {"id": "wildcard-id"},
+            },
+            {
+                "model_name": "small-window",
+                "litellm_params": {"model": served_id, "api_key": "<API_KEY>"},
+                "model_info": {"id": "small-window-id", "max_input_tokens": 10},
+            },
+        ]
+    )
+
+    assert litellm.get_model_info(served_id)["max_input_tokens"] == catalog_window
+    assert (
+        router.get_router_model_info(id="wildcard-id", deployment=None, received_model_name=served_id)[
+            "max_input_tokens"
+        ]
+        == catalog_window
+    )
+    assert (
+        router.get_router_model_info(id="small-window-id", deployment=None, received_model_name="small-window")[
+            "max_input_tokens"
+        ]
+        == 10
+    )
+
+
+@pytest.mark.parametrize("pins", list(itertools.permutations(("chat", "responses", None))), ids=str)
+def test_an_unmapped_model_routes_each_deployment_by_its_own_pin_whichever_registers_first(
+    monkeypatch: pytest.MonkeyPatch, pins: tuple[str | None, ...]
 ) -> None:
-    """A model missing from the cost map gets its shared row from the router, so conflicting pins must not
-    leave a row that depends on deployment order, and a ``responses`` pin keeps opting the model in."""
+    """A model missing from the cost map takes no routing mode from any deployment's pin, so each deployment
+    routes by its own pin and one with no pin stays off the Responses API, in any registration order."""
     from litellm.main import responses_api_bridge_check
 
     monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
@@ -2701,14 +5637,23 @@ def test_an_unmapped_model_routes_the_same_whichever_pin_registers_first(
             {
                 "model_name": f"pinned-{mode}",
                 "litellm_params": {"model": "openai/unmapped-routing-test-model", "api_key": "sk-test"},
-                "model_info": {"id": f"pinned-{mode}", "mode": mode},
+                "model_info": {"id": f"pinned-{mode}"} if mode is None else {"id": f"pinned-{mode}", "mode": mode},
             }
             for mode in pins
         ]
     )
 
-    shared_info, _ = responses_api_bridge_check(model="unmapped-routing-test-model", custom_llm_provider="openai")
-    assert shared_info.get("mode") == "responses"
+    def routed_to_responses(pin: str | None) -> bool:
+        return (
+            responses_api_bridge_check(
+                model="unmapped-routing-test-model",
+                custom_llm_provider="openai",
+                deployment_model_info=None if pin is None else {"mode": pin},
+            )[0].get("mode")
+            == "responses"
+        )
+
+    assert {pin: routed_to_responses(pin) for pin in pins} == {"chat": False, "responses": True, None: False}
 
 
 _FINE_TUNE: Final = "openai/ft:gpt-4o-mini-2024-07-18:routing-test::abc123"
@@ -2771,6 +5716,29 @@ def test_a_non_routing_mode_pin_still_reaches_the_shared_row(monkeypatch: pytest
     assert litellm.get_model_info(model="routing-test-model", custom_llm_provider="openai")["mode"] == (
         "audio_transcription"
     )
+
+
+@pytest.mark.parametrize(
+    "backend_model", ["bedrock_mantle/openai.unmapped-routing-test-model", "perplexity/unmapped-routing-test-model"]
+)
+def test_a_responses_pin_still_reaches_providers_that_read_it_by_model_name(
+    monkeypatch: pytest.MonkeyPatch, backend_model: str
+) -> None:
+    """Bedrock Mantle and Perplexity read a model's Responses API support off its shared row by name, so a
+    ``responses`` pin on the only deployment of such a model missing from the cost map still opts that model in."""
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    Router(
+        model_list=[
+            {
+                "model_name": "pinned-responses",
+                "litellm_params": {"model": backend_model, "api_key": "sk-test"},
+                "model_info": {"id": "pinned-responses-id", "mode": "responses"},
+            }
+        ]
+    )
+    litellm.get_model_info.cache_clear()
+
+    assert litellm.get_model_info(backend_model)["mode"] == "responses"
 
 
 def test_a_non_routing_mode_pin_leaves_a_responses_row_on_the_responses_api(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3039,7 +6007,7 @@ def test_register_deployment_in_model_cost_writes_both_key_families():
     """
     A deployment contributes its full model_info under its unique id and the
     cost-map subset under the shared backend key, and the shared key must not
-    pick up the deployment's private metadata.
+    pick up the deployment's private metadata or its limits.
     """
     model_keys = {
         "both-families-id": copy.deepcopy(litellm.model_cost.get("both-families-id")),
@@ -3051,14 +6019,19 @@ def test_register_deployment_in_model_cost_writes_both_key_families():
                 {
                     "model_name": "both-families",
                     "litellm_params": {"model": "hosted_vllm/both-families-backend"},
-                    "model_info": {"id": "both-families-id", "max_input_tokens": 999},
+                    "model_info": {
+                        "id": "both-families-id",
+                        "max_input_tokens": 999,
+                        "supported_endpoints": ["/v1/chat/completions"],
+                    },
                 }
             ]
         )
 
         assert litellm.model_cost["both-families-id"]["max_input_tokens"] == 999
         shared = litellm.model_cost["hosted_vllm/both-families-backend"]
-        assert shared["max_input_tokens"] == 999
+        assert shared["supported_endpoints"] == ["/v1/chat/completions"]
+        assert shared.get("max_input_tokens") is None
         assert "id" not in shared
     finally:
         _restore_model_cost_entries(model_keys)
@@ -3272,45 +6245,63 @@ def _ptu_router(model_info=None, litellm_params=None, ptu_enabled=True):
         )
 
 
-def test_a_config_ptu_deployment_bills_nothing_per_token():
-    """Reserved capacity is already billed by the hour, so charging its traffic bills the
-    same tokens twice. Left unset the rate falls back to the public cost map, which makes
-    the double charge the default rather than an opt-in."""
-    router = _ptu_router(litellm_params={"input_cost_per_token": 5e-06, "output_cost_per_token": 1.5e-05})
-    entry = router.model_list[0]
+@pytest.mark.parametrize(
+    ("ptu_enabled", "response_headers", "expected_cost"),
+    [
+        (True, {}, 0.0),
+        (True, {"x-ms-is-spilled-over": "true"}, 1000 * 5e-06),
+        (False, {}, 1000 * 5e-06),
+    ],
+    ids=["reserved-capacity-covers-it", "spillover-bills-per-token", "attribution-off-bills-per-token"],
+)
+def test_a_timed_out_request_on_a_priced_ptu_deployment_bills_its_prompt_only_outside_its_reservation(
+    monkeypatch, ptu_enabled, response_headers, expected_cost
+):
+    monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", "True" if ptu_enabled else "")
+    router = _ptu_router(litellm_params={"input_cost_per_token": 5e-06}, ptu_enabled=ptu_enabled)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
 
-    assert entry["litellm_params"]["input_cost_per_token"] == 0.0
-    assert entry["litellm_params"]["output_cost_per_token"] == 0.0
-    assert entry["model_info"]["input_cost_per_token"] == 0.0
-    assert litellm.model_cost[entry["model_info"]["id"]]["input_cost_per_token"] == 0.0
+    cost = _estimated_input_cost(
+        {
+            "model": "gpt-4o-ptu",
+            "call_type": "acompletion",
+            "litellm_params": {"metadata": {"model_group": "gpt-4o-ptu"}},
+        },
+        1000,
+        deployment_id=_PTU_MODEL_INFO["id"],
+        base_model=None,
+        response_headers=response_headers,
+    )
+
+    assert cost == pytest.approx(expected_cost)
 
 
 @pytest.mark.parametrize(
-    "backend",
-    ["anthropic/claude-sonnet-4-5-20250929", "azure/gpt-4o", "gemini/gemini-2.5-flash"],
+    ("ptu_enabled", "expected_cost"),
+    [(True, 0.0), (False, 1000 * 5e-06 + 100 * 1.5e-05)],
+    ids=["reserved-capacity-covers-it", "attribution-off-bills-per-token"],
 )
-def test_a_config_ptu_deployment_imports_no_cache_rate_from_its_backend(backend):
-    """The cache back-fill runs whenever input_cost_per_token is set, and 0.0 is set, so a
-    partially zeroed deployment would silently inherit the backend model's real cache rates.
-    Every backend here publishes non-zero ones, which is what makes the assertion mean
-    something."""
-    cache_fields = (
-        "cache_creation_input_token_cost",
-        "cache_creation_input_token_cost_above_1hr",
-        "cache_creation_input_token_cost_above_200k_tokens",
-        "cache_read_input_token_cost",
-        "cache_read_input_token_cost_above_200k_tokens",
-    )
-    builtin = litellm.get_model_info(model=backend)
-    assert any(builtin.get(field) for field in cache_fields), "backend publishes no cache pricing to leak"
+def test_a_config_ptu_deployment_bills_nothing_per_token(ptu_enabled, expected_cost):
+    """Reserved capacity is already billed by the hour, so charging its traffic bills the
+    same tokens twice. The deployment keeps the prices its operator wrote."""
+    params = {"input_cost_per_token": 5e-06, "output_cost_per_token": 1.5e-05}
+    with patch.dict(os.environ, {"LITELLM_ENABLE_PTU_COST_ATTRIBUTION": "True" if ptu_enabled else ""}, clear=False):
+        router = _ptu_router(litellm_params=params, ptu_enabled=ptu_enabled)
+        response = router.completion(
+            model="gpt-4o-ptu",
+            messages=[{"role": "user", "content": "ptu whole cost"}],
+            metadata={"user_api_key_team_id": _PTU_MODEL_INFO["team_id"]},
+            mock_response=litellm.ModelResponse(
+                model="gpt-4o", usage=litellm.Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100)
+            ),
+        )
 
-    router = _ptu_router(litellm_params={"model": backend})
-    priced = litellm.model_cost[router.model_list[0]["model_info"]["id"]]
+    assert response._hidden_params["response_cost"] == pytest.approx(expected_cost)
+    assert router.model_list[0]["litellm_params"]["input_cost_per_token"] == 5e-06
+    assert litellm.model_cost[router.model_list[0]["model_info"]["id"]]["input_cost_per_token"] == 5e-06
 
-    assert [field for field in cache_fields if priced.get(field)] == []
 
-
-def test_zeroing_a_ptu_deployment_leaves_its_backend_model_priced():
+def test_a_ptu_deployment_leaves_its_backend_model_priced():
     """A sibling deployment on the same backend must keep billing normally."""
     backend = "anthropic/claude-sonnet-4-5-20250929"
     builtin = litellm.get_model_info(model=backend)["input_cost_per_token"]
@@ -3322,32 +6313,13 @@ def test_zeroing_a_ptu_deployment_leaves_its_backend_model_priced():
 
 
 def test_the_registered_id_is_the_one_the_operator_declared():
-    """Registration must key the deployment by the declared id, not by a hash of params that
-    zeroing has just rewritten. The id keys cooldowns, budgets and every spend row already
-    written, so minting one here would move all of them.
-
-    A derived id is no longer reachable for a reservation: zeroing requires PTU terms and
-    PTU terms now require a declared id, so the two never combine."""
+    """The id keys cooldowns, budgets, and every spend row already written, so turning
+    attribution on must not mint a new one."""
     params = {"input_cost_per_token": 5e-06}
     priced = _ptu_router(litellm_params=params, ptu_enabled=False).model_list[0]["model_info"]["id"]
-    zeroed = _ptu_router(litellm_params=params).model_list[0]["model_info"]["id"]
+    attributed = _ptu_router(litellm_params=params).model_list[0]["model_info"]["id"]
 
-    assert priced == zeroed == "ptu-alpha-eastus"
-
-
-def test_a_database_backed_deployment_is_left_alone():
-    """The write endpoints already zero those, and they answer 400 rather than silently
-    rewriting a rate the caller sent."""
-    entry = _ptu_router(model_info={**_PTU_MODEL_INFO, "db_model": True}).model_list[0]
-
-    assert entry["litellm_params"].get("input_cost_per_token") is None
-
-
-def test_nothing_is_zeroed_while_the_feature_is_off():
-    """No flat cost accrues with the flag off, so zeroing would serve the traffic free."""
-    entry = _ptu_router(litellm_params={"input_cost_per_token": 5e-06}, ptu_enabled=False).model_list[0]
-
-    assert entry["litellm_params"]["input_cost_per_token"] == 5e-06
+    assert priced == attributed == "ptu-alpha-eastus"
 
 
 @pytest.mark.parametrize("dropped", ["team_id", "ptu_effective_from"], ids=["no team_id", "no ptu_effective_from"])
@@ -3424,7 +6396,6 @@ def test_a_complete_reservation_still_registers():
     entry = _ptu_router().model_list[0]
 
     assert entry["model_name"] == "gpt-4o-ptu"
-    assert entry["litellm_params"]["input_cost_per_token"] == 0.0
 
 
 def test_nested_custom_model_info_does_not_pollute_shared_backend():
@@ -4425,3 +7396,174 @@ def test_pricing_provider_fills_unset_rates_from_that_providers_catalog_row() ->
     finally:
         _restore_model_cost_entries(model_cost_entries)
         litellm.get_model_info.cache_clear()
+
+
+def test_a_routers_cached_deployment_price_follows_a_scheduled_switch_of_its_backend_row() -> None:
+    litellm.register_model(
+        {
+            "lit-scheduled-backend": {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1.0,
+                "output_cost_per_token": 1.0,
+                "scheduled_pricing": [{"effective_at": "2026-12-01T00:00:00Z", "input_cost_per_token": 2.0}],
+            }
+        }
+    )
+    router = Router(
+        model_list=[
+            {
+                "model_name": "scheduled-group",
+                "litellm_params": {"model": "azure/lit-deployment", "api_key": "k", "api_base": "https://example.com"},
+                "model_info": {"id": "lit-scheduled-id", "base_model": "lit-scheduled-backend"},
+            }
+        ]
+    )
+
+    def shown() -> tuple[object, object]:
+        deployment = router.registry().deployment_model_info("lit-scheduled-id", "azure/lit-deployment", cached=True)
+        group = router.registry().group("scheduled-group")
+        assert deployment is not None and group is not None
+        return deployment["input_cost_per_token"], group.input_cost_per_token
+
+    switch = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    with time_machine.travel(switch - timedelta(hours=1), tick=False):
+        before = shown()
+    with time_machine.travel(switch, tick=False):
+        after = shown()
+
+    assert (before, after) == ((1.0, 1.0), (2.0, 2.0))
+
+
+def test_an_earlier_timed_out_attempt_on_a_ptu_deployment_is_not_billed_from_the_final_attempts_spillover(monkeypatch):
+    from litellm.proxy.utils import _billed_earlier_attempts
+
+    monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", "True")
+    router = _ptu_router(litellm_params={"input_cost_per_token": 5e-06})
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    deployment_id = _PTU_MODEL_INFO["id"]
+
+    attempts = _billed_earlier_attempts(
+        model_call_details={
+            "model": "gpt-4o-ptu",
+            "call_type": "acompletion",
+            "response_headers": {"x-ms-is-spilled-over": "true"},
+        },
+        litellm_params={
+            "metadata": {
+                "attempted_retries": 1,
+                "previous_models": (
+                    {"deployment_id": deployment_id, "exception_type": "Timeout", "attempted_retries": 0},
+                    {"deployment_id": deployment_id, "exception_type": "Timeout", "attempted_retries": 1},
+                ),
+            }
+        },
+        estimated_usage=litellm.Usage(prompt_tokens=1000, completion_tokens=0, total_tokens=1000),
+        base_model=None,
+        deployment_id=deployment_id,
+    )
+
+    assert [attempt.attempted_retries for attempt in attempts] == [0]
+    assert attempts[0].response_cost == 0.0
+
+
+@pytest.mark.parametrize("price_source", ("litellm_params", "model_info"))
+def test_a_price_removed_from_a_deployment_is_not_billed_after_the_update(price_source: str) -> None:
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import ModelResponse, Usage
+
+    model: Final = "openai/a-model-with-no-cost-map-row"
+    deployment_id: Final = f"removed-price-deployment-{price_source}"
+
+    def deployment(**prices: float) -> Deployment:
+        return Deployment(
+            model_name="removed-price",
+            litellm_params=LiteLLM_Params(model=model, **(prices if price_source == "litellm_params" else {})),
+            model_info=ModelInfo(id=deployment_id, **(prices if price_source == "model_info" else {})),
+        )
+
+    def billed() -> float:
+        return completion_cost(
+            model=model,
+            completion_response=ModelResponse(
+                model=model, usage=Usage(prompt_tokens=100, completion_tokens=3, total_tokens=103)
+            ),
+            custom_llm_provider="openai",
+            custom_pricing=True,
+            router_model_id=deployment_id,
+        )
+
+    router: Final = Router(model_list=[deployment(output_cost_per_token=0.02).to_json(exclude_none=True)])
+    with_the_output_price: Final = billed()
+    router.upsert_deployment(deployment(input_cost_per_token=0.01))
+
+    assert with_the_output_price == pytest.approx(3 * 0.02)
+    assert billed() == pytest.approx(100 * 0.01), "the removed output price is still billed"
+
+
+@pytest.mark.parametrize(
+    "own_limit, own_value, requested, sent",
+    [
+        ("max_output_tokens", lambda limit: limit // 4, lambda limit: limit // 2, lambda limit: limit // 2),
+        ("max_output_tokens", lambda limit: limit * 2, lambda limit: limit + limit // 4, lambda limit: limit),
+        ("max_input_tokens", lambda limit: limit, lambda limit: limit - 1, lambda limit: limit - 1),
+    ],
+    ids=["own-output-below-catalog", "own-output-above-catalog", "own-input-equal-to-catalog-output"],
+)
+def test_modify_params_keeps_the_catalog_clamp_for_a_mapped_deployment_with_its_own_limit(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    own_limit: str,
+    own_value: Callable[[int], int],
+    requested: Callable[[int], int],
+    sent: Callable[[int], int],
+) -> None:
+    api_base: Final = "http://localhost:12363/v1"
+    backend_model: Final = "openai/gpt-4.1-mini"
+    catalog_max_output_tokens: Final = litellm.get_max_tokens(backend_model)
+    assert catalog_max_output_tokens is not None
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-catalog-clamp",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "gpt-4.1-mini",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    monkeypatch.setattr(litellm, "modify_params", True)
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (backend_model, "gpt-4.1-mini", "mapped-own-limit-deployment")
+    }
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "mapped-own-limit",
+                    "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {
+                        "id": "mapped-own-limit-deployment",
+                        own_limit: own_value(catalog_max_output_tokens),
+                    },
+                }
+            ]
+        )
+
+        router.completion(
+            model="mapped-own-limit",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=requested(catalog_max_output_tokens),
+        )
+
+        assert json.loads(route.calls[0].request.content)["max_tokens"] == sent(catalog_max_output_tokens)
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+_SHARED_BACKEND: Final = "openai/gpt-6-astra-law"

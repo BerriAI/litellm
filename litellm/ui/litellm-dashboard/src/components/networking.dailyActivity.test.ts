@@ -6,6 +6,9 @@ import {
   dailyActivityExportCall,
   dailyActivityKeySearchCall,
   dailyActivityModelTopKeysCall,
+  switchToWorkerUrl,
+  tagListCall,
+  userAgentSummaryCall,
 } from "./networking";
 import type { DailyActivityEntity, DailyActivityRequest } from "./UsagePage/dailyActivityApi";
 
@@ -68,7 +71,7 @@ describe("dailyActivityAggregatedCall", () => {
     expect(url.searchParams.get("start_date")).toBe("2025-01-05");
     expect(url.searchParams.get("end_date")).toBe("2025-01-31");
     expect(url.searchParams.has("timezone")).toBe(true);
-    expect(url.searchParams.has("page")).toBe(false);
+    expect(url.searchParams.get("page")).toBe("1");
     expect(url.searchParams.has("page_size")).toBe(false);
   });
 
@@ -115,6 +118,57 @@ describe("dailyActivityAggregatedCall", () => {
     expect(requestedUrl(mockFetch).searchParams.get("api_key")).toBe("");
   });
 
+  it("fetches a single unpaginated aggregate for key detail", async () => {
+    const mockFetch = captureFetch();
+    await dailyActivityAggregatedCall("team", req({ apiKey: "key-detail", apiKeyLimit: 1 }));
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const url = requestedUrl(mockFetch);
+    expect(url.searchParams.get("api_key")).toBe("key-detail");
+    expect(url.searchParams.has("page")).toBe(false);
+  });
+
+  it("uses one unpaged request and no later pages when page one exceeds the traversal limit", async () => {
+    const mockFetch = captureFetch();
+    const unpaged = { results: [], metadata: { total_spend: 42 } };
+    const jsonResponse = (body: object) =>
+      new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ results: [], metadata: { page: 1, total_pages: 106, has_more: true } }))
+      .mockResolvedValueOnce(jsonResponse(unpaged));
+
+    await expect(
+      dailyActivityAggregatedCall("user", req({ endTime: new Date("2028-01-31T00:00:00Z") })),
+    ).resolves.toEqual(unpaged);
+
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    const first = requestedUrl(mockFetch);
+    const fallback = requestedUrl(mockFetch, 1);
+    expect(first.searchParams.get("page")).toBe("1");
+    first.searchParams.delete("page");
+    expect(fallback.href).toBe(first.href);
+  });
+
+  it("does not send a continuation request after switching API bases", async () => {
+    const mockFetch = captureFetch();
+    const firstBase = "https://first-worker.example";
+    switchToWorkerUrl(firstBase);
+    mockFetch.mockImplementationOnce(async () => {
+      switchToWorkerUrl("https://second-worker.example");
+      return new Response(JSON.stringify({ results: [], metadata: { page: 1, total_pages: 2, has_more: true } }));
+    });
+
+    try {
+      await expect(dailyActivityAggregatedCall("user", req())).rejects.toThrow(
+        "The API base changed while loading daily activity. Please retry.",
+      );
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(requestedUrl(mockFetch).origin).toBe(firstBase);
+    } finally {
+      switchToWorkerUrl(null);
+    }
+  });
+
   it("omits api_key entirely when none is given", async () => {
     const mockFetch = captureFetch();
 
@@ -139,6 +193,32 @@ describe("dailyActivityAggregatedCall", () => {
 
     expect(requestedUrl(mockFetch, 0).searchParams.has("api_key_limit")).toBe(false);
     expect(requestedUrl(mockFetch, 1).searchParams.get("api_key_limit")).toBe("250");
+  });
+
+  it("caps the entities it asks for on the tag view only", async () => {
+    const mockFetch = captureFetch();
+
+    await dailyActivityAggregatedCall("tag", req());
+    await dailyActivityAggregatedCall("team", req());
+
+    expect(requestedUrl(mockFetch, 0).searchParams.get("entity_limit")).toBe("1000");
+    expect(requestedUrl(mockFetch, 1).searchParams.has("entity_limit")).toBe(false);
+  });
+});
+
+describe("tag reads", () => {
+  it.each([
+    ["the tag list with dates", () => tagListCall("token", start, end), "/tag/list"],
+    ["the tag list without dates", () => tagListCall("token"), "/tag/list"],
+    ["the tag summary", () => userAgentSummaryCall("token", start, end), "/tag/summary"],
+  ])("caps %s at 1000 tags", async (_name, read, path) => {
+    const mockFetch = captureFetch();
+
+    await read();
+
+    const url = requestedUrl(mockFetch);
+    expect(url.pathname).toBe(path);
+    expect(url.searchParams.get("limit")).toBe("1000");
   });
 });
 
@@ -198,13 +278,25 @@ describe("dailyActivityExportCall", () => {
   it("GETs the export route with export_type and format", async () => {
     const mockFetch = captureFetch();
 
-    await dailyActivityExportCall("organization", req({ entityIds: ["o1"] }), "daily_with_keys", "csv");
+    await dailyActivityExportCall("organization", req({ entityIds: ["o1"] }), "daily_with_keys", { format: "csv" });
 
     const url = requestedUrl(mockFetch);
     expect(url.pathname).toBe("/organization/daily/activity/export");
     expect(url.searchParams.get("export_type")).toBe("daily_with_keys");
     expect(url.searchParams.get("format")).toBe("csv");
     expect(url.searchParams.get("organization_ids")).toBe("o1");
+    expect(url.searchParams.has("include_metadata")).toBe(false);
+  });
+
+  it("sends include_metadata=true only when metadata is requested", async () => {
+    const mockFetch = captureFetch();
+
+    await dailyActivityExportCall("organization", req({ entityIds: ["o1"] }), "daily_with_keys", {
+      format: "csv",
+      includeMetadata: true,
+    });
+
+    expect(requestedUrl(mockFetch).searchParams.get("include_metadata")).toBe("true");
   });
 });
 

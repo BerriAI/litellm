@@ -70,15 +70,19 @@ class VertexAIInteractionsConfig(VertexBase, GoogleAIStudioInteractionsConfig):
             self.safe_get_vertex_ai_project(raw_params),
         )
 
+    def _location(self, litellm_params: GenericLiteLLMParams) -> str:
+        return self.explicit_vertex_ai_location(litellm_params.model_dump()) or VERTEX_INTERACTIONS_DEFAULT_LOCATION
+
+    def get_cost_litellm_params(self, litellm_params: GenericLiteLLMParams) -> Mapping[str, str]:
+        return {"vertex_location": self._location(litellm_params)}
+
     def _target(self, api_base: str | None, litellm_params: GenericLiteLLMParams) -> VertexInteractionsTarget:
         _, project_id = self._mint(litellm_params)
         if not project_id:
             raise ValueError(
                 "Vertex AI project is required. Set vertex_project, litellm.vertex_project, or VERTEXAI_PROJECT"
             )
-        location: Final = validate_vertex_location(
-            self.explicit_vertex_ai_location(litellm_params.model_dump()) or VERTEX_INTERACTIONS_DEFAULT_LOCATION
-        )
+        location: Final = validate_vertex_location(self._location(litellm_params))
         return VertexInteractionsTarget(
             base_url=self.get_api_base(api_base or None, location),
             project_id=project_id,
@@ -90,7 +94,7 @@ class VertexAIInteractionsConfig(VertexBase, GoogleAIStudioInteractionsConfig):
         headers: Mapping[str, str],
         model: str,
         litellm_params: GenericLiteLLMParams | None,
-    ) -> dict:  # mutable-ok: BaseInteractionsAPIConfig declares plain-dict headers
+    ) -> dict[str, str]:  # mutable-ok: BaseInteractionsAPIConfig declares plain-dict headers
         access_token, _ = self._mint(litellm_params or GenericLiteLLMParams())
         return {
             "Content-Type": "application/json",
@@ -125,7 +129,7 @@ class VertexAIInteractionsConfig(VertexBase, GoogleAIStudioInteractionsConfig):
         api_base: str,
         litellm_params: GenericLiteLLMParams,
         url_suffix: str = "",
-    ) -> tuple[str, dict]:  # mutable-ok: BaseInteractionsAPIConfig declares a plain-dict request body
+    ) -> tuple[str, dict[str, object]]:  # mutable-ok: BaseInteractionsAPIConfig declares a plain-dict request body
         target: Final = self._target(api_base or None, litellm_params)
         return f"{target.interaction_url(interaction_id)}{url_suffix}", {}
 
@@ -135,7 +139,7 @@ class VertexAIInteractionsConfig(VertexBase, GoogleAIStudioInteractionsConfig):
         api_base: str,
         litellm_params: GenericLiteLLMParams,
         headers: Mapping[str, str],
-    ) -> tuple[str, dict]:  # mutable-ok: BaseInteractionsAPIConfig declares a plain-dict request body
+    ) -> tuple[str, dict[str, object]]:  # mutable-ok: BaseInteractionsAPIConfig declares a plain-dict request body
         return self._interaction_by_id_request(interaction_id, api_base, litellm_params)
 
     def transform_delete_interaction_request(
@@ -144,7 +148,7 @@ class VertexAIInteractionsConfig(VertexBase, GoogleAIStudioInteractionsConfig):
         api_base: str,
         litellm_params: GenericLiteLLMParams,
         headers: Mapping[str, str],
-    ) -> tuple[str, dict]:  # mutable-ok: BaseInteractionsAPIConfig declares a plain-dict request body
+    ) -> tuple[str, dict[str, object]]:  # mutable-ok: BaseInteractionsAPIConfig declares a plain-dict request body
         return self._interaction_by_id_request(interaction_id, api_base, litellm_params)
 
     def transform_cancel_interaction_request(
@@ -153,5 +157,5 @@ class VertexAIInteractionsConfig(VertexBase, GoogleAIStudioInteractionsConfig):
         api_base: str,
         litellm_params: GenericLiteLLMParams,
         headers: Mapping[str, str],
-    ) -> tuple[str, dict]:  # mutable-ok: BaseInteractionsAPIConfig declares a plain-dict request body
+    ) -> tuple[str, dict[str, object]]:  # mutable-ok: BaseInteractionsAPIConfig declares a plain-dict request body
         return self._interaction_by_id_request(interaction_id, api_base, litellm_params, url_suffix="/cancel")

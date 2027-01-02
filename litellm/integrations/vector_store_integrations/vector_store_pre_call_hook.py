@@ -20,6 +20,7 @@ from litellm._logging import verbose_logger
 from litellm.exceptions import VectorStoreSearchError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.internal_call_metadata import without_logging_record_ids
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -47,7 +48,7 @@ else:
 SEARCH_FAILURES_FIELD: Final = "vector_store_search_failures"
 _PROVIDER_FIELDS_ATTRIBUTE: Final = "provider_specific_fields"
 _DEFAULT_FAILURE_MODE: Final[VectorStoreSearchFailureMode] = "annotate"
-_FAILURE_MODE_ADAPTER: Final = TypeAdapter(VectorStoreSearchFailureMode)
+_FAILURE_MODE_ADAPTER: Final[TypeAdapter[VectorStoreSearchFailureMode]] = TypeAdapter(VectorStoreSearchFailureMode)
 _OBJECT_ADAPTER: Final = TypeAdapter(object)
 _STR_KEYED_ADAPTER: Final = TypeAdapter(dict[str, object])
 _ITERABLE_ADAPTER: Final = TypeAdapter(Iterable[object], config=ConfigDict(hide_input_in_errors=True))
@@ -133,18 +134,18 @@ class VectorStorePreCallHook(CustomLogger):
         self,
         model: str,
         messages: list[AllMessageValues],
-        non_default_params: dict,
+        non_default_params: dict[str, object],
         prompt_id: str | None,
-        prompt_variables: dict | None,
+        prompt_variables: dict[str, object] | None,
         dynamic_callback_params: StandardCallbackDynamicParams,
         litellm_logging_obj: LiteLLMLoggingObj,
         prompt_spec: PromptSpec | None = None,
-        tools: list[dict] | None = None,
+        tools: list[dict[str, object]] | None = None,
         prompt_label: str | None = None,
         prompt_version: int | None = None,
         ignore_prompt_manager_model: bool | None = False,
         ignore_prompt_manager_optional_params: bool | None = False,
-    ) -> tuple[str, list[AllMessageValues], dict]:
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
         """
         Perform vector store search and append results as context to messages.
 
@@ -245,8 +246,8 @@ class VectorStorePreCallHook(CustomLogger):
     async def _augment_messages(
         self,
         messages: Sequence[AllMessageValues],
-        non_default_params: dict,
-        tools: list[dict] | None,
+        non_default_params: dict[str, object],
+        tools: list[dict[str, object]] | None,
         litellm_logging_obj: LiteLLMLoggingObj,
     ) -> VectorStoreAugmentation | None:
         if litellm.vector_store_registry is None:
@@ -277,7 +278,7 @@ class VectorStorePreCallHook(CustomLogger):
             litellm_logging_obj.model_call_details.get("litellm_params", {})
         )
         request_metadata: Final = (
-            request_litellm_params.get("metadata", {}) if isinstance(request_litellm_params, dict) else {}
+            (request_litellm_params.get("metadata") or {}) if isinstance(request_litellm_params, dict) else {}
         )
         search_function: Final = (
             cast(  # cast-ok: normalize router search callable
@@ -327,7 +328,7 @@ class VectorStorePreCallHook(CustomLogger):
                     "vector_store_id": vector_store_id,
                     "query": query,
                     "custom_llm_provider": custom_llm_provider,
-                    "metadata": request_metadata,
+                    "metadata": without_logging_record_ids(request_metadata),
                     **store_search_params(litellm_params_for_vector_store),
                 },
             )

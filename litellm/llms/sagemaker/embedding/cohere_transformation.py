@@ -10,26 +10,59 @@ be of type Object`.
 Reference: https://docs.cohere.com/v2/reference/embed
 """
 
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, cast
+from collections.abc import Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Final, cast
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.llms.openai import AllEmbeddingInputValues
 
 from httpx._models import Headers, Response
+from pydantic import TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_attributes, subscript
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig
 from litellm.llms.bedrock.embed.cohere_transformation import (
     BedrockCohereEmbeddingConfig,
 )
+from litellm.llms.cohere.embed.transformation import sends_cohere_inputs
 from litellm.llms.cohere.embed.v1_transformation import CohereEmbeddingConfig
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import EmbeddingResponse
+from litellm.utils import is_base64_encoded
 
 from ..common_utils import SagemakerError
+
+_DECODED_JSON: Final = TypeAdapter(object)
+
+
+def _cohere_embed_body(response_json: object) -> dict[str, object]:
+    body: Final = as_str_mapping(response_json)
+    if isinstance(body, dict):
+        return body
+    subscript(response_json, "embeddings")
+    return require_attributes(response_json, dict[str, object], "get")
+
+
+def cohere_extra_body_params(
+    config: BaseEmbeddingConfig,
+    endpoint_name: str,
+    input: Sequence[object],
+    extra_body: Mapping[str, object],
+    caller_fields: Iterable[str],
+) -> Mapping[str, object]:
+    """The ``extra_body`` ``input_type`` for a Cohere endpoint, passed as a param so the default is skipped while an
+    explicit argument still wins. Image input keeps the ``image`` type the transform sets."""
+    if not isinstance(config, SagemakerCohereEmbeddingConfig) or "input_type" not in extra_body:
+        return {}
+    items: Final = (input,) if isinstance(input, str) else input
+    if not sends_cohere_inputs(endpoint_name, items, "sagemaker", caller_fields) and any(
+        isinstance(item, str) and is_base64_encoded(item) for item in items
+    ):
+        return {}
+    return {"input_type": extra_body["input_type"]}
 
 
 class SagemakerCohereEmbeddingConfig(BaseEmbeddingConfig):
@@ -45,8 +78,8 @@ class SagemakerCohereEmbeddingConfig(BaseEmbeddingConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: dict[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
     ) -> dict:
@@ -65,12 +98,23 @@ class SagemakerCohereEmbeddingConfig(BaseEmbeddingConfig):
         self,
         model: str,
         input: "AllEmbeddingInputValues",
-        optional_params: dict,
-        headers: dict,
-    ) -> dict:
+        optional_params: dict[str, object],
+        headers: Mapping[str, object],
+    ) -> dict[str, object]:
         """
         Transform embedding request for Cohere models on SageMaker
         """
+        return self.transform_embedding_request_for_call(model, input, optional_params, headers, None, None)
+
+    def transform_embedding_request_for_call(
+        self,
+        model: str,
+        input: "AllEmbeddingInputValues",
+        optional_params: dict[str, object],  # mutable-ok: forwarded to BedrockCohereEmbeddingConfig.transform_request
+        headers: Mapping[str, object],
+        api_base: str | None,
+        extra_body: Mapping[str, object] | None,
+    ) -> dict[str, object]:  # mutable-ok: the SageMaker handler merges extra_body into the returned body
         if isinstance(input, str):
             input_list: list[str] = [input]
         elif isinstance(input, list):
@@ -85,6 +129,8 @@ class SagemakerCohereEmbeddingConfig(BaseEmbeddingConfig):
                 model=model,
                 input=input_list,
                 inference_params=optional_params,
+                custom_llm_provider="sagemaker",
+                extra_body_fields=tuple(extra_body or ()),
             )
         )
 
@@ -96,8 +142,8 @@ class SagemakerCohereEmbeddingConfig(BaseEmbeddingConfig):
         logging_obj: "LiteLLMLoggingObj",
         api_key: str | None = None,
         request_data: dict = {},
-        optional_params: dict = {},
-        litellm_params: dict = {},
+        optional_params: Mapping[str, object] = {},
+        litellm_params: Mapping[str, object] = {},
     ) -> "EmbeddingResponse":
         """
         Transform embedding response for Cohere models on SageMaker.
@@ -113,24 +159,25 @@ class SagemakerCohereEmbeddingConfig(BaseEmbeddingConfig):
         if isinstance(input_value, str):
             input_value = [input_value]
 
+        response_json: Final = _DECODED_JSON.validate_python(raw_response.json())
         return CohereEmbeddingConfig().populate_embedding_response(
-            response_json=raw_response.json(),
             model_response=model_response,
             model=model,
             encoding=litellm.encoding,
             input=input_value,
+            response_json=_cohere_embed_body(response_json),
         )
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: Mapping[str, object],
         model: str,
         messages: Sequence[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, str]:
         """
         Validate environment for SageMaker Cohere embeddings
         """

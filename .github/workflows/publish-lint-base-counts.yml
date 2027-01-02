@@ -57,8 +57,15 @@ jobs:
         with:
           version: "0.10.9"
 
+      - name: Restore the Rust bridge
+        id: bridge
+        if: matrix.checker == 'openapi-docs'
+        uses: ./.github/actions/restore-rust-bridge
+        with:
+          stale-cost-map: "true"
+
       - name: Cache the Rust build
-        if: matrix.checker == 'basedpyright'
+        if: matrix.checker == 'openapi-docs' && steps.bridge.outputs.restored != 'true'
         uses: ./.github/actions/cache-cargo-build
 
       - name: Cache Prisma binaries
@@ -73,11 +80,18 @@ jobs:
           uv sync --frozen --only-group dev --no-install-project
 
       # The OpenAPI gate imports the proxy app, so it needs the same install the
-      # test-linting.yml python job uses, Prisma client included.
+      # test-linting.yml python job uses, Prisma client included. A dispatched ref
+      # older than the install helper builds the bridge from source instead.
       - name: Install the proxy
         if: matrix.checker == 'openapi-docs'
+        env:
+          BRIDGE_RESTORED: ${{ steps.bridge.outputs.restored }}
         run: |
-          uv sync --frozen --group proxy-dev --group e2e-dev --extra proxy
+          if [ "${BRIDGE_RESTORED}" = true ] && [ -x .github/scripts/ci/sync_with_rust_bridge.sh ]; then
+            .github/scripts/ci/sync_with_rust_bridge.sh --gateway --frozen --group proxy-dev --group e2e-dev --extra proxy
+          else
+            uv sync --frozen --group proxy-dev --group e2e-dev --extra proxy
+          fi
           uv run --no-sync prisma generate --schema litellm/proxy/schema.prisma
 
       - name: Emit ${{ matrix.checker }} counts for HEAD

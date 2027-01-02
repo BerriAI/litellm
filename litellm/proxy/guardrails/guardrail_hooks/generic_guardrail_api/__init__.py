@@ -1,11 +1,22 @@
 from typing import TYPE_CHECKING, Any, Final
 
+from pydantic import TypeAdapter, ValidationError
+
 from litellm.types.guardrails import SupportedGuardrailIntegrations
 
 from .generic_guardrail_api import GenericGuardrailAPI
 
 if TYPE_CHECKING:
     from litellm.types.guardrails import Guardrail, LitellmParams
+
+_FLAG: Final = TypeAdapter(bool)
+
+
+def _is_on(value: object) -> bool:
+    try:
+        return _FLAG.validate_python(value)
+    except ValidationError:
+        return False
 
 
 def _get_config_value(litellm_params: "LitellmParams", optional_params: object, attribute_name: str) -> Any | None:
@@ -43,6 +54,7 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
         streaming_buffer_until_moderated=_get_config_value(
             litellm_params, optional_params, "streaming_buffer_until_moderated"
         ),
+        supports_token_map=_is_on(_get_config_value(litellm_params, optional_params, "supports_token_map")),
         timeout=litellm_params.timeout,
         num_retries=litellm_params.num_retries,
     )

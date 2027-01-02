@@ -61,7 +61,7 @@ async def test_proxy_image_retry_attempts_are_owned_only_by_router(
                         "api_base": f"{wire.url}/v1",
                         "api_key": "synthetic-image-key",
                         "max_retries": sdk_retries,
-                        "timeout": 0.1,
+                        "timeout": 0.1 if outcome == "timeout" else 60,
                     },
                 }
             ],
@@ -96,12 +96,17 @@ async def test_proxy_image_retry_attempts_are_owned_only_by_router(
         assert data[0]["b64_json"] == "aW1n"
 
 
-def test_image_generation_additional_drop_params_reaches_provider_body(gateway: Gateway) -> None:
+@pytest.mark.parametrize(
+    ("configured", "field"), ((["style"], "style"), ("negative_prompt", "negative_prompt")), ids=("list", "string")
+)
+def test_image_generation_additional_drop_params_reaches_provider_body(
+    gateway: Gateway, configured: object, field: str
+) -> None:
     def respond(request: Request) -> Reply:
         assert request.method == "POST"
         assert request.target == "/images/generations"
         body: Final = _JSON_OBJECT.validate_json(request.body)
-        assert "style" not in body, body
+        assert field not in body, body
         assert body["model"] == "dall-e-3"
         assert body["prompt"] == "a scripted cat"
         assert body["size"] == "1024x1024"
@@ -119,7 +124,7 @@ def test_image_generation_additional_drop_params_reaches_provider_body(gateway: 
             model="openai/dall-e-3",
             api_base=wire.url,
             api_key="synthetic-image-key",
-            additional_drop_params=["style"],
+            additional_drop_params=configured,
         )
         response: Final = gateway.client.post(
             "/v1/images/generations",
@@ -127,7 +132,7 @@ def test_image_generation_additional_drop_params_reaches_provider_body(gateway: 
                 "model": model,
                 "prompt": "a scripted cat",
                 "size": "1024x1024",
-                "style": "vivid",
+                field: "vivid",
             },
             headers={"Authorization": f"Bearer {gateway.key}"},
             timeout=30,

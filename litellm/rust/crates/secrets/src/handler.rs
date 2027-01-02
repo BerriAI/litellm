@@ -1,6 +1,6 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use litellm_core_utils::settings::Lookup;
+use litellm_env::Lookup;
 
 use crate::{Error, KeyManagementSettings, KeyManagementSystem, Secret};
 
@@ -115,7 +115,18 @@ pub async fn get_secret_from_manager(
         #[cfg(feature = "google")]
         SecretManager::GoogleSecretManager(client) => read_manager(client, secret_name).await,
         #[cfg(feature = "hashicorp")]
-        SecretManager::HashicorpVault(client) => read_manager(client, secret_name).await,
+        SecretManager::HashicorpVault(client) => match _settings
+            .primary_secret_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+        {
+            Some(primary) => client
+                .async_read_primary_secret_field(primary, secret_name)
+                .await
+                .map(|value| value.map(Secret::String))
+                .map_err(Error::from),
+            None => read_manager(client, secret_name).await,
+        },
         #[cfg(feature = "azure")]
         SecretManager::AzureKeyVault(client) => read_manager(client, secret_name).await,
         #[cfg(feature = "cyberark")]

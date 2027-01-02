@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from collections.abc import AsyncIterator, Generator, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from copy import copy
@@ -15,10 +16,12 @@ from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 import httpx
 import pytest
 import pytest_asyncio
+from _pytest.terminal import TerminalReporter
 from execnet import XSpec
 from pydantic import TypeAdapter
 from redis import Redis
 
+from tests.integration._support.budget import DEADLINE_REASON, deadline_passed
 from tests.integration._support.client import Gateway, Scenario, eventually, gateway_from_environment
 from tests.integration._support.generation import LIFECYCLE_SETTINGS
 from tests.integration._support.manifest import OWNED_DIRECTORIES
@@ -39,6 +42,8 @@ WORKER_INVENTORY: Final = TypeAdapter(tuple[str, ...])
 SHARD_PATH: Final[TypeAdapter[Path | None]] = TypeAdapter(Path | None)
 SHARD_FILES: Final = pytest.StashKey[frozenset[str] | None]()
 FAILED_COLLECTIONS: Final = pytest.StashKey[frozenset[str]]()
+FAILURES_FILE: Final = "failures.txt"
+UNFINISHED_FILE: Final = "unfinished.txt"
 GROUP_SUFFIX: Final = re.compile(r"@integration_fixture_[0-9a-f]{64}$")
 INTEGER_OPTION: Final = TypeAdapter(int)
 STRING_ENVIRONMENT: Final = TypeAdapter(dict[str, str])
@@ -70,6 +75,11 @@ def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "integration: owned real-service integration contracts")
     config.addinivalue_line("markers", "covers(*ids): legacy contract IDs kept for existing tests, not enforced")
     config.addinivalue_line("markers", "shares_worker_state: owned proxies here share the worker DB and Redis")
+    config.addinivalue_line(
+        "markers",
+        "billed_against_real_provider_by_cost_tracking_reconciliation_automation: "
+        "the daily automation also sends this case to the real provider and checks the bill",
+    )
     config.stash[REPORTS] = []
     config.stash[SHARD_FILES] = _shard_files(SHARD_PATH.validate_python(config.getoption("integration_shard_files")))
     config.pluginmanager.register(IntegrationReportPlugin(config))
@@ -105,6 +115,8 @@ class IntegrationReportPlugin:
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         self.config.stash[REPORTS].append(report)
+        if report.failed and _worker_output(self.config) is None:
+            _publish_failure(self.config, report)
 
     def pytest_collectreport(self, report: pytest.CollectReport) -> None:
         if report.failed:
@@ -130,6 +142,24 @@ class IntegrationReportPlugin:
         output: Final = _worker_output(self.config)
         if output is not None:
             output["integration_inventory"] = self.config.stash.get(INVENTORY, ())
+
+
+def _publish_failure(config: pytest.Config, report: pytest.TestReport) -> None:
+    title: Final = f"FAILED {_case_identity(report.nodeid)} ({report.when})"
+    reporter: Final = config.pluginmanager.get_plugin("terminalreporter")
+    if isinstance(reporter, TerminalReporter):
+        reporter.ensure_newline()
+        reporter.section(title, sep="_", red=True, bold=True)
+        reporter.write_line(report.longreprtext)
+        reporter.flush()
+    destination: Final = os.environ.get("INTEGRATION_RESULTS_DIR")
+    if destination is None:
+        return
+    output: Final = Path(destination)
+    output.mkdir(parents=True, exist_ok=True)
+    captured: Final = "".join(f"--- {name} ---\n{content}\n" for name, content in report.sections)
+    with (output / FAILURES_FILE).open("a") as failures:
+        failures.write(f"=== {title} ===\n{report.longreprtext}\n{captured}\n")
 
 
 def _case_identity(nodeid: str) -> str:
@@ -269,6 +299,8 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
                 "shard_index": session.config.getoption("integration_shard_index"),
                 "passed": passed,
                 "skipped": skipped,
+                "failed": sorted({report.nodeid for report in reports if report.failed}),
+                "deadline_reached": deadline_passed(),
                 "complete": complete,
                 "exitstatus": 0 if complete else exitstatus,
                 "hypothesis_version": version("hypothesis"),
@@ -285,6 +317,13 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         )
         + "\n"
     )
+    unfinished: Final = sorted(frozenset(collected) - frozenset(passed + skipped) - {report.nodeid for report in reports})
+    if deadline_passed() and unfinished:
+        (output / UNFINISHED_FILE).write_text("\n".join(unfinished) + "\n")
+        sys.stderr.write(
+            f"Integration deadline reached: {len(unfinished)} of {len(collected)} collected cases never ran, "
+            f"listed in {output / UNFINISHED_FILE}\n"
+        )
     if not complete and exitstatus == 0:
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
     if complete and empty_shard:
@@ -313,8 +352,12 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, None, None]:
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> Generator[None, None, None]:
-    with _owned_state(item):
-        return (yield)
+    try:
+        with _owned_state(item):
+            return (yield)
+    finally:
+        if deadline_passed() and not item.session.shouldstop:
+            item.session.shouldstop = DEADLINE_REASON
 
 
 @pytest.fixture(autouse=True)

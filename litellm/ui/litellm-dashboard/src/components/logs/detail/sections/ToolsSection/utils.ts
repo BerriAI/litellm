@@ -6,6 +6,13 @@ import i18n from "@/i18n/i18n";
 import { LogEntry } from "../../../types";
 import { ParsedTool, ToolDefinition, ToolCall } from "./types";
 
+const webSearchToolTypes = new Set([
+  "web_search",
+  "web_search_2025_08_26",
+  "web_search_preview",
+  "web_search_preview_2025_03_11",
+]);
+
 /**
  * Parse raw data that might be a string or object
  */
@@ -61,12 +68,18 @@ function extractChatMessageToolCalls(message: ChatMessageToolCallFields | undefi
   return [...toolCallList(serverToolCalls), ...toolCallList(clientToolCalls)];
 }
 
+interface LoggedResponse {
+  choices?: unknown;
+  content?: unknown;
+  tool_calls?: unknown;
+  results?: unknown;
+  output?: unknown;
+}
+
 /**
  * Extract tool calls from response data
  */
-function extractToolCallsFromResponse(log: LogEntry): ToolCall[] {
-  const responseData = parseData(log.response);
-
+function extractToolCallsFromResponse(responseData: LoggedResponse | null | undefined): ToolCall[] {
   if (!responseData || typeof responseData !== "object") return [];
 
   // OpenAI format: response.choices[0].message.tool_calls
@@ -98,29 +111,42 @@ function extractToolCallsFromResponse(log: LogEntry): ToolCall[] {
     return responseData.tool_calls;
   }
 
+  if (Array.isArray(responseData.output)) {
+    const toolCalls = toolCallsFromOutput(responseData.output);
+    if (toolCalls.length > 0) return toolCalls;
+  }
+
   // Realtime API format: response.results[].response.output[].type === "function_call"
   if (Array.isArray(responseData.results)) {
-    const toolCalls: ToolCall[] = [];
-    for (const result of responseData.results) {
-      if (result.type === "response.done" && result.response?.output) {
-        for (const item of result.response.output) {
-          if (item.type === "function_call") {
-            toolCalls.push({
-              id: item.call_id || "",
-              type: "function",
-              function: {
-                name: item.name || "",
-                arguments: item.arguments || "{}",
-              },
-            });
-          }
-        }
-      }
-    }
+    const toolCalls = responseData.results
+      .filter((result: any) => result.type === "response.done" && Array.isArray(result.response?.output))
+      .flatMap((result: any) => toolCallsFromOutput(result.response.output));
     if (toolCalls.length > 0) return toolCalls;
   }
 
   return [];
+}
+
+interface ResponsesFunctionCallItem {
+  type: "function_call";
+  call_id?: string;
+  name?: string;
+  arguments?: string;
+}
+
+function isResponsesFunctionCallItem(item: unknown): item is ResponsesFunctionCallItem {
+  return typeof item === "object" && item !== null && (item as { type?: unknown }).type === "function_call";
+}
+
+function toolCallsFromOutput(output: readonly unknown[]): ToolCall[] {
+  return output.filter(isResponsesFunctionCallItem).map((item) => ({
+    id: item.call_id || "",
+    type: "function",
+    function: {
+      name: item.name || "",
+      arguments: item.arguments || "{}",
+    },
+  }));
 }
 
 /**
@@ -146,12 +172,16 @@ export function parseToolsFromLog(log: LogEntry): ParsedTool[] {
     return [];
   }
 
-  // Get tool calls from response
-  const toolCalls = extractToolCallsFromResponse(log);
-  const calledToolNames = new Set(toolCalls.map((tc: ToolCall) => tc.function?.name).filter(Boolean));
-
+  const responseData: LoggedResponse | null | undefined = parseData(log.response);
+  const output = responseData?.output;
+  const webSearchCalled = Array.isArray(output) && output.some((item) => item?.type === "web_search_call");
+  const toolTypes = requestTools.map((tool) => (typeof tool.type === "string" ? tool.type.trim() : ""));
+  const webSearchToolCount = toolTypes.filter((type) => webSearchToolTypes.has(type)).length;
+  // The output records a search without identifying its tool declaration.
+  const webSearchStatus = webSearchCalled && (webSearchToolCount === 1 ? true : null);
+  const toolCalls = extractToolCallsFromResponse(responseData);
   // Map tool calls by name for quick lookup
-  const toolCallMap = new Map<string, any>();
+  const toolCallMap = new Map<string, NonNullable<ParsedTool["callData"]>>();
   toolCalls.forEach((tc: ToolCall) => {
     const name = tc.function?.name;
     if (name) {
@@ -165,26 +195,23 @@ export function parseToolsFromLog(log: LogEntry): ParsedTool[] {
 
   // Parse each tool definition
   // Handle both OpenAI format (tool.function.name) and Anthropic format (tool.name + tool.input_schema)
-  return requestTools.map((tool: any, index: number) => {
-    const name = tool.function?.name || tool.name || i18n.t("logs.detail.tools.fallbackName", { index: index + 1 });
+  return requestTools.map((tool, index) => {
+    const declaredName = tool.function?.name || tool.name;
+    const type = toolTypes[index];
+    const isWebSearch = webSearchToolTypes.has(type);
+    const typeLabel = isWebSearch ? i18n.t("logs.detail.tools.webSearch") : type;
+    const name = declaredName || typeLabel || i18n.t("logs.detail.tools.fallbackName", { index: index + 1 });
     const description = tool.function?.description || tool.description || "";
     const parameters = tool.function?.parameters || tool.input_schema || {};
+    const callData = declaredName ? toolCallMap.get(declaredName) : undefined;
 
     return {
       index: index + 1,
       name,
       description,
       parameters,
-      called: calledToolNames.has(name),
-      callData: toolCallMap.get(name),
+      called: callData !== undefined || (isWebSearch && webSearchStatus),
+      callData,
     };
   });
-}
-
-/**
- * Check if a log entry has any tools
- */
-export function hasTools(log: LogEntry): boolean {
-  const requestTools = extractToolsFromRequest(log);
-  return requestTools.length > 0;
 }

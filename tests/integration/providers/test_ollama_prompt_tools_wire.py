@@ -1255,13 +1255,17 @@ def test_malformed_content_on_an_unauthenticated_request_is_a_401_before_transla
         assert _generate_calls(wire) == ()
 
 
-def test_a_content_part_of_an_unknown_type_is_dropped_from_the_prompt(gateway: Gateway) -> None:
+def test_an_input_audio_part_is_a_400_unless_drop_params_drops_it_from_the_prompt(gateway: Gateway) -> None:
     with _ollama_server(lambda _: _generate_reply(_CALL_JSON)) as wire, gateway.scenario() as scenario:
         model: Final = scenario.model(model=f"ollama/{_BACKEND}", api_base=wire.url, api_key=_API_KEY)
         messages: Final[list[dict[str, JsonValue]]] = [
             {"role": "user", "content": [{"type": "text", "text": _QUESTION}, _AUDIO_PART]}
         ]
-        _post_chat(gateway, model, messages, tools=[_WEATHER_TOOL])
+        code, text = _post(gateway, "/v1/chat/completions", {"model": model, "messages": [*messages]})
+        assert code == 400, text
+        assert "drop_params" in _error_message(text), text
+        assert _generate_calls(wire) == ()
+        _post_chat(gateway, model, messages, tools=[_WEATHER_TOOL], drop_params=True)
         prompt: Final = _prompt_of(_only_generate(wire))
         _assert_instructed_once(prompt, "get_weather")
         assert f"### User:\n{_QUESTION}\n\n" in prompt, prompt

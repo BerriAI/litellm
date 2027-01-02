@@ -1,9 +1,12 @@
 """Typed configuration for the OpenTelemetry instrumentation."""
 
+import os
+import re
 from collections.abc import Mapping
 from enum import Enum
 from functools import cache, lru_cache
-from typing import Annotated, Final
+from types import MappingProxyType
+from typing import Annotated, Final, Literal, TypeAlias
 
 from pydantic import AliasChoices, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
 from pydantic.fields import FieldInfo
@@ -14,7 +17,10 @@ from litellm.integrations.otel.model.baggage import (
     BAGGAGE_PROMOTED_KEYS,
     DEFAULT_BAGGAGE_METADATA_KEYS,
     DEFAULT_BAGGAGE_TEAM_METADATA_KEYS,
+    usable_metric_metadata_keys,
+    usable_server_span_metadata_keys,
 )
+from litellm.integrations.otel.model.semconv import GEN_AI_LATEST_EXPERIMENTAL
 from litellm.integrations.otel.model.spans import POSTGRESQL, db_system
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import (
@@ -26,6 +32,59 @@ from litellm.types.utils import (
 
 #: Master feature-flag env var. The logger is inert until this is truthy.
 OTEL_V2_ENV: Final = "LITELLM_OTEL_V2"
+EMIT_BACKGROUND_SERVICE_SPANS_ENV: Final = "LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS"
+DEFAULT_EMIT_BACKGROUND_SERVICE_SPANS: Final = True
+ExcludedServicesScope: TypeAlias = Literal["tenant", "operator", "all"]
+_BOOLEAN_SETTING: Final = TypeAdapter(bool)
+_YAML_MAPPING: Final = TypeAdapter(Mapping[object, object])
+_SERVER_SPAN_METADATA_KEYS_NAMES: Final = ("server_span_metadata_keys", "LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS")
+
+
+def otel_v2_yaml_settings(settings: object) -> Mapping[str, object]:
+    try:
+        entries: Final = _YAML_MAPPING.validate_python(settings)
+    except ValidationError:
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            key: value
+            for key, value in entries.items()
+            if isinstance(key, str)
+            and not (
+                key == "excluded_services_scope" and (value is None or (isinstance(value, str) and not value.strip()))
+            )
+        }
+    )
+
+
+def parse_background_service_spans_setting(value: object) -> bool | None:
+    try:
+        return _BOOLEAN_SETTING.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def background_service_spans_from_yaml(settings: object) -> bool | None:
+    otel_settings: Final = otel_v2_yaml_settings(settings)
+    return parse_background_service_spans_setting(
+        otel_settings.get("emit_background_service_spans", otel_settings.get(EMIT_BACKGROUND_SERVICE_SPANS_ENV))
+    )
+
+
+def provider_model_as_request_model_from_yaml(settings: object) -> bool | None:
+    otel_settings: Final = otel_v2_yaml_settings(settings)
+    return parse_background_service_spans_setting(
+        otel_settings.get(
+            "provider_model_as_request_model", otel_settings.get("LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL")
+        )
+    )
+
+
+def server_span_metadata_keys_from_yaml(settings: object) -> tuple[str, ...] | None:
+    """The YAML ``server_span_metadata_keys``, or ``None`` when the YAML does not set it."""
+    otel_settings: Final = otel_v2_yaml_settings(settings)
+    listed: Final = next((name for name in _SERVER_SPAN_METADATA_KEYS_NAMES if name in otel_settings), None)
+    return None if listed is None else usable_server_span_metadata_keys(otel_settings[listed])
 
 
 class ExporterOwner(str, Enum):
@@ -45,6 +104,7 @@ class ExporterOwner(str, Enum):
     AGENTOPS = "agentops"
     NEWRELIC = "newrelic"
     SIGNOZ = "signoz"
+    MIXPANEL = "mixpanel"
 
 
 class _OTelV2Flag(BaseSettings):
@@ -60,6 +120,28 @@ def is_otel_v2_enabled() -> bool:
     # (auth, logging-callback setup) compounded into a measurable throughput
     # regression. Tests that toggle the env must call ``is_otel_v2_enabled.cache_clear()``.
     return _OTelV2Flag().enabled
+
+
+def ignores_context_propagation() -> bool:
+    """Whether OTel V2 is on and ``OTEL_IGNORE_CONTEXT_PROPAGATION`` is ``true``, so each request starts a new trace
+    whatever trace context its caller sends."""
+    return is_otel_v2_enabled() and (os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION") or "").strip().lower() == "true"
+
+
+#: The ``tracestate`` member a proxy ignoring context propagation sends upstream beside its own ``traceparent``: the
+#: trace id of the caller it did not continue, so a call an agent or tool makes back to the proxy keeps that
+#: caller's LiteLLM trace id and spend-log session.
+CALLER_TRACE_STATE_KEY: Final = "litellm-caller"
+_CALLER_TRACE_ID: Final = re.compile(r"(?!0{32})[0-9a-f]{32}")
+
+
+def caller_trace_id_in_tracestate(tracestate: str) -> str | None:
+    """The caller trace id ``CALLER_TRACE_STATE_KEY`` carries in a ``tracestate`` header value, if it holds one."""
+    for member in tracestate.split(","):
+        key, _, value = member.strip().partition("=")
+        if key == CALLER_TRACE_STATE_KEY:
+            return value if _CALLER_TRACE_ID.fullmatch(value) else None
+    return None
 
 
 class ExporterSpec(LiteLLMBaseModel):
@@ -85,6 +167,7 @@ class ExporterSpec(LiteLLMBaseModel):
             "``endpoint`` is a base URL the signal path is appended to."
         ),
     )
+    logs_endpoint: str | None = None
     headers: str | None = None
     owner: ExporterOwner | None = Field(
         default=None,
@@ -147,7 +230,7 @@ class _EnvWithoutBareExcludedServices(PydanticBaseSettingsSource):
 
     def __call__(self) -> dict[str, object]:
         settings: Final = self._env_settings()
-        return {key: settings[key] for key in settings if key != "excluded_services"}
+        return {key: settings[key] for key in settings if key not in ("excluded_services", "excluded_services_scope")}
 
 
 class OpenTelemetryV2Config(BaseSettings):
@@ -192,6 +275,10 @@ class OpenTelemetryV2Config(BaseSettings):
             "used verbatim instead of ``endpoint`` + ``/v1/traces``."
         ),
     )
+    logs_endpoint: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("OTEL_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"),
+    )
     headers: str | None = Field(
         default=None,
         validation_alias=AliasChoices("OTEL_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS"),
@@ -211,7 +298,32 @@ class OpenTelemetryV2Config(BaseSettings):
         default=CaptureMessageContent.NO_CONTENT,
         validation_alias=AliasChoices("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"),
     )
+    semconv_stability_opt_in: str = Field(
+        default="",
+        validation_alias=AliasChoices("semconv_stability_opt_in", "OTEL_SEMCONV_STABILITY_OPT_IN"),
+        description=(
+            "Comma-separated semantic-convention opt-ins. ``gen_ai_latest_experimental`` writes "
+            "``gen_ai.input.messages`` and ``gen_ai.output.messages`` in the GenAI parts shape."
+        ),
+    )
     legacy_compat: bool = Field(default=True, validation_alias=AliasChoices("LITELLM_OTEL_LEGACY_COMPAT"))
+    emit_background_service_spans: bool = Field(
+        default=DEFAULT_EMIT_BACKGROUND_SERVICE_SPANS,
+        validation_alias=AliasChoices("emit_background_service_spans", EMIT_BACKGROUND_SERVICE_SPANS_ENV),
+        description=(
+            "Export service spans that start their own trace, such as background jobs and post-response cache writes"
+        ),
+    )
+    provider_model_as_request_model: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "provider_model_as_request_model", "LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL"
+        ),
+        description=(
+            "Set ``gen_ai.request.model`` on LLM call spans to the model sent to the provider, without the "
+            "provider prefix, and add the model group as ``litellm.model_group``"
+        ),
+    )
     langfuse_span_scope: OtelSpanScope = Field(
         default="full",
         validation_alias=AliasChoices("langfuse_span_scope", "LITELLM_OTEL_LANGFUSE_SPAN_SCOPE"),
@@ -226,14 +338,20 @@ class OpenTelemetryV2Config(BaseSettings):
         default_factory=frozenset,
         validation_alias=AliasChoices("LITELLM_OTEL_EXCLUDED_SERVICES"),
         description=(
-            "Datastore services whose spans are withheld from key/team ``callback_vars`` "
-            "OTel destinations (the operator's own exporters still receive them). Accepted "
+            "Datastore services whose spans are withheld from OTel destinations selected "
+            "by ``excluded_services_scope``. Accepted "
             "values are the datastore ``ServiceTypes`` names (``redis``, ``postgres``, "
             "``batch_write_to_db``, ``redis_*``) or their ``db.system.name`` spellings "
             "(``redis``, ``postgresql``); stored normalized to ``db.system.name`` values. "
             "Configure via the ``LITELLM_OTEL_EXCLUDED_SERVICES`` env var (comma-separated) "
             "or ``callback_settings.otel.excluded_services`` in config.yaml (a YAML list)."
         ),
+    )
+
+    excluded_services_scope: ExcludedServicesScope = Field(
+        default="tenant",
+        validation_alias="LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE",
+        description="Apply the global datastore exclusion list to tenant destinations, operator exporters, or both.",
     )
 
     # ----- explicit multi-destination / vocabulary configuration ------------ #
@@ -290,6 +408,36 @@ class OpenTelemetryV2Config(BaseSettings):
             "``callback_settings.otel.baggage_metadata_keys`` in config.yaml."
         ),
     )
+    metric_metadata_keys: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(),
+        validation_alias=AliasChoices("metric_metadata_keys", "LITELLM_OTEL_METRIC_METADATA_KEYS"),
+        description=(
+            "Keys of the caller's request metadata, written ``requester_metadata.<key>``, "
+            "added to every GenAI metric datapoint as ``litellm.metadata.<key>``. Empty by "
+            "default. Each distinct value starts a new time series: a worker keeps the first "
+            "100 label sets that carry listed values, each counted together with the "
+            "metric's other labels such as model, key and team, and records later ones "
+            "without the listed keys. A value over 128 characters is dropped. Configure via the "
+            "``LITELLM_OTEL_METRIC_METADATA_KEYS`` env var (comma-separated) or "
+            "``callback_settings.otel.metric_metadata_keys`` in config.yaml."
+        ),
+    )
+    server_span_metadata_keys: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(),
+        validation_alias=AliasChoices(*_SERVER_SPAN_METADATA_KEYS_NAMES),
+        description=(
+            "Keys of the request's ``spend_logs_metadata``, written ``spend_logs_metadata.<key>``, "
+            "stamped as ``litellm.spend_logs_metadata.<key>`` on the server span of a request whose route runs "
+            "the proxy's post-call step, such as ``/v1/chat/completions``, with each value a guardrail wrote "
+            "before the response was sent. A dotted key reads a nested value, and an escaped "
+            "dot (``a\\.b``) reads a key that holds the dot. Numbers and booleans are stamped as text. A request "
+            "refused at auth, or one that turned logging off with ``no-log``, gets none of them. An entry in "
+            "another form is logged and ignored. Empty by default. "
+            "Configure via the "
+            "``LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS`` env var (comma-separated) or "
+            "``callback_settings.otel.server_span_metadata_keys`` in config.yaml."
+        ),
+    )
     baggage_team_metadata_keys: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: list(DEFAULT_BAGGAGE_TEAM_METADATA_KEYS),
         validation_alias=AliasChoices("baggage_team_metadata_keys", "LITELLM_OTEL_BAGGAGE_TEAM_METADATA_KEYS"),
@@ -341,15 +489,30 @@ class OpenTelemetryV2Config(BaseSettings):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value
 
+    @field_validator("metric_metadata_keys", mode="before")
+    @classmethod
+    def _read_metric_metadata_keys(cls, value: object) -> tuple[str, ...]:
+        return usable_metric_metadata_keys(value)
+
+    @field_validator("server_span_metadata_keys", mode="before")
+    @classmethod
+    def _read_server_span_metadata_keys(cls, value: object) -> tuple[str, ...]:
+        return usable_server_span_metadata_keys(value)
+
     @field_validator("excluded_services", mode="before")
     @classmethod
     def _read_excluded_services(cls, value: object) -> frozenset[str]:
         return excluded_service_names(value)
 
+    @field_validator("excluded_services_scope", mode="before")
+    @classmethod
+    def _read_excluded_services_scope(cls, value: object) -> ExcludedServicesScope:
+        return parse_excluded_services_scope(value)
+
     @model_validator(mode="after")
     def _normalize(self) -> "OpenTelemetryV2Config":
         # An endpoint with the default exporter kind implies OTLP/HTTP.
-        if (self.endpoint or self.traces_endpoint) and self.exporter == "console":
+        if self.exporter == "console" and any((self.endpoint, self.traces_endpoint, self.logs_endpoint)):
             self.exporter = "otlp_http"
         # When no explicit destinations are given, fold the single-destination
         # shorthand into one spec so the provider always has a destination. A spec
@@ -361,9 +524,12 @@ class OpenTelemetryV2Config(BaseSettings):
                     kind=self.exporter,
                     endpoint=self.endpoint,
                     traces_endpoint=self.traces_endpoint,
+                    logs_endpoint=self.logs_endpoint,
                     headers=self.headers,
                 )
-                if not self.model_fields_set.isdisjoint(("exporter", "endpoint", "headers"))
+                if not self.model_fields_set.isdisjoint(
+                    ("exporter", "endpoint", "traces_endpoint", "logs_endpoint", "headers")
+                )
                 else ExporterSpec()
             ]
         # Ensure ``genai`` is always present and first.
@@ -380,6 +546,11 @@ class OpenTelemetryV2Config(BaseSettings):
         self.mapper_names = names
         self.excluded_services = _normalize_excluded_services(self.excluded_services)
         return self
+
+    @property
+    def semconv_message_parts(self) -> bool:
+        """Whether ``gen_ai_latest_experimental`` is among the semantic-convention opt-ins."""
+        return GEN_AI_LATEST_EXPERIMENTAL in {token.strip() for token in self.semconv_stability_opt_in.split(",")}
 
     @property
     def capture_span_content(self) -> bool:
@@ -460,6 +631,17 @@ _EXCLUDED_SERVICES_INPUT: Final[TypeAdapter[str | tuple[object, ...]]] = TypeAda
 def excluded_db_systems_from(value: object) -> frozenset[str]:
     """Normalize a raw ``excluded_services`` value without building a settings model that rereads the env"""
     return _normalize_excluded_services(excluded_service_names(value))
+
+
+def parse_excluded_services_scope(value: object) -> ExcludedServicesScope:
+    normalized: Final = value.strip().lower() if isinstance(value, str) else value
+    if normalized == "operator":
+        return "operator"
+    if normalized == "all":
+        return "all"
+    if normalized != "tenant":
+        verbose_logger.error("Invalid excluded_services_scope %r; using tenant", value)
+    return "tenant"
 
 
 def invalid_excluded_service_names(value: str) -> tuple[str, ...]:

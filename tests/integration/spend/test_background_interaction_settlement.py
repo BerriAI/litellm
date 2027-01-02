@@ -742,12 +742,18 @@ def test_reading_an_interaction_never_bills_it(rig: Rig) -> None:
         second: Final = rig.settler.request(
             "GET", f"/v1beta/interactions/{created}", key=key, headers={"x-litellm-call-id": read_ids[1]}
         )
-        assert second.status_code == 200 and JSON_OBJECT.validate_json(second.content)["usage"] == _USAGE, second.text
+        assert second.status_code == 200, second.text
+        rates: Final = _rates(rig.creator, model)
+        reported: Final = object_value(JSON_OBJECT.validate_json(second.content)["usage"])
+        cost: Final = reported["cost"]
+        assert isinstance(cost, float), second.text
+        assert math.isclose(cost, _INPUT_TOKENS * rates[0] + _OUTPUT_TOKENS * rates[1], rel_tol=1e-9), second.text
+        assert reported == {**_USAGE, "cost": cost}, second.text
         assert _key_spend(rig.creator, key) == 0
         assert _spend_rows(created) == []
         deleted: Final = _delete(rig.settler, created, key)
         assert deleted.status_code == 200, deleted.text
-        spend: Final = _assert_billed(_await_spend_row(created), _rates(rig.creator, model))
+        spend: Final = _assert_billed(_await_spend_row(created), rates)
         _await_key_spend(rig.creator, key, spend)
         for read_id in read_ids:
             assert all(row["spend"] == 0 for row in _spend_rows(read_id)), _spend_rows(read_id)

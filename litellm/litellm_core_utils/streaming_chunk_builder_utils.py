@@ -1,11 +1,13 @@
 import base64
 import builtins
+import json
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import reduce
 from itertools import chain, groupby, takewhile
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Optional, Protocol, TypeAlias, TypedDict, TypeVar, Union, cast
+from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, TypedDict, TypeVar, Union, cast
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, Required
@@ -13,10 +15,15 @@ from typing_extensions import TypedDict as ExtraItemsTypedDict
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import VLLM_CHOICE_FIELDS
+from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_CHOICE_FIELDS, VLLM_STREAM_PROMPT_FIELDS
+from litellm.cost.shared.guardrail_cost import BEDROCK_TRACE_FIELDS, object_items, object_mapping
+from litellm.cost.shared.response_costs import provider_stated_cost_is_overridden
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_logger import LITELLM_PACKAGES, CustomLogger, subclass_overrides_hook
 from litellm.litellm_core_utils.core_helpers import (
     PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS,
     UPSTREAM_USAGE_COST,
+    as_str_mapping,
     chunk_usage,
     finite_cost,
     provider_reported_usage_cost,
@@ -29,11 +36,12 @@ from litellm.litellm_core_utils.hidden_params import (
     set_hidden_param,
     set_hidden_params,
 )
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import BEDROCK_TRACE_FIELDS, object_items, object_mapping
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import partition_annotations
+from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response,  # pyright: ignore[reportUnknownVariableType]  # response param accepts an untyped dict
 )
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.redact_messages import drop_token_ids
 from litellm.litellm_core_utils.token_counter import usage_tokenizer_model
 from litellm.types.llms.openai import (
@@ -42,14 +50,15 @@ from litellm.types.llms.openai import (
     ChatCompletionAudioDelta,
 )
 from litellm.types.utils import (
+    CHOICE_LOGPROBS_OR_JSON,
     CacheCreationTokenDetails,
     ChatCompletionAudioResponse,
     ChatCompletionCustomToolCallPayload,
     ChatCompletionDeltaCustomToolCall,
-    ChatCompletionDeltaCustomToolCallPayload,
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
+    ChoiceLogprobs,
     Choices,
     CompletionTokensDetails,
     CompletionTokensDetailsWrapper,
@@ -62,6 +71,7 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     PromptTokensDetailsWrapper,
+    RebuiltStreamLogprobs,
     ServerToolUse,
     StreamingChoices,
     TextChoices,
@@ -72,8 +82,6 @@ from litellm.types.utils import (
 from litellm.utils import get_base_model_from_metadata, print_verbose, token_counter
 
 if TYPE_CHECKING:
-    from openai.types.completion_usage import CompletionUsage
-
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.types.litellm_core_utils.streaming_chunk_builder_utils import (
         UsagePerChunk,
@@ -81,6 +89,135 @@ if TYPE_CHECKING:
     from litellm.types.llms.openai import (
         ChatCompletionRedactedThinkingBlock,
         ChatCompletionThinkingBlock,
+    )
+
+
+_NON_TOKEN_MODEL_COST_FIELDS: Final = (
+    "cost_per_second",
+    "input_cost_per_second",
+    "output_cost_per_second",
+    "input_cost_per_character",
+    "output_cost_per_character",
+)
+
+
+def _is_positive_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def _model_info_bills_without_tokens(model_info: object) -> bool:
+    fields: Final = as_str_mapping(model_info)
+    return (
+        fields is not None
+        and fields.get("tiered_pricing") is None
+        and not any(map(_is_positive_number, (fields.get("input_cost_per_token"), fields.get("output_cost_per_token"))))
+        and any(fields.get(field) is not None for field in _NON_TOKEN_MODEL_COST_FIELDS)
+    )
+
+
+def _logging_uses_non_token_model_pricing(logging_obj: "Logging") -> bool:
+    if logging_obj.custom_model_info is not None:
+        return _model_info_bills_without_tokens(logging_obj.custom_model_info)
+    catalog: Final = published()
+    deployment: Final = logging_obj.get_router_model_id()
+    if deployment is not None and _model_info_bills_without_tokens(catalog.get(deployment)):
+        return True
+    model: Final = get_base_model_from_metadata(logging_obj.model_call_details) or logging_obj.model
+    if not model:
+        return False
+    provider_value: Final[object] = logging_obj.get_router_pricing_provider() or logging_obj.model_call_details.get(
+        "custom_llm_provider"
+    )
+    provider: Final = provider_value if isinstance(provider_value, str) else None
+    key: Final = litellm.utils.cached_cost_map_key(model, provider)
+    entry: Final = catalog.get(key) if key is not None else None
+    if entry is not None and not litellm.utils.looks_up_model_info_at_runtime(model, provider):
+        return _model_info_bills_without_tokens(entry)
+    try:
+        return _model_info_bills_without_tokens(
+            litellm.utils.cached_get_model_info_helper(model=model, custom_llm_provider=provider)
+        )
+    except Exception:  # noqa: BLE001  # unmapped models raise plain Exception
+        return False
+
+
+def has_stream_cost_without_token_usage(logging_obj: "Logging") -> bool:
+    options: Final = as_str_mapping(getattr(logging_obj, "optional_params", None))
+    return (
+        logging_obj.custom_cost_per_second is not None
+        or logging_obj.a2a_agent_cost_per_query is not None
+        or logging_obj.model_call_details.get("additional_response_cost") is not None
+        or getattr(logging_obj, "_provider_reported_cost", None) is not None
+        or logging_obj.route_priced_cost is not None
+        or any(value is not None for value in logging_obj.standard_built_in_tools_params.values())
+        or (options is not None and options.get("web_search_options") is not None)
+        or _logging_uses_non_token_model_pricing(logging_obj)
+    )
+
+
+def _reported_usage_from_chunk(chunk: object) -> object:
+    reported: Final = chunk_usage(chunk)
+    if reported is not None and not isinstance(reported, UnreportedUsage):
+        return reported
+    hidden: Final = get_hidden_params(chunk)
+    usage: Final[object] = hidden.get("usage") if hidden is not None else None
+    return None if isinstance(usage, UnreportedUsage) else usage
+
+
+def chunk_has_reported_usage(chunk: object) -> bool:
+    return _reported_usage_from_chunk(chunk) is not None
+
+
+def _unreported_server_tool_use(chunk: object) -> ServerToolUse | None:
+    usage: Final = chunk_usage(chunk)
+    server_tool_use: Final[object] = (
+        getattr(usage, "server_tool_use", None) if isinstance(usage, UnreportedUsage) else None
+    )
+    return server_tool_use if isinstance(server_tool_use, ServerToolUse) else None
+
+
+def _choice_has_annotations(choice: object) -> bool:
+    choice_map: Final = as_str_mapping(choice)
+    delta: Final[object] = choice_map.get("delta") if choice_map is not None else getattr(choice, "delta", None)
+    if delta is None:
+        return False
+    delta_map: Final = as_str_mapping(delta)
+    annotations: Final[object] = (
+        delta_map.get("annotations") if delta_map is not None else getattr(delta, "annotations", None)
+    )
+    return bool(annotations)
+
+
+def _chunk_has_annotations(chunk: object, as_mapping: Mapping[str, object] | None) -> bool:
+    choices: Final[object] = as_mapping.get("choices") if as_mapping is not None else getattr(chunk, "choices", None)
+    if not isinstance(choices, (list, tuple)):
+        return False
+    typed_choices: Final = cast("Sequence[object]", choices)  # cast-ok: runtime-checked list or tuple
+    return any(map(_choice_has_annotations, typed_choices))
+
+
+def chunk_has_reported_spend(chunk: object) -> bool:
+    if chunk_has_reported_usage(chunk):
+        return True
+    hidden: Final = get_hidden_params(chunk)
+    if hidden is not None and (hidden.get(UPSTREAM_USAGE_COST) is not None or hidden.get("response_cost") is not None):
+        return True
+    as_mapping: Final = as_str_mapping(chunk)
+    if _chunk_has_annotations(chunk, as_mapping):
+        return True
+    fields: Final = as_str_mapping(
+        as_mapping.get("provider_specific_fields")
+        if as_mapping is not None
+        else getattr(chunk, "provider_specific_fields", None)
+    )
+    return fields is not None and any(field in fields for field in BEDROCK_TRACE_FIELDS)
+
+
+def should_skip_partial_stream_rebuild(chunks: Iterable[object], logging_obj: "Logging") -> bool:
+    return (
+        litellm.disable_token_counter is True
+        and not any(map(chunk_has_reported_spend, chunks))
+        and not has_stream_cost_without_token_usage(logging_obj)
     )
 
 
@@ -101,6 +238,61 @@ class _ThinkingBlockFragment(TypedDict, total=False):
     data: str | None
     thinking: str | None
     signature: str | None
+    text_offset: ReadOnly[int]
+    index: ReadOnly[int]
+
+
+def _only_places_a_thinking_block(fragment: "_ThinkingBlockFragment") -> bool:
+    """A stream that learns a block's place after the block ended sends it as a fragment with nothing else."""
+    return (
+        "text_offset" in fragment
+        and "index" in fragment
+        and not (fragment.get("thinking") or fragment.get("signature") or fragment.get("data"))
+    )
+
+
+def _closes_a_thinking_block(fragment: "_ThinkingBlockFragment") -> bool:
+    return bool(fragment.get("data") if fragment.get("type") == "redacted_thinking" else fragment.get("signature"))
+
+
+def _with_text_offsets(
+    thinking_blocks: Sequence[Union["ChatCompletionThinkingBlock", "ChatCompletionRedactedThinkingBlock"]],
+    chunks: Sequence["_ThinkingChunk"],
+) -> Iterator[Union["ChatCompletionThinkingBlock", "ChatCompletionRedactedThinkingBlock"]]:
+    """
+    A provider marks a thinking block written after text with the length of
+    that text as ``text_offset``, on the block's first fragment. The combined
+    block keeps it, so the turn can go back in the order it was written.
+    """
+    every_fragment: Final = tuple(chain.from_iterable(map(_thinking_fragments, chunks)))
+    placed_later: Final = {
+        f.get("index"): f.get("text_offset") for f in every_fragment if _only_places_a_thinking_block(f)
+    }
+    fragments: Final = tuple(f for f in every_fragment if not _only_places_a_thinking_block(f))
+    ends: Final = tuple(index + 1 for index, fragment in enumerate(fragments) if _closes_a_thinking_block(fragment))
+    if len(ends) != len(thinking_blocks):
+        yield from thinking_blocks
+        return
+    for position, (block, start, end) in enumerate(zip(thinking_blocks, (0, *ends), ends)):
+        offset = placed_later.get(
+            position, next((f["text_offset"] for f in fragments[start:end] if "text_offset" in f), None)
+        )
+        if offset is None:
+            yield block
+        elif block["type"] == "thinking":
+            yield {**block, "text_offset": offset}
+        else:
+            yield {**block, "text_offset": offset}
+
+
+def _thinking_fragments(chunk: "_ThinkingChunk") -> tuple["_ThinkingBlockFragment", ...]:
+    return tuple(
+        chain.from_iterable(
+            thinking
+            for choice in chunk["choices"]
+            if isinstance(thinking := choice.get("delta", {}).get("thinking_blocks"), list)
+        )
+    )
 
 
 class _ThinkingDelta(TypedDict, total=False):
@@ -182,8 +374,11 @@ class _ToolCallFragment(TypedDict, total=False):
     provider_specific_fields: ReadOnly[dict[str, object] | None]
 
 
+_ToolCallDeltaItem: TypeAlias = _ToolCallFragment | ChatCompletionDeltaToolCall | ChatCompletionDeltaCustomToolCall
+
+
 class _ToolCallDelta(TypedDict, total=False):
-    tool_calls: ReadOnly[Sequence[_ToolCallFragment | ChatCompletionDeltaToolCall | ChatCompletionDeltaCustomToolCall]]
+    tool_calls: ReadOnly[Sequence[_ToolCallDeltaItem]]
 
 
 class _ToolCallChoice(TypedDict, total=False):
@@ -191,20 +386,47 @@ class _ToolCallChoice(TypedDict, total=False):
     delta: ReadOnly[_ToolCallDelta]
 
 
-_ToolCallKey: TypeAlias = tuple[int, int]
+_ToolCallKey: TypeAlias = tuple[int, int, int]
 
 
 @dataclass(frozen=True, slots=True)
 class _ToolCallAccumulator:
     id: str | None = None
-    name: str | None = None
     type: str | None = None
-    custom_name: str | None = None
     provider_specific_fields: Mapping[str, object] | None = None
+    caller: Mapping[str, object] | None = None
+
+
+_NamePieces: TypeAlias = dict[tuple[_ToolCallKey, Literal["name", "custom_name"]], list[str]]
+
+
+def _iter_name_pieces(tool_call: object) -> Iterator[tuple[Literal["name", "custom_name"], str]]:
+    kinds: Final[tuple[tuple[str, Literal["name", "custom_name"]], ...]] = (
+        ("function", "name"),
+        ("custom", "custom_name"),
+    )
+    for field, name_kind in kinds:
+        payload = _field_of(tool_call, field)
+        name = _field_of(payload, "name")
+        if isinstance(name, str) and name:
+            yield name_kind, name
+
+
+def _join_name_pieces(pieces: Sequence[str]) -> str:
+    """Join a name split across deltas, keeping a single copy when a relay repeats the whole name on every delta."""
+    return pieces[0] if len(set(pieces)) == 1 else "".join(pieces)
 
 
 class _ToolCallChunk(TypedDict):
     choices: ReadOnly[Sequence[_ToolCallChoice]]
+
+
+class _CacheTokenFields(Protocol):
+    def get(self, key: Literal["cache_creation_input_tokens", "cache_read_input_tokens"], /) -> int | None: ...
+
+
+class _SystemFingerprintField(Protocol):
+    def get(self, key: Literal["system_fingerprint"], default: None, /) -> str | None: ...
 
 
 class _UsageBearingChunk(TypedDict, total=False):
@@ -280,13 +502,16 @@ def apply_grounding_request_counts(
     return counted.model_copy(update=updates)
 
 
+_ChunkT = TypeVar("_ChunkT")
+
+
 class ChunkProcessor:
     def __init__(self, chunks: list, messages: Sequence[object] | None = None):
         self.chunks = self._sort_chunks(chunks)
         self.messages = messages
         self.first_chunk = chunks[0]
 
-    def _sort_chunks(self, chunks: list) -> list:
+    def _sort_chunks(self, chunks: list[_ChunkT]) -> list[_ChunkT]:
         if not chunks:
             return []
 
@@ -324,7 +549,7 @@ class ChunkProcessor:
         if model_response is not None and hasattr(model_response, "_hidden_params"):
             chunk_hidden_params: Final = chunk.get("_hidden_params", {})
             if isinstance(chunk_hidden_params, dict):
-                set_hidden_params(model_response, chunk_hidden_params)
+                set_hidden_params(model_response, {**chunk_hidden_params})
             else:
                 setattr(model_response, HIDDEN_PARAMS_ATTR, chunk_hidden_params)
         return model_response
@@ -444,14 +669,17 @@ class ChunkProcessor:
 
     @staticmethod
     def build_base_choice(index: int, chunks: Sequence["_BaseChunk"]) -> Choices:
+        choices: Final = tuple(chain.from_iterable(chunk.get("choices") or () for chunk in chunks))
+        provider_specific_fields: Final = _last_provider_specific_fields(choices)
         return Choices(
             index=index,
             finish_reason=ChunkProcessor._finish_reason_of_chunks(
                 chunks, unreported="tool_calls" if _carries_tool_calls(chunks) else "stop"
             ),
             message={"role": ChunkProcessor._get_role_from_chunks(chunks), "content": ""},
-            provider_specific_fields=None,
-            **_streamed_vllm_choice_fields(chain.from_iterable(chunk.get("choices") or () for chunk in chunks)),
+            provider_specific_fields=dict(provider_specific_fields) if provider_specific_fields is not None else None,
+            logprobs=_joined_choice_logprobs(choices),
+            **_streamed_vllm_choice_fields(choices),
         )
 
     @staticmethod
@@ -495,6 +723,7 @@ class ChunkProcessor:
 
         role: Final = ChunkProcessor._get_role_from_chunks(chunks)
         finish_reason: Final = ChunkProcessor._finish_reason_of_chunks(chunks)
+        single_choice_fields: Final = _last_provider_specific_fields(_first_choices(chunks))
 
         # Initialize the response dictionary
         response = ModelResponse(
@@ -514,6 +743,8 @@ class ChunkProcessor:
                     if service_tier is not None
                     else MappingProxyType({})
                 ),
+                **streamed_prompt_fields(chunks),
+                **streamed_metrics(chunks),
                 "choices": (
                     [ChunkProcessor.build_base_choice(index, choice_chunks) for index, choice_chunks in choice_streams]
                     if len(choice_streams) > 1
@@ -522,6 +753,10 @@ class ChunkProcessor:
                             "index": 0,
                             "message": {"role": role, "content": ""},
                             "finish_reason": finish_reason,
+                            "provider_specific_fields": (
+                                dict(single_choice_fields) if single_choice_fields is not None else None
+                            ),
+                            "logprobs": _joined_choice_logprobs(_first_choices(chunks)),
                             **_streamed_vllm_choice_fields(_first_choices(chunks)),
                         }
                     ]
@@ -559,9 +794,19 @@ class ChunkProcessor:
         return response
 
     @staticmethod
-    def _iter_tool_call_fragments(
+    def iter_keyed_tool_calls(
         tool_call_chunks: Sequence["_ToolCallChunk"],
-    ) -> Iterator[tuple[_ToolCallKey, str, str]]:
+    ) -> Iterator[tuple[_ToolCallKey, _ToolCallDeltaItem]]:
+        """Pair each tool call delta with the call it belongs to.
+
+        An upstream that leaves `index` out, as Gemini's OpenAI-compatible endpoint does, sends every parallel call
+        on index 0. A function delta with a name, a new id, and arguments that open a JSON object starts another call
+        on that index only once the arguments so far are a complete JSON object, since anything else is the same
+        call being announced again.
+        """
+        pending_arguments: Final[dict[tuple[int, int], list[str]]] = {}  # mutable-ok: filled while walking the deltas
+        last_ids: Final[dict[tuple[int, int], object]] = {}  # mutable-ok: filled while walking the deltas
+        call_counts: Final[dict[tuple[int, int], int]] = {}  # mutable-ok: filled while walking the deltas
         for chunk in tool_call_chunks:
             for choice in chunk["choices"]:
                 delta = choice.get("delta")
@@ -571,25 +816,54 @@ class ChunkProcessor:
                 for tool_call in delta.get("tool_calls") or ():
                     if not tool_call:
                         continue
-                    if isinstance(tool_call, dict):
-                        key = (choice_index, tool_call.get("index", 0))
-                        function = tool_call.get("function")
-                        if isinstance(function, dict):
-                            if fragment_arguments := function.get("arguments"):
-                                yield key, "arguments", fragment_arguments
-                        elif function_arguments := getattr(function, "arguments", None):
-                            yield key, "arguments", function_arguments
-                        custom = tool_call.get("custom")
-                        if isinstance(custom, dict) and (custom_input := custom.get("input")):
-                            yield key, "custom_input", custom_input
-                    else:
-                        key = (choice_index, getattr(tool_call, "index", 0))
-                        function = getattr(tool_call, "function", None)
-                        if object_arguments := getattr(function, "arguments", None):
-                            yield key, "arguments", object_arguments
-                        custom = getattr(tool_call, "custom", None)
-                        if object_custom_input := getattr(custom, "input", None):
-                            yield key, "custom_input", object_custom_input
+                    if _field_of(tool_call, "function") is None and _field_of(tool_call, "custom") is None:
+                        continue
+                    slot = (
+                        choice_index,
+                        tool_call.get("index", 0) if isinstance(tool_call, dict) else getattr(tool_call, "index", 0),
+                    )
+                    delta_id = _field_of(tool_call, "id")
+                    delta_arguments = _field_of(_field_of(tool_call, "function"), "arguments")
+                    if delta_id:
+                        announces_a_call = (
+                            isinstance(delta_arguments, str)
+                            and delta_arguments.lstrip().startswith("{")
+                            and any(name_kind == "name" for name_kind, _ in _iter_name_pieces(tool_call))
+                        )
+                        if (
+                            announces_a_call
+                            and last_ids.get(slot) not in (None, delta_id)
+                            and _is_json_object("".join(pending_arguments.get(slot, ())))
+                        ):
+                            call_counts[slot] = call_counts.get(slot, 0) + 1
+                            pending_arguments.pop(slot, None)
+                        last_ids[slot] = delta_id
+                    if isinstance(delta_arguments, str):
+                        pending_arguments.setdefault(slot, []).append(delta_arguments)
+                    yield (*slot, call_counts.get(slot, 0)), tool_call
+
+    @staticmethod
+    def _iter_tool_call_fragments(
+        keyed_tool_calls: Iterable[tuple[_ToolCallKey, _ToolCallDeltaItem]],
+    ) -> Iterator[tuple[_ToolCallKey, str, str]]:
+        for key, tool_call in keyed_tool_calls:
+            if isinstance(tool_call, dict):
+                function = tool_call.get("function")
+                if isinstance(function, dict):
+                    if fragment_arguments := function.get("arguments"):
+                        yield key, "arguments", fragment_arguments
+                elif function_arguments := getattr(function, "arguments", None):
+                    yield key, "arguments", function_arguments
+                custom = tool_call.get("custom")
+                if isinstance(custom, dict) and (custom_input := custom.get("input")):
+                    yield key, "custom_input", custom_input
+            else:
+                function = getattr(tool_call, "function", None)
+                if object_arguments := getattr(function, "arguments", None):
+                    yield key, "arguments", object_arguments
+                custom = getattr(tool_call, "custom", None)
+                if object_custom_input := getattr(custom, "input", None):
+                    yield key, "custom_input", object_custom_input
 
     @staticmethod
     def _join_fragments_by_key_and_field(
@@ -610,131 +884,93 @@ class ChunkProcessor:
     ) -> list[ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall]:
         tool_calls_list: list[ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall] = []
         tool_call_map: Final[dict[_ToolCallKey, _ToolCallAccumulator]] = {}
+        name_pieces: Final[_NamePieces] = {}
 
-        for chunk in tool_call_chunks:
-            choices = chunk["choices"]
-            for choice in choices:
-                delta = choice.get("delta", {})
-                tool_calls = delta.get("tool_calls") or ()
-                choice_index = choice.get("index", 0)
+        keyed_tool_calls: Final = tuple(self.iter_keyed_tool_calls(tool_call_chunks))
+        for index, tool_call in keyed_tool_calls:
+            if index not in tool_call_map:
+                tool_call_map[index] = _ToolCallAccumulator()
 
-                for tool_call in tool_calls:
-                    # Handle both dict and object formats
-                    if not tool_call:
-                        continue
+            delta_names = tuple(_iter_name_pieces(tool_call))
+            if (
+                delta_names
+                and (delta_id := _field_of(tool_call, "id"))
+                and tool_call_map[index].id not in (None, delta_id)
+            ):
+                name_pieces.pop((index, "name"), None)
+                name_pieces.pop((index, "custom_name"), None)
+                tool_call_map[index] = replace(tool_call_map[index], type=None, caller=None)
+            for name_kind, piece in delta_names:
+                name_pieces.setdefault((index, name_kind), []).append(piece)
 
-                    # Check if tool_call has function (either as attribute or dict key)
-                    has_function = False
-                    has_custom = False
-                    if isinstance(tool_call, dict):
-                        has_function = "function" in tool_call and tool_call["function"] is not None
-                        has_custom = "custom" in tool_call and tool_call["custom"] is not None
-                    else:
-                        has_function = getattr(tool_call, "function", None) is not None
-                        has_custom = getattr(tool_call, "custom", None) is not None
+            if isinstance(tool_call, dict):
+                if fragment_id := tool_call.get("id"):
+                    tool_call_map[index] = replace(tool_call_map[index], id=fragment_id)
+                if fragment_type := tool_call.get("type"):
+                    tool_call_map[index] = replace(tool_call_map[index], type=fragment_type)
+            else:
+                if hasattr(tool_call, "id") and tool_call.id:
+                    tool_call_map[index] = replace(tool_call_map[index], id=tool_call.id)
+                if hasattr(tool_call, "type") and tool_call.type:
+                    tool_call_map[index] = replace(tool_call_map[index], type=tool_call.type)
 
-                    if not has_function and not has_custom:
-                        continue
+            if (fragment_caller := _code_execution_caller(_field_of(tool_call, "caller"))) is not None:
+                tool_call_map[index] = replace(tool_call_map[index], caller=fragment_caller)
 
-                    # Get index (handle both dict and object)
-                    if isinstance(tool_call, dict):
-                        index = (choice_index, tool_call.get("index", 0))
-                    else:
-                        index = (choice_index, getattr(tool_call, "index", 0))
+            # Preserve provider_specific_fields from streaming chunks
+            provider_fields: object = None
+            if isinstance(tool_call, dict):
+                provider_fields = tool_call.get("provider_specific_fields")
+                if not provider_fields and isinstance(fragment_function := tool_call.get("function"), dict):
+                    provider_fields = fragment_function.get("provider_specific_fields")
+            else:
+                object_provider_fields: object = getattr(tool_call, "provider_specific_fields", None)
+                if object_provider_fields:
+                    provider_fields = object_provider_fields
+                else:
+                    function_provider_fields: object = getattr(
+                        getattr(tool_call, "function", None),
+                        "provider_specific_fields",
+                        None,
+                    )
+                    if function_provider_fields:
+                        provider_fields = function_provider_fields
 
-                    if index not in tool_call_map:
-                        tool_call_map[index] = _ToolCallAccumulator()
-
-                    # Extract id, type, and function data (handle both dict and object)
-                    if isinstance(tool_call, dict):
-                        if fragment_id := tool_call.get("id"):
-                            tool_call_map[index] = replace(tool_call_map[index], id=fragment_id)
-                        if fragment_type := tool_call.get("type"):
-                            tool_call_map[index] = replace(tool_call_map[index], type=fragment_type)
-
-                        function = tool_call.get("function", {})
-                        if isinstance(function, dict):
-                            if fragment_name := function.get("name"):
-                                tool_call_map[index] = replace(tool_call_map[index], name=fragment_name)
-                        else:
-                            # function is an object
-                            if function_name := getattr(function, "name", None):
-                                tool_call_map[index] = replace(tool_call_map[index], name=function_name)
-
-                        custom = tool_call.get("custom")
-                        if isinstance(custom, dict):
-                            if custom_name := custom.get("name"):
-                                tool_call_map[index] = replace(tool_call_map[index], custom_name=custom_name)
-                    else:
-                        # tool_call is an object
-                        if hasattr(tool_call, "id") and tool_call.id:
-                            tool_call_map[index] = replace(tool_call_map[index], id=tool_call.id)
-                        if hasattr(tool_call, "type") and tool_call.type:
-                            tool_call_map[index] = replace(tool_call_map[index], type=tool_call.type)
-                        if object_function_name := getattr(getattr(tool_call, "function", None), "name", None):
-                            tool_call_map[index] = replace(tool_call_map[index], name=object_function_name)
-
-                        object_custom: ChatCompletionDeltaCustomToolCallPayload | None = getattr(
-                            tool_call, "custom", None
-                        )
-                        if object_custom is not None:
-                            if getattr(object_custom, "name", None):
-                                tool_call_map[index] = replace(tool_call_map[index], custom_name=object_custom.name)
-
-                    # Preserve provider_specific_fields from streaming chunks
-                    provider_fields: object = None
-                    if isinstance(tool_call, dict):
-                        provider_fields = tool_call.get("provider_specific_fields")
-                        if not provider_fields and isinstance(fragment_function := tool_call.get("function"), dict):
-                            provider_fields = fragment_function.get("provider_specific_fields")
-                    else:
-                        object_provider_fields: object = getattr(tool_call, "provider_specific_fields", None)
-                        if object_provider_fields:
-                            provider_fields = object_provider_fields
-                        else:
-                            function_provider_fields: object = getattr(
-                                getattr(tool_call, "function", None),
-                                "provider_specific_fields",
-                                None,
-                            )
-                            if function_provider_fields:
-                                provider_fields = function_provider_fields
-
-                    if provider_fields:
-                        # Merge provider_specific_fields if multiple chunks have them
-                        tool_call_map[index] = replace(
-                            tool_call_map[index],
-                            provider_specific_fields=(
-                                {**(tool_call_map[index].provider_specific_fields or {}), **provider_fields}
-                                if isinstance(provider_fields, dict)
-                                else dict(tool_call_map[index].provider_specific_fields or {})
-                            ),
-                        )
+            if provider_fields:
+                # Merge provider_specific_fields if multiple chunks have them
+                tool_call_map[index] = replace(
+                    tool_call_map[index],
+                    provider_specific_fields=(
+                        {**(tool_call_map[index].provider_specific_fields or {}), **provider_fields}
+                        if isinstance(provider_fields, dict)
+                        else dict(tool_call_map[index].provider_specific_fields or {})
+                    ),
+                )
 
         joined_fragments: Final = self._join_fragments_by_key_and_field(
-            self._iter_tool_call_fragments(tool_call_chunks)
+            self._iter_tool_call_fragments(keyed_tool_calls)
         )
 
         # Convert the map to a list of tool calls
         for index in sorted(tool_call_map.keys()):
             tool_call_data = tool_call_map[index]
-            if tool_call_data.id and tool_call_data.custom_name:
+            if tool_call_data.id and (custom_name_pieces := name_pieces.get((index, "custom_name"))):
                 tool_calls_list.append(
                     ChatCompletionMessageCustomToolCall(
                         id=tool_call_data.id,
                         custom=ChatCompletionCustomToolCallPayload(
-                            name=tool_call_data.custom_name,
+                            name=_join_name_pieces(custom_name_pieces),
                             input=joined_fragments.get((index, "custom_input"), ""),
                         ),
                     )
                 )
-            elif tool_call_data.id and tool_call_data.name:
+            elif tool_call_data.id and (function_name_pieces := name_pieces.get((index, "name"))):
                 combined_arguments = joined_fragments.get((index, "arguments"), "") or "{}"
 
                 # Build function - provider_specific_fields should be on tool_call level, not function level
                 function = Function(
                     arguments=combined_arguments,
-                    name=tool_call_data.name,
+                    name=_join_name_pieces(function_name_pieces),
                 )
 
                 # Prepare params for ChatCompletionMessageToolCall
@@ -748,6 +984,7 @@ class ChunkProcessor:
                         if tool_call_data.provider_specific_fields
                         else {}
                     ),
+                    **({"caller": dict(tool_call_data.caller)} if tool_call_data.caller is not None else {}),
                 )
                 tool_calls_list.append(tool_call)
 
@@ -852,7 +1089,7 @@ class ChunkProcessor:
         _flush_thinking_block()
 
         if len(thinking_blocks) > 0:
-            return thinking_blocks
+            return list(_with_text_offsets(thinking_blocks, chunks))
         return None
 
     def get_combined_reasoning_content(self, chunks: Sequence["_ContentChunk"]) -> ChatCompletionAssistantContentValue:
@@ -899,15 +1136,16 @@ class ChunkProcessor:
         cost: float | None = None
 
         if "prompt_tokens" in usage_chunk:
-            prompt_tokens = usage_chunk.get("prompt_tokens", 0) or 0
+            prompt_tokens = usage_chunk.prompt_tokens or 0
         if "completion_tokens" in usage_chunk:
-            completion_tokens = usage_chunk.get("completion_tokens", 0) or 0
+            completion_tokens = usage_chunk.completion_tokens or 0
+        cache_token_fields: Final = require_attributes(usage_chunk, _CacheTokenFields, "get")
         if "cache_creation_input_tokens" in usage_chunk:
-            cache_creation_input_tokens = usage_chunk.get("cache_creation_input_tokens")
+            cache_creation_input_tokens = cache_token_fields.get("cache_creation_input_tokens")
         if "cache_read_input_tokens" in usage_chunk:
-            cache_read_input_tokens = usage_chunk.get("cache_read_input_tokens")
+            cache_read_input_tokens = cache_token_fields.get("cache_read_input_tokens")
         if "cost" in usage_chunk:
-            cost = usage_chunk.get("cost")
+            cost = usage_chunk.cost
         if hasattr(usage_chunk, "completion_tokens_details"):
             if isinstance(usage_chunk.completion_tokens_details, dict):
                 completion_tokens_details = CompletionTokensDetails(**usage_chunk.completion_tokens_details)
@@ -949,20 +1187,10 @@ class ChunkProcessor:
     def extract_usage_chunk(
         chunk: "_UsageBearingChunk | ModelResponse | ModelResponseStream | TextCompletionResponse",
     ) -> Usage | None:
-        usage_chunk: Usage | CompletionUsage | None = None
-        if hasattr(chunk, "usage") and chunk.usage is not None:
-            usage_chunk = chunk.usage
-        elif "usage" in chunk:
-            usage_chunk = chunk["usage"]
-        elif (isinstance(chunk, ModelResponse) or isinstance(chunk, ModelResponseStream)) and hasattr(
-            chunk, "_hidden_params"
-        ):
-            usage_chunk = chunk.hidden_params.get("usage", None)
+        usage_chunk: Final = _reported_usage_from_chunk(chunk)
 
         if isinstance(usage_chunk, dict):
             return Usage(**_usage_fields(usage_chunk))
-        if isinstance(usage_chunk, UnreportedUsage):
-            return None
         if usage_chunk is None or isinstance(usage_chunk, Usage):
             return usage_chunk
         return Usage(**_usage_fields(require_attributes(usage_chunk, _SupportsModelDump, "model_dump").model_dump()))
@@ -1084,7 +1312,11 @@ class ChunkProcessor:
             completion_tokens=recovered_completion_tokens,
             cache_creation_input_tokens=cache_creation_input_tokens,
             cache_read_input_tokens=cache_read_input_tokens,
-            server_tool_use=server_tool_use,
+            server_tool_use=(
+                server_tool_use
+                if server_tool_use is not None
+                else next(filter(None, map(_unreported_server_tool_use, chunks)), None)
+            ),
             web_search_requests=web_search_requests,
             google_maps_grounding_requests=google_maps_grounding_requests,
             completion_tokens_details=None if cursor_was_reset else completion_tokens_details,
@@ -1092,6 +1324,15 @@ class ChunkProcessor:
             cost=cost,
             inference_geo=self._last_provider_pricing_field(usage_chunks, "inference_geo"),
             speed=self._last_provider_pricing_field(usage_chunks, "speed"),
+            service_tier=self._last_provider_pricing_field(usage_chunks, "service_tier"),
+            iterations=next(
+                (
+                    attempts
+                    for usage_chunk in reversed(usage_chunks)
+                    if (attempts := _iterations_of(usage_chunk)) is not None
+                ),
+                None,
+            ),
         )
 
     @staticmethod
@@ -1125,6 +1366,18 @@ class ChunkProcessor:
         return getattr(chunk, "choices", ())
 
     @staticmethod
+    def choice_indices_with_observed_finish_reason(chunks: Iterable[object]) -> frozenset[int]:
+        choices: Final = tuple(chain.from_iterable(object_items(_field_of(chunk, "choices")) for chunk in chunks))
+        finished: Final = frozenset(
+            _stream_choice_index(choice)
+            for choice in choices
+            if ChunkProcessor._finish_reason_of_choice(choice) is not None
+        )
+        if len(frozenset(map(_stream_choice_index, choices))) > 1:
+            return finished
+        return frozenset({0}) if finished else frozenset()
+
+    @staticmethod
     def _saw_finish_reason(chunks: Sequence["_UsageBearingChunk | ModelResponse"]) -> bool:
         return any(
             ChunkProcessor._finish_reason_of_choice(choice) is not None
@@ -1148,28 +1401,29 @@ class ChunkProcessor:
         Anthropic ``message_start`` cursor, a small placeholder whose magnitude
         varies per request (1 and 8 both observed live), so reset to None and let
         ``calculate_usage()``'s ``token_counter(...)`` fallback estimate from
-        the actually-received text and reasoning instead. Gated on
-        ``custom_llm_provider == "anthropic"`` so the heuristic (which encodes
-        Anthropic's specific message_start SSE shape) does not silently affect
-        other providers that legitimately report usage from a single event.
+        the actually-received text and reasoning instead. Gated on streams
+        parsed from Anthropic's message_start SSE shape (``anthropic``, or a
+        chunk Anthropic's parser marked as its message_start on any provider
+        that reuses it) so the heuristic does not silently affect other
+        providers that legitimately report usage from a single event.
         """
         saw_non_cursor_completion: Final = completion_usage_updates >= 2 or ChunkProcessor._saw_finish_reason(chunks)
         if saw_non_cursor_completion:
             return completion_tokens
 
-        custom_llm_provider: str | None = None
-        if chunks:
-            first_chunk: Final = chunks[0]
-            if isinstance(first_chunk, dict):
-                hp = first_chunk.get("_hidden_params")
-            else:
-                hp = getattr(first_chunk, "_hidden_params", None)
-            if isinstance(hp, dict):
-                custom_llm_provider = hp.get("custom_llm_provider")
-
-        if custom_llm_provider == "anthropic":
+        if any(ChunkProcessor._streamed_anthropic_message_start(chunk) for chunk in chunks):
             return None
         return completion_tokens
+
+    @staticmethod
+    def _streamed_anthropic_message_start(chunk: "_UsageBearingChunk | ModelResponse") -> bool:
+        hidden_params: Final = object_mapping(
+            chunk.get("_hidden_params") if isinstance(chunk, dict) else getattr(chunk, "_hidden_params", None)
+        )
+        return hidden_params is not None and (
+            hidden_params.get("custom_llm_provider") == "anthropic"
+            or hidden_params.get("anthropic_message_start") is True
+        )
 
     def calculate_usage(
         self,
@@ -1280,6 +1534,8 @@ class ChunkProcessor:
             for field, value in (
                 ("inference_geo", calculated_usage_per_chunk["inference_geo"]),
                 ("speed", calculated_usage_per_chunk["speed"]),
+                ("service_tier", calculated_usage_per_chunk["service_tier"]),
+                ("iterations", calculated_usage_per_chunk["iterations"]),
             )
             if value is not None
         }
@@ -1304,6 +1560,16 @@ def concatenate_base64_list(base64_strings: Sequence[str]) -> str:
 
     # Encode the concatenated bytes back to base64
     return base64.b64encode(combined_bytes).decode("utf-8")
+
+
+_ITERATIONS: Final[TypeAdapter[tuple[object, ...] | None]] = TypeAdapter(tuple[object, ...] | None)
+
+
+def _iterations_of(usage_chunk: object) -> tuple[object, ...] | None:
+    try:
+        return _ITERATIONS.validate_python(getattr(usage_chunk, "iterations", None))
+    except ValidationError:
+        return None
 
 
 _CHOICE_DICTS: Final = TypeAdapter(list[dict[str, object]])
@@ -1336,7 +1602,7 @@ def _as_text_completion_chunk(
     return _text_completion_chunk_from_mapping(chunk)
 
 
-_LogprobsValue: Final = TypeVar("_LogprobsValue")
+_LogprobsValue = TypeVar("_LogprobsValue")
 
 
 def _joined_or_none(fields: Iterable[Sequence[_LogprobsValue] | None]) -> list[_LogprobsValue] | None:
@@ -1403,7 +1669,9 @@ def stream_chunk_builder_text_completion(
     object: Final = text_chunks[0].object
     created: Final = text_chunks[0].created
     model: Final = text_chunks[0].model
-    system_fingerprint: Final = text_chunks[0].get("system_fingerprint", None)
+    system_fingerprint: Final = require_attributes(text_chunks[0], _SystemFingerprintField, "get").get(
+        "system_fingerprint", None
+    )
     all_choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in text_chunks))
     choices: Final = [
         _rebuilt_text_choice(index, tuple(group))
@@ -1438,14 +1706,48 @@ def _logged_provider(logging_obj: Optional["Logging"]) -> object:
     return provider
 
 
+def _opencode_chunk_usage(chunk: object) -> object:
+    chunk_fields: Final = as_str_mapping(chunk)
+    raw_metadata: Final = (
+        chunk_fields.get("usageMetadata") if chunk_fields is not None else getattr(chunk, "usageMetadata", None)
+    )
+    metadata: Final = as_str_mapping(raw_metadata)
+    if metadata:
+        billing: Final = {key: metadata[key] for key in ("cost", "opencode") if key in metadata}
+        if billing:
+            return billing
+    return chunk_usage(chunk)
+
+
+def _custom_price_beats_provider_cost(response: ModelResponse, logging_obj: Optional["Logging"]) -> bool:
+    if logging_obj is None:
+        return False
+    custom_pricing: Final = logging_obj.custom_pricing_for(response)
+    router_model_id: Final = logging_obj.get_router_model_id()
+    return provider_stated_cost_is_overridden(
+        custom_pricing=custom_pricing,
+        custom_cost_per_token=logging_obj.custom_cost_per_token if custom_pricing else None,
+        custom_cost_per_second=logging_obj.custom_cost_per_second if custom_pricing else None,
+        requested_model_info_override=logging_obj.custom_model_info
+        if custom_pricing and logging_obj.per_call_pricing_beats_provider_total
+        else None,
+        request_set_prices=logging_obj.prices_set_by_request,
+        router_model_id=router_model_id if isinstance(router_model_id, str) else None,
+        call_type=str(logging_obj.call_type),
+    )
+
+
 def _stream_builder_response_cost(
     response: ModelResponse, logging_obj: Optional["Logging"], chunks: Sequence[object]
 ) -> float | None:
-    if _logged_provider(logging_obj) == LlmProviders.OPENCODE_GO.value:
+    logged_provider: Final = _logged_provider(logging_obj)
+    if logged_provider in (
+        LlmProviders.OPENCODE.value,
+        LlmProviders.OPENCODE_GO.value,
+    ) and not _custom_price_beats_provider_cost(response, logging_obj):
         # usage.opencode only survives on the chunks, the assembled Usage keeps declared fields
         reported: Final = (
-            provider_reported_usage_cost(chunk_usage(chunk), LlmProviders.OPENCODE_GO.value)
-            for chunk in reversed(chunks)
+            provider_reported_usage_cost(_opencode_chunk_usage(chunk), logged_provider) for chunk in reversed(chunks)
         )
         return next((cost for cost in reported if cost is not None), None)
     if logging_obj is not None:
@@ -1491,15 +1793,26 @@ def _set_stream_builder_response_cost(
     _set_hidden_response_cost(response, response_cost)
 
 
-def _carry_upstream_usage_cost(response: ModelResponse, chunks: Sequence[object]) -> None:
+def _carry_upstream_usage_cost(
+    response: ModelResponse, chunks: Sequence[object], logging_obj: Optional["Logging"]
+) -> None:
     chunk_hidden_params: Final = (get_hidden_params(chunk) for chunk in reversed(chunks))
     stamped: Final = (hidden for hidden in chunk_hidden_params if hidden is not None and UPSTREAM_USAGE_COST in hidden)
     for hidden in stamped:
         set_hidden_param(response, UPSTREAM_USAGE_COST, hidden[UPSTREAM_USAGE_COST])
         return
+    if _logged_provider(logging_obj) != LlmProviders.EMPIRIOLABS.value:
+        return
+    # usage.cost_usd only survives on the chunks, the assembled Usage keeps declared fields
+    reported: Final = (
+        provider_reported_usage_cost(chunk_usage(chunk), LlmProviders.EMPIRIOLABS.value) for chunk in reversed(chunks)
+    )
+    cost: Final = next((cost for cost in reported if cost is not None), None)
+    if cost is not None:
+        set_hidden_param(response, UPSTREAM_USAGE_COST, cost)
 
 
-def _stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_obj: Optional["Logging"]) -> None:
+def stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_obj: Optional["Logging"]) -> None:
     if logging_obj is None:
         return
     if _logged_provider(logging_obj) in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS and (
@@ -1517,14 +1830,66 @@ def _stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_o
         stamp_litellm_bill_on_usage(response, usage, float(computed_cost))
 
 
+def _is_json_object(text: str) -> bool:
+    try:
+        return isinstance(json.loads(text), dict)
+    except (ValueError, RecursionError):
+        return False
+
+
 def _field_of(value: object, name: str) -> object:
     if isinstance(value, dict):
         return cast(Mapping[str, object], value).get(name)  # cast-ok: chunk dicts are untyped JSON
     return getattr(value, name, None)
 
 
+def _code_execution_caller(caller: object) -> Mapping[str, object] | None:
+    fields: Final = as_str_mapping(caller)
+    return fields if fields is not None and isinstance(fields.get("tool_id"), str) else None
+
+
+def _first_streamed_value(chunks: Sequence[object], field: str) -> object:
+    return next((value for chunk in chunks if (value := _field_of(chunk, field)) is not None), None)
+
+
+def streamed_prompt_fields(chunks: Sequence[object]) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            field: value
+            for field in VLLM_STREAM_PROMPT_FIELDS
+            if (value := _first_streamed_value(chunks, field)) is not None
+        }
+    )
+
+
+def streamed_metrics(chunks: Sequence[object]) -> Mapping[str, object]:
+    metrics: Final = next(
+        (value for chunk in reversed(chunks) if (value := _field_of(chunk, STREAM_USAGE_METRICS_FIELD)) is not None),
+        None,
+    )
+    return MappingProxyType({} if metrics is None else {STREAM_USAGE_METRICS_FIELD: metrics})
+
+
 def _first_choices(chunks: Iterable[object]) -> tuple[object, ...]:
     return tuple(next(iter(object_items(_field_of(chunk, "choices"))), None) for chunk in chunks)
+
+
+def _as_choice_logprobs(logprobs: object) -> ChoiceLogprobs | None:
+    try:
+        parsed: Final = CHOICE_LOGPROBS_OR_JSON.validate_python(logprobs)
+    except ValidationError:
+        return None
+    return parsed if isinstance(parsed, ChoiceLogprobs) else None
+
+
+def _joined_choice_logprobs(choices: Iterable[object]) -> RebuiltStreamLogprobs | None:
+    sent: Final = tuple(logprobs for choice in choices if (logprobs := _field_of(choice, "logprobs")) is not None)
+    parts: Final = tuple(part for part in map(_as_choice_logprobs, sent) if part is not None)
+    if not parts or len(parts) < len(sent):
+        return None
+    content: Final = _joined_or_none(part.content for part in parts)
+    refusal: Final = _joined_or_none(part.refusal for part in parts)
+    return RebuiltStreamLogprobs(content=content, refusal=refusal) if content or refusal else None
 
 
 def _choice_extras(choice: object) -> Mapping[str, object]:
@@ -1548,6 +1913,44 @@ def _streamed_vllm_choice_fields(choices: Iterable[object]) -> Mapping[str, obje
     return MappingProxyType({field: streamed_values[field] for field in VLLM_CHOICE_FIELDS if field in present_fields})
 
 
+def invocation_with_half(joined: Mapping[str, object], half: Mapping[str, object]) -> Mapping[str, object]:
+    return {**joined, **{key: value for key, value in half.items() if value is not None or key not in joined}}
+
+
+def _joined_gemini_replay_fields(provider_field_dicts: Iterable[object]) -> Mapping[str, object]:
+    """Gemini streams a server-side tool call, its response and each thought signature in separate chunks,
+    and the next turn is rejected unless all of them are replayed, so join them instead of keeping the last."""
+    fields: Final = tuple(filter(None, map(object_mapping, provider_field_dicts)))
+    signatures: Final = list(
+        chain.from_iterable(object_items(chunk_fields.get("thought_signatures")) for chunk_fields in fields)
+    )
+    invocations: Final = tuple(
+        invocation
+        for item in chain.from_iterable(
+            object_items(chunk_fields.get("server_side_tool_invocations")) for chunk_fields in fields
+        )
+        if (invocation := object_mapping(item))
+    )
+    invocation_ids: Final = tuple(dict.fromkeys(invocation.get("id") for invocation in invocations))
+    joined_invocations: Final = [
+        reduce(invocation_with_half, (half for half in invocations if half.get("id") == invocation_id), {})
+        for invocation_id in invocation_ids
+    ]
+    return {
+        **({"thought_signatures": signatures} if signatures else {}),
+        **({"server_side_tool_invocations": joined_invocations} if joined_invocations else {}),
+    }
+
+
+def _last_provider_specific_fields(choices: Iterable[object]) -> Mapping[str, object] | None:
+    carried: Final = tuple(
+        fields
+        for choice in choices
+        if (fields := object_mapping(_choice_extras(choice).get("provider_specific_fields")))
+    )
+    return carried[-1] if carried else None
+
+
 def _delta_reasoning_items(delta: object) -> Sequence[object]:
     items: Final = _field_of(delta, "reasoning_items")
     return cast(Sequence[object], items) if isinstance(items, list) else ()  # cast-ok: items forwarded verbatim
@@ -1566,6 +1969,39 @@ def _chunk_reasoning_items(chunk: object) -> Sequence[object]:
 
 def _chunk_refusal(chunk: object) -> str:
     refusal: Final = _field_of(_chunk_first_delta(chunk), "refusal")
+    return refusal if isinstance(refusal, str) else ""
+
+
+def _without_thought_signature(
+    call: ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall,
+) -> ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall:
+    call_id: Final = _field_of(call, "id")
+    if not isinstance(call_id, str) or THOUGHT_SIGNATURE_SEPARATOR not in call_id:
+        return call
+    return call.model_copy(update={"id": call_id.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0]})
+
+
+def _locally_counted_output(response: ModelResponse) -> str:
+    from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls  # noqa: PLC0415  # import cycle
+
+    return "".join(
+        (choice.message.content or "")
+        + (choice.message.function_call.model_dump_json() if choice.message.function_call else "")
+        + "".join(
+            _without_thought_signature(call).model_dump_json(
+                exclude={
+                    "provider_specific_fields": {"thought_signature"},
+                    "function": {"provider_specific_fields": {"thought_signature"}},
+                }
+            )
+            for call in tool_calls_with_server_tool_calls(choice.message)
+        )
+        for choice in response.choices
+    )
+
+
+def _message_refusal(choice: object) -> str:
+    refusal: Final = _field_of(_field_of(choice, "message"), "refusal")
     return refusal if isinstance(refusal, str) else ""
 
 
@@ -1804,13 +2240,43 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
     provider_annotation_fields: Final = {"annotations": list(provider_annotations)} if provider_annotations else {}
     combined_provider_fields: Final = {
         key: value
-        for fields in (provider_annotation_fields, citation_fields, *provider_field_dicts)
+        for fields in (
+            provider_annotation_fields,
+            citation_fields,
+            *provider_field_dicts,
+            _joined_gemini_replay_fields(
+                provider_field_dicts  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped Sequence
+            ),
+        )
         for key, value in fields.items()
         if key != "citation"
     }
 
     if combined_provider_fields:
         yield "provider_specific_fields", combined_provider_fields
+
+
+_REPLY_REWRITING_HOOKS: Final = (
+    "async_post_call_streaming_iterator_hook",
+    "async_post_call_streaming_hook",
+    "async_post_call_success_hook",
+)
+
+
+def _can_rewrite_replies(callback: CustomLogger) -> bool:
+    if isinstance(callback, CustomGuardrail):
+        return True
+    ships_with_litellm: Final = type(callback).__module__.partition(".")[0] in LITELLM_PACKAGES
+    return not ships_with_litellm and any(
+        subclass_overrides_hook(type(callback), hook) for hook in _REPLY_REWRITING_HOOKS
+    )
+
+
+def a_callback_can_rewrite_replies() -> bool:
+    """A reply's logprobs spell the provider's text, and a copy a guardrail masks and replays cannot be told from one
+    read back from a cache, so a rebuilt reply keeps them, and a cached one replays them as a stream, only while no
+    guardrail and no callback of the caller's own that hooks the reply is registered"""
+    return any(_can_rewrite_replies(callback) for callback in litellm.callbacks if isinstance(callback, CustomLogger))
 
 
 def stream_chunk_builder(
@@ -1822,10 +2288,21 @@ def stream_chunk_builder(
     count_prompt_tokens: Callable[[], int] | None = None,
 ) -> ModelResponse | TextCompletionResponse | None:
     response: Final = _assembled_stream_response(chunks, messages, logging_obj, count_prompt_tokens)
-    if response is not None and getattr(logging_obj, "drops_stream_token_ids", False) is True:
+    if response is None:
+        return None
+    drops_token_ids: Final = getattr(logging_obj, "drops_stream_token_ids", False) is True
+    if drops_token_ids:
         for choice in response.choices:
             drop_token_ids(choice)
-    return response
+    if not (drops_token_ids or a_callback_can_rewrite_replies()):
+        return response
+    return response.model_copy(update={"choices": [_without_logprobs(choice) for choice in response.choices]})
+
+
+def _without_logprobs(choice: object) -> object:
+    if isinstance(choice, Choices) and getattr(choice, "logprobs", None) is not None:
+        return choice.model_copy(update={"logprobs": None})
+    return choice
 
 
 def _assembled_stream_response(
@@ -1904,8 +2381,8 @@ def _assembled_stream_response(
                 response,
                 logging_obj,
             )
-            _carry_upstream_usage_cost(response, chunks)  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
-            _stamp_streaming_usage_cost(usage, response, logging_obj)
+            _carry_upstream_usage_cost(response, chunks, logging_obj)  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
+            stamp_streaming_usage_cost(usage, response, logging_obj)
             _set_stream_builder_response_cost(
                 response,
                 logging_obj,
@@ -1919,7 +2396,7 @@ def _assembled_stream_response(
             for field, value in _assembled_message_fields(processor, choice_chunks):
                 choice.message[field] = value
 
-        completion_output = get_content_from_model_response(response)
+        completion_output = _locally_counted_output(response) + "".join(map(_message_refusal, response.choices))
 
         reasoning_tokens: Final = processor.count_reasoning_tokens(response)
 
@@ -1947,8 +2424,8 @@ def _assembled_stream_response(
                 )
                 break
 
-        _carry_upstream_usage_cost(response, chunks)  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
-        _stamp_streaming_usage_cost(usage, response, logging_obj)
+        _carry_upstream_usage_cost(response, chunks, logging_obj)  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
+        stamp_streaming_usage_cost(usage, response, logging_obj)
         _set_stream_builder_response_cost(
             response,
             logging_obj,

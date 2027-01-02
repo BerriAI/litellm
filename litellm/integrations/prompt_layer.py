@@ -2,14 +2,22 @@
 #    On success, logs events to Promptlayer
 import os
 import traceback
+from collections.abc import Callable, Mapping
+from datetime import datetime
 from typing import Final
 
 from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_REQUEST_MESSAGES: Final = TypeAdapter(object)
+
+
+def _tracked_metadata(metadata: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: sent as is
+    return {key: value for key, value in metadata.items() if key not in ("pl_tags", "litellm_parent_otel_span")}
 
 
 class PromptLayerLogger:
@@ -18,26 +26,32 @@ class PromptLayerLogger:
         # Instance variables
         self.key = os.getenv("PROMPTLAYER_API_KEY")
 
-    def log_event(self, kwargs, response_obj, start_time, end_time, print_verbose):
+    def log_event(
+        self,
+        kwargs,
+        response_obj,
+        start_time: datetime,
+        end_time: datetime,
+        print_verbose: Callable[[str], object],
+    ):
         # Method definition
         try:
-            new_kwargs: Final = {}
+            new_kwargs: Final[dict[str, object]] = {}
             new_kwargs["model"] = kwargs["model"]
-            new_kwargs["messages"] = kwargs["messages"]
+            new_kwargs["messages"] = logged_request_messages(_REQUEST_MESSAGES.validate_python(kwargs["messages"]))
 
             # add kwargs["optional_params"] to new_kwargs
             for optional_param in kwargs["optional_params"]:
                 new_kwargs[optional_param] = kwargs["optional_params"][optional_param]
 
             # Extract PromptLayer tags from metadata, if such exists
-            tags = []
-            metadata = {}
+            tags: list[object] = []  # mutable-ok: built here, sent as is
+            metadata: dict[str, object] = {}  # mutable-ok: built here, sent as is
             if "metadata" in kwargs["litellm_params"]:
                 if "pl_tags" in kwargs["litellm_params"]["metadata"]:
                     tags = kwargs["litellm_params"]["metadata"]["pl_tags"]
 
-                # Remove "pl_tags" from metadata
-                metadata = {k: v for k, v in kwargs["litellm_params"]["metadata"].items() if k != "pl_tags"}
+                metadata = _tracked_metadata(kwargs["litellm_params"]["metadata"])
 
             print_verbose(
                 f"Prompt Layer Logging - Enters logging function for model kwargs: {new_kwargs}\n, response: {response_obj}"

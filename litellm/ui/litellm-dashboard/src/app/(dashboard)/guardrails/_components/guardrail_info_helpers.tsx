@@ -11,6 +11,7 @@ import bedrockLogo from "../../../../../public/assets/logos/bedrock.svg";
 import catoNetworksLogo from "../../../../../public/assets/logos/cato_networks.svg";
 import collieaiLogo from "../../../../../public/assets/logos/collieai.svg";
 import ciscoLogo from "../../../../../public/assets/logos/cisco.png";
+import crowdstrikeLogo from "../../../../../public/assets/logos/crowdstrike.png";
 import deepkeepLogo from "../../../../../public/assets/logos/deepkeep.svg";
 import enkryptAiLogo from "../../../../../public/assets/logos/enkrypt_ai.avif";
 import googleLogo from "../../../../../public/assets/logos/google.svg";
@@ -28,8 +29,11 @@ import pillarLogo from "../../../../../public/assets/logos/pillar.jpeg";
 import promptSecurityLogo from "../../../../../public/assets/logos/prompt_security.png";
 import promptguardLogo from "../../../../../public/assets/logos/promptguard.svg";
 import qohashLogo from "../../../../../public/assets/logos/qohash.jpg";
+import realmlabsLogo from "../../../../../public/assets/logos/realmlabs.svg";
+import recoLogo from "../../../../../public/assets/logos/reco.png";
 import repelloAiLogo from "../../../../../public/assets/logos/repelloai.png";
 import straikerLogo from "../../../../../public/assets/logos/straiker.svg";
+import trendaiLogo from "../../../../../public/assets/logos/trendai.svg";
 import wingbackLogo from "../../../../../public/assets/logos/wingback.png";
 import xecguardLogo from "../../../../../public/assets/logos/xecguard.svg";
 import zscalerLogo from "../../../../../public/assets/logos/zscaler.svg";
@@ -96,6 +100,7 @@ export const guardrail_provider_map: Record<string, string> = {
   Conduct: "conduct",
   DecisionModel: "decision_model",
   Collieai: "collieai",
+  Trendai: "trendai",
 };
 
 // Search aliases matched alongside the provider label in the add-guardrail provider combobox
@@ -335,6 +340,10 @@ export const guardrailLogoMap = {
   Wingback: wingbackLogo.src,
   "Airia Guardrail": airiaLogo.src,
   CollieAi: collieaiLogo.src,
+  Reco: recoLogo.src,
+  "CrowdStrike AIDR Guardrail": crowdstrikeLogo.src,
+  "Realm Labs": realmlabsLogo.src,
+  TrendAI: trendaiLogo.src,
   "Decision Model": litellmLogo.src,
 } satisfies Record<string, string>;
 

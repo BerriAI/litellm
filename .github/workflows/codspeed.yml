@@ -13,18 +13,6 @@ on:
       - ".github/actions/setup-uv-with-retries/**"
       - ".github/actions/cache-cargo-build/**"
       - ".github/scripts/uv_sync_with_retries.sh"
-  pull_request:
-    branches:
-      - main
-    paths:
-      - "litellm/**"
-      - "tests/benchmarks/**"
-      - "pyproject.toml"
-      - "uv.lock"
-      - ".github/workflows/codspeed.yml"
-      - ".github/actions/setup-uv-with-retries/**"
-      - ".github/actions/cache-cargo-build/**"
-      - ".github/scripts/uv_sync_with_retries.sh"
   # Allow CodSpeed to trigger backtest performance analysis
   # in order to generate initial data
   workflow_dispatch:
@@ -66,11 +54,13 @@ jobs:
       # runner: the same maturin build took 42 minutes inside `codspeed run`
       # versus under 3 minutes as a plain step (LIT-6183)
       - name: Build the release wheel
-        run: uv build --wheel --out-dir dist
+        run: |
+          uv build --wheel --out-dir dist
+          uv build --package litellm-runtime --wheel --out-dir dist
 
       - name: Install the wheel into the benchmark environment
         run: |
-          UV_PROJECT_ENVIRONMENT="${RUNNER_TEMP}/benchmark-venv" .github/scripts/uv_sync_with_retries.sh --frozen --no-default-groups --group benchmarks --no-install-project --python 3.12
+          UV_PROJECT_ENVIRONMENT="${RUNNER_TEMP}/benchmark-venv" .github/scripts/uv_sync_with_retries.sh --frozen --no-default-groups --group benchmarks --no-install-project --no-install-package litellm-runtime --python 3.12
           uv pip install --python "${RUNNER_TEMP}/benchmark-venv/bin/python" --no-deps dist/*.whl
 
       - name: Collect benchmarks

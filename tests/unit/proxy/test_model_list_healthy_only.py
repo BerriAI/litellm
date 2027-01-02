@@ -13,6 +13,7 @@ import pytest
 from fastapi import HTTPException
 
 from litellm.proxy import proxy_server
+from litellm.proxy.auth.model_checks import AvailableModels
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 
 HEALTHY_ONLY_SETTING = {"model_list_healthy_only": True}
@@ -34,13 +35,13 @@ def patched_model_list(monkeypatch):
     monkeypatch.setattr(proxy_server, "user_model", None)
     monkeypatch.setattr(proxy_server, "general_settings", {})
 
-    async def _fake_get_available_models_for_user(**kwargs):
-        return ["gpt-4", "claude-sonnet"]
+    async def _fake_get_available_model_listing_for_user(**kwargs):
+        return AvailableModels(("gpt-4", "claude-sonnet"))
 
     monkeypatch.setattr(
         proxy_utils,
-        "get_available_models_for_user",
-        _fake_get_available_models_for_user,
+        "get_available_model_listing_for_user",
+        _fake_get_available_model_listing_for_user,
     )
 
     def _fake_create_model_info_response(model_id, provider="openai", **kwargs):

@@ -19,8 +19,10 @@ from unittest.mock import MagicMock
 
 import httpx
 import pytest
+import respx
 
 import litellm
+from litellm.exceptions import MidStreamFallbackError
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.sagemaker.chat.transformation import SagemakerChatConfig
 
@@ -450,3 +452,94 @@ def test_sagemaker_explicit_region_overrides_the_default() -> None:
     )
 
     assert url == "https://runtime.sagemaker.us-east-1.amazonaws.com/endpoints/my-endpoint/invocations"
+
+
+@pytest.fixture
+def _httpx_transport(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    yield
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+
+async def _drain_stream(request: Mapping[str, object], sync_mode: bool) -> None:
+    if sync_mode:
+        _ = tuple(litellm.completion(**request))
+        return
+    _ = [chunk async for chunk in await litellm.acompletion(**request)]
+
+
+@pytest.mark.usefixtures("_httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_streaming_with_an_empty_200_body_raises_bad_gateway_instead_of_an_empty_turn(
+    respx_mock: respx.MockRouter,
+    sync_mode: bool,
+) -> None:
+    respx_mock.post(
+        "https://runtime.sagemaker.us-east-1.amazonaws.com/endpoints/my-endpoint/invocations-response-stream"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            content=b"",
+            headers={"content-type": "application/vnd.amazon.eventstream", "x-amzn-RequestId": "req-sagemaker-1"},
+        )
+    )
+    request: Final = {
+        "model": "sagemaker_chat/my-endpoint",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+        "aws_region_name": "us-east-1",
+        "num_retries": 0,
+    }
+
+    with pytest.raises(MidStreamFallbackError) as exc_info:
+        await _drain_stream(request, sync_mode)
+
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.is_pre_first_chunk is True
+    assert isinstance(exc_info.value.original_exception, litellm.BadGatewayError)
+    assert "decoded to no events" in str(exc_info.value)
+    assert "req-sagemaker-1" in str(exc_info.value)
+
+
+class _BodyThatRecordsClose(httpx.SyncByteStream):
+    def __init__(self, frames: tuple[bytes, ...]) -> None:
+        self._frames: Final = frames
+        self.closed = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield from self._frames
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _error_frame() -> bytes:
+    record: Final = {"object": "error", "message": "Request failed during generation", "type": "InternalServerError"}
+    return _encode_event_frame(("data: " + json.dumps(record) + "\n\n").encode("utf-8"))
+
+
+@pytest.mark.usefixtures("_httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+def test_sync_stream_that_fails_mid_generation_closes_its_response(respx_mock: respx.MockRouter) -> None:
+    body: Final = _BodyThatRecordsClose((_delta_frame(0, "hello"), _error_frame()))
+    respx_mock.post(
+        "https://runtime.sagemaker.us-east-1.amazonaws.com/endpoints/my-endpoint/invocations-response-stream"
+    ).mock(return_value=httpx.Response(200, stream=body))
+    stream: Final = litellm.completion(
+        model="sagemaker_chat/my-endpoint",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        aws_region_name="us-east-1",
+        num_retries=0,
+    )
+    assert isinstance(stream, litellm.CustomStreamWrapper)
+
+    assert _content_of(next(stream)) == "hello"
+    with pytest.raises(MidStreamFallbackError) as exc_info:
+        _ = tuple(stream)
+
+    assert exc_info.value.is_pre_first_chunk is False
+    assert body.closed

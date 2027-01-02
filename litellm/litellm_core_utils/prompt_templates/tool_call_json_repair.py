@@ -1,5 +1,6 @@
 import json
-from typing import Any, Final  # noqa: TID251  # Existing annotations retained unchanged in this pure move
+from collections.abc import Iterator, Mapping
+from typing import Final
 
 from pydantic import TypeAdapter
 
@@ -36,7 +37,7 @@ def _attempt_json_repair(s: str) -> object | None:
         return None
 
     # Track the stack of unmatched openers to respect nesting order
-    opener_stack: Final[list] = []
+    opener_stack: Final[list[str]] = []
     in_string = False
     escape_next = False
 
@@ -82,7 +83,7 @@ def parse_tool_call_arguments(
     arguments: str | None,
     tool_name: str | None = None,
     context: str | None = None,
-) -> Any:
+) -> object:
     """
     Parse tool call arguments from a JSON string.
 
@@ -133,6 +134,73 @@ def parse_tool_call_arguments(
         error_message: Final = " ".join(error_parts) + f". Error: {original_error}. Arguments: {arguments}"
 
         raise ValueError(error_message) from original_error
+
+
+def _after_whitespace(text: str, index: int) -> int:
+    return len(text) - len(text[index:].lstrip())
+
+
+_DECODED_AT: Final = TypeAdapter(tuple[object, int])
+
+
+def _members_received_whole(text: str) -> Iterator[tuple[str, object]]:
+    decoder: Final = json.JSONDecoder()
+    index = 1  # rebind-ok: cursor walks the object's members
+    while True:
+        try:
+            key, after_key = _DECODED_AT.validate_python(decoder.raw_decode(text, _after_whitespace(text, index)))
+            colon = _after_whitespace(text, after_key)
+            if not isinstance(key, str) or text[colon : colon + 1] != ":":
+                return
+            value, after_value = _DECODED_AT.validate_python(
+                decoder.raw_decode(text, _after_whitespace(text, colon + 1))
+            )
+        except json.JSONDecodeError:
+            return
+        separator = _after_whitespace(text, after_value)
+        if text[separator : separator + 1] not in (",", "}"):
+            return
+        yield key, value
+        if text[separator] == "}":
+            return
+        index = separator + 1
+
+
+def members_received_whole(arguments: str) -> Mapping[str, object]:
+    """The members of a JSON object cut off mid-way that arrived whole, in order.
+
+    A member counts only once the comma or brace after its value arrived, so a number or literal the cut-off
+    may have shortened is left out along with everything after it.
+    """
+    text: Final = arguments.strip()
+    return dict(_members_received_whole(text)) if text.startswith("{") else {}
+
+
+def parse_tool_call_arguments_object(
+    arguments: str | None,
+    tool_name: str | None = None,
+    context: str | None = None,
+) -> object:
+    """Parse tool call arguments for a provider that only takes a JSON object as tool input.
+
+    Arguments that were JSON encoded twice decode to a string holding the object. That string
+    can never be a valid input for such a provider, so the object inside it is returned instead.
+    """
+    parsed: Final = parse_tool_call_arguments(arguments, tool_name=tool_name, context=context)
+    if not isinstance(parsed, str):
+        return parsed
+    try:
+        inner: Final = as_str_mapping(_DECODED_JSON.validate_python(json.loads(parsed)))
+    except json.JSONDecodeError:
+        return parsed
+    if inner is None:
+        return parsed
+    verbose_logger.warning(
+        "Unwrapped double-encoded tool call arguments for tool '%s' (%s)",
+        tool_name or "<unknown>",
+        context or "unknown context",
+    )
+    return inner
 
 
 def split_concatenated_json_objects(raw: str) -> list[dict[str, object]]:

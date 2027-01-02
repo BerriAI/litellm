@@ -72,6 +72,44 @@ def test_bigmodel_fields_require_private_key_and_share_default_base_with_adapter
     assert provider.default_model_placeholder.startswith("bigmodel/")
 
 
+def test_sarvam_fields_require_a_key_and_suggest_the_default_base() -> None:
+    from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+
+    sarvam: Final = JSONProviderRegistry.get("sarvam")
+    assert sarvam is not None
+    app: Final = FastAPI()
+    app.include_router(router)
+    response: Final = TestClient(app).get("/public/providers/fields")
+    assert response.status_code == 200
+    providers: Final = TypeAdapter(list[ProviderCreateInfo]).validate_python(response.json())
+    provider: Final = next(item for item in providers if item.litellm_provider == "sarvam")
+    fields: Final = {field.key: field for field in provider.credential_fields}
+    assert set(fields) == {"api_base", "api_key"}
+    assert fields["api_key"].required is True
+    assert fields["api_key"].field_type == "password"
+    assert fields["api_base"].required is False
+    assert fields["api_base"].placeholder == sarvam.base_url
+    assert provider.default_model_placeholder is not None
+    assert provider.default_model_placeholder.startswith("sarvam/")
+
+
+def test_ollama_fields_offer_the_same_optional_api_key_as_ollama_chat() -> None:
+    app: Final = FastAPI()
+    app.include_router(router)
+    response: Final = TestClient(app).get("/public/providers/fields")
+    assert response.status_code == 200
+    providers: Final = TypeAdapter(list[ProviderCreateInfo]).validate_python(response.json())
+    api_keys: Final = {
+        provider.litellm_provider: next((f for f in provider.credential_fields if f.key == "api_key"), None)
+        for provider in providers
+        if provider.litellm_provider in ("ollama", "ollama_chat")
+    }
+    assert api_keys["ollama"] is not None
+    assert api_keys["ollama"] == api_keys["ollama_chat"]
+    assert api_keys["ollama"].required is False
+    assert api_keys["ollama"].field_type == "password"
+
+
 def test_fuse_presets_route_serves_the_shared_catalog_without_authentication() -> None:
     app: Final = FastAPI()
     app.include_router(router)
@@ -230,6 +268,33 @@ def test_azure_provider_fields_include_entra_id():
     assert fields_by_key["client_secret"]["required"] is False
 
 
+def test_foundry_provider_exposes_optional_entra_credentials() -> None:
+    app: Final = FastAPI()
+    app.include_router(router)
+    response: Final = TestClient(app).get("/public/providers/fields")
+    assert response.status_code == 200
+    foundry: Final = next(p for p in response.json() if p["provider"] == "Azure_AI_Studio")
+    fields: Final = {field["key"]: field for field in foundry["credential_fields"]}
+    assert {
+        key: (fields[key]["required"], fields[key]["field_type"])
+        for key in (
+            "api_base",
+            "api_key",
+            "azure_ad_token",
+            "tenant_id",
+            "client_id",
+            "client_secret",
+        )
+    } == {
+        "api_base": (True, "text"),
+        "api_key": (False, "password"),
+        "azure_ad_token": (False, "password"),
+        "tenant_id": (False, "text"),
+        "client_id": (False, "text"),
+        "client_secret": (False, "password"),
+    }
+
+
 def test_anthropic_provider_fields_support_byok():
     """
     The Anthropic provider form must allow BYOK:
@@ -243,6 +308,7 @@ def test_anthropic_provider_fields_support_byok():
     response = test_client.get("/public/providers/fields")
     assert response.status_code == 200
     providers = response.json()
+    assert all(p["litellm_provider"] != "claude_subscription" for p in providers)
 
     anthropic = next((p for p in providers if p["provider"] == "Anthropic"), None)
     assert anthropic is not None, "Anthropic provider entry not found"
@@ -1082,6 +1148,31 @@ def test_public_agent_hub_rewrites_upstream_url_to_proxy():
     assert card["url"].endswith("/a2a/agent-123")
 
 
+def test_public_agent_hub_on_a_backend_component_links_to_the_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
+    from litellm.types.agents import AgentResponse
+
+    registry: Final = AgentRegistry()
+    registry.register_agent(
+        AgentResponse(
+            agent_id="agent-123",
+            agent_name="public-agent",
+            agent_card_params={"name": "public-agent", "url": "https://upstream.internal.example.com/a2a"},
+        )
+    )
+    monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+    monkeypatch.setenv("LITELLM_GATEWAY_URL", "https://gateway.example.com/")
+    monkeypatch.setattr("litellm.public_agent_groups", ["agent-123"])
+    monkeypatch.setattr("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry", registry)
+    app: Final = FastAPI()
+    app.include_router(router)
+
+    response: Final = TestClient(app, base_url="https://backend.example.com").get("/public/agent_hub")
+
+    assert response.status_code == 200, response.text
+    assert [card["url"] for card in response.json()] == ["https://gateway.example.com/a2a/agent-123"]
+
+
 def test_public_agent_hub_serializes_http_security_scheme_without_bearer_format():
     """Regression: agents created through the UI carry an auto-generated
     ``securitySchemes.LiteLLMKey`` of ``{"type": "http", "scheme": "bearer"}``
@@ -1285,6 +1376,18 @@ def test_get_supported_endpoints_lists_streamlake_on_chat_messages_and_responses
     assert "embeddings" not in streamlake_endpoints
 
 
+def test_get_supported_endpoints_lists_seltz_search(reset_endpoints_cache: None) -> None:
+    app: Final = FastAPI()
+    app.include_router(router)
+    with TestClient(app) as client:
+        response: Final = client.get("/public/endpoints")
+    assert response.status_code == 200, response.text
+
+    search: Final = next(endpoint for endpoint in response.json()["endpoints"] if endpoint["key"] == "search")
+    assert search["endpoint"] == "/search"
+    assert {"slug": "seltz", "display_name": "Seltz"} in search["providers"]
+
+
 def test_get_supported_endpoints_lists_webiq_search(reset_endpoints_cache: None) -> None:
     app: Final = FastAPI()
     app.include_router(router)
@@ -1400,15 +1503,10 @@ def test_clean_display_name_passthrough_when_no_suffix():
     assert _clean_display_name("") == ""
 
 
-@pytest.mark.parametrize(
-    "strict,explicit,expected_listed",
-    ((True, True, True), (True, False, False), (False, True, True), (False, False, True)),
-)
+@pytest.mark.parametrize("explicit", (True, False))
 @pytest.mark.parametrize("stored_public", (None, False, True))
 def test_public_mcp_hub_derives_publication_metadata_without_mutating_registry(
-    strict: bool,
     explicit: bool,
-    expected_listed: bool,
     stored_public: bool | None,
 ) -> None:
     from litellm.proxy._types import MCPTransport
@@ -1449,7 +1547,6 @@ def test_public_mcp_hub_derives_publication_metadata_without_mutating_registry(
 
     with (
         patch("litellm.public_mcp_servers", [server.server_id] if explicit else []),
-        patch("litellm.public_mcp_hub_strict_whitelist", strict),
         patch(
             "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager",
             manager,
@@ -1459,8 +1556,8 @@ def test_public_mcp_hub_derives_publication_metadata_without_mutating_registry(
 
     assert response.status_code == 200
     data: Final = response.json()
-    assert [item["server_id"] for item in data] == ([server.server_id] if expected_listed else [])
-    if expected_listed:
+    assert [item["server_id"] for item in data] == ([server.server_id] if explicit else [])
+    if explicit:
         assert data[0]["mcp_info"] == {
             **({"description": "Preserve custom metadata"} if stored_public is not None else {}),
             "is_public": True,

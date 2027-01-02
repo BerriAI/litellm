@@ -1,7 +1,8 @@
-from collections.abc import Mapping
-from typing import Any, Final
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
+from typing import Annotated, Any, Final
 
-from pydantic import Field
+from pydantic import AfterValidator, Field
 
 from litellm.types.litellm_params import AgenticSurface
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -13,6 +14,7 @@ HEADROOM_INTERCEPTION_PREFIX: Final = "_headroom_interception"
 WEBSEARCH_INTERCEPTION_PREFIX: Final = "_websearch_interception"
 HEADROOM_CONVERTED_STREAM_KEY: Final = f"{HEADROOM_INTERCEPTION_PREFIX}_converted_stream"
 WEBSEARCH_CONVERTED_STREAM_KEY: Final = f"{WEBSEARCH_INTERCEPTION_PREFIX}_converted_stream"
+WEBSEARCH_PROVIDER_STREAM_OPTIONS_KEY: Final = f"{WEBSEARCH_INTERCEPTION_PREFIX}_provider_stream_options"
 WEBSEARCH_STREAM_OPTIONS_KEY: Final = f"{WEBSEARCH_INTERCEPTION_PREFIX}_stream_options"
 CODE_INTERPRETER_STREAM_OPTIONS_KEY: Final = f"{CODE_INTERPRETER_INTERCEPTION_PREFIX}_stream_options"
 HEADROOM_STREAM_OPTIONS_KEY: Final = f"{HEADROOM_INTERCEPTION_PREFIX}_stream_options"
@@ -71,6 +73,14 @@ def stashed_stream_options(params: Mapping[str, object]) -> object:
     return next((params[key] for key in STREAM_OPTIONS_STASH_KEYS if params.get(key) is not None), None)
 
 
+def provider_stream_params(params: Mapping[str, object]) -> Mapping[str, object]:
+    """Streaming from the provider on a converted request keeps its timeout bounding each read, not the generation"""
+    stream_options: Final = params.get(WEBSEARCH_PROVIDER_STREAM_OPTIONS_KEY)
+    if stream_options is None:
+        return MappingProxyType({})
+    return MappingProxyType({"stream": True, "stream_options": stream_options or None})
+
+
 class AgenticLoopSafetyError(ValueError):
     """
     Raised when an agentic-loop safety rail refuses a rerun.
@@ -104,11 +114,11 @@ class AgenticLoopRequestPatch(LiteLLMBaseModel):
     """
 
     model: str | None = None
-    messages: list[dict[str, Any]] | None = None
+    messages: Annotated[Sequence[Mapping[str, object]], AfterValidator(list)] | None = None
     tools: list[dict[str, object]] | None = None
     max_tokens: int | None = None
     optional_params: dict[str, object] = Field(default_factory=dict)
-    kwargs: dict[str, Any] = Field(default_factory=dict)
+    kwargs: dict[str, object] = Field(default_factory=dict)
 
 
 class AgenticLoopPlan(LiteLLMBaseModel):
@@ -122,3 +132,4 @@ class AgenticLoopPlan(LiteLLMBaseModel):
     terminate: bool = False
     stop_reason: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    bills_every_round: bool = False

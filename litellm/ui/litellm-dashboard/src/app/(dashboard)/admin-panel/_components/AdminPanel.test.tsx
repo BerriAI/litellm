@@ -64,11 +64,35 @@ describe("AdminPanel", () => {
 
   it("should render the admin panel", () => {
     render(<AdminPanel />);
-    expect(screen.getByRole("heading", { name: /admin access/i })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Admin Settings", level: 1 })).toBeInTheDocument();
     expect(screen.getByText(/go to 'internal users' page to add other admins/i)).toBeInTheDocument();
   });
 
   describe("Tabs", () => {
+    it.each([
+      { userRole: "Admin", isViewOnly: false, visible: true },
+      { userRole: "Admin", isViewOnly: true, visible: false },
+      { userRole: "Internal User", isViewOnly: false, visible: false },
+    ])(
+      "shows Lens Settings only to proxy admins ($userRole, read-only: $isViewOnly)",
+      ({ userRole, isViewOnly, visible }) => {
+        const authorizedUser = {
+          premiumUser: false,
+          accessToken: "test-token",
+          userId: "user-1",
+          userRole,
+          isViewOnly,
+        };
+        mockUseAuthorized.mockReturnValue(authorizedUser);
+        render(<AdminPanel />);
+        if (visible) {
+          expect(screen.getByRole("tab", { name: "Lens Settings" })).toBeVisible();
+        } else {
+          expect(screen.queryByRole("tab", { name: "Lens Settings" })).not.toBeInTheDocument();
+        }
+      },
+    );
+
     it("should render all tabs", () => {
       render(<AdminPanel />);
       expect(screen.getByRole("tab", { name: /sso settings/i })).toBeInTheDocument();
@@ -249,6 +273,29 @@ describe("AdminPanel", () => {
       expect(deleteButtons.length).toBe(0);
     });
 
+    it("should show every address as allowed after the last allowed IP is deleted", async () => {
+      const user = userEvent.setup();
+      mockGetAllowedIPs.mockResolvedValue(["192.168.1.1"]);
+      mockDeleteAllowedIP.mockResolvedValue({ allowed_ips: null });
+      await user.click(screen.getByRole("button", { name: /allowed ips/i }));
+      await user.click(await screen.findByRole("button", { name: /delete/i }));
+      expect(await screen.findByText(/deleting it lets every ip address reach the proxy/i)).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Yes" }));
+      expect(await screen.findByText("All IP Addresses Allowed")).toBeInTheDocument();
+      expect(mockDeleteAllowedIP).toHaveBeenCalledWith("test-token", "192.168.1.1");
+      expect(screen.queryByText("192.168.1.1")).not.toBeInTheDocument();
+    });
+
+    it("should not warn that every address will be allowed when other allowed IPs remain", async () => {
+      const user = userEvent.setup();
+      mockGetAllowedIPs.mockResolvedValue(["192.168.1.1", "10.0.0.1"]);
+      await user.click(screen.getByRole("button", { name: /allowed ips/i }));
+      const [firstDelete] = await screen.findAllByRole("button", { name: /delete/i });
+      await user.click(firstDelete);
+      expect(await screen.findByRole("button", { name: "Yes" })).toBeInTheDocument();
+      expect(screen.queryByText(/deleting it lets every ip address reach the proxy/i)).not.toBeInTheDocument();
+    });
+
     it("should handle error when fetching allowed IPs fails", async () => {
       const user = userEvent.setup();
       mockGetAllowedIPs.mockRejectedValue(new Error("Network error"));
@@ -393,5 +440,18 @@ describe("AdminPanel add allowed IP form", () => {
     await submitAddIP(user);
 
     expect(await screen.findByText("192.168.1.50")).toBeInTheDocument();
+  });
+
+  it("shows the list the add saved when a reload would still return an older list", async () => {
+    const user = userEvent.setup();
+    mockAddAllowedIP.mockResolvedValue({ allowed_ips: ["10.0.0.1", "172.16.0.2", "192.168.1.50"] });
+    mockGetAllowedIPs.mockResolvedValue(["10.0.0.1"]);
+
+    fireEvent.change(ipField(), { target: { value: "192.168.1.50" } });
+    await submitAddIP(user);
+
+    expect(await screen.findByText("192.168.1.50")).toBeInTheDocument();
+    expect(screen.getByText("172.16.0.2")).toBeInTheDocument();
+    expect(screen.getByText("10.0.0.1")).toBeInTheDocument();
   });
 });

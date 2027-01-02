@@ -1,5 +1,6 @@
 suite: test monolith mode
 templates:
+  - NOTES.txt
   - monolith/deployment.yaml
   - monolith/service.yaml
   - monolith/hpa.yaml
@@ -28,6 +29,50 @@ templates:
 values:
   - ./values/required.yaml
 tests:
+  - it: install notes suggest a port-forward only for the gateway when backend and ui are disabled
+    template: NOTES.txt
+    set:
+      backend.enabled: false
+      ui.enabled: false
+      gateway.service.port: 4100
+    asserts:
+      - matchRegexRaw:
+          pattern: '(?m)port-forward svc/\S+-gateway 4100$'
+      - notMatchRegexRaw:
+          pattern: 'port-forward svc/\S+-(backend|ui) '
+
+  - it: install notes suggest a port-forward only for the backend when gateway and ui are disabled
+    template: NOTES.txt
+    set:
+      gateway.enabled: false
+      ui.enabled: false
+    asserts:
+      - matchRegexRaw:
+          pattern: 'port-forward svc/\S+-backend '
+      - notMatchRegexRaw:
+          pattern: 'port-forward svc/\S+-(gateway|ui) '
+
+  - it: install notes suggest a port-forward only for the ui when gateway and backend are disabled
+    template: NOTES.txt
+    set:
+      gateway.enabled: false
+      backend.enabled: false
+    asserts:
+      - matchRegexRaw:
+          pattern: 'port-forward svc/\S+-ui '
+      - notMatchRegexRaw:
+          pattern: 'port-forward svc/\S+-(gateway|backend) '
+
+  - it: install notes drop the component and port-forward headings when no component is enabled
+    template: NOTES.txt
+    set:
+      gateway.enabled: false
+      backend.enabled: false
+      ui.enabled: false
+    asserts:
+      - notMatchRegexRaw:
+          pattern: 'Components:|Port-forward examples:|port-forward svc/'
+
   - it: monolith ignores a leftover invalid UI public URL
     set:
       monolith.enabled: true
@@ -427,6 +472,26 @@ tests:
           value: metrics
         template: monolith/deployment.yaml
 
+  - it: keeps the monolith metrics service name within 63 characters on a long release name and points the KEDA job selector at it
+    release:
+      name: customer-facing-inference-east-deployment-canary
+    set:
+      monolith.enabled: true
+      gateway.metricsServer.enabled: true
+      gateway.hpa.enabled: false
+      gateway.keda.enabled: true
+      gateway.keda.prometheus.serverAddress: http://prometheus:9090
+      gateway.keda.prometheus.targetRequestsPerSecond: 50
+    asserts:
+      - equal:
+          path: metadata.name
+          value: customer-facing-inference-east-deployment-cana-f6b14159-metrics
+        template: monolith/service-metrics.yaml
+      - equal:
+          path: spec.triggers[0].metadata.query
+          value: sum(rate(litellm_proxy_total_requests_metric_total{namespace="NAMESPACE",job="customer-facing-inference-east-deployment-cana-f6b14159-metrics"}[1m]))
+        template: monolith/keda.yaml
+
   - it: monolith collector sidecar runs the collector dispatcher from the same image
     set:
       monolith.enabled: true
@@ -537,3 +602,124 @@ tests:
     asserts:
       - hasDocuments:
           count: 1
+
+  - it: keeps boolean and numeric looking names as strings on component Services
+    release:
+      name: "true"
+    set:
+      nameOverride: "0012"
+    templates:
+      - gateway/service.yaml
+      - backend/service.yaml
+      - ui/service.yaml
+    asserts:
+      - equal:
+          path: metadata.labels["app.kubernetes.io/instance"]
+          value: "true"
+      - equal:
+          path: metadata.labels["app.kubernetes.io/name"]
+          value: "0012"
+      - equal:
+          path: spec.selector["app.kubernetes.io/instance"]
+          value: "true"
+      - equal:
+          path: spec.selector["app.kubernetes.io/name"]
+          value: "0012"
+
+  - it: keeps boolean and numeric looking names as strings on component Deployments
+    release:
+      name: "true"
+    set:
+      nameOverride: "0012"
+    templates:
+      - gateway/deployment.yaml
+      - backend/deployment.yaml
+      - ui/deployment.yaml
+    asserts:
+      - equal:
+          path: metadata.labels["app.kubernetes.io/instance"]
+          value: "true"
+      - equal:
+          path: metadata.labels["app.kubernetes.io/name"]
+          value: "0012"
+      - equal:
+          path: spec.selector.matchLabels["app.kubernetes.io/instance"]
+          value: "true"
+      - equal:
+          path: spec.selector.matchLabels["app.kubernetes.io/name"]
+          value: "0012"
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/instance"]
+          value: "true"
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/name"]
+          value: "0012"
+
+  - it: keeps numeric looking names as strings on the monolith Deployment
+    release:
+      name: "1e3"
+    set:
+      nameOverride: "0012"
+      monolith.enabled: true
+    templates:
+      - monolith/deployment.yaml
+    asserts:
+      - equal:
+          path: metadata.labels["app.kubernetes.io/instance"]
+          value: "1e3"
+      - equal:
+          path: metadata.labels["app.kubernetes.io/name"]
+          value: "0012"
+      - equal:
+          path: spec.selector.matchLabels["app.kubernetes.io/instance"]
+          value: "1e3"
+      - equal:
+          path: spec.selector.matchLabels["app.kubernetes.io/name"]
+          value: "0012"
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/instance"]
+          value: "1e3"
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/name"]
+          value: "0012"
+
+  - it: keeps a boolean looking fullnameOverride as a string in every monolith resource name
+    set:
+      fullnameOverride: "true"
+      monolith.enabled: true
+      gateway.pdb.enabled: true
+      gateway.pdb.maxUnavailable: 1
+      gateway.metricsServer.enabled: true
+      gateway.serviceMonitor.enabled: true
+    templates:
+      - monolith/deployment.yaml
+      - monolith/service.yaml
+      - monolith/hpa.yaml
+      - monolith/poddisruptionbudget.yaml
+      - monolith/servicemonitor.yaml
+    asserts:
+      - equal:
+          path: metadata.name
+          value: "true"
+      - equal:
+          path: spec.scaleTargetRef.name
+          value: "true"
+        template: monolith/hpa.yaml
+
+  - it: keeps a boolean looking fullnameOverride as a string in the monolith ScaledObject
+    set:
+      fullnameOverride: "true"
+      monolith.enabled: true
+      gateway.hpa.enabled: false
+      gateway.keda.enabled: true
+      gateway.keda.prometheus.serverAddress: http://prometheus:9090
+      gateway.keda.prometheus.targetRequestsPerSecond: 50
+      gateway.metricsServer.enabled: true
+    template: monolith/keda.yaml
+    asserts:
+      - equal:
+          path: metadata.name
+          value: "true"
+      - equal:
+          path: spec.scaleTargetRef.name
+          value: "true"

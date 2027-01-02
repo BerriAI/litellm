@@ -4,19 +4,19 @@ import { SearchSelect, type SearchSelectOption } from "@/components/shared/Searc
 import { SimpleTooltip } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
 import { useState } from "react";
-import { FormProvider, useForm } from "react-hook-form";
+import { FormProvider } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { authTypeFieldKeys } from "../add_model/provider_auth_types";
 import ProviderSpecificFields from "../add_model/provider_specific_fields";
 import { requiredRule } from "../common_components/formRules";
 import { labelWithHint } from "@/components/shared/form/LabelWithHint";
+import { useMountRegistry } from "../common_components/MountedFormField";
 import {
-  MountedFormField,
-  MountedFormProvider,
-  projectMountedValues,
-  useMountRegistry,
-  type MountedFormValues,
-} from "../common_components/MountedFormField";
+  DeploymentMountedField as MountedFormField,
+  DeploymentMountedProvider,
+  useDeploymentForm,
+} from "../add_model/deployment-form/DeploymentMountedField";
+import { readDeploymentDraft } from "../add_model/deployment-form/mapper";
 import { CredentialItem } from "../networking";
 import { getProviderLogoAndName, Providers } from "../provider_info_helpers";
 import { Logo } from "@/components/molecules/logo/Logo";
@@ -28,6 +28,7 @@ import {
   type CredentialSubmission,
 } from "./credential_form_helpers";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import ClaudeSubscriptionCommand from "./ClaudeSubscriptionCommand";
 import FederationFields from "./FederationFields";
 import InternalIssuerJwks from "./InternalIssuerJwks";
 import { DEFAULT_IDENTITY_SOURCE, inferIdentitySource, type IdentitySourceId } from "./anthropic_federation";
@@ -55,7 +56,7 @@ const AUTH_METHOD_SELECT_ID = "credential_auth_method";
 const API_KEY_FIELDS: readonly string[] = ["api_key"];
 const NO_HIDDEN_FIELDS: readonly string[] = [];
 
-const authMethodItems: { value: AuthMethod; labelKey: ParseKeys }[] = [
+const defaultAuthMethods: { value: AuthMethod; labelKey: ParseKeys }[] = [
   { value: "api_key", labelKey: "modelAdd.credentialModal.authMethods.apiKey" },
   { value: "federation", labelKey: "modelAdd.credentialModal.authMethods.federation" },
 ];
@@ -87,10 +88,20 @@ export default function CredentialModal({
   providerLocked = false,
 }: CredentialModalProps) {
   const { t } = useTranslation();
+  const initialValues = initialFormValues(existingCredential, initialProvider);
+  const { form, rules } = useDeploymentForm(initialValues);
   const isEdit = mode === "edit";
   const [selectedProvider, setSelectedProvider] = useState<string | null>(
     (existingCredential?.credential_info.custom_llm_provider as Providers) ?? initialProvider ?? Providers.OpenAI,
   );
+  const authMethodItems: { value: AuthMethod; labelKey: ParseKeys }[] =
+    federatedProviderOf(selectedProvider) === "anthropic"
+      ? [
+          ...defaultAuthMethods,
+          { value: "claude_subscription_per_user", labelKey: "modelAdd.userConnectionsPanel.claudeCode" },
+          { value: "claude_subscription", labelKey: "addModel.providerAuthTypes.claudeSubscription.label" },
+        ]
+      : defaultAuthMethods;
   const storedProvider = existingCredential?.credential_info.custom_llm_provider ?? null;
   const storedValues: Record<string, unknown> = existingCredential?.credential_values ?? {};
   const storedAuthMethod = inferAuthMethod(storedValues);
@@ -98,15 +109,14 @@ export default function CredentialModal({
     ? inferIdentitySource(storedValues)
     : DEFAULT_IDENTITY_SOURCE;
   const storedSelection = selectionFor(federatedProviderOf(storedProvider), storedAuthMethod, storedIdentitySource);
-  const [authMethod, setAuthMethod] = useState<AuthMethod>(
-    existingCredential ? storedAuthMethod : initialAuthMethod ?? "api_key",
+  const [authMethod, setAuthMethod] = useState<AuthMethod>(() =>
+    existingCredential
+      ? storedAuthMethod
+      : initialAuthMethod ?? (initialAuthTypeId === "claude_subscription" ? "claude_subscription" : "api_key"),
   );
   const [identitySource, setIdentitySource] = useState<IdentitySourceId>(storedIdentitySource);
   const selection = selectionFor(federatedProviderOf(selectedProvider), authMethod, identitySource);
 
-  const initialValues = initialFormValues(existingCredential, initialProvider);
-
-  const form = useForm<MountedFormValues>({ mode: "onChange", defaultValues: initialValues });
   const registry = useMountRegistry();
 
   const formAdapterFor = (provider: string | null) => ({
@@ -124,6 +134,9 @@ export default function CredentialModal({
 
   const changeAuthMethod = (method: AuthMethod) => {
     form.clearErrors(Object.keys(providerFieldValidators(selection)));
+    if (method !== authMethod && (method === "claude_subscription" || authMethod === "claude_subscription")) {
+      form.setValue("api_key", "");
+    }
     setAuthMethod(method);
   };
 
@@ -132,7 +145,7 @@ export default function CredentialModal({
     if (!isValid) {
       return;
     }
-    const values = projectMountedValues(registry, form.getValues);
+    const values = readDeploymentDraft(registry, form.getValues);
     const meta = {
       credential_name: String(values.credential_name),
       custom_llm_provider: String(values.custom_llm_provider),
@@ -177,7 +190,7 @@ export default function CredentialModal({
           </DialogTitle>
         </DialogHeader>
         <FormProvider {...form}>
-          <MountedFormProvider value={{ control: form.control, registry }}>
+          <DeploymentMountedProvider rules={rules} value={{ control: form.control, registry }}>
             <form
               onSubmit={(event) => {
                 event.preventDefault();
@@ -274,12 +287,21 @@ export default function CredentialModal({
                 </div>
               )}
 
-              <ProviderSpecificFields
-                selectedProvider={selectedProvider}
-                hiddenFieldKeys={selection.authMethod === "federation" ? API_KEY_FIELDS : NO_HIDDEN_FIELDS}
-                initialAuthTypeId={initialAuthTypeId}
-                fieldValidators={providerFieldValidators(selection)}
-              />
+              {selection.authMethod === "claude_subscription" && (
+                <ClaudeSubscriptionCommand existingCredential={existingCredential} />
+              )}
+
+              {selection.authMethod === "claude_subscription_per_user" ? (
+                <p className="text-sm text-muted-foreground">{t("modelAdd.userConnectionsPanel.markerHelp")}</p>
+              ) : (
+                <ProviderSpecificFields
+                  selectedProvider={selectedProvider}
+                  hiddenFieldKeys={selection.authMethod === "federation" ? API_KEY_FIELDS : NO_HIDDEN_FIELDS}
+                  initialAuthTypeId={initialAuthTypeId}
+                  subscription={selection.authMethod === "claude_subscription"}
+                  fieldValidators={providerFieldValidators(selection)}
+                />
+              )}
 
               {selection.authMethod === "federation" && (
                 <FederationFields
@@ -308,7 +330,7 @@ export default function CredentialModal({
                 </div>
               </div>
             </form>
-          </MountedFormProvider>
+          </DeploymentMountedProvider>
         </FormProvider>
       </DialogContent>
     </Dialog>

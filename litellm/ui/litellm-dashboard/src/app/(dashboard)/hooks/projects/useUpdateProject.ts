@@ -1,55 +1,10 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { getProxyBaseUrl, getGlobalLitellmHeaderName, deriveErrorMessage, handleError } from "@/components/networking";
+import { apiClient } from "@/components/networking";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import type { components } from "@/lib/http/schema";
 import { ProjectResponse, projectKeys } from "./useProjects";
 
-// ── Types ────────────────────────────────────────────────────────────────────
-
-export interface ProjectUpdateParams {
-  project_alias?: string;
-  description?: string;
-  team_id?: string;
-  models?: string[];
-  max_budget?: number | null;
-  blocked?: boolean;
-  guardrails?: string[];
-  metadata?: Record<string, unknown>;
-  model_rpm_limit?: Record<string, number>;
-  model_tpm_limit?: Record<string, number>;
-  model_itpm_limit?: Record<string, number>;
-  model_otpm_limit?: Record<string, number>;
-}
-
-// ── Fetch function ───────────────────────────────────────────────────────────
-
-const updateProject = async (
-  accessToken: string,
-  projectId: string,
-  params: ProjectUpdateParams,
-): Promise<ProjectResponse> => {
-  const baseUrl = getProxyBaseUrl();
-  const url = `${baseUrl}/project/update`;
-
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      [getGlobalLitellmHeaderName()]: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ project_id: projectId, ...params }),
-  });
-
-  if (!response.ok) {
-    const errorData = await response.json();
-    const errorMessage = deriveErrorMessage(errorData);
-    handleError(errorMessage);
-    throw new Error(errorMessage);
-  }
-
-  return response.json();
-};
-
-// ── Hook ─────────────────────────────────────────────────────────────────────
+export type ProjectUpdateParams = Omit<components["schemas"]["UpdateProjectRequest"], "project_id">;
 
 export const useUpdateProject = () => {
   const { accessToken } = useAuthorized();
@@ -60,7 +15,10 @@ export const useUpdateProject = () => {
       if (!accessToken) {
         throw new Error("Access token is required");
       }
-      return updateProject(accessToken, projectId, params);
+      return apiClient.post<ProjectResponse>("/project/update", {
+        accessToken,
+        body: { project_id: projectId, ...params },
+      });
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: projectKeys.all });

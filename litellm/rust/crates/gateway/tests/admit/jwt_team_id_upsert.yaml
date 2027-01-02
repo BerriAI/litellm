@@ -1,0 +1,44 @@
+enterprise: true
+
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+    enable_jwt_auth: true
+    litellm_jwtauth:
+      team_id_jwt_field: team_id
+      team_id_upsert: true
+
+teams:
+  team-1: {}
+  team-capped: {max_budget: 10}
+
+requests:
+  - name: a JWT naming a team the database holds
+    jwt: {claims: {sub: user-123, team_id: team-1}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a JWT selecting an existing team by header with team upsert enabled
+    jwt: {claims: {sub: user-123, team_id: team-1}}
+    headers: {x-litellm-team-id: team-1}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a JWT naming an existing team with a budget
+    jwt: {claims: {sub: user-123, team_id: team-capped}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: max_budget
+
+  - name: a JWT naming a team only Python can create
+    jwt: {claims: {sub: user-123, team_id: team-missing}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: needs_python

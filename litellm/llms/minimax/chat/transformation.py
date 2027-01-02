@@ -2,10 +2,13 @@
 MiniMax OpenAI transformation config - extends OpenAI chat config for MiniMax's OpenAI-compatible API
 """
 
+from collections.abc import Mapping
+from dataclasses import replace
 from typing import Final
 
 import litellm
 from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.chat.transformation import ChatCallTarget
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam
@@ -54,8 +57,8 @@ class MinimaxChatConfig(OpenAIGPTConfig):
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
         """
@@ -85,7 +88,7 @@ class MinimaxChatConfig(OpenAIGPTConfig):
         # MiniMax supports cache_control, so return messages and tools unchanged
         return messages, tools
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Get supported OpenAI parameters for MiniMax.
         Adds reasoning_split, plus thinking and reasoning_effort when the cost map, or its
@@ -93,3 +96,13 @@ class MinimaxChatConfig(OpenAIGPTConfig):
         """
         reasoning_params: Final = ("thinking", "reasoning_effort") if _supports_reasoning(model) else ()
         return [*super().get_supported_openai_params(model=model), "reasoning_split", *reasoning_params]
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_key=target.api_key or get_secret_str("MINIMAX_API_KEY") or litellm.api_key,
+            api_base=target.api_base
+            or litellm.api_base
+            or get_secret_str("MINIMAX_API_BASE")
+            or "https://api.minimax.io/v1",
+        )

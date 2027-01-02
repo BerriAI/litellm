@@ -67,6 +67,13 @@ describe("toast", () => {
       expect(lastCall(sonner.error)[0]).toBe("Access Denied");
     });
 
+    it("titles an existing organization member from the raw response text", () => {
+      const message = "User is already a member of this organization";
+      const type = "organization_member_already_in_organization";
+      toast.fromError(JSON.stringify({ error: { message, type, param: "member", code: "400" } }));
+      expect(sonner.error).toHaveBeenCalledWith("Already Exists", { description: message, duration: 6000 });
+    });
+
     it("prefers a deliberate type over the HTTP status", () => {
       toast.fromError(new ApiError("expired", 400, { error: { message: "expired", type: "expired_key" } }));
       expect(lastCall(sonner.error)[0]).toBe("Authentication Error");

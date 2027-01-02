@@ -1,4 +1,5 @@
 import os
+import shlex
 import signal
 import socket
 import subprocess
@@ -123,7 +124,7 @@ from litellm.proxy.rust_forward.server import Listener, PythonServer, Server
 from litellm.proxy.rust_forward.supervisor import supervise
 
 workers, port, scripts = sys.argv[1], int(sys.argv[2]), Path(sys.argv[3])
-server = PythonServer(Server.UVICORN, Listener.TCP, "127.0.0.1", port, 5, 30.0, "127.0.0.1")
+server = PythonServer(Server.UVICORN, Listener.TCP, "127.0.0.1", port, 5, 30.0, "127.0.0.1", None)
 result = supervise(server, (sys.executable, str(scripts / "serve.py"), workers, str(port)), scripts_dir=str(scripts))
 raise SystemExit(result if isinstance(result, int) else 3)
 """
@@ -157,7 +158,8 @@ def _scripts(directory: Path) -> Path:
     (directory / "serve.py").write_text(SERVE)
     (directory / "supervise.py").write_text(SUPERVISE)
     gateway: Final = directory / "litellm-gateway"
-    gateway.write_text(f"#!{sys.executable}\n{GATEWAY}")
+    quoted_python: Final = shlex.quote(sys.executable).replace("\\", "'\\\\'")
+    gateway.write_text(f"#!/bin/sh\n'''exec' {quoted_python} \"$0\" \"$@\"\n' '''\n{GATEWAY}")
     gateway.chmod(0o755)
     return directory
 

@@ -50,9 +50,9 @@ const parseModel = (raw: string): ModelIdentity | null => {
     .toLowerCase()
     .split("/")
     .at(-1)!
-    .replace(/^(?:us|eu|apac|global|au|jp|us-gov)\./, "")
+    .replace(/^(?:us|eu|apac|global|au|jp|ca|in|us-gov)\./, "")
     .replace(/^(?:anthropic|openai|zai|deepseek)\./, "")
-    .replace(/^databricks-/, "")
+    .replace(/^(?:databricks-|system\.ai\.)/, "")
     .replace(/@default$/, "")
     .replace(/-v\d+(?::\d+)?$/, "");
   const versionFirst = model.match(/^claude-(\d+(?:[.-]\d+)*)-(haiku|sonnet|opus)(?:[-@]([0-9]{8}))?$/);

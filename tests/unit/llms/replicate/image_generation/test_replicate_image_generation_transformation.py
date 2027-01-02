@@ -1,4 +1,5 @@
 import base64
+import ssl
 import time
 from typing import Final
 from unittest.mock import Mock
@@ -7,7 +8,8 @@ import httpx
 import pytest
 
 import litellm
-from litellm.llms.custom_httpx.http_handler import HTTPResponseLimitError
+from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, HTTPResponseLimitError
 from litellm.constants import REPLICATE_MAX_OUTPUT_DOWNLOAD_BYTES
 from litellm.litellm_core_utils.url_utils import SSRFError
 from litellm.llms.replicate import common_utils
@@ -20,6 +22,39 @@ API_BASE: Final = "https://api.replicate.com/v1"
 MODEL: Final = "black-forest-labs/flux-schnell"
 PREDICTIONS_URL: Final = f"{API_BASE}/models/{MODEL}/predictions"
 IMAGE_URLS: Final = ("https://replicate.delivery/out/0.webp", "https://replicate.delivery/out/1.webp")
+
+
+@pytest.mark.parametrize("ssl_verify", [None, False, True])
+def test_replicate_httpx_client_configures_certificate_verification(
+    ssl_verify: bool | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    monkeypatch.setenv("SSL_VERIFY", "True")
+    result: Final = common_utils.replicate_httpx_client(ssl_verify)
+    try:
+        assert isinstance(result, HTTPHandler)
+        context: Final = result.client._transport._pool._ssl_context
+        assert context.verify_mode == (ssl.CERT_NONE if ssl_verify is False else ssl.CERT_REQUIRED)
+        assert context.check_hostname is (ssl_verify is not False)
+    finally:
+        result.close()
+
+
+@pytest.mark.parametrize("ssl_verify", [None, False, True])
+async def test_replicate_async_httpx_client_configures_certificate_verification(
+    ssl_verify: bool | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("SSL_VERIFY", "True")
+    result: Final = common_utils.replicate_async_httpx_client(ssl_verify)
+    try:
+        assert isinstance(result, AsyncHTTPHandler)
+        context: Final = result.client._transport._pool._ssl_context
+        assert context.verify_mode == (ssl.CERT_NONE if ssl_verify is False else ssl.CERT_REQUIRED)
+        assert context.check_hostname is (ssl_verify is not False)
+    finally:
+        await result.close()
 
 
 @pytest.fixture(autouse=True)
@@ -127,6 +162,59 @@ def test_finished_prediction_returns_urls_without_downloading(output: object):
     result = _transform(_config(client), _prediction_response({"id": "p1", "status": "succeeded", "output": output}))
     assert [image.url for image in result.data] == (list(IMAGE_URLS) if isinstance(output, list) else [IMAGE_URLS[0]])
     assert all(image.b64_json is None for image in result.data)
+    assert client.calls == []
+
+
+def test_data_uri_output_is_returned_as_the_image_url():
+    data_uri: Final = "data:image/webp;base64," + base64.b64encode(b"img0").decode()
+    client: Final = _FakeClient()
+    result: Final = _transform(
+        _config(client),
+        _prediction_response({"id": "p1", "status": "succeeded", "output": {"image": data_uri, "style_id": "s1"}}),
+    )
+    assert [(image.url, image.b64_json) for image in result.data] == [(data_uri, None)]
+    assert client.calls == []
+
+
+@pytest.mark.parametrize(
+    "data_uri",
+    ["data:image/webp;base64," + base64.b64encode(b"<svg/>").decode(), "data:image/svg+xml,%3Csvg%2F%3E"],
+)
+def test_b64_json_reads_data_uri_output_without_downloading(data_uri: str):
+    client: Final = _FakeClient(_download(IMAGE_URLS[0], b"img0"))
+    result: Final = _transform(
+        _config(client),
+        _prediction_response({"id": "p1", "status": "succeeded", "output": [data_uri, IMAGE_URLS[0]]}),
+        {"response_format": "b64_json"},
+    )
+    assert [image.b64_json for image in result.data] == [
+        base64.b64encode(b"<svg/>").decode(),
+        base64.b64encode(b"img0").decode(),
+    ]
+    assert [url for url, _ in client.calls] == [IMAGE_URLS[0]]
+
+
+@pytest.mark.asyncio
+async def test_async_b64_json_reads_data_uri_output_without_downloading():
+    client: Final = _FakeAsyncClient()
+    config: Final = ReplicateImageGenerationConfig(async_client_factory=lambda _ssl_verify: client)  # pyright: ignore[reportArgumentType]  # fake stands in for AsyncHTTPHandler
+    result: Final = await config.async_transform_image_generation_response(
+        model=MODEL,
+        raw_response=_prediction_response(
+            {
+                "id": "p1",
+                "status": "succeeded",
+                "output": {"image": "data:image/webp;base64," + base64.b64encode(b"img0").decode()},
+            }
+        ),
+        model_response=litellm.ImageResponse(),
+        logging_obj=Mock(),
+        request_data={},
+        optional_params={"response_format": "b64_json"},
+        litellm_params={},
+        encoding=None,
+    )
+    assert [image.b64_json for image in result.data] == [base64.b64encode(b"img0").decode()]
     assert client.calls == []
 
 

@@ -1,13 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
 import { fireEvent, renderWithProviders, screen, waitFor } from "../../../../../../tests/test-utils";
+import { ApiError } from "@/lib/http/client";
 import { EditProjectModal } from "./EditProjectModal";
 import { ProjectResponse } from "@/app/(dashboard)/hooks/projects/useProjects";
 
-const mutate = vi.fn();
+const mutateAsync = vi.fn();
 
 vi.mock("@/app/(dashboard)/hooks/projects/useUpdateProject", () => ({
-  useUpdateProject: () => ({ mutate, isPending: false }),
+  useUpdateProject: () => ({ mutateAsync, isPending: false }),
 }));
 
 const mockUseAuthorized = vi.fn();
@@ -75,11 +76,12 @@ const renderModal = (data: ProjectResponse = project) =>
 
 const save = async (user: User) => user.click(screen.getByRole("button", { name: /save changes/i }));
 
-const variables = () => mutate.mock.calls.at(-1)?.[0] as { projectId: string; params: Record<string, unknown> };
+const variables = () => mutateAsync.mock.calls.at(-1)?.[0] as { projectId: string; params: Record<string, unknown> };
 
 describe("EditProjectModal submit payload", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mutateAsync.mockResolvedValue({});
     mockUseAuthorized.mockReturnValue({ accessToken: "test-token", userId: "u-1", userRole: "Admin" });
   });
 
@@ -90,9 +92,9 @@ describe("EditProjectModal submit payload", () => {
 
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
 
-    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
     expect(variables().projectId).toBe("proj-1");
     expect(variables().params).toStrictEqual({
       project_alias: "My Project",
@@ -114,7 +116,7 @@ describe("EditProjectModal submit payload", () => {
     expect(budgetInput).toHaveValue(null);
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(JSON.parse(JSON.stringify(variables().params))).toMatchObject({ max_budget: null });
   });
 
@@ -128,7 +130,7 @@ describe("EditProjectModal submit payload", () => {
     await user.click(screen.getByText("Advanced Settings"));
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params).toStrictEqual({
       project_alias: "My Project",
       description: "A test project",
@@ -152,7 +154,7 @@ describe("EditProjectModal submit payload", () => {
 
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params).not.toHaveProperty("created_at");
     expect(variables().params).not.toHaveProperty("updated_at");
     expect(variables().params).not.toHaveProperty("project_id");
@@ -170,7 +172,7 @@ describe("EditProjectModal submit payload", () => {
     await screen.findByText("Model-Specific Limits");
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.metadata).toStrictEqual({ owner: "platform" });
   });
 
@@ -186,7 +188,7 @@ describe("EditProjectModal submit payload", () => {
     await screen.findByText("Model-Specific Limits");
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.metadata).toStrictEqual({
       owner: "platform",
       model_batch_enqueued_token_limit: { "gpt-4": 1000 },
@@ -207,7 +209,7 @@ describe("EditProjectModal submit payload", () => {
     fireEvent.change(batchLimit, { target: { value: "2500" } });
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.metadata).toStrictEqual({
       owner: "platform",
       model_batch_enqueued_token_limit: { "gpt-4": 2500 },
@@ -227,7 +229,7 @@ describe("EditProjectModal submit payload", () => {
     await user.click(screen.getByRole("button", { name: "Remove model limit 1" }));
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.metadata).toStrictEqual({ owner: "platform" });
   });
 
@@ -245,7 +247,7 @@ describe("EditProjectModal submit payload", () => {
     await save(user);
 
     expect(await screen.findByText("Enter a whole number above 0")).toBeInTheDocument();
-    expect(mutate).not.toHaveBeenCalled();
+    expect(mutateAsync).not.toHaveBeenCalled();
   });
 
   it("keeps the stored per-model batch enqueued limit when a team admin removes its model limit row", async () => {
@@ -262,7 +264,7 @@ describe("EditProjectModal submit payload", () => {
     await user.click(screen.getByRole("button", { name: "Remove model limit 1" }));
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params).toMatchObject({ model_tpm_limit: {}, model_rpm_limit: {} });
     expect(variables().params.metadata).toStrictEqual({
       owner: "platform",
@@ -278,7 +280,7 @@ describe("EditProjectModal submit payload", () => {
     await save(user);
 
     expect(await screen.findByText("Please enter a project name")).toBeInTheDocument();
-    expect(mutate).not.toHaveBeenCalled();
+    expect(mutateAsync).not.toHaveBeenCalled();
   });
 
   it("sends an edited project name", async () => {
@@ -290,7 +292,7 @@ describe("EditProjectModal submit payload", () => {
     fireEvent.change(nameInput, { target: { value: "Renamed" } });
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.project_alias).toBe("Renamed");
   });
 
@@ -301,7 +303,7 @@ describe("EditProjectModal submit payload", () => {
 
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.max_budget).toBeUndefined();
   });
 
@@ -312,7 +314,7 @@ describe("EditProjectModal submit payload", () => {
 
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params).not.toHaveProperty("guardrails");
     expect(variables().params).not.toHaveProperty("model_rpm_limit");
     expect(variables().params).not.toHaveProperty("model_tpm_limit");
@@ -331,7 +333,7 @@ describe("EditProjectModal submit payload", () => {
     await user.click(screen.getByRole("button", { name: "Remove model limit 1" }));
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.model_itpm_limit).toStrictEqual({});
     expect(variables().params.model_otpm_limit).toStrictEqual({});
     expect(variables().params.model_tpm_limit).toStrictEqual({});
@@ -349,7 +351,7 @@ describe("EditProjectModal submit payload", () => {
     await user.clear(screen.getByLabelText("Input TPM Limit"));
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.model_itpm_limit).toStrictEqual({});
     expect(variables().params.model_otpm_limit).toStrictEqual({ "gpt-4": 40 });
     expect(variables().params.model_tpm_limit).toStrictEqual({ "gpt-4": 100 });
@@ -365,7 +367,7 @@ describe("EditProjectModal submit payload", () => {
     await user.click(screen.getByRole("button", { name: "Remove metadata pair 1" }));
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.metadata).toStrictEqual({});
   });
 
@@ -384,9 +386,64 @@ describe("EditProjectModal submit payload", () => {
     await screen.findByText("Model-Specific Limits");
     await save(user);
 
-    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(variables().params.model_itpm_limit).toStrictEqual({ "input-model": 150 });
     expect(variables().params.model_otpm_limit).toStrictEqual({ "output-model": 250 });
     expect(variables().params.metadata).toStrictEqual({});
+  });
+
+  it("locks submit and blocks Cancel and Escape while saving", async () => {
+    const user = setup();
+    const onClose = vi.fn();
+    let resolveUpdate: () => void = () => {};
+    mutateAsync.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveUpdate = resolve;
+        }),
+    );
+
+    renderWithProviders(<EditProjectModal isOpen project={project} onClose={onClose} />);
+    await screen.findByDisplayValue("My Project");
+
+    const saveButton = screen.getByRole("button", { name: /save changes/i });
+    const cancelButton = screen.getByRole("button", { name: /cancel/i });
+    await user.click(saveButton);
+
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(saveButton).toBeDisabled();
+    expect(saveButton).toHaveAttribute("aria-busy", "true");
+    expect(cancelButton).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /close/i })).not.toBeInTheDocument();
+
+    await user.keyboard("{Escape}");
+    expect(onClose).not.toHaveBeenCalled();
+
+    resolveUpdate();
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  });
+
+  it("maps server field errors to the field and shows unmapped errors inline while preserving edits", async () => {
+    const user = setup();
+    mutateAsync.mockRejectedValueOnce(
+      new ApiError("Validation failed", 422, {
+        detail: [{ loc: ["body", "project_alias"], msg: "Project name already taken" }],
+      }),
+    );
+
+    renderModal();
+    const nameInput = await screen.findByDisplayValue("My Project");
+    fireEvent.change(nameInput, { target: { value: "Taken Name" } });
+    await save(user);
+
+    expect(await screen.findByText("Project name already taken")).toBeInTheDocument();
+    expect(nameInput).toHaveAttribute("aria-invalid", "true");
+    expect(nameInput).toHaveValue("Taken Name");
+
+    mutateAsync.mockRejectedValueOnce(new ApiError("Server timeout", 500, { detail: "Server timeout" }));
+    await save(user);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Server timeout");
+    expect(nameInput).toHaveValue("Taken Name");
   });
 });

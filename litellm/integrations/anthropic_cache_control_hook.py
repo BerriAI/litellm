@@ -12,10 +12,10 @@ Supported for both `v1/chat/completions` (via the prompt-management hook) and
 import bisect
 import copy
 import itertools
-import os
 import re
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from functools import lru_cache
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, TypeAlias, TypeVar, cast
 from urllib.parse import urlparse
 
@@ -43,6 +43,7 @@ from litellm.llms.anthropic.common_utils import (
     supports_anthropic_cache_control,
     tool_call_is_rebuilt_as_server_tool_use,
 )
+from litellm.llms.openai.common_utils import openai_api_base_from_secrets
 from litellm.types.integrations.anthropic_cache_control_hook import (
     GATEWAY_INJECTED_CACHE_METADATA_KEY,
     GATEWAY_INJECTED_FOR_EVERY_DEPLOYMENT,
@@ -79,13 +80,14 @@ MAX_CACHE_CONTROL_BLOCKS: Final = 4
 CACHE_BREAKPOINT_KEYS: Final = ("cache_control", "prompt_cache_breakpoint")
 OPENAI_PROMPT_CACHE_BREAKPOINT_MIN_GPT_VERSION: Final = (5, 6)
 _GPT_VERSION_PATTERN: Final = re.compile(r"^gpt-(\d+)(?:\.(\d+)|-(0|[1-9]\d?)(?![\da-z]))?")
+_AZURE_DEPLOYMENT_GPT_VERSION_PATTERN: Final = re.compile(r"^gpt-(\d+)(?:\.(\d+)|-(\d)(?![\da-z]))?")
+_AZURE_UNDOTTED_GPT_VERSION_DIGITS: Final = 2
 _FINE_TUNED_BASE_PATTERN: Final = re.compile(r"^ft:([^:]+)")
 _O_SERIES_PATTERN: Final = re.compile(r"^o\d+(?:-|$)")
 OPENAI_PROMPT_CACHE_BREAKPOINT_BLOCK_TYPES: Final = frozenset(
     {"text", "image", "image_url", "file", "input_audio", "input_text", "input_image", "input_file"}
 )
 OPENAI_API_HOST: Final = "api.openai.com"
-OPENAI_API_BASE_ENV_VARS: Final = ("OPENAI_BASE_URL", "OPENAI_API_BASE")
 _OBJECT_MAPPING_ADAPTER: Final = TypeAdapter(dict[object, object])
 _OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _CONTENT_PART_ADAPTER: Final = TypeAdapter(dict[str, object])
@@ -112,8 +114,13 @@ def _live_cost_map_unless(model_cost: CostMap | None) -> CostMap:
 
 
 def declared_prompt_cache_breakpoint(model_info: Mapping[str, object] | None) -> bool | None:
-    declared: Final = None if model_info is None else model_info.get("supports_prompt_cache_breakpoint")
+    declared: Final = None if model_info is None else _openai_breakpoint_flag(model_info)
     return declared if isinstance(declared, bool) else None
+
+
+def _openai_breakpoint_flag(entry: Mapping[str, object]) -> object:
+    dedicated: Final = entry.get("supports_openai_prompt_cache_breakpoint")
+    return entry.get("supports_prompt_cache_breakpoint") if dedicated is None else dedicated
 
 
 def routed_cost_map() -> CostMap:
@@ -140,7 +147,13 @@ def _validated_object_list(value: object) -> list[object] | None:
         return None
 
 
-_MessageT: Final = TypeVar("_MessageT")
+def _message_dict(message: AllMessageValues | BaseModel) -> AllMessageValues:
+    if isinstance(message, BaseModel):
+        return cast(AllMessageValues, message.model_dump())  # cast-ok: SDK messages dump to chat message fields
+    return message
+
+
+_MessageT = TypeVar("_MessageT")
 _CacheControlRewrite: TypeAlias = Callable[[object], ChatCompletionCachedContent | None]
 _MARK_CARRYING_MESSAGE_FIELDS: Final = ("content", "tool_calls")
 
@@ -382,8 +395,10 @@ def openai_prompt_cache_breakpoint_support(
         return model_map_flag
     fine_tuned_base: Final = _FINE_TUNED_BASE_PATTERN.match(model.rsplit("/", 1)[-1])
     if fine_tuned_base is not None:
-        return False if _named_model_breakpoint_support(fine_tuned_base.group(1)) is False else None
-    return _named_model_breakpoint_support(model)
+        return (
+            False if _named_model_breakpoint_support(fine_tuned_base.group(1), custom_llm_provider) is False else None
+        )
+    return _named_model_breakpoint_support(model, custom_llm_provider)
 
 
 class _DeclaredBaseModels(BaseModel):
@@ -415,10 +430,12 @@ def deployment_prompt_cache_breakpoint_support(
     return next((support for support in supports if support is not None), None)
 
 
-def _named_model_breakpoint_support(model: str) -> bool | None:
+def _named_model_breakpoint_support(model: str, custom_llm_provider: str | None) -> bool | None:
     bare_model: Final = model.rsplit("/", 1)[-1].lower()
     if _O_SERIES_PATTERN.match(bare_model) is not None:
         return False
+    if custom_llm_provider == "azure":
+        return _azure_deployment_name_breakpoint_support(bare_model)
     version_match: Final = _GPT_VERSION_PATTERN.match(bare_model)
     if version_match is None:
         return None
@@ -426,15 +443,28 @@ def _named_model_breakpoint_support(model: str) -> bool | None:
     return version >= OPENAI_PROMPT_CACHE_BREAKPOINT_MIN_GPT_VERSION
 
 
+def _azure_deployment_name_breakpoint_support(bare_model: str) -> bool | None:
+    version_match: Final = _AZURE_DEPLOYMENT_GPT_VERSION_PATTERN.match(bare_model)
+    if version_match is None:
+        return None
+    major: Final = version_match.group(1)
+    if len(major) > _AZURE_UNDOTTED_GPT_VERSION_DIGITS:
+        return None
+    if len(major) == _AZURE_UNDOTTED_GPT_VERSION_DIGITS and version_match.group(2) is None:
+        return (int(major[0]), int(major[1])) >= OPENAI_PROMPT_CACHE_BREAKPOINT_MIN_GPT_VERSION
+    version: Final = (int(major), int(version_match.group(2) or version_match.group(3) or 0))
+    return version >= OPENAI_PROMPT_CACHE_BREAKPOINT_MIN_GPT_VERSION
+
+
 def _model_map_prompt_cache_breakpoint_flag(model: str, model_cost: CostMap | None = None) -> bool | None:
     cost_map: Final = _live_cost_map_unless(model_cost)
     entries: Final = (cost_map.get(key) for key in (model, model.rsplit("/", 1)[-1]))
-    flags: Final = (entry.get("supports_prompt_cache_breakpoint") for entry in entries if isinstance(entry, Mapping))
+    flags: Final = (_openai_breakpoint_flag(entry) for entry in entries if isinstance(entry, Mapping))
     return next((flag is True for flag in flags if flag is not None), None)
 
 
 def _hosted_entry_flag(entry: Mapping[str, object], resolve_provider: Callable[[], str | None]) -> bool | None:
-    flag: Final = entry.get("supports_prompt_cache_breakpoint")
+    flag: Final = _openai_breakpoint_flag(entry)
     entry_provider: Final = entry.get("litellm_provider")
     if flag is None or entry_provider is None or entry_provider == "openai":
         return None
@@ -504,11 +534,10 @@ def _declared_hosted_flag(
     declared: bool, model: str, provider: str | None, model_cost: CostMap, deployment_provider: object
 ) -> bool | None:
     """
-    A deployment's own ``supports_prompt_cache_breakpoint`` picks OpenAI's breakpoint only where the
-    request goes out OpenAI-shaped. Bedrock reads the same flag on every route as whether Converse takes
-    a ``cachePoint``, and a provider building Anthropic messages takes ``cache_control``, so both keep
-    the Anthropic mark. A gateway or self-hosted server (OpenRouter, a LiteLLM proxy, vLLM) may pass
-    the request on to Anthropic, so there the flag only picks OpenAI's breakpoint for a model the cost
+    A deployment's own ``supports_openai_prompt_cache_breakpoint`` picks OpenAI's breakpoint only where the
+    request goes out OpenAI-shaped. Bedrock decides Converse ``cachePoint`` blocks on every route, and a
+    provider building Anthropic messages takes ``cache_control``, so both keep the Anthropic mark. A
+    gateway or self-hosted server (OpenRouter, a LiteLLM proxy, vLLM) may pass the request on to Anthropic, so there the flag only picks OpenAI's breakpoint for a model the cost
     map, or the deployment's own ``litellm_provider``, lists under that provider.
     """
     if provider is None or provider == "openai":
@@ -548,10 +577,7 @@ def _sends_openai_shaped_chat(model: str, custom_llm_provider: str) -> bool:
 def targets_openai_api(api_base: object) -> bool:
     import litellm
 
-    resolved: Final = next(
-        (value for value in (api_base, litellm.api_base, *map(os.getenv, OPENAI_API_BASE_ENV_VARS)) if value),
-        None,
-    )
+    resolved: Final = api_base or litellm.api_base or openai_api_base_from_secrets()
     if not isinstance(resolved, str):
         return True
     host: Final = urlparse(resolved).hostname
@@ -625,35 +651,67 @@ def _marks_a_server_tool_call(messages: Sequence[object]) -> bool:
     return any(_is_marked_server_tool_call(tool_call) for tool_call in tool_calls)
 
 
-def _builds_anthropic_messages(model: str, custom_llm_provider: str | None) -> bool:
+def _served_chat_config(model: str, custom_llm_provider: str | None) -> tuple[str, object] | None:
     from litellm.exceptions import BadRequestError
-    from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider, get_llm_provider
-    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
-    from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
+    from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
     from litellm.types.utils import LlmProviders
     from litellm.utils import ProviderConfigManager
 
-    if declared_authenticating_provider(model, custom_llm_provider) is not None:
-        return False
     try:
         served_model, provider, _, _ = get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
-        chat_config: Final = ProviderConfigManager.get_provider_chat_config(
+        return served_model, ProviderConfigManager.get_provider_chat_config(
             model=served_model, provider=LlmProviders(provider)
         )
     except (BadRequestError, ValueError):
+        return None
+
+
+def _builds_anthropic_messages(model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+    from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
+
+    if declared_authenticating_provider(model, custom_llm_provider) is not None:
+        return False
+    match _served_chat_config(model, custom_llm_provider):
+        case None:
+            return True
+        case (_, chat_config):
+            return isinstance(chat_config, AnthropicConfig) and not isinstance(chat_config, OpenAIGPTConfig)
+
+
+def _translates_prompt_cache_breakpoint(
+    model: str, custom_llm_provider: str | None, declared_base_models: tuple[str, ...]
+) -> bool:
+    from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+    from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
+
+    if (custom_llm_provider or _served_provider_for_model(model)) == "bedrock":
         return True
-    return isinstance(chat_config, AnthropicConfig) and not isinstance(chat_config, OpenAIGPTConfig)
-
-
-def _translates_prompt_cache_breakpoint(model: str, custom_llm_provider: str | None) -> bool:
-    return (custom_llm_provider or _served_provider_for_model(model)) == "bedrock" or _builds_anthropic_messages(
-        model, custom_llm_provider
-    )
+    if declared_authenticating_provider(model, custom_llm_provider) is not None:
+        return False
+    match _served_chat_config(model, custom_llm_provider):
+        case None:
+            return True
+        case (served_model, OpenAIGPTConfig() as chat_config):
+            return chat_config.translates_prompt_cache_breakpoint_to_cache_control(
+                served_model, MappingProxyType({"base_model": declared_base_models[0]} if declared_base_models else {})
+            )
+        case (_, chat_config):
+            return isinstance(chat_config, AnthropicConfig)
 
 
 def _custom_llm_provider(non_default_params: Mapping[str, object], point: Mapping[str, object]) -> str | None:
     provider: Final = non_default_params.get("custom_llm_provider") or point.get(CUSTOM_LLM_PROVIDER_STAMP)
     return provider if isinstance(provider, str) else None
+
+
+def _declared_base_models(non_default_params: Mapping[str, object], point: Mapping[str, object]) -> tuple[str, ...]:
+    stamped: Final = point.get(BASE_MODEL_STAMP)
+    return _DeclaredBaseModels.model_validate(non_default_params).names() or (
+        (stamped,) if isinstance(stamped, str) else ()
+    )
 
 
 def _keeps_mid_conversation_system(model: str | None, custom_llm_provider: str | None) -> bool:
@@ -775,6 +833,7 @@ CARRY_UNMATCHED_MESSAGE_POINTS: Final = "_litellm_carry_unmatched_cache_control_
 
 EXTERNAL_BREAKPOINTS_STAMP: Final = "_litellm_external_breakpoints"
 CUSTOM_LLM_PROVIDER_STAMP: Final = "_litellm_custom_llm_provider"
+BASE_MODEL_STAMP: Final = "_litellm_base_model"
 
 
 def _accepts_cache_control(part: object) -> bool:
@@ -826,16 +885,16 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         self,
         model: str,
         messages: list[AllMessageValues],
-        non_default_params: dict,
+        non_default_params: dict[str, object],
         prompt_id: str | None,
-        prompt_variables: dict | None,
+        prompt_variables: Mapping[str, object] | None,
         dynamic_callback_params: StandardCallbackDynamicParams,
         prompt_spec: PromptSpec | None = None,
         prompt_label: str | None = None,
         prompt_version: int | None = None,
         ignore_prompt_manager_model: bool | None = False,
         ignore_prompt_manager_optional_params: bool | None = False,
-    ) -> tuple[str, list[AllMessageValues], dict]:
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
         """
         Apply cache control directives based on specified injection points.
 
@@ -852,6 +911,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         if not injection_points:
             return model, messages, non_default_params
 
+        message_dicts: Final = [_message_dict(message) for message in messages]
         message_points: Final = tuple(
             cast(CacheControlMessageInjectionPoint, point)
             for point in injection_points
@@ -875,9 +935,13 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             )
         )
         processed_messages = copy.deepcopy(
-            [without_prompt_cache_breakpoints(message) for message in messages]
-            if not openai_dialect and message_points and _translates_prompt_cache_breakpoint(model, custom_llm_provider)
-            else messages
+            [without_prompt_cache_breakpoints(message) for message in message_dicts]
+            if not openai_dialect
+            and message_points
+            and _translates_prompt_cache_breakpoint(
+                model, custom_llm_provider, _declared_base_models(request_params, injection_points[0])
+            )
+            else message_dicts
         )
         # A provisional message list defers every role-targeted point to the pass holding
         # the final one: a role with no message here may have one there, and settling all
@@ -969,7 +1033,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             )
         )
         if hosted_flag is not None:
-            return hosted_flag and not _translates_prompt_cache_breakpoint(model, custom_llm_provider)
+            return hosted_flag and not _translates_prompt_cache_breakpoint(model, custom_llm_provider, ())
         if not supports_openai_prompt_cache_breakpoint(model, model_info=model_info):
             return False
         if (custom_llm_provider or AnthropicCacheControlHook._resolve_provider(model)) != "openai":
@@ -1385,12 +1449,12 @@ class AnthropicCacheControlHook(CustomPromptManagement):
 
     @staticmethod
     def apply_to_anthropic_messages_request(
-        messages: list[dict],
+        messages: list[dict[str, object]],
         system: str | list | None,
         injection_points: Sequence[CacheControlInjectionPoint],
         openai_dialect: bool = False,
         external_breakpoints: int = 0,
-    ) -> tuple[list[dict], str | list | None, list[CacheControlInjectionPoint]]:
+    ) -> tuple[list[dict[str, object]], str | list | None, list[CacheControlInjectionPoint]]:
         """Apply cache control injection for the Anthropic-native v1/messages endpoint.
 
         ``external_breakpoints`` is the client's breakpoint count outside ``messages`` and
@@ -1491,11 +1555,15 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         and the client's breakpoint count outside the message list ride on the points.
         A zero count replaces an earlier layer's stamp (the chat bridge runs behind the
         Responses layer, whose outside marks sit in the bridge's own message list) and is
-        otherwise left off. Builds copies because config-owned point dicts are shared
+        otherwise left off. Only seeding sets the base model stamp, so a copy that arrives
+        on the points is dropped. Builds copies because config-owned point dicts are shared
         across requests.
         """
-        with_dialect: Final = AnthropicCacheControlHook._stamped_with_dialect(
-            points, model, custom_llm_provider, api_base, prompt_cache_options, model_info
+        with_dialect: Final = AnthropicCacheControlHook._without(
+            AnthropicCacheControlHook._stamped_with_dialect(
+                points, model, custom_llm_provider, api_base, prompt_cache_options, model_info
+            ),
+            BASE_MODEL_STAMP,
         )
         stamped_earlier: Final = any(EXTERNAL_BREAKPOINTS_STAMP in point for point in with_dialect)
         if external_breakpoints == 0 and not stamped_earlier:
@@ -1542,10 +1610,16 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         return [{**point, key: value} for point in points]
 
     @staticmethod
+    def _without(points: Sequence[Mapping[str, object]], key: str) -> Sequence[Mapping[str, object]]:
+        if not any(key in point for point in points):
+            return points
+        return [{name: value for name, value in point.items() if name != key} for point in points]
+
+    @staticmethod
     def _request_has_cache_control(
         messages: list[AllMessageValues],
-        system: str | list | None,
-        tools: list | None = None,
+        system: str | Sequence[object] | None,
+        tools: Sequence[object] | None = None,
         cache_control: object = None,
         request_kwargs: object = None,
         on_messages_route: bool = False,
@@ -1570,10 +1644,10 @@ class AnthropicCacheControlHook(CustomPromptManagement):
     @staticmethod
     def get_default_injection_points(
         messages: list[AllMessageValues],
-        system: str | list | None,
+        system: str | Sequence[object] | None,
         model: str,
         custom_llm_provider: str | None,
-        tools: list | None = None,
+        tools: Sequence[object] | None = None,
         enable_prompt_caching: bool | None = None,
         cache_control: object = None,
         request_kwargs: object = None,
@@ -1623,6 +1697,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         tools: list[AllToolParamValues] | None = None,
         enable_prompt_caching: bool | None = None,
         request_kwargs: object = None,
+        model_infos: Iterable[Mapping[str, object] | None] = (),
     ) -> list[AllMessageValues]:
         """Return the messages auto prompt caching will send, default breakpoints included.
 
@@ -1648,8 +1723,10 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                         system=AnthropicCacheControlHook._request_system(request_kwargs),
                         cache_control=AnthropicCacheControlHook._request_value(request_kwargs, "cache_control"),
                         request_kwargs=request_kwargs,
+                        model_info=model_info,
                     )
-                    for model in models
+                    for model, model_info in itertools.zip_longest(models, model_infos)
+                    if model is not None
                 )
                 if candidate
             ),
@@ -1671,10 +1748,11 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         messages: list[AllMessageValues],
         model: str,
         custom_llm_provider: str | None,
-        tools: list | None = None,
+        tools: Sequence[object] | None = None,
         enable_prompt_caching: bool | None = None,
         api_base: object = None,
         model_info: Mapping[str, object] | None = None,
+        base_model: str | None = None,
     ) -> None:
         """For /chat/completions: resolve the injection points the request should carry.
 
@@ -1701,10 +1779,15 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                 non_default_params.get("prompt_cache_options"),
                 model_info,
             )
-            non_default_params["cache_control_injection_points"] = (
+            with_provider: Final = (
                 AnthropicCacheControlHook._stamped(stamped, CUSTOM_LLM_PROVIDER_STAMP, custom_llm_provider)
                 if custom_llm_provider is not None and _marks_a_server_tool_call(messages)
                 else stamped
+            )
+            non_default_params["cache_control_injection_points"] = (
+                AnthropicCacheControlHook._stamped(with_provider, BASE_MODEL_STAMP, base_model)
+                if base_model
+                else with_provider
             )
             return
         points: Final = AnthropicCacheControlHook.get_default_injection_points(
@@ -1802,9 +1885,9 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         kwargs: dict[str, object],
         model: str | None = None,
         custom_llm_provider: str | None = None,
-        tools: list[dict] | None = None,
+        tools: Sequence[object] | None = None,
         api_base: str | None = None,
-    ) -> tuple[list[dict], str | list | None]:
+    ) -> tuple[list[dict[str, object]], str | list | None]:
         """Extract cache_control_injection_points from kwargs and apply if present.
 
         Configured points are applied even when the client marked its own
@@ -1888,7 +1971,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         self,
         prompt_id: str | None,
         prompt_spec: PromptSpec | None,
-        prompt_variables: dict | None,
+        prompt_variables: Mapping[str, object] | None,
         dynamic_callback_params: StandardCallbackDynamicParams,
         prompt_label: str | None = None,
         prompt_version: int | None = None,
@@ -1905,7 +1988,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
     async def async_compile_prompt_helper(
         self,
         prompt_id: str | None,
-        prompt_variables: dict | None,
+        prompt_variables: Mapping[str, object] | None,
         dynamic_callback_params: StandardCallbackDynamicParams,
         prompt_spec: PromptSpec | None = None,
         prompt_label: str | None = None,
@@ -1925,18 +2008,18 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         self,
         model: str,
         messages: list[AllMessageValues],
-        non_default_params: dict,
+        non_default_params: dict[str, object],
         prompt_id: str | None,
-        prompt_variables: dict | None,
+        prompt_variables: Mapping[str, object] | None,
         dynamic_callback_params: StandardCallbackDynamicParams,
         litellm_logging_obj: LiteLLMLoggingObj,
         prompt_spec: PromptSpec | None = None,
-        tools: list[dict] | None = None,
+        tools: Sequence[object] | None = None,
         prompt_label: str | None = None,
         prompt_version: int | None = None,
         ignore_prompt_manager_model: bool | None = False,
         ignore_prompt_manager_optional_params: bool | None = False,
-    ) -> tuple[str, list[AllMessageValues], dict]:
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
         """Async version - delegates to sync since no async operations needed."""
         return self.get_chat_completion_prompt(
             model=model,
@@ -1953,14 +2036,14 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         )
 
     @staticmethod
-    def should_use_anthropic_cache_control_hook(non_default_params: dict) -> bool:
+    def should_use_anthropic_cache_control_hook(non_default_params: Mapping[str, object]) -> bool:
         if non_default_params.get("cache_control_injection_points", None):
             return True
         return False
 
     @staticmethod
     def get_custom_logger_for_anthropic_cache_control_hook(
-        non_default_params: dict,
+        non_default_params: Mapping[str, object],
     ) -> CustomLogger | None:
         from litellm.litellm_core_utils.litellm_logging import (
             _init_custom_logger_compatible_class,

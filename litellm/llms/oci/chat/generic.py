@@ -8,7 +8,7 @@ parsing, and streaming chunk parsing for models served with
 
 import datetime
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 import httpx
@@ -26,6 +26,7 @@ from litellm.types.llms.oci import (
     OCIImageContentPart,
     OCIImageUrl,
     OCIMessage,
+    OCIResponseUsage,
     OCIRoles,
     OCIStreamChunk,
     OCITextContentPart,
@@ -39,6 +40,7 @@ from litellm.types.utils import (
     Delta,
     ModelResponse,
     ModelResponseStream,
+    PromptTokensDetailsWrapper,
     StreamingChoices,
     Usage,
 )
@@ -57,7 +59,7 @@ open_ai_to_generic_oci_role_map: Final[dict[str, OCIRoles]] = {
 # ---------------------------------------------------------------------------
 
 
-def adapt_messages_to_generic_oci_standard_content_message(role: str, content: str | list) -> OCIMessage:
+def adapt_messages_to_generic_oci_standard_content_message(role: str, content: str | Sequence[object]) -> OCIMessage:
     """Convert a plain-text or multipart content message to OCI format."""
     new_content: Final[list[OCIContentPartUnion]] = []
     if isinstance(content, str):
@@ -112,9 +114,9 @@ def adapt_messages_to_generic_oci_standard_content_message(role: str, content: s
     )
 
 
-def adapt_messages_to_generic_oci_standard_tool_call(role: str, tool_calls: list) -> OCIMessage:
+def adapt_messages_to_generic_oci_standard_tool_call(role: str, tool_calls: Sequence[object]) -> OCIMessage:
     """Convert an assistant tool-call message to OCI format."""
-    tool_calls_formatted: Final = []
+    tool_calls_formatted: Final[list[OCIToolCall]] = []
     for tool_call in tool_calls:
         if not isinstance(tool_call, dict):
             raise OCIError(status_code=400, message="Each tool call must be a dictionary")
@@ -171,7 +173,7 @@ def adapt_messages_to_generic_oci_standard(
     messages: list[AllMessageValues],
 ) -> list[OCIMessage]:
     """Convert an OpenAI-format message array to OCI GENERIC format."""
-    new_messages: Final = []
+    new_messages: Final[list[OCIMessage]] = []
     for message in messages:
         role = message["role"]
         content = message.get("content")
@@ -212,12 +214,14 @@ def adapt_messages_to_generic_oci_standard(
 # ---------------------------------------------------------------------------
 
 
-def adapt_tool_definition_to_oci_standard(tools: list[dict], vendor: OCIVendors) -> list[OCIToolDefinition]:
+def adapt_tool_definition_to_oci_standard(
+    tools: Sequence[Mapping[str, object]], vendor: OCIVendors
+) -> list[OCIToolDefinition]:
     """Convert OpenAI-format tool definitions to OCI GENERIC format.
 
     Resolves ``$ref``/``$defs`` and ``anyOf`` that the OCI endpoint rejects.
     """
-    new_tools: Final = []
+    new_tools: Final[list[OCIToolDefinition]] = []
     for tool in tools:
         if tool["type"] != "function":
             raise OCIError(status_code=400, message="OCI only supports function tools")
@@ -305,6 +309,29 @@ def adapt_tools_to_openai_standard(
 # ---------------------------------------------------------------------------
 
 
+def _usage_from_oci(oci_usage: OCIResponseUsage) -> Usage:
+    reported_completion_tokens: Final = oci_usage.completionTokens or 0
+    reasoning_tokens: Final = (
+        oci_usage.completionTokensDetails.reasoningTokens if oci_usage.completionTokensDetails else None
+    )
+    # OCI leaves reasoning out of completionTokens for xAI and Google models but not for gpt-oss
+    unreported_reasoning_tokens: Final = (
+        reasoning_tokens
+        if reasoning_tokens
+        and oci_usage.totalTokens >= oci_usage.promptTokens + reported_completion_tokens + reasoning_tokens
+        else 0
+    )
+    completion_tokens: Final = reported_completion_tokens + unreported_reasoning_tokens
+    cached_tokens: Final = oci_usage.promptTokensDetails.cachedTokens if oci_usage.promptTokensDetails else None
+    return Usage(
+        prompt_tokens=oci_usage.promptTokens,
+        completion_tokens=completion_tokens,
+        total_tokens=oci_usage.totalTokens,
+        reasoning_tokens=reasoning_tokens,
+        prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=cached_tokens) if cached_tokens else None,
+    )
+
+
 def handle_generic_response(
     json_data: dict,
     model: str,
@@ -350,16 +377,7 @@ def handle_generic_response(
 
     model_response.choices[0].finish_reason = normalize_oci_finish_reason(response_choice.finishReason)
 
-    oci_usage: Final = completion_response.chatResponse.usage
-    reasoning_tokens: int | None = None
-    if oci_usage.completionTokensDetails and oci_usage.completionTokensDetails.reasoningTokens is not None:
-        reasoning_tokens = oci_usage.completionTokensDetails.reasoningTokens
-    model_response.usage = Usage(
-        prompt_tokens=oci_usage.promptTokens,
-        completion_tokens=oci_usage.completionTokens or 0,
-        total_tokens=oci_usage.totalTokens,
-        reasoning_tokens=reasoning_tokens,
-    )
+    model_response.usage = _usage_from_oci(completion_response.chatResponse.usage)
 
     return model_response
 

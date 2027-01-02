@@ -1,11 +1,18 @@
 import asyncio
 import base64
+import concurrent.futures
 import importlib
+import itertools
+import logging
 import os
 import shutil
+import sys
 import tempfile
-from collections.abc import AsyncIterator, Callable, Container, Coroutine, Iterable, Iterator
+import threading
+import time
+from collections.abc import AsyncIterator, Callable, Container, Coroutine, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
@@ -17,6 +24,8 @@ from pytest_socket import enable_socket, socket_allow_hosts
 
 if TYPE_CHECKING:
     from unittest.mock import MagicMock
+
+    from prometheus_client.samples import Sample
 
     from litellm.caching.redis_cache import RedisCache
 
@@ -133,21 +142,45 @@ HOST_ONLY_ENVIRONMENT: Final = frozenset(
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 
+
+def run_in_utc() -> None:
+    os.environ["TZ"] = "UTC"  # test-quality-ok: the clock zone must be set before litellm imports
+    if hasattr(time, "tzset"):
+        time.tzset()
+
+
+run_in_utc()
+
+
 import litellm  # noqa: E402  # litellm reads LITELLM_LOCAL_MODEL_COST_MAP at import
-from litellm.litellm_core_utils.model_cost_table import publish  # noqa: E402  # same import-time dependency
+import litellm._redis  # noqa: E402  # same import-time dependency; _flush_client_caches clears its state
 from litellm._logging import ALL_LOGGERS  # noqa: E402  # same import-time dependency
+from litellm._logging_facilities import FACILITY_LOGGERS  # noqa: E402  # same import-time dependency
 from litellm.anthropic_beta_headers_manager import (
     reload_beta_headers_config,  # noqa: E402  # same import-time dependency
+)
+from litellm.cost.row_configs import ROW_CONFIG_TYPES  # noqa: E402  # same import-time dependency
+from litellm.litellm_core_utils.cached_imports import (  # noqa: E402  # same import-time dependency
+    clear_cached_imports,
 )
 from litellm.litellm_core_utils.get_model_cost_map import (  # noqa: E402  # same import-time dependency
     model_cost_inputs,
 )
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER  # noqa: E402  # same import-time dependency
+from litellm.litellm_core_utils.model_cost_table import publish  # noqa: E402  # same import-time dependency
+from litellm.litellm_core_utils.thread_pool_executor import (  # noqa: E402  # same import-time dependency
+    executor as sync_logging_executor,
+)
 from litellm.litellm_core_utils.prompt_templates import (
     factory as prompt_factory_module,  # noqa: E402  # same import-time dependency
 )
 from litellm.litellm_core_utils.prompt_templates import (  # noqa: E402  # same import-time dependency
     image_handling as image_handling_module,
+)
+from litellm.llms.bedrock.application_inference_profile import (  # noqa: E402  # same import-time dependency
+    FOUND_PROFILE_MODELS,
+    PROFILE_LOOKUPS,
+    PROFILES_REJECTING_BUDGET_THINKING,
 )
 from litellm.llms.custom_httpx.async_client_cleanup import (  # noqa: E402  # same import-time dependency
     close_litellm_async_clients,
@@ -162,10 +195,15 @@ from litellm.router_rust.surface.replay import (  # noqa: E402  # same import-ti
     _live_registries as live_router_registries,  # pyright: ignore[reportPrivateUsage]  # the routers the model-cost replay reaches
 )
 from litellm.router_utils.global_callback_holders import (  # noqa: E402  # same import-time dependency
+    live_check_owners,
     routers_holding_global_callbacks,
 )
 
 LOOPBACK_HOSTS: Final = ["127.0.0.1", "::1", "localhost"]
+ISOLATED_LOGGERS: Final = (
+    *ALL_LOGGERS,
+    *(logging.getLogger(name) for name in itertools.chain.from_iterable(FACILITY_LOGGERS.values())),
+)
 AMBIENT_AZURE_CREDENTIAL_ENV_VARS: Final = (
     "AZURE_AD_TOKEN",
     "AZURE_TENANT_ID",
@@ -237,6 +275,12 @@ RESTORED_GLOBALS: Final = (
     "token_counter",
     "initialized_langfuse_clients",
 )
+IMPORTED_LISTS: Final = MappingProxyType(
+    {
+        name: (getattr(litellm, name), tuple(getattr(litellm, name)))
+        for name in ("_known_custom_logger_compatible_callbacks",)
+    }
+)
 MODULE_LEVEL_CLIENTS: Final = ("module_level_client", "module_level_aclient")
 SESSION_CLIENTS: Final = ("base_llm_aiohttp_handler", "httpx_client", "aclient", "client")
 ONE_PIXEL_PNG: Final = base64.b64decode(
@@ -280,7 +324,50 @@ async def _complete_test_logging() -> None:
     await GLOBAL_LOGGING_WORKER.stop()
 
 
+_SYNC_LOGGING_LOCK: Final = threading.Lock()
+_SYNC_LOGGING: Final[set[concurrent.futures.Future[object]]] = set()
+_SYNC_LOGGING_WAIT_SECONDS: Final = 10.0
+_submit_sync_logging: Final = sync_logging_executor.submit
+
+
+def _sync_logging_finished(future: concurrent.futures.Future[object]) -> None:
+    with _SYNC_LOGGING_LOCK:
+        _SYNC_LOGGING.discard(future)
+
+
+def _submit_tracked_sync_logging(
+    fn: Callable[..., object], /, *args: object, **kwargs: object
+) -> concurrent.futures.Future[object]:
+    future: Final = _submit_sync_logging(fn, *args, **kwargs)
+    with _SYNC_LOGGING_LOCK:
+        _SYNC_LOGGING.add(future)
+    future.add_done_callback(_sync_logging_finished)
+    return future
+
+
+sync_logging_executor.submit = _submit_tracked_sync_logging
+
+
+def _unfinished_sync_logging() -> tuple[concurrent.futures.Future[object], ...]:
+    with _SYNC_LOGGING_LOCK:
+        return tuple(_SYNC_LOGGING)
+
+
+def _finish_sync_test_logging() -> None:
+    give_up_at: Final = time.monotonic() + _SYNC_LOGGING_WAIT_SECONDS
+    for unfinished in iter(_unfinished_sync_logging, ()):
+        remaining = give_up_at - time.monotonic()
+        if remaining <= 0 or concurrent.futures.wait(unfinished, timeout=remaining).not_done:
+            return
+
+
 def _flush_completed_test_logging() -> None:
+    _finish_sync_test_logging()
+    _flush_queued_test_logging()
+    _finish_sync_test_logging()
+
+
+def _flush_queued_test_logging() -> None:
     queue: Final = GLOBAL_LOGGING_WORKER._queue
     if queue is None or queue._unfinished_tasks == 0:
         return
@@ -323,6 +410,10 @@ def _flush_client_caches() -> None:
     litellm.in_memory_llm_clients_cache.flush_cache()
     image_handling_module.in_memory_cache.flush_cache()
     image_handling_module.pdf_probe_verdicts.flush_cache()
+    PROFILE_LOOKUPS.flush_cache()
+    FOUND_PROFILE_MODELS.flush_cache()
+    PROFILES_REJECTING_BUDGET_THINKING.flush_cache()
+    litellm._redis._FIRST_RESOLUTIONS.clear()
     _reset_aws_auth_caches()
 
 
@@ -344,6 +435,19 @@ def socket_dir(tmp_path: Path) -> Iterator[Path]:
     link.symlink_to(tmp_path, target_is_directory=True)
     yield link
     shutil.rmtree(link_dir, ignore_errors=True)
+
+
+@pytest.fixture
+def symlinks(tmp_path: Path) -> None:
+    """Skips on a Windows account that may not create symlinks, which takes elevation or Developer Mode."""
+    probe: Final = tmp_path / "symlink-probe"
+    try:
+        probe.symlink_to(tmp_path, target_is_directory=True)
+    except OSError as error:
+        if os.name != "nt":
+            raise
+        pytest.skip(f"this Windows account cannot create symlinks: {error}")
+    probe.unlink()
 
 
 @pytest.fixture
@@ -391,9 +495,20 @@ def isolate_host_environment(isolated_aws_config_files: tuple[Path, Path]) -> It
 
 
 @pytest.fixture(autouse=True)
+def isolate_exception_hooks() -> Iterator[None]:
+    with pytest.MonkeyPatch.context() as hooks:
+        hooks.setattr(sys, "excepthook", sys.excepthook)
+        hooks.setattr(sys, "unraisablehook", sys.unraisablehook)
+        hooks.setattr(threading, "excepthook", threading.excepthook)
+        hooks.setattr(logging, "lastResort", logging.lastResort)
+        yield
+
+
+@pytest.fixture(autouse=True)
 def isolate_litellm_globals() -> Iterator[None]:
     original_callbacks: Final = {name: list(getattr(litellm, name) or []) for name in CALLBACK_LISTS}
     original_callback_holders: Final = frozenset(routers_holding_global_callbacks)
+    original_check_owners: Final = frozenset(live_check_owners)
     original_reset: Final = {name: getattr(litellm, name) for name in RESET_TO_NONE_GLOBALS}
     original_restored: Final = {name: getattr(litellm, name) for name in RESTORED_GLOBALS if hasattr(litellm, name)}
     original_clients: Final = {
@@ -401,20 +516,26 @@ def isolate_litellm_globals() -> Iterator[None]:
     }
     original_loggers: Final = {
         logger: (logger.level, logger.disabled, logger.propagate, list(logger.handlers), list(logger.filters))
-        for logger in ALL_LOGGERS
+        for logger in ISOLATED_LOGGERS
     }
     original_tool_policy_registry: Final = tool_registry_writer_module._tool_policy_registry
     _flush_client_caches()
+    clear_cached_imports()
     for name in CALLBACK_LISTS:
         setattr(litellm, name, [])
     routers_holding_global_callbacks.clear()
+    live_check_owners.clear()
     for name in RESET_TO_NONE_GLOBALS:
         setattr(litellm, name, None)
     for name in MODULE_LEVEL_CLIENTS:
         litellm.__dict__.pop(name, None)
     tool_registry_writer_module._tool_policy_registry = None
+    for name, (imported_list, entries) in IMPORTED_LISTS.items():
+        imported_list[:] = entries
+        setattr(litellm, name, imported_list)
     yield
     _flush_client_caches()
+    clear_cached_imports()
     leaked_clients: Final = tuple(litellm.__dict__.pop(name, None) for name in MODULE_LEVEL_CLIENTS)
     for name, client in zip(MODULE_LEVEL_CLIENTS, leaked_clients):
         if client is not original_clients.get(name):
@@ -424,6 +545,8 @@ def isolate_litellm_globals() -> Iterator[None]:
         setattr(litellm, name, value)
     routers_holding_global_callbacks.clear()
     routers_holding_global_callbacks.update(original_callback_holders)
+    live_check_owners.clear()
+    live_check_owners.update(original_check_owners)
     for logger, (level, disabled, propagate, handlers, filters) in original_loggers.items():
         logger.setLevel(level)
         logger.disabled = disabled
@@ -463,6 +586,9 @@ def isolate_model_catalog() -> Iterator[None]:
     models_by_provider: Final = litellm.models_by_provider
     models_by_provider_entries: Final = dict(models_by_provider)
     provider_model_sets: Final = tuple((models, frozenset(models)) for models in _provider_model_sets())
+    model_list_entries: Final = tuple(litellm.model_list)
+    model_list_set: Final = litellm.model_list_set
+    model_list_set_entries: Final = frozenset(model_list_set)
     yield
     model_cost.clear()
     model_cost.update(model_cost_entries)
@@ -471,7 +597,39 @@ def isolate_model_catalog() -> Iterator[None]:
     for models, entries in provider_model_sets:
         models.clear()
         models.update(entries)
+    litellm.model_list[:] = model_list_entries
+    model_list_set.clear()
+    model_list_set.update(model_list_set_entries)
     publish(litellm.model_cost)
+    litellm.get_model_info.cache_clear()
+
+
+def _config_object_keys(entry: Mapping[str, object], flat_key: str) -> tuple[tuple[dict[str, object], str], ...]:
+    return tuple(
+        (written, key)
+        for row_key, config_type in ROW_CONFIG_TYPES.items()
+        for written in (entry.get(row_key),)
+        if isinstance(written, dict)
+        for key in written
+        if config_type.flat_name(key) == flat_key
+    )
+
+
+def write_cost_map_field(monkeypatch: pytest.MonkeyPatch, model_cost_key: str, flat_key: str, value: object) -> None:
+    """Writes a field on a cost map row, in its flat key and in every config object of the row that carries it."""
+    entry: Final = litellm.model_cost[model_cost_key]
+    monkeypatch.setitem(entry, flat_key, value)
+    for config_object, key in _config_object_keys(entry, flat_key):
+        monkeypatch.setitem(config_object, key, value)
+    litellm.get_model_info.cache_clear()
+
+
+def remove_cost_map_field(monkeypatch: pytest.MonkeyPatch, model_cost_key: str, flat_key: str) -> None:
+    """Removes a field from a cost map row, from its flat key and from every config object of the row that carries it."""
+    entry: Final = litellm.model_cost[model_cost_key]
+    monkeypatch.delitem(entry, flat_key)
+    for config_object, key in _config_object_keys(entry, flat_key):
+        monkeypatch.delitem(config_object, key)
     litellm.get_model_info.cache_clear()
 
 
@@ -498,6 +656,38 @@ def declare_mid_conversation_system(monkeypatch: pytest.MonkeyPatch) -> Callable
     return declare
 
 
+BEDROCK_TTL_PROBE: Final = "anthropic.claude-ttl-probe-9"
+ONE_HOUR_CACHE_WRITE_PRICE: Final = MappingProxyType({"cache_creation_input_token_cost_above_1hr": 6e-06})
+REGIONAL_ROW_TTL_VERDICTS: Final = (
+    pytest.param(
+        {f"us.{BEDROCK_TTL_PROBE}": {"bedrock_supports_prompt_cache_ttl": True}},
+        True,
+        id="regional-flag-on-without-a-base-row",
+    ),
+    pytest.param(
+        {
+            f"us.{BEDROCK_TTL_PROBE}": {"bedrock_supports_prompt_cache_ttl": False},
+            BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE,
+        },
+        False,
+        id="regional-flag-off-over-the-base-hour-price",
+    ),
+    pytest.param({f"us.{BEDROCK_TTL_PROBE}": ONE_HOUR_CACHE_WRITE_PRICE}, True, id="regional-hour-price-alone"),
+)
+
+
+@pytest.fixture
+def map_bedrock_rows(monkeypatch: pytest.MonkeyPatch) -> Callable[[Mapping[str, Mapping[str, object]]], None]:
+    def write(rows: Mapping[str, Mapping[str, object]]) -> None:
+        for model_cost_key, fields in rows.items():
+            monkeypatch.setitem(
+                litellm.model_cost, model_cost_key, {"litellm_provider": "bedrock", "mode": "chat", **fields}
+            )
+        litellm.get_model_info.cache_clear()
+
+    return write
+
+
 NativeStructuredOutputKey: TypeAlias = Literal["legacy", "bedrock", "default"] | None
 
 
@@ -506,11 +696,21 @@ def set_native_structured_output(
     local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
 ) -> Callable[[str, NativeStructuredOutputKey], None]:
     def set_flags(model_cost_key: str, native_key: NativeStructuredOutputKey) -> None:
-        entry: Final = litellm.model_cost[model_cost_key]
-        monkeypatch.setitem(entry, "supports_native_structured_output", native_key == "legacy")
-        monkeypatch.setitem(entry, "supports_bedrock_native_structured_output", native_key in ("bedrock", "default"))
-        monkeypatch.setitem(entry, "supports_bedrock_native_structured_output_by_default", native_key == "default")
-        litellm.get_model_info.cache_clear()
+        write_cost_map_field(monkeypatch, model_cost_key, "supports_native_structured_output", native_key == "legacy")
+        if native_key != "legacy":
+            write_cost_map_field(
+                monkeypatch,
+                model_cost_key,
+                "supports_bedrock_native_structured_output_by_default",
+                native_key in ("bedrock", "default"),
+            )
+            return
+        for flat_key in (
+            "supports_bedrock_native_structured_output_by_default",
+            "bedrock_supports_native_structured_output_by_default_v2",
+        ):
+            if flat_key in litellm.model_cost[model_cost_key]:
+                remove_cost_map_field(monkeypatch, model_cost_key, flat_key)
 
     return set_flags
 
@@ -589,6 +789,60 @@ def fake_provider_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 async def drained_logging_worker() -> None:
     await asyncio.wait_for(GLOBAL_LOGGING_WORKER.clear_queue(), timeout=10)
+
+
+@pytest.fixture
+def isolated_prometheus_registry() -> Iterator[None]:
+    from prometheus_client import REGISTRY
+
+    registered: Final = tuple(REGISTRY._collector_to_names)
+    for collector in registered:
+        REGISTRY.unregister(collector)
+    yield
+    for collector in tuple(REGISTRY._collector_to_names):
+        REGISTRY.unregister(collector)
+    for collector in registered:
+        REGISTRY.register(collector)
+
+
+@pytest.fixture
+def proxy_server_imported() -> None:
+    """
+    Imports ``litellm.proxy.proxy_server`` before the test. PrometheusLogger's first success in a process imports it
+    inside the logged callback, which can then run past the logging worker's per-callback time limit and be
+    cancelled before it writes the deployment metrics.
+    """
+    import litellm.proxy.proxy_server  # noqa: F401  # imported for its import cost only
+
+
+@pytest.fixture
+def deployment_state_samples() -> Callable[[str], list["Sample"]]:
+    from prometheus_client import REGISTRY
+
+    def read(model_id: str) -> list["Sample"]:
+        families: Final = (family for family in REGISTRY.collect() if family.name == "litellm_deployment_state")
+        samples: Final = chain.from_iterable(family.samples for family in families)
+        return [sample for sample in samples if sample.labels["model_id"] == model_id]
+
+    return read
+
+
+@pytest.fixture
+def deployment_state_values(deployment_state_samples: Callable[[str], list["Sample"]]) -> Callable[[str], list[float]]:
+    def read(model_id: str) -> list[float]:
+        return sorted(sample.value for sample in deployment_state_samples(model_id))
+
+    return read
+
+
+@pytest.fixture
+def deployment_states_by_name(
+    deployment_state_samples: Callable[[str], list["Sample"]],
+) -> Callable[[str], dict[str, float]]:
+    def read(model_id: str) -> dict[str, float]:
+        return {sample.labels["litellm_model_name"]: sample.value for sample in deployment_state_samples(model_id)}
+
+    return read
 
 
 def pytest_sessionfinish() -> None:

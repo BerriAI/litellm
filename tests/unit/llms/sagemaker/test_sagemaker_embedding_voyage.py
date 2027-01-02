@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 
+import litellm
 from litellm import embedding
 from litellm.llms.sagemaker.embedding.cohere_transformation import (
     SagemakerCohereEmbeddingConfig,
@@ -38,9 +39,7 @@ class TestSagemakerEmbeddingFactory:
 
     def test_get_model_config_hf_model(self):
         """Test that non-Voyage models return base SagemakerEmbeddingConfig"""
-        config = SagemakerEmbeddingConfig.get_model_config(
-            "sentence-transformers-model"
-        )
+        config = SagemakerEmbeddingConfig.get_model_config("sentence-transformers-model")
 
         assert isinstance(config, SagemakerEmbeddingConfig)
         assert config.get_supported_openai_params("sentence-transformers-model") == []
@@ -249,14 +248,17 @@ class TestVoyageEmbeddingConfig:
         assert params == ["encoding_format", "dimensions"]
 
     def test_map_openai_params_encoding_format(self):
-        """Test mapping of encoding_format parameter"""
-        result = self.config.map_openai_params(
-            non_default_params={"encoding_format": "float"},
-            optional_params={},
-            model="voyage-3-5-embedding",
-            drop_params=False,
-        )
-        assert result == {"encoding_format": "float"}
+        """Voyage only accepts base64, so OpenAI's "float" is left out and base64 is forwarded"""
+        mapped: Final = {
+            encoding_format: self.config.map_openai_params(
+                non_default_params={"encoding_format": encoding_format},
+                optional_params={},
+                model="voyage-3-5-embedding",
+                drop_params=False,
+            )
+            for encoding_format in ("float", "base64")
+        }
+        assert mapped == {"float": {}, "base64": {"encoding_format": "base64"}}
 
     def test_map_openai_params_dimensions(self):
         """Test mapping of dimensions parameter to output_dimension"""
@@ -407,9 +409,7 @@ class TestSagemakerEmbeddingIntegration:
 
     def test_voyage_embedding_request_format(self):
         """Test that Voyage models use correct request format"""
-        with patch(
-            "litellm.llms.sagemaker.completion.handler.SagemakerLLM.embedding"
-        ) as mock_embedding:
+        with patch("litellm.llms.sagemaker.completion.handler.SagemakerLLM.embedding") as mock_embedding:
             # Mock the actual SageMaker call to avoid AWS credentials
             mock_embedding.return_value = EmbeddingResponse(
                 object="list",
@@ -436,16 +436,11 @@ class TestSagemakerEmbeddingIntegration:
             assert call_args[1]["input"] == ["Hello", "World"]
             # Check that the parameters are in the optional_params
             optional_params = call_args[1].get("optional_params", {})
-            assert optional_params.get("encoding_format") == "float"
-            assert (
-                optional_params.get("output_dimension") == 1024
-            )  # dimensions is mapped to output_dimension
+            assert optional_params == {"encoding_format": "float", "output_dimension": 1024}, optional_params
 
     def test_hf_embedding_request_format(self):
         """Test that HF models use correct request format"""
-        with patch(
-            "litellm.llms.sagemaker.completion.handler.SagemakerLLM.embedding"
-        ) as mock_embedding:
+        with patch("litellm.llms.sagemaker.completion.handler.SagemakerLLM.embedding") as mock_embedding:
             # Mock the actual SageMaker call to avoid AWS credentials
             mock_embedding.return_value = EmbeddingResponse(
                 object="list",
@@ -473,14 +468,8 @@ class TestSagemakerEmbeddingIntegration:
             assert call_args[1]["input"] == ["Hello", "World"]
             # HF models should ignore these parameters in optional_params
             optional_params = call_args[1].get("optional_params", {})
-            assert (
-                "encoding_format" not in optional_params
-                or optional_params["encoding_format"] is None
-            )
-            assert (
-                "dimensions" not in optional_params
-                or optional_params["dimensions"] is None
-            )
+            assert "encoding_format" not in optional_params or optional_params["encoding_format"] is None
+            assert "dimensions" not in optional_params or optional_params["dimensions"] is None
 
     def test_parameter_validation_voyage(self):
         """Test parameter validation for Voyage models"""
@@ -492,7 +481,7 @@ class TestSagemakerEmbeddingIntegration:
             model="voyage-3-5-embedding",
             drop_params=False,
         )
-        assert result == {"encoding_format": "float", "output_dimension": 512}
+        assert result == {"output_dimension": 512}
 
     def test_parameter_validation_hf(self):
         """Test parameter validation for HF models"""
@@ -679,3 +668,296 @@ def test_voyage_endpoint_sends_extra_body_fields_in_the_invoke_body():
         "output_dimension": 512,
     }
     assert response.data[0]["embedding"] == [0.1, 0.2]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "input_type"),
+    [({}, "search_query"), ({"input_type": "classification"}, "classification")],
+    ids=["extra_body_over_the_default", "explicit_argument_over_extra_body"],
+)
+def test_cohere_endpoint_sends_the_extra_body_input_type_instead_of_the_default(
+    arguments: dict[str, str], input_type: str
+) -> None:
+    client = MagicMock()
+    client.invoke_endpoint.return_value = {
+        "Body": MagicMock(
+            read=MagicMock(
+                return_value=json.dumps(
+                    {"embeddings": [[0.1, 0.2]], "texts": ["hello"], "meta": {"billed_units": {"input_tokens": 1}}}
+                ).encode()
+            )
+        )
+    }
+    session = MagicMock()
+    session.client.return_value = client
+
+    with patch("boto3.Session", return_value=session):
+        response = embedding(
+            model="sagemaker/cohere-embed-v4-endpoint",
+            input=["hello"],
+            aws_region_name="us-east-1",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+            extra_body={"input_type": "search_query", "truncate": "END"},
+            **arguments,
+        )
+
+    assert json.loads(client.invoke_endpoint.call_args.kwargs["Body"]) == {
+        "texts": ["hello"],
+        "input_type": input_type,
+        "truncate": "END",
+    }
+    assert response.data[0]["embedding"] == [0.1, 0.2]
+
+
+IMAGE: Final = (
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+)
+
+
+@pytest.mark.parametrize("image_input", [IMAGE, [IMAGE]], ids=["single_string", "list"])
+def test_cohere_endpoint_keeps_the_image_input_type_over_an_extra_body_text_input_type(
+    image_input: str | list[str],
+) -> None:
+    client = MagicMock()
+    client.invoke_endpoint.return_value = {
+        "Body": MagicMock(
+            read=MagicMock(
+                return_value=json.dumps(
+                    {"embeddings": [[0.1, 0.2]], "meta": {"billed_units": {"input_tokens": 1}}}
+                ).encode()
+            )
+        )
+    }
+    session = MagicMock()
+    session.client.return_value = client
+
+    with patch("boto3.Session", return_value=session):
+        response = embedding(
+            model="sagemaker/cohere-embed-v4-endpoint",
+            input=image_input,
+            aws_region_name="us-east-1",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+            extra_body={"input_type": "search_query"},
+        )
+
+    assert json.loads(client.invoke_endpoint.call_args.kwargs["Body"])["input_type"] == "image"
+    assert response.data[0]["embedding"] == [0.1, 0.2]
+
+
+def test_cohere_endpoint_sends_the_extra_body_input_type_for_a_mixed_image_and_text_list() -> None:
+    client = MagicMock()
+    client.invoke_endpoint.return_value = {
+        "Body": MagicMock(
+            read=MagicMock(
+                return_value=json.dumps(
+                    {"embeddings": [[0.1, 0.2], [0.3, 0.4]], "meta": {"billed_units": {"input_tokens": 1}}}
+                ).encode()
+            )
+        )
+    }
+    session = MagicMock()
+    session.client.return_value = client
+
+    with patch("boto3.Session", return_value=session):
+        response = embedding(
+            model="sagemaker/cohere-embed-v4-endpoint",
+            input=[IMAGE, "a caption"],
+            aws_region_name="us-east-1",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+            extra_body={"input_type": "search_query"},
+        )
+
+    assert json.loads(client.invoke_endpoint.call_args.kwargs["Body"]) == {
+        "inputs": [
+            {"content": [{"type": "image_url", "image_url": {"url": IMAGE}}]},
+            {"content": [{"type": "text", "text": "a caption"}]},
+        ],
+        "input_type": "search_query",
+    }
+    assert [row["embedding"] for row in response.data] == [[0.1, 0.2], [0.3, 0.4]]
+
+
+@pytest.mark.parametrize("endpoint", ["cohere-embed-v4-endpoint-v2", "cohere-embed-v4-endpoint-v3"])
+def test_cohere_endpoint_named_with_a_version_suffix_embeds_a_mixed_image_and_text_list(endpoint: str) -> None:
+    client = MagicMock()
+    client.invoke_endpoint.return_value = {
+        "Body": MagicMock(
+            read=MagicMock(
+                return_value=json.dumps(
+                    {"embeddings": [[0.1, 0.2], [0.3, 0.4]], "meta": {"billed_units": {"input_tokens": 1}}}
+                ).encode()
+            )
+        )
+    }
+    session = MagicMock()
+    session.client.return_value = client
+
+    with patch("boto3.Session", return_value=session):
+        response = embedding(
+            model=f"sagemaker/{endpoint}",
+            input=[IMAGE, "a caption"],
+            aws_region_name="us-east-1",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+        )
+
+    assert json.loads(client.invoke_endpoint.call_args.kwargs["Body"])["inputs"] == [
+        {"content": [{"type": "image_url", "image_url": {"url": IMAGE}}]},
+        {"content": [{"type": "text", "text": "a caption"}]},
+    ]
+    assert [row["embedding"] for row in response.data] == [[0.1, 0.2], [0.3, 0.4]]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "model_info"),
+    [
+        ("cohere-embed-endpoint", {"supports_embedding_mixed_input": False}),
+        ("cohere-embed-endpoint-v3", {}),
+    ],
+)
+def test_cohere_endpoint_without_mixed_input_sends_a_mixed_list_as_texts_like_before(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, model_info: dict[str, object]
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"sagemaker/{endpoint}",
+        {"litellm_provider": "sagemaker", "mode": "embedding", **model_info},
+    )
+    client = MagicMock()
+    client.invoke_endpoint.return_value = {
+        "Body": MagicMock(
+            read=MagicMock(
+                return_value=json.dumps(
+                    {"embeddings": [[0.1, 0.2], [0.3, 0.4]], "meta": {"billed_units": {"input_tokens": 1}}}
+                ).encode()
+            )
+        )
+    }
+    session = MagicMock()
+    session.client.return_value = client
+
+    with patch("boto3.Session", return_value=session):
+        response = embedding(
+            model=f"sagemaker/{endpoint}",
+            input=[IMAGE, "a caption"],
+            aws_region_name="us-east-1",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+        )
+
+    assert json.loads(client.invoke_endpoint.call_args.kwargs["Body"]) == {
+        "texts": [IMAGE, "a caption"],
+        "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+    }
+    assert [row["embedding"] for row in response.data] == [[0.1, 0.2], [0.3, 0.4]]
+
+
+def test_cohere_endpoint_the_cost_map_marks_with_mixed_input_embeds_it_despite_a_v3_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "sagemaker/cohere-embed-english-v3-prod",
+        {"litellm_provider": "sagemaker", "mode": "embedding", "supports_embedding_mixed_input": True},
+    )
+    client = MagicMock()
+    client.invoke_endpoint.return_value = {
+        "Body": MagicMock(
+            read=MagicMock(
+                return_value=json.dumps(
+                    {"embeddings": [[0.1, 0.2], [0.3, 0.4]], "meta": {"billed_units": {"input_tokens": 1}}}
+                ).encode()
+            )
+        )
+    }
+    session = MagicMock()
+    session.client.return_value = client
+
+    with patch("boto3.Session", return_value=session):
+        response = embedding(
+            model="sagemaker/cohere-embed-english-v3-prod",
+            input=[IMAGE, "a caption"],
+            aws_region_name="us-east-1",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+        )
+
+    assert json.loads(client.invoke_endpoint.call_args.kwargs["Body"])["inputs"] == [
+        {"content": [{"type": "image_url", "image_url": {"url": IMAGE}}]},
+        {"content": [{"type": "text", "text": "a caption"}]},
+    ]
+    assert [row["embedding"] for row in response.data] == [[0.1, 0.2], [0.3, 0.4]]
+
+
+@pytest.mark.parametrize("embed_input", [["a caption"], [IMAGE, "a caption"]], ids=["text", "mixed"])
+def test_cohere_endpoint_drops_a_callers_own_inputs_field_like_before(embed_input: list[str]) -> None:
+    client = MagicMock()
+    client.invoke_endpoint.return_value = {
+        "Body": MagicMock(
+            read=MagicMock(
+                return_value=json.dumps(
+                    {"embeddings": [[0.1, 0.2], [0.3, 0.4]], "meta": {"billed_units": {"input_tokens": 1}}}
+                ).encode()
+            )
+        )
+    }
+    session = MagicMock()
+    session.client.return_value = client
+
+    with patch("boto3.Session", return_value=session):
+        response = embedding(
+            model="sagemaker/cohere-embed-v4-endpoint",
+            input=embed_input,
+            inputs=[{"content": [{"type": "text", "text": "from the caller"}]}],
+            aws_region_name="us-east-1",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+        )
+
+    assert json.loads(client.invoke_endpoint.call_args.kwargs["Body"]) == {
+        "texts": embed_input,
+        "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+    }
+    assert [row["embedding"] for row in response.data] == [[0.1, 0.2], [0.3, 0.4]]
+
+
+@pytest.mark.parametrize(
+    "extra_body",
+    [{"texts": ["from the caller"]}, {"inputs": [{"content": [{"type": "text", "text": "from the caller"}]}]}],
+    ids=["texts", "inputs"],
+)
+def test_cohere_endpoint_sends_a_mixed_list_with_a_callers_extra_body_input_field_like_before(
+    extra_body: dict[str, object],
+) -> None:
+    client = MagicMock()
+    client.invoke_endpoint.return_value = {
+        "Body": MagicMock(
+            read=MagicMock(
+                return_value=json.dumps(
+                    {"embeddings": [[0.1, 0.2], [0.3, 0.4]], "meta": {"billed_units": {"input_tokens": 1}}}
+                ).encode()
+            )
+        )
+    }
+    session = MagicMock()
+    session.client.return_value = client
+
+    with patch("boto3.Session", return_value=session):
+        response = embedding(
+            model="sagemaker/cohere-embed-v4-endpoint",
+            input=[IMAGE, "a caption"],
+            extra_body=extra_body,
+            aws_region_name="us-east-1",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+        )
+
+    assert json.loads(client.invoke_endpoint.call_args.kwargs["Body"]) == {
+        **extra_body,
+        "texts": [IMAGE, "a caption"],
+        "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+    }
+    assert [row["embedding"] for row in response.data] == [[0.1, 0.2], [0.3, 0.4]]

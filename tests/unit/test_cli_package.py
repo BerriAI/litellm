@@ -5,6 +5,8 @@ import importlib
 import importlib.util
 import io
 import runpy
+import shutil
+import stat
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -13,7 +15,13 @@ from zipfile import ZipFile
 
 import pytest
 
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
+
 ROOT: Final = Path(__file__).resolve().parents[2]
+ALIAS: Final = ROOT / ".github/packaging/data/platlib"
 
 
 def _mapper() -> ModuleType:
@@ -34,6 +42,7 @@ def _wheel(directory: Path, files: dict[str, bytes]) -> Path:
 
 def test_wheel_mapping_preserves_payload_and_records_installed_package_paths(tmp_path: Path) -> None:
     files: Final = {
+        "litellm/cli/": b"",
         "litellm/cli/__init__.py": b"",
         "litellm/cli/main.py": b"def cli(): return 'lazy'\n",
         "litellm/__init__.py": b"raise AssertionError('SDK initialized')\n",
@@ -56,7 +65,21 @@ def test_wheel_mapping_preserves_payload_and_records_installed_package_paths(tmp
         if name != record
     }
     assert {name: (digest, size) for name, digest, size in rows} == {**expected, record: ("", "")}
-    assert set(contents) == {"litellm_cli/__init__.py", "litellm_cli/main.py", "litellm/__init__.py", record}
+    assert set(contents) == {
+        "litellm_cli/__init__.py",
+        "litellm_cli/main.py",
+        "litellm/__init__.py",
+        "litellm/_release.py",
+        record,
+    }
+
+
+def test_wheel_mapping_lets_other_users_read_the_release_module(tmp_path: Path) -> None:
+    wheel: Final = _wheel(tmp_path, {"litellm/cli/__init__.py": b"", "litellm-1.0.dist-info/RECORD": b""})
+    _mapper().map_wheel(wheel)
+    with ZipFile(wheel) as archive:
+        mode: Final = archive.getinfo("litellm/_release.py").external_attr >> 16
+    assert mode & stat.S_IROTH, f"litellm/_release.py has mode {oct(mode)}"
 
 
 def test_release_command_maps_each_produced_wheel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -126,4 +149,41 @@ def test_editable_cli_imports_live_source_without_initializing_sdk(
         initializer.write_text("MARKER = 12345\n")
         importlib.invalidate_caches()
         assert importlib.reload(cli).MARKER == 12345
+        assert "litellm" not in sys.modules
+
+
+def test_wheel_mapping_replaces_source_alias_with_cli_package(tmp_path: Path) -> None:
+    files: Final = {
+        "litellm-1.0.data/platlib/litellm_cli/__init__.py": (ALIAS / "litellm_cli/__init__.py").read_bytes(),
+        "litellm/cli/__init__.py": b"MARKER = 1\n",
+        "litellm/cli/main.py": b"def cli(): return 'lazy'\n",
+        "litellm-1.0.dist-info/RECORD": b"",
+    }
+    wheel: Final = _wheel(tmp_path, files)
+    _mapper().map_wheel(wheel)
+    with ZipFile(wheel) as archive:
+        contents: Final = {name: archive.read(name) for name in archive.namelist()}
+    assert contents["litellm_cli/__init__.py"] == files["litellm/cli/__init__.py"]
+    assert contents["litellm_cli/main.py"] == files["litellm/cli/main.py"]
+    assert not any(name.startswith(("litellm/cli/", "litellm-1.0.data/")) for name in contents)
+
+
+def test_console_scripts_import_from_installed_cli_without_initializing_sdk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project: Final = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    shutil.copytree(ROOT / "litellm/cli", tmp_path / "litellm_cli")
+    (tmp_path / "litellm").mkdir()
+    (tmp_path / "litellm/__init__.py").write_text("raise AssertionError('SDK initialized')\n")
+    with monkeypatch.context() as context:
+        paths: Final = (entry for entry in sys.path if Path(entry or ".").resolve() != ROOT)
+        context.setattr(sys, "path", [str(tmp_path), *paths])
+        context.setattr(sys, "meta_path", [finder for finder in sys.meta_path if "litellm" not in repr(finder).lower()])
+        for name in tuple(sys.modules):
+            if name == "litellm" or name.startswith(("litellm.", "litellm_cli")):
+                context.delitem(sys.modules, name)
+        importlib.invalidate_caches()
+        for target in project["project"]["scripts"].values():
+            module, _, attribute = target.partition(":")
+            assert callable(getattr(importlib.import_module(module), attribute))
         assert "litellm" not in sys.modules

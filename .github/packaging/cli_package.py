@@ -5,6 +5,7 @@ import csv
 import hashlib
 import io
 import os
+import stat
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Final
@@ -12,6 +13,11 @@ from zipfile import ZipFile, ZipInfo
 
 PACKAGE_DIR: Final = "litellm/cli"
 PACKAGE_NAME: Final = "litellm_cli"
+SOURCE_ALIAS: Final = f".data/platlib/{PACKAGE_NAME}/__init__.py"
+INSTALLED_FOLDERS: Final = (
+    (f"{PACKAGE_DIR}/", f"{PACKAGE_NAME}/"),
+    ("litellm/proxy/_experimental/out/", "litellm/proxy/_ui/"),
+)
 
 
 def editable_support(source: Path) -> tuple[tuple[str, bytes], ...]:
@@ -31,15 +37,29 @@ def editable_support(source: Path) -> tuple[tuple[str, bytes], ...]:
     return ((f"{module}.py", finder.encode()), (f"{module}.pth", f"import {module}\n".encode()))
 
 
+def release_module(wheel: Path) -> tuple[tuple[str, bytes], ...]:
+    version: Final = wheel.name.split("-")[1]
+    return (("litellm/_release.py", f"version = {version!r}\n".encode()),)
+
+
 def _name(name: str) -> str:
-    prefix: Final = f"{PACKAGE_DIR}/"
-    return f"{PACKAGE_NAME}/{name.removeprefix(prefix)}" if name.startswith(prefix) else name
+    return next(
+        (installed + name.removeprefix(source) for source, installed in INSTALLED_FOLDERS if name.startswith(source)),
+        name,
+    )
 
 
 def _info(original: ZipInfo) -> ZipInfo:
     mapped: Final = copy.copy(original)
     mapped.filename = _name(original.filename)
     return mapped
+
+
+def _new_member(name: str) -> ZipInfo:
+    member: Final = ZipInfo(name)
+    # The Unix mode lives in the high 16 bits. zipfile's 0600 default stops other users importing after a root unzip
+    member.external_attr = (stat.S_IFREG | 0o644) << 16
+    return member
 
 
 def _record(entries: tuple[tuple[ZipInfo, bytes], ...], record: str) -> bytes:
@@ -58,6 +78,8 @@ def _record(entries: tuple[tuple[ZipInfo, bytes], ...], record: str) -> bytes:
 
 
 def map_wheel(wheel: Path, *, source: Path | None = None) -> None:
+    additions: Final = release_module(wheel) if source is None else editable_support(source)
+    replaced: Final = frozenset(name for name, _ in additions)
     with ZipFile(wheel) as archive:
         records: Final = tuple(info for info in archive.infolist() if info.filename.endswith(".dist-info/RECORD"))
         if len(records) != 1:
@@ -65,10 +87,13 @@ def map_wheel(wheel: Path, *, source: Path | None = None) -> None:
         entries: Final = tuple(
             (_info(info), archive.read(info))
             for info in archive.infolist()
-            if info != records[0] and (source is None or not info.filename.startswith(f"{PACKAGE_DIR}/"))
+            if not info.is_dir()
+            and info != records[0]
+            and info.filename not in replaced
+            and not info.filename.endswith(SOURCE_ALIAS)
+            and (source is None or not info.filename.startswith(f"{PACKAGE_DIR}/"))
         )
-    additions: Final = () if source is None else tuple((ZipInfo(name), data) for name, data in editable_support(source))
-    contents: Final = (*entries, *additions)
+    contents: Final = (*entries, *((_new_member(name), data) for name, data in additions))
     names: Final = tuple(info.filename for info, _ in contents)
     if len(names) != len(frozenset(names)):
         raise ValueError("The CLI package mapping would overwrite a wheel member")

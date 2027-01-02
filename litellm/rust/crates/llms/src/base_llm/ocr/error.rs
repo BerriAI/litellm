@@ -1,10 +1,20 @@
 use std::{io, path::PathBuf, sync::Arc};
 
-use litellm_core_utils::call_arguments::ArgumentError;
 use litellm_error::Source;
 use reqwest::header::HeaderMap;
 
 static NO_HEADERS: std::sync::LazyLock<HeaderMap> = std::sync::LazyLock::new(HeaderMap::new);
+
+/// What the provider (or the document's host) sent back for a failed OCR call.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UpstreamResponse<'a> {
+    pub status: u16,
+    pub body: &'a str,
+    pub headers: &'a HeaderMap,
+}
+
+pub const DROP_PARAMS_HINT: &str = "To drop unsupported params, set `litellm.drop_params = True`, \
+     or `drop_params: true` under `litellm_settings` in the proxy config.";
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
@@ -45,8 +55,6 @@ pub enum Error {
         #[source]
         cause: Option<Source>,
     },
-    #[error("invalid OCR optional params")]
-    Arguments(#[from] ArgumentError),
     #[error("missing required field: {0}")]
     MissingField(&'static str),
     #[error("document URL is required")]
@@ -55,14 +63,14 @@ pub enum Error {
     InvalidDataUri,
     #[error("inline OCR document exceeds the size limit")]
     InlineDocumentTooLarge,
-    #[error("invalid OCR pages: {0}")]
-    Pages(PagesFault),
-    #[error("invalid OCR features")]
-    Features,
-    #[error(
-        "invalid OCR outputContentFormat, expected text or markdown. To drop unsupported params, set `litellm.drop_params = True`."
-    )]
-    OutputContentFormat,
+    #[error("invalid OCR {param}: {fault}. {hint}", hint = DROP_PARAMS_HINT)]
+    Pages { param: String, fault: PagesFault },
+    #[error("invalid OCR {param}. {hint}", hint = DROP_PARAMS_HINT)]
+    Features { param: String },
+    #[error("invalid OCR {param}, expected text or markdown. {hint}", hint = DROP_PARAMS_HINT)]
+    OutputContentFormat { param: String },
+    #[error("unsupported OCR param {param}: {reason}. {hint}", hint = DROP_PARAMS_HINT)]
+    UnsupportedParam { param: String, reason: &'static str },
     #[error("OCR model cannot be a dot segment")]
     DotModel,
     #[error("OCR response exceeds the size limit of {limit} bytes")]
@@ -126,6 +134,8 @@ pub enum Error {
 pub enum PagesFault {
     #[error("page index is out of range")]
     OutOfRange,
+    #[error("page numbers start at 1")]
+    BelowFirstPage,
     #[error("negative page index")]
     Negative,
     #[error("expected only integers or only strings")]
@@ -171,24 +181,36 @@ impl Error {
         }
     }
 
-    pub fn upstream_response(&self) -> Option<(u16, &str, &HeaderMap)> {
+    pub fn upstream_response(&self) -> Option<UpstreamResponse<'_>> {
         match self {
             Self::Provider {
                 status,
                 body,
                 headers,
-            } => Some((*status, body, headers)),
+            } => Some(UpstreamResponse {
+                status: *status,
+                body,
+                headers,
+            }),
             Self::DocumentDownload(error) => error.status().map(|status| {
                 let body = if error.is_timeout() {
                     "OCR document download timed out"
                 } else {
                     "OCR document download failed"
                 };
-                (status, body, &*NO_HEADERS)
+                UpstreamResponse {
+                    status,
+                    body,
+                    headers: &NO_HEADERS,
+                }
             }),
             Self::Http(error) => error
                 .upstream_response()
-                .map(|(status, body)| (status, body, &*NO_HEADERS)),
+                .map(|(status, body)| UpstreamResponse {
+                    status,
+                    body,
+                    headers: &NO_HEADERS,
+                }),
             Self::EmptyFile
             | Self::FileRead { .. }
             | Self::DocumentTask(_)
@@ -197,14 +219,14 @@ impl Error {
             | Self::RejectedDocument { .. }
             | Self::RequestFormat
             | Self::RequestField { .. }
-            | Self::Arguments(_)
             | Self::MissingField(_)
             | Self::MissingDocumentUrl
             | Self::InvalidDataUri
             | Self::InlineDocumentTooLarge
-            | Self::Pages(_)
-            | Self::Features
-            | Self::OutputContentFormat
+            | Self::Pages { .. }
+            | Self::Features { .. }
+            | Self::OutputContentFormat { .. }
+            | Self::UnsupportedParam { .. }
             | Self::DotModel
             | Self::TooLarge { .. }
             | Self::ResponseField { .. }
@@ -240,14 +262,14 @@ impl Error {
             | Self::RejectedDocument { .. }
             | Self::RequestFormat
             | Self::RequestField { .. }
-            | Self::Arguments(_)
             | Self::MissingField(_)
             | Self::MissingDocumentUrl
             | Self::InvalidDataUri
             | Self::InlineDocumentTooLarge
-            | Self::Pages(_)
-            | Self::Features
-            | Self::OutputContentFormat
+            | Self::Pages { .. }
+            | Self::Features { .. }
+            | Self::OutputContentFormat { .. }
+            | Self::UnsupportedParam { .. }
             | Self::DotModel
             | Self::TooLarge { .. }
             | Self::ResponseField { .. }
@@ -271,15 +293,25 @@ impl Error {
     }
 
     pub fn http_status_code(&self) -> Option<u16> {
-        if let Some((status, ..)) = self.upstream_response() {
-            return Some(status);
+        if let Some(response) = self.upstream_response() {
+            return Some(response.status);
         }
         if let Self::Http(error) = self
             && let Some(status) = error.status()
         {
             return Some(status);
         }
+        if let Self::Auth(error) = self
+            && litellm_error::find::<litellm_auth_aws::Error>(error)
+                .is_some_and(litellm_auth_aws::Error::is_unusable_caller_credentials)
+        {
+            return Some(401);
+        }
         self.is_request().then_some(400)
+    }
+
+    pub fn is_unreachable_document(&self) -> bool {
+        matches!(self, Self::DocumentDownload(error) if error.is_unreachable_media())
     }
 
     pub fn is_request(&self) -> bool {
@@ -290,21 +322,26 @@ impl Error {
             | Self::RejectedDocument { .. }
             | Self::RequestFormat
             | Self::RequestField { .. }
-            | Self::Arguments(_)
             | Self::MissingField(_)
             | Self::MissingDocumentUrl
             | Self::InvalidDataUri
             | Self::InlineDocumentTooLarge
-            | Self::Pages(_)
-            | Self::Features
-            | Self::OutputContentFormat
+            | Self::Pages { .. }
+            | Self::Features { .. }
+            | Self::OutputContentFormat { .. }
+            | Self::UnsupportedParam { .. }
             | Self::DotModel
             | Self::InvalidProvider(_)
             | Self::InvalidModel { .. }
             | Self::Params(_)
             | Self::Headers(_) => true,
-            Self::Auth(error) => error.is_request(),
-            Self::Http(error) | Self::DocumentDownload(error) => error.is_request(),
+            Self::Auth(error) => {
+                error.is_request()
+                    || litellm_error::find::<litellm_auth_aws::Error>(error)
+                        .is_some_and(litellm_auth_aws::Error::is_request)
+            }
+            Self::Http(error) => error.is_request(),
+            Self::DocumentDownload(error) => error.is_request() || error.is_unreachable_media(),
             Self::Provider { .. }
             | Self::FileRead { .. }
             | Self::DocumentTask(_)
@@ -335,7 +372,7 @@ impl Error {
             | Self::InvalidPollUrl { .. }
             | Self::PollOrigin
             | Self::PollTimeout => true,
-            Self::Http(error) | Self::DocumentDownload(error) => error.is_response(),
+            Self::Http(error) => error.is_response(),
             Self::Provider { .. }
             | Self::EmptyFile
             | Self::FileRead { .. }
@@ -345,14 +382,14 @@ impl Error {
             | Self::RejectedDocument { .. }
             | Self::RequestFormat
             | Self::RequestField { .. }
-            | Self::Arguments(_)
             | Self::MissingField(_)
             | Self::MissingDocumentUrl
             | Self::InvalidDataUri
             | Self::InlineDocumentTooLarge
-            | Self::Pages(_)
-            | Self::Features
-            | Self::OutputContentFormat
+            | Self::Pages { .. }
+            | Self::Features { .. }
+            | Self::OutputContentFormat { .. }
+            | Self::UnsupportedParam { .. }
             | Self::DotModel
             | Self::InvalidProvider(_)
             | Self::InvalidModel { .. }
@@ -362,7 +399,74 @@ impl Error {
             | Self::HostCall
             | Self::Auth(_)
             | Self::Params(_)
-            | Self::Headers(_) => false,
+            | Self::Headers(_)
+            | Self::DocumentDownload(_) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    fn aws(failure: litellm_auth_aws::Error) -> Error {
+        Error::Auth(litellm_auth::Error::from(failure))
+    }
+
+    fn process_failure() -> Source {
+        Source::new(io::Error::other("credential process exited with status 1"))
+    }
+
+    #[rstest]
+    #[case::missing_profile(
+        aws(litellm_auth_aws::Error::ProfileNotFound { profile: "absent".into() }),
+        Some(401)
+    )]
+    #[case::sso_login(
+        aws(litellm_auth_aws::Error::SsoLoginRequired {
+            profile: "sso".into(),
+            source: process_failure(),
+        }),
+        Some(401)
+    )]
+    #[case::credential_process(
+        aws(litellm_auth_aws::Error::Credentials {
+            flow: litellm_auth_aws::CredentialFlow::Profile,
+            source: process_failure(),
+        }),
+        None
+    )]
+    #[case::web_identity_token_naming_the_environment(
+        aws(litellm_auth_aws::Error::WebIdentityTokenReference),
+        Some(400)
+    )]
+    #[case::web_identity_token_reference_resolving_to_nothing(
+        aws(litellm_auth_aws::Error::Credentials {
+            flow: litellm_auth_aws::CredentialFlow::WebIdentity,
+            source: Source::new(litellm_auth_aws::Error::MissingWebIdentityToken),
+        }),
+        Some(401)
+    )]
+    #[case::web_identity_token_secret_store_outage(
+        aws(litellm_auth_aws::Error::Credentials {
+            flow: litellm_auth_aws::CredentialFlow::WebIdentity,
+            source: Source::new(litellm_auth_aws::Error::WebIdentityToken(process_failure())),
+        }),
+        None
+    )]
+    #[case::missing_azure_key(
+        Error::Auth(litellm_auth::Error::MissingApiKey {
+            provider: "Azure AI",
+            environment_variable: "AZURE_AI_API_KEY",
+        }),
+        None
+    )]
+    fn aws_credentials_the_caller_must_fix_answer_4xx(
+        #[case] error: Error,
+        #[case] status: Option<u16>,
+    ) {
+        assert_eq!(error.http_status_code(), status);
     }
 }

@@ -3,45 +3,229 @@ Unit tests for auth_utils functions related to rate limiting and customer ID ext
 """
 
 import base64
+import json
 import logging
 import time
-from collections.abc import Callable, Mapping
-from types import SimpleNamespace
+import traceback
+from collections.abc import Callable, Iterator, Mapping
+from functools import partial
+from types import MappingProxyType, SimpleNamespace
 from typing import Final, Optional
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
+import respx
 from fastapi import HTTPException, Request
 
 import litellm
-from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
+from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
+from litellm.proxy._types import (
+    LiteLLM_UserTable,
+    LitellmUserRoles,
+    ModelAccessDeniedProxyException,
+    ProxyException,
+    UserAPIKeyAuth,
+)
+from litellm.proxy.auth.auth_checks import common_checks
 from litellm.proxy.auth.auth_utils import (
     _allow_model_level_clientside_configurable_parameters,
+    _check_valid_ip,
+    _warn_ip_allowlist_trusts_every_forwarder,
+    _warn_ip_allowlist_trusts_loopback_forwarders,
     _get_customer_id_from_standard_headers,
     abbreviate_api_key,
+    carries_aws_credential_or_region,
+    carries_client_side_overrides,
     check_complete_credentials,
     check_if_request_size_is_safe,
     custom_auth_common_checks_warning,
+    enforce_key_ip_allowlist,
+    record_forwarded_allow_ips_at_server_start,
+    enforce_team_s3_bucket_allowlist,
     get_customer_user_header_from_mapping,
-    log_once_if_budget_reservation_disabled,
-    warn_once_if_custom_auth_skips_common_checks,
     get_end_user_id_from_request_body,
-    get_key_mcp_rpm_limit,
     get_key_model_rpm_limit,
     get_key_model_tpm_limit,
     get_key_own_model_rate_limit,
-    get_key_tag_rpm_limit,
     get_model_from_request,
-    get_project_model_rpm_limit,
-    get_project_model_tpm_limit,
     get_request_route_template,
-    enforce_team_s3_bucket_allowlist,
+    is_authentication_failure,
     is_request_body_safe,
+    log_once_if_budget_reservation_disabled,
+    normalize_request_route,
     pre_db_read_auth_checks,
+    refusals_fail_authentication,
+    warn_once_if_custom_auth_skips_common_checks,
 )
+from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.common_utils.http_parsing_utils import populate_request_with_path_params, read_request_body
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.llms.gigachat import authenticator as gigachat_authenticator
+from litellm.proxy.utils import ProxyLogging
 from litellm.router import Router
+from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 from litellm.types.utils import oauth_token_exchange_litellm_params, server_owned_wif_litellm_params
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
+
+
+@pytest.mark.parametrize(
+    "allowlist,peer,forwarded,use_xff,permitted",
+    [
+        (None, None, None, False, True),
+        ([], None, None, True, True),
+        (["192.0.2.7"], "192.0.2.7", None, False, True),
+        (["192.0.2.0/24"], "192.0.2.255", None, False, True),
+        (["192.0.2.0/24"], "192.0.3.0", None, False, False),
+        (["192.0.2.7"], "::ffff:192.0.2.7", None, False, True),
+        (["192.0.2.0/24"], "::ffff:192.0.2.255", None, False, True),
+        (["192.0.2.0/24"], "::ffff:192.0.3.0", None, False, False),
+        (["::ffff:192.0.2.0/120"], "192.0.2.7", None, False, True),
+        (["::ffff:192.0.2.7"], "192.0.2.7", None, False, True),
+        (["::/0"], "::ffff:192.0.2.7", None, False, False),
+        (["2001:db8::7"], "2001:0db8:0:0:0:0:0:7", None, False, True),
+        (["2001:db8::/32"], "192.0.2.7", "2001:db8::7", True, True),
+        (["2001:db8::/32"], "192.0.2.7", "2001:db8::7", False, False),
+        (["192.0.2.0/24"], "192.0.2.7", None, True, True),
+        (["192.0.2.0/24"], "192.0.2.7", "192.0.2.7, 192.0.2.8", True, False),
+        (["192.0.2.0/24"], "192.0.2.7", "", True, False),
+        (["192.0.2.0/24"], None, None, False, False),
+    ],
+)
+def test_key_ip_allowlist_enforces_the_resolved_address(
+    allowlist: list[str] | None, peer: str | None, forwarded: str | None, use_xff: bool, permitted: bool
+) -> None:
+    request: Final = Request(
+        {
+            "type": "http",
+            "client": (peer, 8000) if peer is not None else None,
+            "headers": [(b"x-forwarded-for", forwarded.encode())] if forwarded is not None else [],
+        }
+    )
+
+    if permitted:
+        assert enforce_key_ip_allowlist(allowlist, request, use_xff) is None
+    else:
+        with pytest.raises(HTTPException) as denial:
+            enforce_key_ip_allowlist(allowlist, request, use_xff)
+        assert denial.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "allowlist,peer,forwarded,use_xff,permitted",
+    [
+        (["192.0.2.7"], "192.0.2.7", None, False, True),
+        (["192.0.2.7"], "::ffff:192.0.2.7", None, False, True),
+        (["::ffff:192.0.2.7"], "192.0.2.7", None, False, True),
+        (["192.0.2.7"], "::ffff:192.0.2.8", None, False, False),
+        (["192.0.2.0/24"], "192.0.2.255", None, False, True),
+        (["192.0.2.0/24"], "::ffff:192.0.2.7", None, False, True),
+        (["192.0.2.0/24"], "192.0.3.0", None, False, False),
+        (["2001:db8::/32"], "2001:db8::7", None, False, True),
+        (["2001:db8::/32"], "2001:db9::7", None, False, False),
+        (["2001:db8::7"], "2001:0db8:0:0:0:0:0:7", None, False, True),
+        (["::/0"], "::ffff:192.0.2.7", None, False, False),
+        (["not-an-address", "192.0.2.0/24"], "192.0.2.7", None, False, True),
+        (["not-an-address", "192.0.2.0/33"], "192.0.2.7", None, False, False),
+        ([3221225991], "192.0.2.7", None, False, False),
+        (["192.0.2.0/255.255.255.0"], "192.0.2.7", None, False, False),
+        (["192.0.2.7/0.0.0.0"], "198.51.100.1", None, False, False),
+        (["192.0.2.0/0.0.0.255"], "192.0.2.7", None, False, False),
+        (["fe80::1%3"], "fe80::1%3", None, False, True),
+        (["fe80::1%3"], "fe80::1%4", None, False, False),
+        (["fe80::1%3"], "fe80::1", None, False, False),
+        (["fe80::/10"], "fe80::1%3", None, False, False),
+        (["192.0.2.7"], "198.51.100.1", "::ffff:192.0.2.7%3", True, False),
+        (["192.0.2.0/24"], "198.51.100.1", "::ffff:192.0.2.7%3", True, False),
+        (["192.0.2.0/24"], "198.51.100.1", "192.0.2.7", True, True),
+        (["192.0.2.0/24"], "192.0.2.7", "198.51.100.1", True, False),
+        (["192.0.2.0/24"], "192.0.2.7", "192.0.2.7, 192.0.2.8", True, False),
+        (["192.0.2.7, 192.0.2.8"], "198.51.100.1", "192.0.2.7, 192.0.2.8", True, True),
+        (["0.0.0.0/0"], "192.0.2.7", "", True, False),
+        (["0.0.0.0/0"], None, None, False, False),
+        ([], "192.0.2.7", None, False, False),
+    ],
+)
+def test_general_allowed_ips_matches_addresses_and_ranges(
+    allowlist: list[object], peer: str | None, forwarded: str | None, use_xff: bool, permitted: bool
+) -> None:
+    request: Final = Request(
+        {
+            "type": "http",
+            "client": (peer, 8000) if peer is not None else None,
+            "headers": [(b"x-forwarded-for", forwarded.encode())] if forwarded is not None else [],
+        }
+    )
+
+    assert _check_valid_ip(allowlist, request, use_xff)[0] is permitted
+
+
+LOOPBACK_FORWARDER_WARNING: Final = "allowed_ips is set and FORWARDED_ALLOW_IPS is not"
+EVERY_FORWARDER_WARNING: Final = "allowed_ips is set and FORWARDED_ALLOW_IPS is *"
+
+
+@pytest.fixture
+def forwarded_allow_ips_recorded_again_after_the_test() -> Iterator[None]:
+    yield
+    record_forwarded_allow_ips_at_server_start()
+
+
+@pytest.mark.parametrize(
+    ("at_server_start", "set_after_start", "allowlist", "use_xff", "warning_seen"),
+    [
+        (None, None, ["192.0.2.7"], False, LOOPBACK_FORWARDER_WARNING),
+        (None, None, ["192.0.2.7"], None, LOOPBACK_FORWARDER_WARNING),
+        (None, None, ["192.0.2.7"], True, None),
+        (None, "", ["192.0.2.7"], False, LOOPBACK_FORWARDER_WARNING),
+        (None, "127.0.0.1,::1", ["192.0.2.7"], False, LOOPBACK_FORWARDER_WARNING),
+        ("", None, ["192.0.2.7"], False, None),
+        ("127.0.0.1,::1", None, ["192.0.2.7"], False, None),
+        ("10.0.0.0/8", None, ["192.0.2.7"], False, None),
+        ("*", None, ["192.0.2.7"], False, EVERY_FORWARDER_WARNING),
+        ("*", None, ["192.0.2.7"], None, EVERY_FORWARDER_WARNING),
+        ("*", "", ["192.0.2.7"], False, EVERY_FORWARDER_WARNING),
+        ("10.0.0.1, *", None, ["192.0.2.7"], False, EVERY_FORWARDER_WARNING),
+        ("*", None, ["192.0.2.7"], True, None),
+        (None, None, None, False, None),
+        ("*", None, None, False, None),
+    ],
+)
+@pytest.mark.parametrize("check", ["general", "key"])
+def test_ip_allowlist_tells_the_operator_once_which_forwarders_can_pick_the_address_it_sees(
+    forwarded_allow_ips_recorded_again_after_the_test: None,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    check: str,
+    at_server_start: str | None,
+    set_after_start: str | None,
+    allowlist: list[str] | None,
+    use_xff: bool | None,
+    warning_seen: str | None,
+) -> None:
+    monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+    if at_server_start is not None:
+        monkeypatch.setenv("FORWARDED_ALLOW_IPS", at_server_start)
+    record_forwarded_allow_ips_at_server_start()
+    monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+    if set_after_start is not None:
+        monkeypatch.setenv("FORWARDED_ALLOW_IPS", set_after_start)
+    _warn_ip_allowlist_trusts_loopback_forwarders.cache_clear()
+    _warn_ip_allowlist_trusts_every_forwarder.cache_clear()
+    request: Final = Request({"type": "http", "client": ("192.0.2.7", 8000), "headers": []})
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        for _ in range(3):
+            if check == "general":
+                assert _check_valid_ip(allowlist, request, use_xff)[0] is True
+            else:
+                assert enforce_key_ip_allowlist(allowlist, request, use_xff) is None
+
+    loopback_warnings: Final = sum(LOOPBACK_FORWARDER_WARNING in record.message for record in caplog.records)
+    every_forwarder_warnings: Final = sum(EVERY_FORWARDER_WARNING in record.message for record in caplog.records)
+    assert (loopback_warnings, every_forwarder_warnings) == (
+        int(warning_seen == LOOPBACK_FORWARDER_WARNING),
+        int(warning_seen == EVERY_FORWARDER_WARNING),
+    )
 
 
 @pytest.mark.parametrize(
@@ -447,6 +631,69 @@ def test_user_config_with_literal_credentials_is_allowed_with_client_side_opt_in
     )
 
 
+_CALLER_DEPLOYMENT: Final = {
+    "model_list": [{"model_name": "caller-model", "litellm_params": {"model": "openai/gpt-4o"}}]
+}
+
+
+@pytest.mark.parametrize(
+    "user_config",
+    (
+        {**_CALLER_DEPLOYMENT, "redis_host": "redis.caller.example", "redis_port": 6379},
+        {**_CALLER_DEPLOYMENT, "redis_url": "redis://redis.caller.example:6379"},
+        {**_CALLER_DEPLOYMENT, "redis_password": "caller-chosen"},
+        {**_CALLER_DEPLOYMENT, "redis_db": 0},
+        json.dumps({**_CALLER_DEPLOYMENT, "cache_responses": True, "redis_host": "redis.caller.example"}),
+    ),
+    ids=("host_and_port", "url", "password", "db", "json_text"),
+)
+def test_user_config_naming_a_redis_setting_is_rejected_despite_client_side_opt_in(
+    user_config: Mapping[str, object] | str,
+) -> None:
+    with pytest.raises(ValueError, match=r"user_config\.redis_\w+ is not allowed in the request body"):
+        is_request_body_safe(
+            request_body={"model": "caller-model", "user_config": user_config},
+            general_settings={"allow_client_side_credentials": True},
+            llm_router=None,
+            model="caller-model",
+            route="/v1/chat/completions",
+        )
+
+
+def test_user_config_naming_a_redis_setting_is_rejected_under_a_deployment_opt_in() -> None:
+    user_config: Final = {**_CALLER_DEPLOYMENT, "redis_host": "redis.caller.example", "redis_port": 6379}
+
+    with pytest.raises(ValueError, match=r"user_config\.redis_host is not allowed in the request body"):
+        is_request_body_safe(
+            request_body={"model": "claude-sonnet-5-5", "user_config": user_config},
+            general_settings={},
+            llm_router=_claude_router(["user_config"]),
+            model="claude-sonnet-5-5",
+        )
+
+def test_user_config_with_unset_redis_settings_and_cache_responses_is_allowed_with_client_side_opt_in() -> None:
+    user_config: Final = {
+        **_CALLER_DEPLOYMENT,
+        "redis_url": None,
+        "redis_host": None,
+        "redis_port": None,
+        "redis_password": None,
+        "cache_responses": True,
+        "cache_kwargs": {},
+    }
+
+    assert (
+        is_request_body_safe(
+            request_body={"model": "caller-model", "user_config": user_config},
+            general_settings={"allow_client_side_credentials": True},
+            llm_router=None,
+            model="caller-model",
+            route="/v1/chat/completions",
+        )
+        is True
+    )
+
+
 @pytest.mark.parametrize(
     "param",
     sorted(ANTHROPIC_WIF_KWARGS_KEYS | OPENAI_WIF_KWARGS_KEYS | set(oauth_token_exchange_litellm_params)),
@@ -467,11 +714,29 @@ def test_every_server_owned_identity_param_is_refused_from_a_request_body(param:
 def _client_router_config(placement: str, litellm_params: dict[str, str]) -> dict[str, object]:
     if placement == "model_list":
         return {"model_list": [{"model_name": "gpt-5.4-nano", "litellm_params": litellm_params}]}
+    if placement == "search_tools":
+        return {"search_tools": [{"search_tool_name": "web", "litellm_params": litellm_params}]}
+    if placement in ("fallbacks", "context_window_fallbacks", "default_fallbacks"):
+        return {placement: [{"gpt-5.4-nano": [litellm_params]}]}
+    if placement == "model_list_fallbacks":
+        return {
+            "model_list": [
+                {
+                    "model_name": "gpt-5.4-nano",
+                    "litellm_params": {
+                        "model": "openai/gpt-5.4-nano",
+                        "fallbacks": [{"gpt-5.4-nano": [litellm_params]}],
+                    },
+                }
+            ]
+        }
+    if placement == "default_litellm_params_fallbacks":
+        return {"default_litellm_params": {"fallbacks": [{"gpt-5.4-nano": [litellm_params]}]}}
     return {"default_litellm_params": litellm_params}
 
 
 @pytest.mark.parametrize("param", server_owned_wif_litellm_params)
-@pytest.mark.parametrize("placement", ["model_list", "default_litellm_params"])
+@pytest.mark.parametrize("placement", ["model_list", "default_litellm_params", "fallbacks"])
 def test_every_server_owned_auth_param_is_refused_from_a_client_router_config(param: str, placement: str):
     user_config: Final = _client_router_config(placement, {"model": "openai/gpt-5.4-nano", param: "attacker-chosen"})
     with pytest.raises(ValueError, match=f"{param} is a server-owned .* parameter and cannot be set in a request body"):
@@ -557,6 +822,186 @@ def test_a_request_body_may_still_name_a_credential_that_does_not_federate(monke
             general_settings={"allow_client_side_credentials": True},
             llm_router=None,
             model="claude-sonnet-5",
+        )
+        is True
+    )
+
+
+def _credential_router(*groups: tuple[str, Mapping[str, object]]) -> Router:
+    return Router(
+        model_list=[
+            {"model_name": model_name, "litellm_params": {"model": "openai/gpt-5.4-nano", **params}}
+            for model_name, params in groups
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"model": "unpinned", "litellm_credential_name": "team-b-key"},
+        {"model": "unpinned", "extra_body": {"litellm_credential_name": "team-b-key"}},
+        {"model": "unpinned", "litellm_embedding_config": {"litellm_credential_name": "team-b-key"}},
+        {"model": "unpinned", "fallbacks": [{"model": "unpinned", "litellm_credential_name": "team-b-key"}]},
+        {"model": "pinned", "litellm_credential_name": "team-c-key"},
+        {"model": "pinned", "litellm_credential_name": "team-b-key"},
+        {"model": "pinned", "litellm_credential_name": None},
+        {"model": "pinned", "litellm_credential_name": ""},
+        {"model": "pinned", "litellm_credential_name": "   "},
+        {"model": "never-configured", "litellm_credential_name": "team-b-key"},
+    ],
+    ids=[
+        "top_level",
+        "extra_body",
+        "embedding_config",
+        "fallback_target",
+        "another_credential_than_the_deployments",
+        "the_deployments_own_credential",
+        "null_would_drop_the_pinned_credential",
+        "empty_would_drop_the_pinned_credential",
+        "blank_would_drop_the_pinned_credential",
+        "an_alias_or_unknown_model",
+    ],
+)
+@pytest.mark.parametrize("route", [None, "/v1/chat/completions", "/v1/files", "/model/info", "/vector_store/list"])
+def test_a_request_body_cannot_name_a_stored_credential_without_an_admin_opt_in(
+    body: Mapping[str, object], route: str | None
+) -> None:
+    """Stored credentials are proxy-wide, so naming one in a body would run a plain key's call on another
+    team's provider key. Which deployment serves a call is settled only after auth, through aliases,
+    fallbacks and URL models, so even the credential the requested model already uses needs the proxy-wide
+    opt-in."""
+    router: Final = _credential_router(("unpinned", {}), ("pinned", {"litellm_credential_name": "team-b-key"}))
+
+    with pytest.raises(ValueError, match="litellm_credential_name is not allowed in request body"):
+        is_request_body_safe(
+            request_body=body,
+            general_settings={},
+            llm_router=router,
+            model=str(body["model"]),
+            route=route,
+        )
+
+
+@pytest.mark.parametrize("credential_name", ["team-b-key", "os.environ/team-b-key"])
+def test_the_proxy_wide_opt_in_lets_a_request_body_name_any_stored_credential(credential_name: str) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "unpinned", "litellm_credential_name": credential_name},
+            general_settings={"allow_client_side_credentials": True},
+            llm_router=_credential_router(("unpinned", {})),
+            model="unpinned",
+            route="/v1/chat/completions",
+        )
+        is True
+    )
+
+
+def test_a_deployment_opt_in_does_not_let_a_request_body_name_a_stored_credential() -> None:
+    """A key's aliases and fallbacks can move the request off the opted-in deployment after this check, so
+    only the proxy-wide switch lets a request name a stored credential."""
+    with pytest.raises(ValueError, match=r"requires `general_settings\.allow_client_side_credentials = true`"):
+        is_request_body_safe(
+            request_body={"model": "opted-in", "litellm_credential_name": "team-b-key"},
+            general_settings={},
+            llm_router=_credential_router(
+                ("opted-in", {"configurable_clientside_auth_params": ["litellm_credential_name"]})
+            ),
+            model="opted-in",
+            route="/v1/chat/completions",
+        )
+
+
+@pytest.mark.parametrize("metadata_key", ("metadata", "litellm_metadata"))
+def test_a_credential_name_in_request_metadata_is_only_a_tag(metadata_key: str) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "unpinned", metadata_key: {"litellm_credential_name": "team-b-key"}},
+            general_settings={},
+            llm_router=_credential_router(("unpinned", {})),
+            model="unpinned",
+            route="/v1/chat/completions",
+        )
+        is True
+    )
+
+
+def test_checking_a_client_router_configs_credential_name_leaves_its_other_fields_to_their_own_checks() -> None:
+    user_config: Final = _client_router_config(
+        "model_list", {"model": "openai/gpt-5.4-nano", "api_key": json.dumps({"type": "service_account"})}
+    )
+    assert (
+        is_request_body_safe(
+            request_body={"model": "user-config-opted-in", "user_config": user_config},
+            general_settings={},
+            llm_router=_credential_router(
+                ("user-config-opted-in", {"configurable_clientside_auth_params": ["user_config"]})
+            ),
+            model="user-config-opted-in",
+            route="/v1/chat/completions",
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "placement",
+    [
+        "model_list",
+        "default_litellm_params",
+        "search_tools",
+        "fallbacks",
+        "context_window_fallbacks",
+        "default_fallbacks",
+        "model_list_fallbacks",
+        "default_litellm_params_fallbacks",
+    ],
+)
+def test_opting_in_a_client_router_config_does_not_opt_in_naming_a_stored_credential(placement: str) -> None:
+    user_config: Final = _client_router_config(
+        placement, {"model": "openai/gpt-5.4-nano", "litellm_credential_name": "team-b-key"}
+    )
+    with pytest.raises(ValueError, match="litellm_credential_name is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "user-config-opted-in", "user_config": user_config},
+            general_settings={},
+            llm_router=_credential_router(
+                ("user-config-opted-in", {"configurable_clientside_auth_params": ["user_config"]})
+            ),
+            model="user-config-opted-in",
+            route="/v1/chat/completions",
+        )
+
+
+def test_a_client_router_config_nested_past_the_validation_depth_is_refused() -> None:
+    from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+
+    nested: object = {"litellm_credential_name": "team-b-key"}
+    for _ in range(DEFAULT_MAX_RECURSE_DEPTH + 1):
+        nested = [nested]  # rebind-ok: builds a fixture nested one level per pass
+    with pytest.raises(ValueError, match="user_config nesting exceeds the allowed validation depth"):
+        is_request_body_safe(
+            request_body={"model": "user-config-opted-in", "user_config": {"model_list": nested}},
+            general_settings={},
+            llm_router=_credential_router(
+                ("user-config-opted-in", {"configurable_clientside_auth_params": ["user_config"]})
+            ),
+            model="user-config-opted-in",
+            route="/v1/chat/completions",
+        )
+
+
+@pytest.mark.parametrize("route", ["/vector_store/new", "/vector_store/update"])
+def test_registering_a_vector_store_may_name_its_stored_credential(route: str) -> None:
+    """The registration routes store the name on the vector store, and new_vector_store checks who may
+    attach one, so the body check must not refuse it first."""
+    assert (
+        is_request_body_safe(
+            request_body={"vector_store_id": "vs-1", "custom_llm_provider": "openai", "litellm_credential_name": "k"},
+            general_settings={},
+            llm_router=_credential_router(("unpinned", {})),
+            model="",
+            route=route,
         )
         is True
     )
@@ -866,6 +1311,30 @@ def test_a_base_override_with_the_callers_own_api_key_is_allowed(oidc_api_key_cr
     assert (out["api_base"], out["api_key"]) == ("https://caller.example/v1", "sk-caller")
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (("api_key", "test-key"), ("api_base", "https://alternate.example/v1"), ("base_url", "https://alternate.example/v1")),
+)
+def test_named_provider_oauth_deployment_rejects_client_side_overrides(
+    monkeypatch: pytest.MonkeyPatch, field: str, value: str
+) -> None:
+    from litellm.exceptions import BadRequestError
+    from litellm.litellm_core_utils.clientside_credential_handler import get_dynamic_litellm_params
+    from litellm.models.credentials import CredentialItem
+
+    credential: Final = CredentialItem(
+        credential_name="provider-oauth",
+        credential_values={"oauth_client_credentials": True},
+        credential_info={},
+    )
+    monkeypatch.setattr(litellm, "credential_list", [credential])
+    with pytest.raises(BadRequestError, match="OAuth client credentials deployments"):
+        get_dynamic_litellm_params(
+            litellm_params={"model": "custom_openai/gpt-6-luna", "litellm_credential_name": credential.credential_name},
+            request_kwargs={field: value},
+        )
+
+
 def test_test_connection_may_name_a_credential_holding_an_oidc_api_key(oidc_api_key_credential):
     """The admin UI tests a stored credential by name, which is how a proxy admin checks an oidc/ api_key works."""
     assert (
@@ -1087,20 +1556,6 @@ class TestGetKeyModelRpmLimit:
         assert result == {}
 
 
-class TestGetKeyMcpRpmLimit:
-    def test_empty_dict_limits_are_returned(self):
-        key_override = UserAPIKeyAuth(
-            api_key="sk-123",
-            metadata={"mcp_rpm_limit": {}},
-            team_metadata={"mcp_rpm_limit": {"github": 50}},
-        )
-        assert get_key_mcp_rpm_limit(key_override) == {}
-
-        team_empty = UserAPIKeyAuth(
-            api_key="sk-123",
-            team_metadata={"mcp_rpm_limit": {}},
-        )
-        assert get_key_mcp_rpm_limit(team_empty) == {}
 
 
 class TestGetKeyModelTpmLimit:
@@ -1305,6 +1760,37 @@ def test_get_model_from_request_no_request_extracts_model():
         )
         == "gpt-4o"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compliance_route", ["/compliance/gdpr", "/compliance/eu-ai-act"])
+async def test_compliance_check_of_a_log_ignores_the_logged_model_for_model_access(compliance_route: str) -> None:
+    user: Final = LiteLLM_UserTable(
+        user_id="restricted-user", models=["allowed-model"], user_role=LitellmUserRoles.INTERNAL_USER
+    )
+    token: Final = UserAPIKeyAuth(user_id="restricted-user", user_role=LitellmUserRoles.INTERNAL_USER)
+
+    async def run_common_checks(route: str, request_body: dict[str, object]) -> bool:
+        return await common_checks(
+            request_body=request_body,
+            team_object=None,
+            user_object=user,
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route=route,
+            llm_router=None,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            valid_token=token,
+            request=Request({"type": "http", "method": "POST", "path": route, "headers": [], "query_string": b""}),
+        )
+
+    assert await run_common_checks(compliance_route, {"request_id": "log-1", "model": "openai/some-deployment"})
+    with pytest.raises(ModelAccessDeniedProxyException):
+        await run_common_checks(
+            "/chat/completions",
+            {"model": "openai/some-deployment", "messages": [{"role": "user", "content": "hi"}]},
+        )
 
 
 @pytest.mark.parametrize(
@@ -1670,13 +2156,22 @@ def test_get_model_from_request_supports_google_model_names_with_slashes():
         )
         == "hosted_vllm/gpt-oss-20b"
     )
+    assert (
+        get_model_from_request(request_data={}, route="/gemini/v1beta/models/gemini-text:v1:generateContent")
+        == "gemini-text:v1"
+    )
 
 
 _URL_SELECTED_MODEL_ROUTES: Final = (
     ("/v1beta/models/premium-model:generateContent", "premium-model"),
     ("/models/premium-model:generateContent", "premium-model"),
     ("/v1beta/models/premium-model:streamGenerateContent", "premium-model"),
+    ("/v1/models/premium-model:generateContent", "premium-model"),
+    ("/v1/models/provider/premium-model:streamGenerateContent", "provider/premium-model"),
+    ("/v1/models/premium-model:7b:countTokens", "premium-model:7b"),
     ("/models/provider/premium-model:7b:streamGenerateContent", "provider/premium-model:7b"),
+    ("/v1beta/models/premium-model:countTokens", "premium-model"),
+    ("/v1beta/models/premium-model:7b:countTokens", "premium-model:7b"),
     ("/openai/deployments/premium-model/images/generations", "premium-model"),
     ("/openai/deployments/provider/premium-model/images/edits", "provider/premium-model"),
 )
@@ -1706,6 +2201,55 @@ def test_get_model_from_request_checks_the_url_model_on_routes_served_from_the_u
     assert get_model_from_request(request_data=request_data, route=route) == url_model
 
 
+@pytest.mark.parametrize("route", ["/v1/models/llama3:8b", "/openai/v1/models/ft:gpt-4o-mini:my-org::abc123"])
+def test_get_model_from_request_reads_no_model_from_an_openai_model_info_route_with_a_colon_id(route: str) -> None:
+    assert get_model_from_request(request_data={}, route=route) is None
+
+
+@pytest.mark.usefixtures("no_inference_model_override")
+@pytest.mark.parametrize("route", ["/v1/models/:generateContent", "/v1beta/models/:generateContent"])
+def test_get_model_from_request_checks_the_body_model_when_the_url_model_is_empty(route: str) -> None:
+    assert get_model_from_request(request_data={"model": "premium-model"}, route=route) == "premium-model"
+
+
+@pytest.mark.parametrize("action", ["generateContent", "streamGenerateContent"])
+def test_v1_gemini_request_route_is_tracked_and_guarded_like_v1beta(action: str) -> None:
+    v1_route: Final = normalize_request_route(f"/v1/models/gemini-text:{action}")
+    v1beta_route: Final = normalize_request_route(f"/v1beta/models/gemini-text:{action}")
+
+    assert RouteChecks.is_llm_api_route(v1_route) is True
+    assert get_call_types_for_route(v1_route) is not None
+    assert get_call_types_for_route(v1_route) == get_call_types_for_route(v1beta_route)
+
+
+def test_v1_count_tokens_request_route_is_an_llm_api_route() -> None:
+    assert RouteChecks.is_llm_api_route(normalize_request_route("/v1/models/gemini-text:countTokens")) is True
+
+
+@pytest.mark.parametrize("route", ["/v1/models/gpt-4o", "/v1/models/llama3:8b"])
+def test_openai_model_info_request_route_still_collapses_the_model_id(route: str) -> None:
+    assert normalize_request_route(route) == "/v1/models/{model}"
+
+
+@pytest.mark.parametrize(
+    "route, url_model",
+    [
+        ("/v1beta/models/premium-model:countTokens", "premium-model"),
+        ("/models/premium-model:7b:countTokens", "premium-model:7b"),
+        ("/v1/models/premium-model:7b:countTokens", "premium-model:7b"),
+    ],
+)
+def test_get_model_from_request_checks_count_tokens_on_the_url_model_over_proxy_wide_models(
+    monkeypatch: pytest.MonkeyPatch, route: str, url_model: str
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"completion_model": "forced-model"})
+    monkeypatch.setattr(proxy_server, "user_model", "cli-model")
+
+    assert get_model_from_request(request_data={"model": "body-model"}, route=route) == url_model
+
+
 @pytest.mark.usefixtures("no_inference_model_override")
 @pytest.mark.parametrize(
     "route, path_params",
@@ -1732,6 +2276,10 @@ def test_get_model_from_request_follows_the_handlers_path_param_over_route_and_b
     [
         ("/v1beta/models/url-model:generateContent", {"completion_model": "configured"}, None, "configured"),
         ("/models/url-model:streamGenerateContent", {}, "cli", "cli"),
+        ("/v1beta/models/:generateContent", {"completion_model": "configured"}, None, "configured"),
+        ("/models/:streamGenerateContent", {}, "cli", "cli"),
+        ("/v1beta/models/:generateContent", {}, None, "body-model"),
+        ("/v1beta/models/:countTokens", {"completion_model": "configured"}, "cli", "body-model"),
         ("/v1beta/models/url-model:generateContent", {"image_generation_model": "configured"}, None, "url-model"),
         ("/openai/deployments/url-model/images/generations", {}, "cli", "cli"),
         ("/openai/deployments/url-model/images/generations", {"completion_model": "configured"}, None, "url-model"),
@@ -1765,6 +2313,12 @@ def test_get_model_from_request_applies_the_handlers_server_model_precedence(
 @pytest.mark.parametrize("route", ["/v1/images/generations", "/images/edits", "/v1/chat/completions"])
 def test_get_model_from_request_keeps_the_body_model_where_the_url_names_none(route: str) -> None:
     assert get_model_from_request(request_data={"model": "cheap-model"}, route=route) == "cheap-model"
+
+
+@pytest.mark.usefixtures("no_inference_model_override")
+@pytest.mark.parametrize("route", ["/v1beta/models/:generateContent", "/models/:countTokens"])
+def test_get_model_from_request_finds_no_model_when_neither_url_nor_body_names_one(route: str) -> None:
+    assert get_model_from_request(request_data={}, route=route) is None
 
 
 @pytest.mark.parametrize("route, url_model", _URL_SELECTED_MODEL_ROUTES)
@@ -1924,6 +2478,38 @@ def test_get_model_from_request_azure_relay_routes_use_the_model_group_in_the_pa
     assert get_model_from_request(request_data=request_data, route=route, llm_router=_azure_relay_router()) == expected
 
 
+def _azure_route_router_with_an_openai_group_named_like_a_path_segment():
+    from litellm.router import Router
+
+    return Router(
+        model_list=[
+            {"model_name": "openai", "litellm_params": {"model": "openai/gpt-4o", "api_key": "k"}},
+            {
+                "model_name": "private-azure",
+                "litellm_params": {"model": "azure/gpt-5.4", "api_base": "https://b.openai.azure.com", "api_key": "k"},
+            },
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "route, request_data, expected",
+    [
+        ("/azure/openai/deployments/private-azure/chat/completions", {}, "private-azure"),
+        ("/azure/openai/deployments/private-azure/chat/completions", {"model": "openai"}, "private-azure"),
+        ("/azure/openai/v1/responses", {"model": "private-azure"}, "private-azure"),
+        ("/azure/openai/v1/responses", {"model": "openai"}, "openai"),
+        ("/azure/openai/deployments/openai/chat/completions", {}, "openai"),
+        ("/azure/openai/deployments/openai/chat/completions", {"model": "private-azure"}, "openai"),
+    ],
+)
+def test_get_model_from_request_azure_routes_authorize_the_group_the_request_is_relayed_to(
+    route, request_data, expected
+):
+    router = _azure_route_router_with_an_openai_group_named_like_a_path_segment()
+    assert get_model_from_request(request_data=request_data, route=route, llm_router=router) == expected
+
+
 def _nvidia_nim_relay_router():
     from litellm.router import Router
 
@@ -1998,6 +2584,222 @@ def test_get_model_from_request_nvidia_nim_relay_routes_use_the_model_group_in_t
 
 def test_get_model_from_request_nvidia_nim_relay_without_a_router_has_no_model():
     assert get_model_from_request(request_data=NIM_INFER_BODY, route="/nvidia_nim/nim-page-elements/v1/infer") is None
+
+
+def _watsonx_pass_through_router():
+    from litellm.router import Router
+
+    def flagged(
+        model_name: str,
+        api_base: str,
+        model: str = "watsonx/ibm/granite-4-h-small",
+        team_id: str | None = None,
+        **params: str,
+    ) -> dict[str, object]:
+        return {
+            "model_name": model_name,
+            "litellm_params": {
+                "model": model,
+                "api_key": "k",
+                "api_base": api_base,
+                "use_in_pass_through": True,
+                **params,
+            },
+            "model_info": {"team_id": team_id} if team_id is not None else {},
+        }
+
+    return Router(
+        model_list=[
+            flagged("wx-project-a", "https://eu-de.ml.cloud.ibm.com", project_id="project-a"),
+            flagged("wx-project-b", "https://us-south.ml.cloud.ibm.com", project_id="project-b"),
+            flagged("wx-team", "https://jp-tok.ml.cloud.ibm.com", project_id="project-t", team_id="team-t"),
+            flagged("wx-meta-any", "https://au-syd.ml.cloud.ibm.com", "watsonx/meta-llama/*", project_id="project-m"),
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("request_data", "query", "team_id", "expected"),
+    [
+        pytest.param({"model_id": "ibm/granite-4-h-small", "project_id": "project-b"}, {}, None, "wx-project-b", id="b"),
+        pytest.param({"model_id": "ibm/granite-4-h-small", "project_id": "project-a"}, {}, None, "wx-project-a", id="a"),
+        pytest.param({"model_id": "ibm/other-model", "project_id": "project-b"}, {}, None, None, id="model-mismatch"),
+        pytest.param({"model": "gpt-4o", "project_id": "project-b"}, {}, None, None, id="unmatched-model-field"),
+        pytest.param({"project_id": "project-t"}, {}, "team-t", None, id="own-team"),
+        pytest.param({"project_id": "project-t"}, {}, "team-other", None, id="other-team"),
+        pytest.param({}, {"project_id": "project-b"}, None, "wx-project-b", id="query-project"),
+        pytest.param({"project_id": "project-a"}, {"project_id": "project-b"}, None, None, id="query-and-body-disagree"),
+        pytest.param({"project_id": "project-b"}, {"project_id": "project-b"}, None, "wx-project-b", id="query-and-body-agree"),
+        pytest.param(
+            {"project_id": "project-a", "parameters": {"base_model": {"model_id": "meta-llama/llama-3-3-70b-instruct"}}},
+            {},
+            None,
+            None,
+            id="nested-model-no-deployment-serves",
+        ),
+        pytest.param(
+            {"project_id": "project-m", "tuned": [{"base_model_id": "meta-llama/llama-3-3-70b-instruct"}]},
+            {},
+            None,
+            "wx-meta-any",
+            id="nested-model-in-a-list",
+        ),
+        pytest.param(
+            {"model_id": "meta-llama/llama-3-3-70b-instruct", "project_id": "project-m"},
+            {},
+            None,
+            "wx-meta-any",
+            id="wildcard",
+        ),
+        pytest.param({"project_id": 7}, {}, None, None, id="malformed-project"),
+        pytest.param({"project_id": None}, {}, None, "wx-project-a", id="null-project"),
+    ],
+)
+def test_get_model_from_request_watsonx_routes_resolve_the_deployment_the_handler_uses(
+    request_data, query, team_id, expected
+):
+    assert (
+        get_model_from_request(
+            request_data={"input": "hi", **request_data},
+            route="/watsonx/ml/v1/text/generation",
+            request_query_params=query,
+            llm_router=_watsonx_pass_through_router(),
+            team_id=team_id,
+        )
+        == expected
+    )
+
+
+def _flagged_watsonx(
+    model_name: str, model: str, model_info: dict[str, str] | None = None, **params: str
+) -> dict[str, object]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {"model": model, "api_key": "k", "use_in_pass_through": True, **params},
+        "model_info": model_info or {},
+    }
+
+
+@pytest.mark.parametrize(
+    ("model_list", "request_data", "team_id", "expected"),
+    [
+        pytest.param([], {"model_id": "ibm/granite-4-h-small"}, None, "watsonx/ibm/granite-4-h-small", id="no-flagged"),
+        pytest.param(
+            [_flagged_watsonx("wx-team", "watsonx/ibm/granite-4-h-small", {"team_id": "team-t"})],
+            {"model_id": "ibm/granite-4-h-small", "project_id": "project-a"},
+            "team-t",
+            "watsonx/ibm/granite-4-h-small",
+            id="only-the-callers-own-team-deployment",
+        ),
+        pytest.param([], {"project_id": "project-a"}, None, None, id="catalog-call-names-no-model"),
+        pytest.param(
+            [],
+            {"project_id": "project-a", "parameters": {"base_model": {"model_id": "meta-llama/llama-3-3-70b-instruct"}}},
+            None,
+            "watsonx/meta-llama/llama-3-3-70b-instruct",
+            id="nested-model",
+        ),
+        pytest.param([], {"model_id": "", "model": "ibm/granite-4-h-small"}, None, None, id="blank-model-id"),
+        pytest.param([], {"model_id": 7}, None, None, id="non-string-model-id"),
+    ],
+)
+def test_get_model_from_request_watsonx_env_fallback_names_the_requested_model(
+    model_list, request_data, team_id, expected
+):
+    from litellm.router import Router
+
+    assert (
+        get_model_from_request(
+            request_data=request_data,
+            route="/watsonx/ml/v1/text/generation",
+            llm_router=Router(model_list=model_list),
+            team_id=team_id,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("request_data", "route", "expected"),
+    [
+        pytest.param({"model": "whisper-large-v3-turbo"}, "/watsonx/ml/v1/audio/transcriptions", "wx-whisper", id="form"),
+        pytest.param({"input": "hi"}, "/watsonx/ml/v1/deployments/dep-b/text/generation", "wx-dep-b", id="path"),
+        pytest.param({"input": "hi"}, "/watsonx/ml/v4/deployments/dep-b/predictions", "wx-dep-b", id="v4-path"),
+        pytest.param({}, "/watsonx/ml/v4/deployments/dep-b", "wx-dep-b", id="bare-deployment-path"),
+        pytest.param({}, "/watsonx/ml/v1/deployments/dep%2Db/text/generation", "wx-dep-b", id="encoded-path"),
+        pytest.param(
+            {"model_id": "ibm/granite-4-h-small", "model": "whisper-large-v3-turbo"},
+            "/watsonx/ml/v1/text/generation",
+            None,
+            id="model-id-and-model-disagree",
+        ),
+        pytest.param(
+            {"model_id": "ibm/granite-4-h-small"},
+            "/watsonx/ml/v1/deployments/dep-b/text/generation",
+            "wx-dep-b",
+            id="path-over-model-id",
+        ),
+    ],
+)
+def test_get_model_from_request_watsonx_reads_the_model_field_and_the_deployment_path(request_data, route, expected):
+    from litellm.router import Router
+
+    llm_router = Router(
+        model_list=[
+            _flagged_watsonx("wx-granite", "watsonx/ibm/granite-4-h-small"),
+            _flagged_watsonx("wx-whisper", "watsonx/whisper-large-v3-turbo"),
+            _flagged_watsonx("wx-dep-b", "watsonx/deployment/dep-b"),
+        ]
+    )
+
+    assert get_model_from_request(request_data=request_data, route=route, llm_router=llm_router) == expected
+
+
+@pytest.mark.parametrize(
+    ("model_name", "model", "expected"),
+    [
+        pytest.param("watsonx/*", "watsonx/*", "watsonx/meta-llama/llama-3-3-70b-instruct", id="provider-wildcard"),
+        pytest.param("wx-meta/*", "watsonx/meta-llama/*", "wx-meta/llama-3-3-70b-instruct", id="aliased-wildcard"),
+        pytest.param("wx-meta-any", "watsonx/meta-llama/*", "wx-meta-any", id="fixed-name"),
+    ],
+)
+def test_get_model_from_request_watsonx_wildcard_pick_names_the_model_a_chat_call_would_use(model_name, model, expected):
+    from litellm.router import Router
+
+    assert (
+        get_model_from_request(
+            request_data={"model_id": "meta-llama/llama-3-3-70b-instruct", "messages": []},
+            route="/watsonx/ml/v1/text/chat",
+            llm_router=Router(model_list=[_flagged_watsonx(model_name, model)]),
+        )
+        == expected
+    )
+
+
+def test_get_model_from_request_watsonx_scopes_a_deployment_by_the_project_in_its_saved_credential(monkeypatch):
+    from litellm.router import Router
+    from litellm.types.utils import CredentialItem
+
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="wx-b", credential_values={"project_id": "project-b"}, credential_info={})],
+    )
+    llm_router = Router(
+        model_list=[
+            _flagged_watsonx("wx-any-project", "watsonx/ibm/granite-4-h-small"),
+            _flagged_watsonx("wx-project-b", "watsonx/ibm/granite-4-h-small", litellm_credential_name="wx-b"),
+        ]
+    )
+
+    assert (
+        get_model_from_request(
+            request_data={"model_id": "ibm/granite-4-h-small", "project_id": "project-b"},
+            route="/watsonx/ml/v1/text/generation",
+            llm_router=llm_router,
+        )
+        == "wx-project-b"
+    )
 
 
 @pytest.mark.parametrize(
@@ -2633,6 +3435,9 @@ def test_get_model_from_request_handles_managed_id_decoder_failures():
         "/realtime/calls",
         "/v1/realtime/calls",
         "/openai/v1/realtime/calls",
+        "/live/sessions",
+        "/v1/live/sessions",
+        "/openai/v1/live/sessions",
     ],
 )
 def test_get_model_from_request_extracts_realtime_session_model(route):
@@ -2817,52 +3622,52 @@ def test_get_end_user_id_falls_back_to_deprecated_user_header_name():
 
 
 class TestCoerceUserIdToStr:
-    """Unit tests for the _coerce_user_id_to_str helper."""
+    """Unit tests for the coerce_user_id_to_str helper."""
 
     def test_plain_string_is_returned_verbatim(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str("alice@example.com") == "alice@example.com"
+        assert coerce_user_id_to_str("alice@example.com") == "alice@example.com"
 
     def test_string_is_stripped(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str("  bob  ") == "bob"
+        assert coerce_user_id_to_str("  bob  ") == "bob"
 
     def test_codex_opaque_identifier_is_preserved(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         codex_id = (
             "user_8a4a360c36621665b341e06fb76041d9b6def732bb183eea148d4abc9d97c1de"
             "_account__session_a2bce4a5-8887-44ef-b491-fbf0a55c6569"
         )
-        assert _coerce_user_id_to_str(codex_id) == codex_id
+        assert coerce_user_id_to_str(codex_id) == codex_id
 
     def test_none_returns_none(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str(None) is None
+        assert coerce_user_id_to_str(None) is None
 
     def test_empty_string_returns_none(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str("") is None
-        assert _coerce_user_id_to_str("   ") is None
+        assert coerce_user_id_to_str("") is None
+        assert coerce_user_id_to_str("   ") is None
 
     def test_dict_returns_none(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         payload = {
             "device_id": "abc",
             "account_uuid": "",
             "session_id": "c284b8cb",
         }
-        assert _coerce_user_id_to_str(payload) is None
+        assert coerce_user_id_to_str(payload) is None
 
     def test_list_returns_none(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str(["a", "b"]) is None
+        assert coerce_user_id_to_str(["a", "b"]) is None
 
     def test_json_encoded_dict_string_passes_through_by_default(self):
         """JSON-encoded dict strings are preserved unless opt-in flag is on.
@@ -2871,7 +3676,7 @@ class TestCoerceUserIdToStr:
         intentionally pass JSON-encoded user identifiers keep working.
         """
         import litellm
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         blob = (
             '{"device_id":"d5abe9199ee7759a0558974e9371e78c7b38d7621aae26d6609c1de61af6afb0",'
@@ -2880,13 +3685,13 @@ class TestCoerceUserIdToStr:
         original = litellm.validate_end_user_id_in_db
         litellm.validate_end_user_id_in_db = False
         try:
-            assert _coerce_user_id_to_str(blob) == blob
+            assert coerce_user_id_to_str(blob) == blob
         finally:
             litellm.validate_end_user_id_in_db = original
 
     def test_json_encoded_dict_string_returns_none_when_validation_enabled(self):
         import litellm
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         # Same broken shape we saw in spend logs, but pre-stringified to JSON.
         blob = (
@@ -2896,49 +3701,49 @@ class TestCoerceUserIdToStr:
         original = litellm.validate_end_user_id_in_db
         litellm.validate_end_user_id_in_db = True
         try:
-            assert _coerce_user_id_to_str(blob) is None
+            assert coerce_user_id_to_str(blob) is None
         finally:
             litellm.validate_end_user_id_in_db = original
 
     def test_json_encoded_list_string_passes_through_by_default(self):
         import litellm
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         original = litellm.validate_end_user_id_in_db
         litellm.validate_end_user_id_in_db = False
         try:
-            assert _coerce_user_id_to_str('["a","b"]') == '["a","b"]'
+            assert coerce_user_id_to_str('["a","b"]') == '["a","b"]'
         finally:
             litellm.validate_end_user_id_in_db = original
 
     def test_json_encoded_list_string_returns_none_when_validation_enabled(self):
         import litellm
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         original = litellm.validate_end_user_id_in_db
         litellm.validate_end_user_id_in_db = True
         try:
-            assert _coerce_user_id_to_str('["a","b"]') is None
+            assert coerce_user_id_to_str('["a","b"]') is None
         finally:
             litellm.validate_end_user_id_in_db = original
 
     def test_int_returns_str(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str(12345) == "12345"
+        assert coerce_user_id_to_str(12345) == "12345"
 
     def test_bool_returns_none(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         # bool is an int subclass — reject explicitly, never produce "True"/"False".
-        assert _coerce_user_id_to_str(True) is None
-        assert _coerce_user_id_to_str(False) is None
+        assert coerce_user_id_to_str(True) is None
+        assert coerce_user_id_to_str(False) is None
 
     def test_brace_string_that_isnt_json_is_kept(self):
         """A string starting with `{` but failing to parse stays as-is."""
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str("{not json") == "{not json"
+        assert coerce_user_id_to_str("{not json") == "{not json"
 
 
 class TestGetEndUserIdDropsMalformedBodyValues:
@@ -3056,6 +3861,14 @@ class TestGetEndUserIdDropsMalformedBodyValues:
 
         with patch("litellm.proxy.proxy_server.general_settings", {}):
             result = get_end_user_id_from_request_body(request_body=request_body, request_headers={})
+
+        assert result is None
+
+    def test_metadata_user_dot_id_is_only_a_span_label(self) -> None:
+        with patch("litellm.proxy.proxy_server.general_settings", {}):
+            result: Final = get_end_user_id_from_request_body(
+                request_body={"metadata": {"user.id": "label"}}, request_headers={}
+            )
 
         assert result is None
 
@@ -3280,54 +4093,14 @@ class TestDeploymentDefaultTpmLimit:
         assert result == {"model1": 400}
 
 
-class TestGetProjectModelRpmLimit:
-    """Tests for get_project_model_rpm_limit function."""
-
-    def test_returns_project_metadata_rpm_limit(self):
-        user_api_key_dict = UserAPIKeyAuth(
-            api_key="sk-123",
-            project_metadata={"model_rpm_limit": {"gpt-4": 200}},
-        )
-        result = get_project_model_rpm_limit(user_api_key_dict)
-        assert result == {"gpt-4": 200}
-
-    def test_returns_none_when_no_project_metadata(self):
-        user_api_key_dict = UserAPIKeyAuth(api_key="sk-123")
-        result = get_project_model_rpm_limit(user_api_key_dict)
-        assert result is None
-
-    def test_returns_none_when_project_metadata_missing_key(self):
-        user_api_key_dict = UserAPIKeyAuth(
-            api_key="sk-123",
-            project_metadata={"other_key": "value"},
-        )
-        result = get_project_model_rpm_limit(user_api_key_dict)
-        assert result is None
 
 
-class TestGetProjectModelTpmLimit:
-    """Tests for get_project_model_tpm_limit function."""
 
-    def test_returns_project_metadata_tpm_limit(self):
-        user_api_key_dict = UserAPIKeyAuth(
-            api_key="sk-123",
-            project_metadata={"model_tpm_limit": {"gpt-4": 50000}},
-        )
-        result = get_project_model_tpm_limit(user_api_key_dict)
-        assert result == {"gpt-4": 50000}
 
-    def test_returns_none_when_no_project_metadata(self):
-        user_api_key_dict = UserAPIKeyAuth(api_key="sk-123")
-        result = get_project_model_tpm_limit(user_api_key_dict)
-        assert result is None
 
-    def test_returns_none_when_project_metadata_missing_key(self):
-        user_api_key_dict = UserAPIKeyAuth(
-            api_key="sk-123",
-            project_metadata={"other_key": "value"},
-        )
-        result = get_project_model_tpm_limit(user_api_key_dict)
-        assert result is None
+
+
+
 
 
 class TestCheckCompleteCredentials:
@@ -3787,6 +4560,123 @@ class TestClientsideBaseOverrideOutboundKey:
             assert "SERVER" not in (authorization or "")
 
 
+_GIGACHAT_BASE: Final = "https://gigachat.example/api/v1"
+_CALLER_BASE: Final = "https://caller.example/api/v1"
+_GIGACHAT_EMBEDDINGS: Final = {
+    "object": "list",
+    "data": [{"object": "embedding", "embedding": [0.1], "index": 0}],
+    "model": "Embeddings",
+}
+_GIGACHAT_CALLS: Final[tuple[Callable[[Router, Mapping[str, object]], object], ...]] = (
+    lambda router, params: router.embedding(model="gigachat", input="hi", **params),
+    lambda router, params: router.completion(model="gigachat", messages=[{"role": "user", "content": "hi"}], **params),
+)
+
+
+def _gigachat_router(**deployment_params: object) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "gigachat",
+                "litellm_params": {"model": "gigachat/GigaChat", "api_base": _GIGACHAT_BASE, **deployment_params},
+            }
+        ]
+    )
+
+
+def _token_minted_from(request: httpx.Request) -> httpx.Response:
+    credentials: Final = request.headers["authorization"].removeprefix("Basic ")
+    return httpx.Response(200, json={"access_token": f"minted-from-{credentials}", "expires_at": 4102444800000})
+
+
+@pytest.fixture
+def _no_host_gigachat_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("GIGACHAT_ACCESS_TOKEN", "GIGACHAT_CREDENTIALS", "GIGACHAT_API_KEY", "GIGACHAT_AUTH_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "api_key", None, raising=False)
+    gigachat_authenticator._token_cache.flush_cache()
+
+
+@pytest.mark.usefixtures("_no_host_gigachat_settings")
+@pytest.mark.parametrize("call", _GIGACHAT_CALLS, ids=("embedding", "completion"))
+@pytest.mark.parametrize(
+    "request_params",
+    (
+        {"api_base": _CALLER_BASE},
+        {"base_url": _CALLER_BASE},
+        {"api_base": _CALLER_BASE, "api_key": "caller-credentials"},
+        {"api_base": _CALLER_BASE, "gigachat_access_token": ""},
+        {"api_base": _CALLER_BASE, "gigachat_access_token": "   "},
+        {"api_base": _CALLER_BASE, "gigachat_access_token": True},
+    ),
+    ids=(
+        "api_base",
+        "base_url",
+        "api_base with an api_key",
+        "api_base with a blank access token",
+        "api_base with a whitespace access token",
+        "api_base with a non-string access token",
+    ),
+)
+def test_router_never_sends_a_pinned_gigachat_token_to_an_endpoint_the_request_chose(
+    call: Callable[[Router, Mapping[str, object]], object], request_params: Mapping[str, object]
+) -> None:
+    router: Final = _gigachat_router(gigachat_access_token="deployment-token")
+    with respx.mock as transport, pytest.raises(litellm.BadRequestError, match="its own gigachat_access_token"):
+        call(router, request_params)
+    assert not transport.calls
+
+
+@pytest.mark.usefixtures("_no_host_gigachat_settings")
+@pytest.mark.parametrize(
+    ("deployment_params", "request_params", "expected_url", "expected_bearer"),
+    (
+        (
+            {"gigachat_access_token": "deployment-token"},
+            {"api_base": _CALLER_BASE, "gigachat_access_token": "caller-token"},
+            f"{_CALLER_BASE}/embeddings",
+            "caller-token",
+        ),
+        (
+            {"gigachat_access_token": "deployment-token"},
+            {"api_base": _GIGACHAT_BASE},
+            f"{_GIGACHAT_BASE}/embeddings",
+            "deployment-token",
+        ),
+        (
+            {
+                "gigachat_access_token": "deployment-token",
+                "configurable_clientside_auth_params": [{"api_base": r"^https://caller\.example/"}],
+            },
+            {"api_base": _CALLER_BASE},
+            f"{_CALLER_BASE}/embeddings",
+            "deployment-token",
+        ),
+        (
+            {"api_key": "deployment-credentials", "gigachat_auth_url": "https://auth.gigachat.example/oauth"},
+            {"api_base": _CALLER_BASE, "api_key": "caller-credentials"},
+            f"{_CALLER_BASE}/embeddings",
+            "minted-from-caller-credentials",
+        ),
+    ),
+    ids=("own access token", "the deployment's own api_base", "an api_base the admin pinned", "no pinned token"),
+)
+def test_router_sends_a_gigachat_call_only_where_its_token_belongs(
+    deployment_params: Mapping[str, object],
+    request_params: Mapping[str, object],
+    expected_url: str,
+    expected_bearer: str,
+) -> None:
+    router: Final = _gigachat_router(**deployment_params)
+    with respx.mock as transport:
+        transport.post("https://auth.gigachat.example/oauth").mock(side_effect=_token_minted_from)
+        embeddings: Final = transport.post(expected_url).mock(
+            return_value=httpx.Response(200, json=_GIGACHAT_EMBEDDINGS)
+        )
+        router.embedding(model="gigachat", input="hi", **request_params)
+    assert embeddings.calls.last.request.headers["authorization"] == f"Bearer {expected_bearer}"
+
+
 def _rounds_deep_api_base_payload(rounds, field):
     """Build a fallbacks payload with ``api_base`` on a target nested ``rounds``
     fallback-rounds deep, each round wrapped in its own grouping dict."""
@@ -3962,6 +4852,98 @@ class TestIsRequestBodySafeBlocksFallbackSmuggle:
             )
 
 
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        pytest.param({"extra_body": {"fallbacks": "default"}}, id="default"),
+        pytest.param({"extra_body": {"fallbacks": [{"model": "claude-opus-5-5"}]}}, id="list"),
+        pytest.param({"extra_body": '{"fallbacks": [{"model": "claude-opus-5-5"}]}'}, id="stringified"),
+        pytest.param(
+            {"fallbacks": [{"model": "claude-sonnet-5", "extra_body": {"fallbacks": [{"model": "claude-opus-5-5"}]}}]},
+            id="inside_a_fallback_target",
+        ),
+        pytest.param(
+            {"context_window_fallbacks": [{"model": "claude-sonnet-5", "extra_body": '{"fallbacks": "default"}'}]},
+            id="inside_a_stringified_context_window_fallback_target",
+        ),
+    ],
+)
+def test_client_chosen_server_side_fallbacks_in_extra_body_are_rejected(request_fields: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="fallbacks is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "claude-sonnet-5-5", **request_fields},
+            general_settings={},
+            llm_router=None,
+            model="claude-sonnet-5-5",
+        )
+
+
+_EXTRA_BODY_FALLBACKS_REQUESTS: Final = (
+    pytest.param({"extra_body": {"fallbacks": [{"model": "claude-opus-5-5"}]}}, id="extra_body"),
+    pytest.param(
+        {"fallbacks": [{"model": "claude-sonnet-5", "extra_body": {"fallbacks": [{"model": "claude-opus-5-5"}]}}]},
+        id="inside_a_fallback_target",
+    ),
+)
+
+
+@pytest.mark.parametrize("request_fields", _EXTRA_BODY_FALLBACKS_REQUESTS)
+def test_extra_body_fallbacks_are_allowed_with_the_proxy_wide_opt_in(request_fields: dict[str, object]) -> None:
+    assert is_request_body_safe(
+        request_body={"model": "claude-sonnet-5-5", **request_fields},
+        general_settings={"allow_client_side_credentials": True},
+        llm_router=None,
+        model="claude-sonnet-5-5",
+    )
+
+
+def _claude_router(configurable_clientside_auth_params: list[str]) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": model_name,
+                "litellm_params": {
+                    "model": f"anthropic/{model_name}",
+                    "configurable_clientside_auth_params": configurable_clientside_auth_params,
+                },
+            }
+            for model_name in ("claude-sonnet-5-5", "claude-sonnet-5")
+        ]
+    )
+
+
+@pytest.mark.parametrize("request_fields", _EXTRA_BODY_FALLBACKS_REQUESTS)
+def test_extra_body_fallbacks_are_allowed_when_every_deployment_opts_in(request_fields: dict[str, object]) -> None:
+    assert is_request_body_safe(
+        request_body={"model": "claude-sonnet-5-5", **request_fields},
+        general_settings={},
+        llm_router=_claude_router(["fallbacks"]),
+        model="claude-sonnet-5-5",
+    )
+
+
+@pytest.mark.parametrize("request_fields", _EXTRA_BODY_FALLBACKS_REQUESTS)
+def test_extra_body_fallbacks_stay_rejected_when_deployments_opt_in_to_another_param(
+    request_fields: dict[str, object],
+) -> None:
+    with pytest.raises(ValueError, match="fallbacks is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "claude-sonnet-5-5", **request_fields},
+            general_settings={},
+            llm_router=_claude_router(["api_base"]),
+            model="claude-sonnet-5-5",
+        )
+
+
+def test_extra_body_without_fallbacks_is_allowed() -> None:
+    assert is_request_body_safe(
+        request_body={"model": "claude-sonnet-5-5", "extra_body": {"stop_sequences": ["5"]}},
+        general_settings={},
+        llm_router=None,
+        model="claude-sonnet-5-5",
+    )
+
+
 class TestIsRequestBodySafeRejectsUrlValuedFallback:
     @pytest.mark.parametrize("fallback_field", ["fallbacks", "context_window_fallbacks", "content_policy_fallbacks"])
     def test_url_valued_string_fallback_is_rejected(self, fallback_field):
@@ -4049,6 +5031,7 @@ class TestIsRequestBodySafeBlocksEndpointTargetingFields:
             "s3_endpoint_url",
             "sagemaker_base_url",
             "deployment_url",
+            "gigachat_auth_url",
         ],
     )
     def test_endpoint_targeting_field_in_request_body_is_rejected(self, field):
@@ -4098,6 +5081,180 @@ class TestIsRequestBodySafeBlocksEndpointTargetingFields:
             )
             is True
         )
+
+
+_CALLER_TOKEN_URL: Final = "https://auth.caller.example/oauth"
+
+
+def _user_config_gigachat(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    return {"model_name": "gigachat", "litellm_params": {"model": "gigachat/GigaChat-2-Max", **litellm_params}}
+
+
+@pytest.mark.parametrize(
+    "request_body",
+    (
+        {"gigachat_auth_url": _CALLER_TOKEN_URL},
+        {"gigachat_auth_url": _CALLER_TOKEN_URL, "api_key": "   "},
+        {"gigachat_auth_url": _CALLER_TOKEN_URL, "gigachat_access_token": ""},
+        {"extra_body": {"gigachat_auth_url": _CALLER_TOKEN_URL}},
+        {
+            "api_key": "caller-credentials",
+            "fallbacks": [{"gigachat": [{"model": "gigachat-backup", "gigachat_auth_url": _CALLER_TOKEN_URL}]}],
+        },
+        {"gigachat_auth_url": _CALLER_TOKEN_URL, "gigachat_access_token": True},
+        {"gigachat_auth_url": _CALLER_TOKEN_URL, "gigachat_access_token": []},
+        {
+            "gigachat_auth_url": _CALLER_TOKEN_URL,
+            "api_key": "caller-credentials",
+            "fallbacks": [{"model": "gigachat-backup", "api_key": ""}],
+        },
+        {
+            "gigachat_auth_url": _CALLER_TOKEN_URL,
+            "gigachat_access_token": "caller-token",
+            "fallbacks": [{"model": "gigachat-backup", "gigachat_access_token": None}],
+        },
+        {
+            "gigachat_auth_url": _CALLER_TOKEN_URL,
+            "api_key": "caller-credentials",
+            "litellm_embedding_config": {"api_key": ""},
+        },
+        {"user_config": {"model_list": [_user_config_gigachat({"gigachat_auth_url": _CALLER_TOKEN_URL})]}},
+        {
+            "user_config": {
+                "default_litellm_params": {"gigachat_auth_url": _CALLER_TOKEN_URL},
+                "model_list": [_user_config_gigachat({})],
+            }
+        },
+        {
+            "api_key": "caller-credentials",
+            "user_config": {"model_list": [_user_config_gigachat({"gigachat_auth_url": _CALLER_TOKEN_URL})]},
+        },
+        {
+            "user_config": {
+                "model_list": [_user_config_gigachat({})],
+                "fallbacks": [{"gigachat": [{"model": "gigachat-backup", "gigachat_auth_url": _CALLER_TOKEN_URL}]}],
+            }
+        },
+        {
+            "user_config": {
+                "model_list": [_user_config_gigachat({})],
+                "default_fallbacks": [{"model": "gigachat-backup", "gigachat_auth_url": _CALLER_TOKEN_URL}],
+            }
+        },
+    ),
+    ids=(
+        "root",
+        "whitespace api_key",
+        "blank access token",
+        "extra_body",
+        "fallback target without its own key",
+        "non-string access token",
+        "list access token",
+        "fallback target clears the key",
+        "fallback target nulls the token",
+        "embedding config clears the key",
+        "user_config deployment without a key",
+        "user_config defaults without a key",
+        "user_config deployment relying on the root key",
+        "user_config fallback target without a key",
+        "user_config default fallback target without a key",
+    ),
+)
+def test_gigachat_auth_url_without_the_requests_own_credentials_is_rejected_under_the_opt_in(
+    request_body: Mapping[str, object],
+) -> None:
+    with pytest.raises(ValueError, match="gigachat_auth_url must also send its own api_key or gigachat_access_token"):
+        is_request_body_safe(
+            request_body={"model": "gigachat", **request_body},
+            general_settings={"allow_client_side_credentials": True},
+            llm_router=None,
+            model="gigachat",
+        )
+
+
+@pytest.mark.parametrize(
+    "request_body",
+    (
+        {"gigachat_auth_url": _CALLER_TOKEN_URL, "api_key": "caller-credentials"},
+        {"gigachat_auth_url": _CALLER_TOKEN_URL, "gigachat_access_token": "caller-token"},
+        {"api_key": "caller-credentials", "extra_body": {"gigachat_auth_url": _CALLER_TOKEN_URL}},
+        {"extra_body": {"gigachat_auth_url": _CALLER_TOKEN_URL, "api_key": "caller-credentials"}},
+        {
+            "fallbacks": [
+                {
+                    "gigachat": [
+                        {"model": "gigachat-backup", "gigachat_auth_url": _CALLER_TOKEN_URL, "api_key": "caller-credentials"}
+                    ]
+                }
+            ]
+        },
+        {
+            "gigachat_auth_url": _CALLER_TOKEN_URL,
+            "api_key": "caller-credentials",
+            "fallbacks": [{"model": "gigachat-backup"}],
+        },
+        {
+            "user_config": {
+                "model_list": [
+                    _user_config_gigachat({"gigachat_auth_url": _CALLER_TOKEN_URL, "api_key": "caller-credentials"})
+                ]
+            }
+        },
+        {
+            "user_config": {
+                "default_litellm_params": {"api_key": "caller-credentials"},
+                "model_list": [_user_config_gigachat({"gigachat_auth_url": _CALLER_TOKEN_URL})],
+            }
+        },
+        {
+            "user_config": {
+                "model_list": [_user_config_gigachat({})],
+                "fallbacks": [
+                    {
+                        "gigachat": [
+                            {
+                                "model": "gigachat-backup",
+                                "gigachat_auth_url": _CALLER_TOKEN_URL,
+                                "api_key": "caller-credentials",
+                            }
+                        ]
+                    }
+                ],
+            }
+        },
+        {
+            "user_config": {
+                "default_litellm_params": {"api_key": "caller-credentials"},
+                "model_list": [_user_config_gigachat({})],
+                "default_fallbacks": [{"model": "gigachat-backup", "gigachat_auth_url": _CALLER_TOKEN_URL}],
+            }
+        },
+    ),
+    ids=(
+        "own api_key",
+        "own access token",
+        "root key over extra_body",
+        "extra_body key",
+        "fallback target key",
+        "fallback target inherits the root key",
+        "user_config deployment key",
+        "user_config defaults key",
+        "user_config fallback target key",
+        "user_config fallback target inherits the defaults key",
+    ),
+)
+def test_gigachat_auth_url_with_the_requests_own_credentials_is_admitted_under_the_opt_in(
+    request_body: Mapping[str, object],
+) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "gigachat", **request_body},
+            general_settings={"allow_client_side_credentials": True},
+            llm_router=None,
+            model="gigachat",
+        )
+        is True
+    )
 
 
 @pytest.mark.parametrize("allow_client_side_credentials", [False, True])
@@ -4965,6 +6122,7 @@ class TestPricingInjectionBlocked:
             ("output_cost_per_second", -1.0),
             ("cache_read_input_token_cost", 0.0),
             ("cache_creation_input_token_cost", -0.05),
+            ("pricing_currency", "EUR"),
         ],
     )
     def test_pricing_field_rejected_by_default(self, field, value):
@@ -5040,6 +6198,53 @@ class TestGetRequestRouteTemplate:
         assert get_request_route_template(req) is None
 
 
+@pytest.mark.parametrize(
+    ("root_path", "dispatched"),
+    [
+        ("/v1/", "/v1/messages"),
+        ("/v1", "/messages"),
+        ("/", "/v1/messages"),
+        ("", "/v1/messages"),
+    ],
+)
+def test_request_route_is_the_route_the_request_is_dispatched_to(root_path: str, dispatched: str) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from litellm.proxy.auth.auth_utils import get_request_route
+
+    app: Final = FastAPI(root_path=root_path)
+
+    def seen(request: Request) -> dict[str, str]:
+        return {"dispatched": request.scope["route"].path, "auth": get_request_route(request)}
+
+    app.add_api_route("/v1/messages", seen, methods=["POST"])
+    app.add_api_route("/messages", seen, methods=["POST"])
+
+    response: Final = TestClient(app).post("/v1/messages")
+
+    assert response.json() == {"dispatched": dispatched, "auth": dispatched}
+
+
+def test_request_route_comes_from_the_scope_when_the_host_header_cannot_be_parsed() -> None:
+    from litellm.proxy.auth.auth_utils import get_request_route
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "scheme": "http",
+            "server": ("127.0.0.1", 4000),
+            "path": "/chat/completions",
+            "root_path": "",
+            "query_string": b"",
+            "headers": [(b"host", b"[1:2]")],
+        }
+    )
+
+    assert get_request_route(request) == "/chat/completions"
+
+
 class TestIsRequestBodySafeBlocksModelList:
     """model_list is an SDK-only field with no proxy API meaning; it must
     be rejected from the request body regardless of any opt-in."""
@@ -5085,16 +6290,8 @@ class TestIsRequestBodySafeBlocksModelList:
         )
 
 
-class TestGetKeyTagRateLimits:
-    """Tests for get_key_tag_rpm_limit."""
 
-    def test_reads_tag_rpm_limit_from_metadata(self):
-        key = UserAPIKeyAuth(api_key="sk-123", metadata={"tag_rpm_limit": {"cell-1": 5}})
-        assert get_key_tag_rpm_limit(key) == {"cell-1": 5}
 
-    def test_returns_none_when_unset(self):
-        key = UserAPIKeyAuth(api_key="sk-123")
-        assert get_key_tag_rpm_limit(key) is None
 
 
 class TestIsRequestBodySafeChecksBracketNotationMetadata:
@@ -5349,6 +6546,95 @@ class TestIsSsoProviderFullyConfigured:
         monkeypatch.setenv("MICROSOFT_TENANT", "ms-tenant")
         assert is_sso_provider_fully_configured() is True
 
+    def test_microsoft_ready_reads_secret_from_secret_manager_without_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os
+
+        import litellm
+        from litellm.integrations.custom_secret_manager import CustomSecretManager
+        from litellm.proxy.auth.auth_utils import is_sso_provider_fully_configured
+        from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+
+        class _MapSecretManager(CustomSecretManager):
+            def __init__(self, values: dict[str, str]) -> None:
+                self._values = values
+
+            def sync_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | int | None = None,
+            ) -> str | None:
+                return self._values.get(secret_name)
+
+            async def async_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | int | None = None,
+            ) -> str | None:
+                return self._values.get(secret_name)
+
+        monkeypatch.setenv("MICROSOFT_CLIENT_ID", "ms-client")
+        monkeypatch.setenv("MICROSOFT_TENANT", "ms-tenant")
+        monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
+        monkeypatch.setattr(
+            litellm,
+            "secret_manager_client",
+            _MapSecretManager({"MICROSOFT_CLIENT_SECRET": "sm-ms-secret"}),
+        )
+        monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+        monkeypatch.setattr(
+            litellm,
+            "_key_management_settings",
+            KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
+        )
+
+        assert is_sso_provider_fully_configured() is True
+        assert "MICROSOFT_CLIENT_SECRET" not in os.environ
+
+    def test_microsoft_ready_falls_back_to_env_when_secret_manager_misses(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm
+        from litellm.integrations.custom_secret_manager import CustomSecretManager
+        from litellm.proxy.auth.auth_utils import is_sso_provider_fully_configured
+        from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+
+        class _EmptySecretManager(CustomSecretManager):
+            def sync_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | int | None = None,
+            ) -> str | None:
+                return None
+
+            async def async_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | int | None = None,
+            ) -> str | None:
+                return None
+
+        monkeypatch.setenv("MICROSOFT_CLIENT_ID", "ms-client")
+        monkeypatch.setenv("MICROSOFT_TENANT", "ms-tenant")
+        monkeypatch.setattr(litellm, "secret_manager_client", _EmptySecretManager())
+        monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+        monkeypatch.setattr(
+            litellm,
+            "_key_management_settings",
+            KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
+        )
+
+        monkeypatch.setenv("MICROSOFT_CLIENT_SECRET", "env-ms-secret")
+        assert is_sso_provider_fully_configured() is True
+
+        monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
+        assert is_sso_provider_fully_configured() is False
+
 
 class TestIsRequestBodySafeBlocksAwsIdentitySelectors:
     """A caller must not be able to redirect Bedrock signing to another identity
@@ -5419,7 +6705,780 @@ class TestIsRequestBodySafeBlocksAwsIdentitySelectors:
         )
 
 
-_VERTEX_TARGET_PARAMS: Final = ("vertex_location", "vertex_project", "vertex_ai_location", "vertex_ai_project")
+_AWS_CREDENTIAL_AND_REGION_PARAMS: Final = (
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "aws_session_token",
+    "aws_region_name",
+)
+
+
+def _pinned_bedrock_router(configurable_clientside_auth_params: tuple[str, ...]) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "pinned-bedrock",
+                "litellm_params": {
+                    "model": "bedrock/us.anthropic.claude-haiku-5-5",
+                    "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+                    "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+                    "aws_session_token": "<AWS_SESSION_TOKEN>",
+                    "aws_region_name": "us-east-1",
+                    "configurable_clientside_auth_params": list(configurable_clientside_auth_params),
+                },
+            }
+        ]
+    )
+
+
+def _role_only_bedrock_router(extra_params: Mapping[str, str]) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "role-only-bedrock",
+                "litellm_params": {
+                    "model": "bedrock/us.anthropic.claude-haiku-5-5",
+                    "aws_role_name": "arn:aws:iam::123456789012:role/example",
+                    **extra_params,
+                },
+            }
+        ]
+    )
+
+
+@pytest.mark.parametrize("nested_under", [None, "extra_body"])
+def test_body_aws_region_passes_an_aws_deployment_that_sets_no_region_of_its_own(nested_under: str | None) -> None:
+    region: Final = {"aws_region_name": "us-west-2"}
+    assert (
+        is_request_body_safe(
+            request_body={"model": "role-only-bedrock", **({nested_under: region} if nested_under else region)},
+            general_settings={},
+            llm_router=_role_only_bedrock_router({}),
+            model="role-only-bedrock",
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    ("deployment_params", "param"),
+    [
+        ({"aws_region_name": "us-east-1"}, "aws_region_name"),
+        ({"litellm_credential_name": "stored-aws"}, "aws_region_name"),
+        ({}, "aws_access_key_id"),
+        ({}, "aws_secret_access_key"),
+        ({}, "aws_session_token"),
+    ],
+    ids=["region-set", "stored-credential", "access-key", "secret-key", "session-token"],
+)
+def test_body_aws_field_is_refused_where_the_deployment_does_not_leave_it_to_the_caller(
+    deployment_params: Mapping[str, str], param: str
+) -> None:
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "role-only-bedrock", param: "caller-chosen"},
+            general_settings={},
+            llm_router=_role_only_bedrock_router(deployment_params),
+            model="role-only-bedrock",
+        )
+
+
+@pytest.mark.parametrize(
+    ("deployment_params", "kept"),
+    [({}, {"aws_region_name": "us-west-2"}), ({"aws_region_name": "us-east-1"}, {})],
+    ids=["no-region-set", "region-set"],
+)
+def test_routing_keeps_the_caller_region_only_for_a_deployment_that_sets_none(
+    deployment_params: Mapping[str, str], kept: Mapping[str, str]
+) -> None:
+    from litellm.proxy.auth.auth_utils import without_unopted_aws_fields
+
+    stripped: Final = without_unopted_aws_fields(
+        {"aws_region_name": "us-west-2", "aws_access_key_id": "caller-chosen"},
+        {"model": "bedrock/us.anthropic.claude-haiku-5-5", **deployment_params},
+        {},
+        None,
+    )
+    assert dict(stripped) == kept
+
+
+def _bedrock_and_other_provider_router(bedrock_params: Mapping[str, str], other_model: str) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "mixed",
+                "litellm_params": {
+                    "model": "bedrock/us.anthropic.claude-haiku-5-5",
+                    "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+                    "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+                    **bedrock_params,
+                },
+            },
+            {"model_name": "mixed", "litellm_params": {"model": other_model, "api_key": "<API_KEY>"}},
+        ]
+    )
+
+
+@pytest.mark.parametrize("other_model", ["openai/gpt-6-luna", "anthropic/claude-haiku-5-5"])
+def test_body_aws_region_passes_a_group_mixing_a_region_less_aws_deployment_with_another_provider(
+    other_model: str,
+) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "mixed", "aws_region_name": "us-west-2"},
+            general_settings={},
+            llm_router=_bedrock_and_other_provider_router({}, other_model),
+            model="mixed",
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    ("bedrock_params", "param"),
+    [({"aws_region_name": "us-east-1"}, "aws_region_name"), ({}, "aws_access_key_id")],
+    ids=["region-set-on-the-aws-deployment", "access-key"],
+)
+def test_body_aws_field_is_refused_on_a_mixed_provider_group_whose_aws_deployment_does_not_leave_it_to_the_caller(
+    bedrock_params: Mapping[str, str], param: str
+) -> None:
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "mixed", param: "caller-chosen"},
+            general_settings={},
+            llm_router=_bedrock_and_other_provider_router(bedrock_params, "openai/gpt-6-luna"),
+            model="mixed",
+        )
+
+
+@pytest.mark.parametrize(
+    ("deployment_params", "field", "refused"),
+    [
+        ({}, "aws_region_name", None),
+        ({"aws_region_name": "us-east-1"}, "aws_region_name", "aws_region_name"),
+        ({}, "aws_access_key_id", "aws_access_key_id"),
+    ],
+    ids=["no-region-set", "region-set", "access-key"],
+)
+def test_a_saved_prompt_naming_a_deployments_provider_model_is_judged_by_that_deployment(
+    deployment_params: Mapping[str, str], field: str, refused: str | None
+) -> None:
+    from litellm.proxy.auth.auth_utils import unopted_aws_field_error
+
+    error: Final = unopted_aws_field_error(
+        ((field, "caller-chosen"),),
+        "bedrock/us.anthropic.claude-haiku-5-5",
+        {},
+        _role_only_bedrock_router(deployment_params),
+        None,
+        runs_as_batch=True,
+    )
+    assert (None if error is None else str(error).split(" is not allowed")[0]) == (
+        None if refused is None else f"Rejected Request: {refused}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("prompt_model", "refused"),
+    [
+        ("bedrock/us.anthropic.claude-haiku-5-5", None),
+        ("bedrock/us.anthropic.claude-sonnet-5-5", "aws_region_name"),
+    ],
+    ids=["names-the-region-less-deployment", "names-the-pinned-deployment"],
+)
+def test_a_saved_prompt_naming_a_provider_model_is_not_judged_by_other_models_of_the_same_group(
+    prompt_model: str, refused: str | None
+) -> None:
+    from litellm.proxy.auth.auth_utils import unopted_aws_field_error
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "claude", "litellm_params": {"model": "bedrock/us.anthropic.claude-haiku-5-5"}},
+            {
+                "model_name": "claude",
+                "litellm_params": {"model": "bedrock/us.anthropic.claude-sonnet-5-5", "aws_region_name": "us-east-1"},
+            },
+        ]
+    )
+    error: Final = unopted_aws_field_error(
+        (("aws_region_name", "us-west-2"),), prompt_model, {}, router, None, runs_as_batch=True
+    )
+    assert (None if error is None else str(error).split(" is not allowed")[0]) == (
+        None if refused is None else f"Rejected Request: {refused}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("param", "opt_in"),
+    [
+        ("api_base", "api_base"),
+        ("base_url", "base_url"),
+        ("aws_sts_endpoint", "aws_sts_endpoint"),
+    ],
+)
+@pytest.mark.parametrize("other_deployment_id", [None, "hosted_vllm/shared-name"])
+def test_a_provider_model_name_does_not_carry_its_deployments_opt_in_for_a_connection_setting(
+    param: str, opt_in: str, other_deployment_id: str | None
+) -> None:
+    opted_in: Final = {
+        "model_name": "opted-in-group",
+        "litellm_params": {
+            "model": "hosted_vllm/shared-name",
+            "api_base": "http://127.0.0.1:1/v1",
+            "configurable_clientside_auth_params": [opt_in],
+        },
+    }
+    never_opted_in: Final = {
+        "model_name": "admin-only",
+        "litellm_params": {"model": "hosted_vllm/other-model", "api_base": "http://127.0.0.1:1/v1"},
+        "model_info": {"id": other_deployment_id},
+    }
+    router: Final = Router(model_list=[opted_in, *([never_opted_in] if other_deployment_id else [])])
+    assert is_request_body_safe(
+        request_body={"model": "opted-in-group", param: "caller-chosen"},
+        general_settings={},
+        llm_router=router,
+        model="opted-in-group",
+    )
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "hosted_vllm/shared-name", param: "caller-chosen"},
+            general_settings={},
+            llm_router=router,
+            model="hosted_vllm/shared-name",
+        )
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={
+                "model": "opted-in-group",
+                "fallbacks": ["hosted_vllm/shared-name"],
+                param: "caller-chosen",
+            },
+            general_settings={},
+            llm_router=router,
+            model="opted-in-group",
+        )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize("value", [None, "caller-chosen"])
+@pytest.mark.parametrize("nested_under", [None, "extra_body"])
+def test_body_cannot_override_or_null_pinned_aws_credentials_or_region(
+    param: str, value: str | None, nested_under: str | None
+) -> None:
+    override: Final = {param: value}
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={
+                "model": "pinned-bedrock",
+                **(override if nested_under is None else {nested_under: override}),
+            },
+            general_settings={},
+            llm_router=_pinned_bedrock_router(()),
+            model="pinned-bedrock",
+        )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+def test_body_aws_credentials_and_region_pass_when_every_deployment_opts_in(param: str) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "pinned-bedrock", param: "caller-chosen"},
+            general_settings={},
+            llm_router=_pinned_bedrock_router((param,)),
+            model="pinned-bedrock",
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize("model", ["openai/gpt-6-luna,pinned-bedrock", "openai/gpt-6-luna, pinned-bedrock"])
+@pytest.mark.parametrize("judged_after_key_lookup", [False, True])
+@pytest.mark.parametrize("route", [None, "/v1/chat/completions"])
+def test_body_aws_fields_are_judged_against_every_model_of_a_comma_separated_batch(
+    param: str, model: str, judged_after_key_lookup: bool, route: str | None
+) -> None:
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": model, param: "caller-chosen"},
+            general_settings={},
+            llm_router=_pinned_bedrock_router(()),
+            model=model,
+            route=route,
+            served_models=(model,) if judged_after_key_lookup else None,
+        )
+
+
+@pytest.mark.parametrize(
+    ("model", "opted_in"),
+    [("openai/gpt-6-luna,pinned-bedrock", ("aws_region_name",)), ("openai/gpt-6-luna,openai/gpt-6-luna-mini", ())],
+    ids=["aws-member-opts-in", "no-aws-member"],
+)
+def test_body_aws_region_passes_a_comma_separated_batch_whose_aws_models_opt_in(
+    model: str, opted_in: tuple[str, ...]
+) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": model, "aws_region_name": "caller-chosen"},
+            general_settings={},
+            llm_router=_pinned_bedrock_router(opted_in),
+            model=model,
+            served_models=(model,),
+        )
+        is True
+    )
+
+
+def test_a_comma_separated_batch_counts_toward_the_opt_in_model_cap() -> None:
+    model: Final = ",".join(f"openai/gpt-6-luna-{index}" for index in range(102))
+    with pytest.raises(ValueError, match="names more than 100 fallback models"):
+        is_request_body_safe(
+            request_body={"model": model, "aws_region_name": "caller-chosen"},
+            general_settings={},
+            llm_router=_pinned_bedrock_router(()),
+            model=model,
+        )
+
+
+@pytest.mark.parametrize("judged_after_key_lookup", [False, True])
+@pytest.mark.parametrize(
+    "route, model, fallbacks",
+    [
+        ("/v1/embeddings", "haiku,us", ()),
+        ("/queue/chat/completions", "haiku,us", ()),
+        ("/v1/chat/completions", "region-optin", ("haiku,us",)),
+    ],
+    ids=["embeddings", "queued_chat", "chat_fallback"],
+)
+def test_a_model_group_named_with_a_comma_keeps_its_opt_in_where_the_name_is_never_split(
+    judged_after_key_lookup: bool, route: str, model: str, fallbacks: tuple[str, ...]
+) -> None:
+    opted_in_params: Final = {
+        "model": "bedrock/us.anthropic.claude-haiku-5-5",
+        "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+        "aws_region_name": "us-east-1",
+        "configurable_clientside_auth_params": ["api_base", "aws_region_name"],
+    }
+    router: Final = Router(
+        model_list=[
+            {"model_name": "haiku,us", "litellm_params": opted_in_params},
+            {"model_name": "region-optin", "litellm_params": opted_in_params},
+        ]
+    )
+    assert (
+        is_request_body_safe(
+            request_body={"model": model, "fallbacks": list(fallbacks), "aws_region_name": "us-west-2"},
+            general_settings={},
+            llm_router=router,
+            model=model,
+            route=route,
+            served_models=(model,) if judged_after_key_lookup else None,
+            served_fallback_models=fallbacks if judged_after_key_lookup else (),
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize("route", [None, "/v1/rag/ingest"])
+def test_opted_in_aws_credentials_and_region_cannot_reference_the_proxys_secrets(param: str, route: str | None) -> None:
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} holds a secret reference"):
+        is_request_body_safe(
+            request_body={"model": "pinned-bedrock", param: "os.environ/AWS_SECRET_ACCESS_KEY"},
+            general_settings={},
+            llm_router=_pinned_bedrock_router((param,)),
+            model="pinned-bedrock",
+            route=route,
+        )
+
+
+def test_body_aws_credentials_and_region_pass_under_proxy_wide_opt_in() -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "pinned-bedrock", **dict.fromkeys(_AWS_CREDENTIAL_AND_REGION_PARAMS, "caller-chosen")},
+            general_settings={"allow_client_side_credentials": True},
+            llm_router=_pinned_bedrock_router(()),
+            model="pinned-bedrock",
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize(
+    "placement",
+    [
+        lambda param: {"metadata": {param: "us-west-2"}},
+        lambda param: {"litellm_metadata": {param: "us-west-2"}},
+        lambda param: {f"metadata[{param}]": "us-west-2"},
+    ],
+    ids=["metadata", "litellm_metadata", "form_metadata"],
+)
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/key/generate", "/team/update"])
+def test_aws_credentials_and_region_stay_allowed_as_metadata_tags(
+    param: str, placement: Callable[[str], dict[str, object]], route: str
+) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "pinned-bedrock", **placement(param)},
+            general_settings={},
+            llm_router=_pinned_bedrock_router(()),
+            model="pinned-bedrock",
+            route=route,
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("route", ["/v1/rag/ingest", "/rag/ingest"])
+def test_rag_ingest_vector_store_keeps_accepting_the_callers_aws_region(route: str) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"custom_llm_provider": "bedrock", "aws_region_name": "us-west-2"},
+            general_settings={},
+            llm_router=None,
+            model="",
+            route=route,
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("param", ["aws_role_name", "aws_access_key_id", "aws_secret_access_key", "aws_session_token"])
+@pytest.mark.parametrize("route", ["/v1/rag/ingest", "/rag/ingest"])
+def test_rag_ingest_vector_store_still_rejects_aws_credentials(route: str, param: str) -> None:
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"custom_llm_provider": "bedrock", "aws_region_name": "us-west-2", param: "theirs"},
+            general_settings={},
+            llm_router=None,
+            model="",
+            route=route,
+        )
+
+
+def _single_deployment_router(model_name: str, model: str) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": model_name,
+                "litellm_params": {"model": model, "api_key": "configured", "aws_region_name": "us-east-1"},
+            }
+        ]
+    )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize("model", ["openai/gpt-5.6", "anthropic/claude-sonnet-5-6", "claude-sonnet-5-6"])
+def test_aws_credentials_and_region_pass_on_a_group_with_no_aws_deployment(param: str, model: str) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "no-aws", param: None},
+            general_settings={},
+            llm_router=_single_deployment_router("no-aws", model),
+            model="no-aws",
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize(
+    "model",
+    [
+        "bedrock/us.anthropic.claude-haiku-5-5",
+        "anthropic.claude-haiku-5-5-v1:0",
+        "bedrock_mantle/openai.gpt-oss-120b",
+        "sagemaker/endpoint",
+        "sagemaker_chat/endpoint",
+        "sagemaker_nova/endpoint",
+        "aws_polly/standard",
+        "aws_textract/textract",
+        "strands_decider/decider",
+    ],
+)
+def test_aws_credentials_and_region_are_rejected_on_a_group_that_reads_them(param: str, model: str) -> None:
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "group", param: "caller-chosen"},
+            general_settings={},
+            llm_router=_single_deployment_router("group", model),
+            model="group",
+        )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize("model", ["unserved-group", ""])
+def test_aws_credentials_and_region_are_rejected_when_no_deployment_serves_the_model(param: str, model: str) -> None:
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": model, param: "caller-chosen"},
+            general_settings={},
+            llm_router=_single_deployment_router("no-aws", "openai/gpt-5.6"),
+            model=model,
+        )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+def test_aws_credentials_and_region_are_rejected_when_a_fallback_reads_them(param: str) -> None:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "no-aws", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"}},
+            {
+                "model_name": "pinned-bedrock",
+                "litellm_params": {"model": "bedrock/us.anthropic.claude-haiku-5-5", "aws_region_name": "us-east-1"},
+            },
+        ]
+    )
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "no-aws", param: "caller-chosen", "fallbacks": ["pinned-bedrock"]},
+            general_settings={},
+            llm_router=router,
+            model="no-aws",
+        )
+
+
+def _no_aws_and_pinned_bedrock_router() -> Router:
+    return Router(
+        model_list=[
+            {"model_name": "no-aws", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"}},
+            {
+                "model_name": "pinned-bedrock",
+                "litellm_params": {"model": "bedrock/us.anthropic.claude-haiku-5-5", "aws_region_name": "us-east-1"},
+            },
+        ]
+    )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize("with_router", [False, True], ids=["no_router", "router"])
+@pytest.mark.parametrize("model", ["openai/gpt-5.6", "gpt-5.6", "anthropic/claude-sonnet-5-6"])
+def test_aws_credentials_and_region_pass_on_a_raw_name_of_a_provider_that_ignores_them(
+    param: str, with_router: bool, model: str
+) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": model, param: "caller-chosen"},
+            general_settings={},
+            llm_router=_single_deployment_router("no-aws", "openai/gpt-5.6") if with_router else None,
+            model=model,
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize("with_router", [False, True], ids=["no_router", "router"])
+@pytest.mark.parametrize("model", ["bedrock/us.anthropic.claude-haiku-5-5", "sagemaker/endpoint", "unserved-group"])
+def test_aws_credentials_and_region_are_rejected_on_a_raw_aws_or_unknown_name(
+    param: str, with_router: bool, model: str
+) -> None:
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": model, param: "caller-chosen"},
+            general_settings={},
+            llm_router=_single_deployment_router("no-aws", "openai/gpt-5.6") if with_router else None,
+            model=model,
+        )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+def test_an_unknown_model_name_leaves_the_aws_check_to_the_key_lookup(param: str) -> None:
+    router: Final = _no_aws_and_pinned_bedrock_router()
+    assert (
+        is_request_body_safe(
+            request_body={"model": "key-alias", param: "caller-chosen"},
+            general_settings={},
+            llm_router=router,
+            model="key-alias",
+            unresolved="deferred",
+        )
+        is True
+    )
+    for model, llm_router in (("pinned-bedrock", router), ("", router), ("key-alias", None)):
+        with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+            is_request_body_safe(
+                request_body={"model": model, param: "caller-chosen"},
+                general_settings={},
+                llm_router=llm_router,
+                model=model,
+                unresolved="deferred",
+            )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize(
+    "served_models, is_allowed",
+    [
+        (("no-aws",), True),
+        (("no-aws", "pinned-bedrock"), False),
+        (("unserved-group",), False),
+        ((), False),
+    ],
+)
+def test_after_the_key_lookup_aws_fields_are_checked_against_every_served_model(
+    param: str, served_models: tuple[str, ...], is_allowed: bool
+) -> None:
+    check: Final = partial(
+        is_request_body_safe,
+        request_body={"model": "key-alias", param: "caller-chosen"},
+        general_settings={},
+        llm_router=_no_aws_and_pinned_bedrock_router(),
+        model="key-alias",
+        served_models=served_models,
+    )
+    if is_allowed:
+        assert check() is True
+        return
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        check()
+
+
+def _strategy_router_to_bedrock(opted_in: tuple[str, ...]) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "smart-router",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router/smart-router",
+                    "complexity_router_default_model": "pinned-bedrock",
+                    "complexity_router_config": {"tiers": {"simple": "pinned-bedrock"}},
+                    "configurable_clientside_auth_params": list(opted_in),
+                },
+            },
+            {
+                "model_name": "pinned-bedrock",
+                "litellm_params": {"model": "bedrock/us.anthropic.claude-haiku-5-5", "aws_region_name": "us-east-1"},
+            },
+        ]
+    )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+def test_a_strategy_router_group_needs_an_opt_in_before_it_forwards_aws_fields(param: str) -> None:
+    check: Final = partial(
+        is_request_body_safe,
+        request_body={"model": "smart-router", param: "caller-chosen"},
+        general_settings={},
+        model="smart-router",
+    )
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        check(llm_router=_strategy_router_to_bedrock(()))
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        check(llm_router=_strategy_router_to_bedrock(()), served_models=("smart-router",))
+    assert check(llm_router=_strategy_router_to_bedrock((param,))) is True
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize(
+    "agent_params, is_allowed",
+    [
+        ({"model": "litellm_agent/bedrock/us.anthropic.claude-haiku-5-5"}, False),
+        ({"model": "bedrock/us.anthropic.claude-haiku-5-5", "custom_llm_provider": "litellm_agent"}, False),
+        ({"model": "dotprompt/bedrock/us.anthropic.claude-haiku-5-5"}, False),
+        ({"model": "langfuse/bedrock/us.anthropic.claude-haiku-5-5"}, False),
+        ({"model": "litellm_agent/openai/gpt-6-luna"}, True),
+        ({"model": "dotprompt/openai/gpt-6-luna"}, True),
+    ],
+    ids=[
+        "agent_prefix_on_bedrock",
+        "agent_provider_on_bedrock",
+        "dotprompt_prefix_on_bedrock",
+        "langfuse_prefix_on_bedrock",
+        "agent_prefix_on_openai",
+        "dotprompt_prefix_on_openai",
+    ],
+)
+def test_a_prompt_managed_deployment_is_judged_by_the_provider_it_wraps(
+    param: str, agent_params: dict[str, str], is_allowed: bool
+) -> None:
+    check: Final = partial(
+        is_request_body_safe,
+        request_body={"model": "agent", param: "caller-chosen"},
+        general_settings={},
+        llm_router=Router(
+            model_list=[{"model_name": "agent", "litellm_params": {**agent_params, "aws_region_name": "us-east-1"}}]
+        ),
+        model="agent",
+        served_models=("agent",),
+    )
+    if is_allowed:
+        assert check() is True
+        return
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        check()
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize(
+    "placement",
+    [
+        lambda param: {param: None},
+        lambda param: {"extra_body": {param: None}},
+        lambda param: {"extra_body": json.dumps({param: "us-west-2"})},
+        lambda param: {"litellm_embedding_config": {param: "us-west-2"}},
+        lambda param: {"fallbacks": [{"model": "no-aws", param: "us-west-2"}]},
+        lambda param: {"router_settings_override": {"fallbacks": [{"model": "no-aws", param: "us-west-2"}]}},
+    ],
+    ids=["root", "extra_body", "extra_body_json", "embedding_config", "fallback_target", "override_fallback_target"],
+)
+def test_carries_aws_credential_or_region_finds_every_field_the_body_check_rejects(
+    param: str, placement: Callable[[str], dict[str, object]]
+) -> None:
+    assert carries_aws_credential_or_region({"model": "no-aws", **placement(param)}) is True
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"model": "no-aws", "api_base": "https://example.com"},
+        {"model": "no-aws", "metadata": {"aws_region_name": "us-west-2"}},
+        {"model": "no-aws", "litellm_metadata": {"aws_access_key_id": "tag"}},
+        {"model": "no-aws", "fallbacks": ["pinned-bedrock", {"pinned-bedrock": ["no-aws"]}]},
+    ],
+    ids=["other_field", "metadata", "litellm_metadata", "fallback_names"],
+)
+def test_carries_aws_credential_or_region_ignores_bodies_without_one(body: dict[str, object]) -> None:
+    assert carries_aws_credential_or_region(body) is False
+
+
+@pytest.mark.parametrize(
+    "serving_model, declared_provider, overrides",
+    [
+        (None, None, True),
+        ("openai/gpt-5.6", None, False),
+        ("bedrock/us.anthropic.claude-haiku-5-5", None, True),
+        ("langfuse/bedrock/us.anthropic.claude-haiku-5-5", "langfuse", True),
+        ("langfuse/openai/gpt-5.6", "langfuse", False),
+    ],
+    ids=[
+        "unknown_deployment",
+        "openai_deployment",
+        "bedrock_deployment",
+        "prompt_managed_bedrock_deployment",
+        "prompt_managed_openai_deployment",
+    ],
+)
+def test_aws_fields_count_as_client_overrides_unless_the_serving_deployment_ignores_them(
+    serving_model: str | None, declared_provider: str | None, overrides: bool
+) -> None:
+    deployment: Final = (
+        None
+        if serving_model is None
+        else Deployment(
+            model_name="served",
+            litellm_params=LiteLLM_Params(model=serving_model, custom_llm_provider=declared_provider),
+            model_info=ModelInfo(id="d"),
+        )
+    )
+
+    assert carries_client_side_overrides({"aws_region_name": "eu-west-1"}, serving_deployment=deployment) is overrides
+
+
+_VERTEX_TARGET_PARAMS: Final =("vertex_location", "vertex_project", "vertex_ai_location", "vertex_ai_project")
 
 
 def _vertex_pinned_router(configurable_clientside_auth_params: list[str]) -> Router:
@@ -5813,6 +7872,25 @@ class TestIsRequestBodySafeBlocksVertexTargetOverrides:
         with pytest.raises(ValueError, match=r"vertex_location|api_base"):
             is_request_body_safe(request_body, {}, router, model, route="/v1/chat/completions")
 
+    def test_claude_on_google_cloud_needs_the_vertex_opt_in(self) -> None:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "claude-gcp",
+                    "litellm_params": {"model": "anthropic_google_cloud/claude-haiku-5-5", "workspace_id": "wrkspc_1"},
+                }
+            ]
+        )
+
+        with pytest.raises(ValueError, match="vertex_project"):
+            is_request_body_safe(
+                {"model": "claude-gcp", "vertex_project": "other-project"},
+                {},
+                router,
+                "claude-gcp",
+                route="/v1/chat/completions",
+            )
+
     def test_many_fallback_entries_on_one_wildcard_are_checked_in_linear_time(self) -> None:
         router: Final = Router(
             model_list=[{"model_name": "*", "litellm_params": {"model": "openai/*", "api_key": "k"}}]
@@ -5889,6 +7967,7 @@ class TestIsRequestBodySafeBlocksVertexTargetOverrides:
         [
             "/openai/deployments/gemini-pinned/chat/completions",
             "/v1beta/models/gemini-pinned:generateContent",
+            "/v1/models/gemini-pinned:generateContent",
         ],
     )
     def test_model_named_in_the_route_needs_the_opt_in_too(self, route: str) -> None:
@@ -6135,6 +8214,16 @@ def test_get_model_from_request_vertex_ai_passthrough(request_data, route, expec
 
     model = get_model_from_request(request_data, route)
     assert model == expected_model
+
+
+def test_request_cannot_select_subscription_billing() -> None:
+    with pytest.raises(ValueError, match="anthropic_auth_type"):
+        is_request_body_safe(
+            request_body={"model": "anthropic/claude-sonnet-5-5", "anthropic_auth_type": "claude_subscription"},
+            general_settings={},
+            llm_router=None,
+            model="anthropic/claude-sonnet-5-5",
+        )
 
 
 @pytest.mark.parametrize(
@@ -6439,6 +8528,16 @@ def test_team_bucket_validation_preserves_the_authenticated_model_opt_in(opted_i
         enforce_team_s3_bucket_allowlist(body, {}, router, _TEAM_A_METADATA, team_id="team-one")
 
 
+@pytest.mark.parametrize("admits", [False, True])
+def test_team_bucket_validation_admits_a_stored_credential_name_only_for_a_proxy_admin(admits: bool) -> None:
+    body: Final = {"model": "chat", "litellm_credential_name": "team-b-key"}
+    if admits:
+        enforce_team_s3_bucket_allowlist(body, {}, None, None, admits_stored_credential_name=True)
+        return
+    with pytest.raises(HTTPException, match="litellm_credential_name"):
+        enforce_team_s3_bucket_allowlist(body, {}, None, None)
+
+
 def _rejection_for_team(body: Mapping[str, object], team_metadata: Mapping[str, object] | None) -> HTTPException:
     with pytest.raises(HTTPException) as rejection:
         _enforce_for_team(body, team_metadata)
@@ -6579,6 +8678,96 @@ async def test_auth_still_rejects_other_blocked_fields_on_the_upload_and_batch_c
         )
 
 
+_OAUTH_AUTHORIZE_PATH: Final = "/MS_Office/upstream/authorize"
+
+
+def _asgi_request(
+    path: str, query_string: bytes, body: bytes, *, extra_scope: Mapping[str, object] = MappingProxyType({})
+) -> Request:
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return Request(
+        {
+            "type": "http",
+            "method": "POST" if body else "GET",
+            "path": path,
+            "headers": [(b"content-type", b"application/json")] if body else [],
+            "query_string": query_string,
+            **extra_scope,
+        },
+        receive,
+    )
+
+
+async def _initial_body_check_admits(request: Request, monkeypatch: pytest.MonkeyPatch) -> bool:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"allow_client_side_credentials": False})
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    request_data: Final = populate_request_with_path_params(
+        request_data=await read_request_body(request), request=request
+    )
+    return await _auth_admits(request, request_data, request.url.path)
+
+
+@pytest.mark.asyncio
+async def test_auth_admits_oauth_query_credentials_on_a_user_defined_pass_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request: Final = _asgi_request(
+        _OAUTH_AUTHORIZE_PATH,
+        b"response_type=code&client_id=test-client",
+        b"",
+        extra_scope={"endpoint": _pass_through_endpoint()},
+    )
+    assert await _initial_body_check_admits(request, monkeypatch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query_string,body,extra_scope",
+    [
+        pytest.param(b"", b'{"client_id": "body-client"}', {}, id="body"),
+        pytest.param(b"client_id=query-client", b'{"client_id": "body-client"}', {}, id="body-and-query"),
+        pytest.param(b"", b"", {"path_params": {"client_id": "path-client"}}, id="path-param"),
+    ],
+)
+async def test_auth_still_rejects_non_query_credentials_on_a_user_defined_pass_through(
+    monkeypatch: pytest.MonkeyPatch, query_string: bytes, body: bytes, extra_scope: Mapping[str, object]
+) -> None:
+    request: Final = _asgi_request(
+        _OAUTH_AUTHORIZE_PATH, query_string, body, extra_scope={**extra_scope, "endpoint": _pass_through_endpoint()}
+    )
+    assert not await _initial_body_check_admits(request, monkeypatch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path,query_string",
+    [
+        ("/v1/chat/completions", b"client_id=test-client"),
+        ("/v1/vector_stores/vs_test/files", b"api_base=http://attacker.invalid/v1"),
+    ],
+)
+async def test_auth_still_rejects_query_credentials_on_native_routes(
+    monkeypatch: pytest.MonkeyPatch, path: str, query_string: bytes
+) -> None:
+    assert not await _initial_body_check_admits(_asgi_request(path, query_string, b""), monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_auth_rejects_query_credentials_on_a_pass_through_whose_body_was_never_parsed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"allow_client_side_credentials": False})
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    request: Final = _asgi_request(
+        _OAUTH_AUTHORIZE_PATH, b"client_id=test-client", b"", extra_scope={"endpoint": _pass_through_endpoint()}
+    )
+    request_data: Final = populate_request_with_path_params(request_data={}, request=request)
+    assert not await _auth_admits(request, request_data, _OAUTH_AUTHORIZE_PATH)
+
+
+@pytest.mark.parametrize("metadata_key", ["allowed_s3_buckets", "required_customer_headers"])
 @pytest.mark.parametrize(
     "role,stored,sent,refused",
     [
@@ -6589,15 +8778,15 @@ async def test_auth_still_rejects_other_blocked_fields_on_the_upload_and_batch_c
         (LitellmUserRoles.INTERNAL_USER, ["team-a-bucket"], ["team-a-bucket"], False),
     ],
 )
-def test_only_proxy_admins_change_a_teams_s3_bucket_list(
-    role: LitellmUserRoles, stored: list[str] | None, sent: list[str] | None, refused: bool
+def test_only_proxy_admins_change_protected_team_metadata(
+    metadata_key: str, role: LitellmUserRoles, stored: list[str] | None, sent: list[str] | None, refused: bool
 ) -> None:
     from litellm.proxy._types import UpdateTeamRequest
     from litellm.proxy.auth.auth_utils import enforce_batch_limits_are_admin_only
 
-    existing: Final = None if stored is None else {"allowed_s3_buckets": stored, "project": "x"}
+    existing: Final = None if stored is None else {metadata_key: stored, "project": "x"}
     request: Final = UpdateTeamRequest(
-        team_id="t1", metadata={"project": "x"} if sent is None else {"allowed_s3_buckets": sent, "project": "x"}
+        team_id="t1", metadata={"project": "x"} if sent is None else {metadata_key: sent, "project": "x"}
     )
     caller: Final = UserAPIKeyAuth(user_role=role, user_id="u1")
 
@@ -6611,7 +8800,87 @@ def test_only_proxy_admins_change_a_teams_s3_bucket_list(
             data=request, existing_metadata=existing, user_api_key_dict=caller, entity="team"
         )
     assert rejection.value.status_code == 403
-    assert "Only proxy admins can set allowed_s3_buckets on a team." in str(rejection.value.detail)
+    assert f"Only proxy admins can set {metadata_key} on a team." in str(rejection.value.detail)
+
+
+@pytest.mark.parametrize(
+    "role, stored, sent, refused",
+    [
+        (LitellmUserRoles.INTERNAL_USER, 2, None, True),
+        (LitellmUserRoles.INTERNAL_USER, 2, 10, True),
+        (LitellmUserRoles.INTERNAL_USER, None, 10, True),
+        (LitellmUserRoles.INTERNAL_USER, 2, 2, False),
+        (LitellmUserRoles.PROXY_ADMIN, 2, None, False),
+    ],
+    ids=["removes_the_cap", "raises_the_cap", "sets_a_cap", "resends_the_stored_cap", "proxy_admin_removes_the_cap"],
+)
+def test_only_a_proxy_admin_changes_a_keys_model_limit_max_borrow_multiple(
+    role: LitellmUserRoles, stored: int | None, sent: int | None, refused: bool
+) -> None:
+    from litellm.proxy._types import UpdateKeyRequest
+    from litellm.proxy.auth.auth_utils import enforce_batch_limits_are_admin_only
+
+    def metadata(multiple: int | None) -> dict[str, object]:
+        return {"project": "x"} if multiple is None else {"model_limit_max_borrow_multiple": multiple, "project": "x"}
+
+    request: Final = UpdateKeyRequest(key="sk-1", metadata=metadata(sent))
+    caller: Final = UserAPIKeyAuth(user_role=role, user_id="u1")
+
+    if not refused:
+        enforce_batch_limits_are_admin_only(
+            data=request, existing_metadata=metadata(stored), user_api_key_dict=caller, entity="key"
+        )
+        return
+    with pytest.raises(HTTPException) as rejection:
+        enforce_batch_limits_are_admin_only(
+            data=request, existing_metadata=metadata(stored), user_api_key_dict=caller, entity="key"
+        )
+    assert rejection.value.status_code == 403
+    assert "Only proxy admins can set model_limit_max_borrow_multiple on a key." in str(rejection.value.detail)
+
+
+@pytest.mark.parametrize(
+    "role, stored, sent, refused",
+    [
+        (LitellmUserRoles.INTERNAL_USER, None, {"gpt-5.5": 1000}, True),
+        (LitellmUserRoles.INTERNAL_USER, {"gpt-5.5": 1000}, {"gpt-5.5": 5000}, True),
+        (LitellmUserRoles.INTERNAL_USER, {"gpt-5.5": 1000}, None, True),
+        (LitellmUserRoles.INTERNAL_USER, {"gpt-5.5": 1000}, {"gpt-5.5": 1000}, False),
+        (LitellmUserRoles.PROXY_ADMIN, None, {"gpt-5.5": 1000}, False),
+    ],
+    ids=[
+        "sets_an_allocation",
+        "raises_the_allocation",
+        "removes_the_allocation",
+        "resends_the_stored_allocation",
+        "proxy_admin_sets_an_allocation",
+    ],
+)
+def test_only_a_proxy_admin_changes_a_teams_model_batch_enqueued_token_limit(
+    role: LitellmUserRoles, stored: dict[str, int] | None, sent: dict[str, int] | None, refused: bool
+) -> None:
+    from litellm.proxy._types import UpdateTeamRequest
+    from litellm.proxy.auth.auth_utils import enforce_batch_limits_are_admin_only
+
+    def metadata(allocation: dict[str, int] | None) -> dict[str, object]:
+        return (
+            {"project": "x"} if allocation is None else {"model_batch_enqueued_token_limit": allocation, "project": "x"}
+        )
+
+    request: Final = UpdateTeamRequest(team_id="t1", metadata=metadata(sent))
+    caller: Final = UserAPIKeyAuth(user_role=role, user_id="u1")
+
+    if not refused:
+        enforce_batch_limits_are_admin_only(
+            data=request, existing_metadata=metadata(stored), user_api_key_dict=caller, entity="team"
+        )
+        return
+    with pytest.raises(HTTPException) as rejection:
+        enforce_batch_limits_are_admin_only(
+            data=request, existing_metadata=metadata(stored), user_api_key_dict=caller, entity="team"
+        )
+    assert rejection.value.status_code == 403
+    assert "Only proxy admins can set model_batch_enqueued_token_limit on a team." in str(rejection.value.detail)
 
 
 def _request_with_content_length(content_length: int) -> Request:
@@ -6679,3 +8948,684 @@ def test_chatgpt_model_configuration_reaches_role_authorization(
                 model="",
                 route=inference_route,
             )
+
+
+def test_a_refusal_before_authentication_is_marked_and_raised_as_it_was() -> None:
+    refusal: Final = HTTPException(status_code=403, detail="Access forbidden: IP address 203.0.113.9 not allowed.")
+    with pytest.raises(HTTPException) as raised:
+        with refusals_fail_authentication():
+            raise refusal
+    assert raised.value is refusal
+    assert is_authentication_failure(refusal)
+    assert [frame.name for frame in traceback.extract_tb(refusal.__traceback__)] == [
+        "test_a_refusal_before_authentication_is_marked_and_raised_as_it_was"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("role", "stored", "top_level", "sent_metadata", "refused"),
+    [
+        (LitellmUserRoles.INTERNAL_USER, None, True, None, True),
+        (LitellmUserRoles.INTERNAL_USER, None, None, {"throttle_on_budget_exceeded": True}, True),
+        (LitellmUserRoles.INTERNAL_USER, False, None, {"throttle_on_budget_exceeded": True}, True),
+        (LitellmUserRoles.INTERNAL_USER, True, None, {"throttle_on_budget_exceeded": True}, False),
+        (LitellmUserRoles.INTERNAL_USER, True, True, None, False),
+        (LitellmUserRoles.INTERNAL_USER, None, False, {"throttle_on_budget_exceeded": False}, False),
+        (LitellmUserRoles.INTERNAL_USER, None, None, {"project": "x"}, False),
+        (LitellmUserRoles.INTERNAL_USER, None, None, None, False),
+        (LitellmUserRoles.PROXY_ADMIN, None, None, {"throttle_on_budget_exceeded": True}, False),
+        (LitellmUserRoles.PROXY_ADMIN, None, True, None, False),
+    ],
+)
+def test_only_proxy_admins_enable_budget_throttle_on_a_key(
+    role: LitellmUserRoles,
+    stored: bool | None,
+    top_level: bool | None,
+    sent_metadata: dict[str, object] | None,
+    refused: bool,
+) -> None:
+    from litellm.proxy._types import UpdateKeyRequest
+    from litellm.proxy.auth.auth_utils import enforce_budget_throttle_is_admin_only
+
+    fields: Final = {
+        **({} if top_level is None else {"throttle_on_budget_exceeded": top_level}),
+        **({} if sent_metadata is None else {"metadata": sent_metadata}),
+    }
+    request: Final = UpdateKeyRequest(key="k1", **fields)
+    caller: Final = UserAPIKeyAuth(user_role=role, user_id="u1")
+
+    if not refused:
+        enforce_budget_throttle_is_admin_only(data=request, stored_throttle=stored, user_api_key_dict=caller)
+        return
+    with pytest.raises(HTTPException) as rejection:
+        enforce_budget_throttle_is_admin_only(data=request, stored_throttle=stored, user_api_key_dict=caller)
+    assert rejection.value.status_code == 403
+    assert rejection.value.detail == {"error": "Only proxy admins can enable throttle_on_budget_exceeded on a key."}
+
+
+def _url_model_request(
+    *,
+    endpoint: object,
+    path_params: dict[str, object] | None = None,
+    query_params: dict[str, str] | None = None,
+    param_convertors: dict[str, object] | None = None,
+    scope_extra: dict[str, object] | None = None,
+) -> Request:
+    from types import SimpleNamespace
+    from urllib.parse import urlencode
+
+    route: Final = SimpleNamespace(param_convertors=param_convertors or {})
+    scope: Final[dict[str, object]] = {
+        "type": "http",
+        "method": "POST",
+        "path": "/",
+        "headers": [],
+        "query_string": urlencode(query_params or {}).encode(),
+        "path_params": path_params or {},
+        "endpoint": endpoint,
+        "route": route,
+        **(scope_extra or {}),
+    }
+    return Request(scope)
+
+
+@pytest.mark.parametrize(
+    ("endpoint_path", "param", "in_path", "route", "expected"),
+    [
+        (
+            "litellm.proxy.proxy_server:chat_completion",
+            "model",
+            True,
+            "/openai/deployments/forbidden-model/chat/completions",
+            ["allowed-model", "forbidden-model"],
+        ),
+        ("litellm.proxy.proxy_server:chat_completion", "model", False, "/chat/completions", ["allowed-model", "forbidden-model"]),
+        (
+            "litellm.proxy.proxy_server:completion",
+            "model",
+            True,
+            "/openai/deployments/forbidden-model/completions",
+            ["allowed-model", "forbidden-model"],
+        ),
+        (
+            "litellm.proxy.proxy_server:embeddings",
+            "model",
+            True,
+            "/openai/deployments/forbidden-model/embeddings",
+            ["allowed-model", "forbidden-model"],
+        ),
+        (
+            "litellm.proxy.proxy_server:async_queue_request",
+            "model",
+            True,
+            "/openai/deployments/forbidden-model/chat/completions",
+            ["allowed-model", "forbidden-model"],
+        ),
+        (
+            "litellm.proxy.image_endpoints.endpoints:image_generation",
+            "model",
+            True,
+            "/openai/deployments/forbidden-model/images/generations",
+            "forbidden-model",
+        ),
+        (
+            "litellm.proxy.image_endpoints.endpoints:image_edit_api",
+            "model",
+            True,
+            "/openai/deployments/forbidden-model/images/edits",
+            "forbidden-model",
+        ),
+        (
+            "litellm.proxy.google_endpoints.endpoints:google_generate_content",
+            "model_name",
+            True,
+            "/models/forbidden-model:generateContent",
+            "forbidden-model",
+        ),
+        (
+            "litellm.proxy.google_endpoints.endpoints:google_stream_generate_content",
+            "model_name",
+            True,
+            "/models/forbidden-model:streamGenerateContent",
+            "forbidden-model",
+        ),
+        (
+            "litellm.proxy.google_endpoints.endpoints:google_count_tokens",
+            "model_name",
+            True,
+            "/models/forbidden-model:countTokens",
+            "forbidden-model",
+        ),
+    ],
+)
+def test_get_model_from_request_includes_dispatched_url_model(
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint_path: str,
+    param: str,
+    in_path: bool,
+    route: str,
+    expected: str | list[str],
+) -> None:
+    import importlib
+
+    module_name, attr_name = endpoint_path.split(":")
+    endpoint: Final[object] = getattr(importlib.import_module(module_name), attr_name)
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    request: Final = _url_model_request(
+        endpoint=endpoint,
+        path_params={param: "forbidden-model"} if in_path else {},
+        query_params={} if in_path else {param: "forbidden-model"},
+        param_convertors={param: object()} if in_path else {},
+    )
+    models: Final = get_model_from_request(
+        request_data={"model": "allowed-model"},
+        route=route,
+        request=request,
+    )
+    assert models == expected
+
+
+def test_check_url_model_against_key_models_false_restores_prior_behavior(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_utils.http_parsing_utils import dispatched_url_model
+    from litellm.proxy.proxy_server import chat_completion
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", False)
+    request: Final = _url_model_request(
+        endpoint=chat_completion,
+        path_params={"model": "forbidden-model"},
+        param_convertors={"model": object()},
+    )
+    assert dispatched_url_model(request, "allowed-model") is None
+    models: Final = get_model_from_request(
+        request_data={"model": "allowed-model"},
+        route="/openai/deployments/forbidden-model/chat/completions",
+        request=request,
+    )
+    assert models == "allowed-model"
+
+
+def test_dispatched_url_model_uses_resolved_group_alias_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.constants import URL_MODEL_ALIAS_TARGET_SCOPE_KEY
+    from litellm.proxy.common_utils.http_parsing_utils import dispatched_url_model
+    from litellm.proxy.proxy_server import chat_completion
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    request: Final = _url_model_request(
+        endpoint=chat_completion,
+        path_params={"model": "alias-model"},
+        param_convertors={"model": object()},
+        scope_extra={URL_MODEL_ALIAS_TARGET_SCOPE_KEY: ("alias-model", "real-target-model")},
+    )
+    dispatched: Final = dispatched_url_model(request, "allowed-model")
+    assert dispatched is not None
+    assert dispatched.name == "alias-model"
+    assert dispatched.target == "real-target-model"
+    assert dispatched.group_alias == "applied"
+
+
+def test_dispatched_url_model_returns_none_when_completion_model_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.http_parsing_utils import dispatched_url_model
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    monkeypatch.setitem(proxy_server.general_settings, "completion_model", "forced-model")
+    request: Final = _url_model_request(
+        endpoint=proxy_server.chat_completion,
+        path_params={"model": "url-model"},
+        param_convertors={"model": object()},
+    )
+    assert dispatched_url_model(request, "body-model") is None
+
+
+def test_apply_model_name_aliases_applies_global_then_key_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_utils.http_parsing_utils import apply_model_name_aliases
+
+    monkeypatch.setattr(litellm, "model_alias_map", {"public-alias": "intermediate-model"})
+    key: Final = UserAPIKeyAuth(aliases={"intermediate-model": "final-model"})
+    assert apply_model_name_aliases("public-alias", key) == "final-model"
+    assert apply_model_name_aliases("unmapped-model", key) == "unmapped-model"
+
+
+@pytest.mark.asyncio
+async def test_can_key_call_model_allows_mixed_direct_and_access_group_grants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.auth import auth_checks
+
+    async def fake_access_group_models(access_group_ids: list[str], prisma_client: object = None) -> list[str]:
+        return ["url-model"] if access_group_ids == ["grp-1"] else []
+
+    monkeypatch.setattr(auth_checks, "get_models_from_access_groups", fake_access_group_models)
+    token: Final = UserAPIKeyAuth(models=["body-model"], access_group_ids=["grp-1"])
+    assert await auth_checks.can_key_call_model(
+        model=["body-model", "url-model"],
+        llm_model_list=None,
+        valid_token=token,
+        llm_router=None,
+    ) is True
+
+
+def test_get_model_from_request_bodyless_azure_route_uses_only_resolved_url_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.constants import URL_MODEL_ALIAS_TARGET_SCOPE_KEY
+    from litellm.proxy.proxy_server import chat_completion
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    request: Final = _url_model_request(
+        endpoint=chat_completion,
+        path_params={"model": "alias-model"},
+        param_convertors={"model": object()},
+        scope_extra={URL_MODEL_ALIAS_TARGET_SCOPE_KEY: ("alias-model", "real-target-model")},
+    )
+    assert (
+        get_model_from_request(
+            request_data={},
+            route="/openai/deployments/alias-model/chat/completions",
+            request=request,
+        )
+        == "real-target-model"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_data", [{}, {"model": "restricted"}], ids=["bodyless", "body_matches_target"])
+async def test_resolved_url_model_target_is_not_realiased_by_key_aliases(
+    monkeypatch: pytest.MonkeyPatch, request_data: dict[str, object]
+) -> None:
+    from litellm.constants import URL_MODEL_ALIAS_TARGET_SCOPE_KEY
+    from litellm.proxy.auth import auth_checks
+    from litellm.proxy.google_endpoints.endpoints import google_generate_content
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    request: Final = _url_model_request(
+        endpoint=google_generate_content,
+        path_params={"model_name": "entry"},
+        param_convertors={"model_name": object()},
+        scope_extra={URL_MODEL_ALIAS_TARGET_SCOPE_KEY: ("entry", "restricted")},
+    )
+    resolved: Final = get_model_from_request(
+        request_data=request_data,
+        route="/models/entry:generateContent",
+        request=request,
+    )
+    assert resolved == "restricted"
+
+    restricted_key: Final = UserAPIKeyAuth(models=["allowed"], aliases={"restricted": "allowed"})
+    with pytest.raises(ProxyException):
+        await auth_checks.can_key_call_model(
+            model=resolved,
+            llm_model_list=None,
+            valid_token=restricted_key,
+            llm_router=None,
+        )
+
+    allowed_key: Final = UserAPIKeyAuth(models=["restricted"], aliases={"restricted": "allowed"})
+    assert (
+        await auth_checks.can_key_call_model(
+            model=resolved,
+            llm_model_list=None,
+            valid_token=allowed_key,
+            llm_router=None,
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolve_per_request_model_group_alias_does_not_reapply_key_aliases() -> None:
+    from litellm.proxy.common_request_processing import resolve_per_request_model_group_alias
+    from litellm.router import Router
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "restricted", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>"}},
+            {"model_name": "other", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>"}},
+        ]
+    )
+    router_settings: Final[dict[str, object]] = {"model_group_alias": {"entry": "restricted"}}
+
+    allowed_key: Final = UserAPIKeyAuth(models=["restricted"], aliases={"restricted": "other"})
+    assert (
+        await resolve_per_request_model_group_alias(
+            requested_model="entry",
+            router_settings=router_settings,
+            user_api_key_dict=allowed_key,
+            llm_router=router,
+        )
+        == "restricted"
+    )
+
+    denied_key: Final = UserAPIKeyAuth(models=["other"], aliases={"restricted": "other"})
+    with pytest.raises(ProxyException):
+        await resolve_per_request_model_group_alias(
+            requested_model="entry",
+            router_settings=router_settings,
+            user_api_key_dict=denied_key,
+            llm_router=router,
+        )
+
+
+@pytest.mark.asyncio
+async def test_per_request_group_alias_accepts_grant_for_the_group_served_by_the_router() -> None:
+    from litellm.proxy.common_request_processing import resolve_per_request_model_group_alias
+    from litellm.router import Router
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "served", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>"}}
+        ],
+        model_group_alias={"regional": "served"},
+    )
+    target: Final = await resolve_per_request_model_group_alias(
+        requested_model="entry",
+        router_settings={"model_group_alias": {"entry": "regional"}},
+        user_api_key_dict=UserAPIKeyAuth(models=["entry", "served"]),
+        llm_router=router,
+    )
+    assert target == "regional"
+
+
+_SAP_KEY: Final = {
+    "url": "http://auth.invalid",
+    "clientid": "c",
+    "clientsecret": "s",
+    "serviceurls": {"AI_API_URL": "http://api.invalid"},
+}
+_SAP_KEY_TEXT: Final = json.dumps(_SAP_KEY)
+_GDC_KEY_TEXT: Final = json.dumps({"type": "gdch_service_account", "project": "p", "private_key": "k"})
+_OTHER_GOOGLE_KEY_TEXT: Final = json.dumps({"type": "service_account", "project": "p", "private_key": "k"})
+_CUSTOM_KEY_TEXT: Final = json.dumps({"project": "p", "region": "r"})
+_DOCUMENT_REFUSAL: Final = "api_key is not allowed in request body.*allow_client_side_credentials: true"
+_DOCUMENTS: Final = {
+    "sap-text": _SAP_KEY_TEXT,
+    "sap-dict": _SAP_KEY,
+    "sap-wrapped": json.dumps({"credentials": _SAP_KEY}),
+    "sap-double-encoded": json.dumps(_SAP_KEY_TEXT),
+    "sap-resource-group-only": json.dumps({"resource_group": "rg-other"}),
+    "gdc-text": _GDC_KEY_TEXT,
+    "google-service-account": _OTHER_GOOGLE_KEY_TEXT,
+    "custom": _CUSTOM_KEY_TEXT,
+    "empty-object": {},
+    "whitespace": '  {"project": "p"}  ',
+    "custom-double-encoded": json.dumps(_CUSTOM_KEY_TEXT),
+    "binary": _CUSTOM_KEY_TEXT.encode(),
+}
+_OPERATOR_KEY: Final = "operator-key"
+_DOCUMENT_DEPLOYMENTS: Final = (
+    {"model_name": "sap-grp", "litellm_params": {"model": "sap/gpt-4o", "api_key": _OPERATOR_KEY}},
+    {"model_name": "gdc-grp", "litellm_params": {"model": "gdc/model-a", "api_key": _OPERATOR_KEY}},
+    {"model_name": "openai-grp", "litellm_params": {"model": "openai/gpt-4o", "api_key": _OPERATOR_KEY}},
+    {
+        "model_name": "sap-opt-in",
+        "litellm_params": {"model": "sap/gpt-4o", "api_key": "k", "configurable_clientside_auth_params": ["api_key"]},
+    },
+    {
+        "model_name": "gdc-opt-in",
+        "litellm_params": {"model": "gdc/model-a", "api_key": "k", "configurable_clientside_auth_params": ["api_key"]},
+    },
+    {
+        "model_name": "openai-opt-in",
+        "litellm_params": {
+            "model": "openai/gpt-4o",
+            "api_key": "k",
+            "configurable_clientside_auth_params": ["api_key"],
+        },
+    },
+    {
+        "model_name": "openai-base-only",
+        "litellm_params": {
+            "model": "openai/gpt-4o",
+            "api_key": "k",
+            "configurable_clientside_auth_params": [{"api_base": ".*"}],
+        },
+    },
+)
+_NO_FALLBACKS: Final = "no-fallbacks"
+_OPT_IN_FALLS_BACK_TO_SAP: Final = "opt-in-falls-back-to-sap"
+_OPT_IN_FALLS_BACK_TO_OPTED_IN: Final = "opt-in-falls-back-to-opted-in"
+_OPT_IN_CONTEXT_WINDOW_FALLS_BACK_TO_SAP: Final = "opt-in-context-window-falls-back-to-sap"
+_OPT_IN_CONTENT_POLICY_FALLS_BACK_TO_SAP: Final = "opt-in-content-policy-falls-back-to-sap"
+_ROUTER_FALLBACKS: Final[dict[str, dict[str, object]]] = {
+    _OPT_IN_FALLS_BACK_TO_SAP: {"fallbacks": [{"openai-opt-in": ["sap-grp"]}]},
+    _OPT_IN_FALLS_BACK_TO_OPTED_IN: {"fallbacks": [{"openai-opt-in": ["sap-opt-in", "gdc-opt-in"]}]},
+    _OPT_IN_CONTEXT_WINDOW_FALLS_BACK_TO_SAP: {"context_window_fallbacks": [{"openai-opt-in": ["sap-grp"]}]},
+    _OPT_IN_CONTENT_POLICY_FALLS_BACK_TO_SAP: {"content_policy_fallbacks": [{"openai-opt-in": ["sap-grp"]}]},
+}
+_PROXY_WIDE_OPT_IN: Final = {"allow_client_side_credentials": True}
+
+
+def _document_router(kind: str | None) -> Router | None:
+    if kind is None:
+        return None
+    return Router(model_list=list(_DOCUMENT_DEPLOYMENTS), **_ROUTER_FALLBACKS.get(kind, {}))
+
+
+def _is_safe(body: Mapping[str, object], router: str | None, settings: Mapping[str, object]) -> bool:
+    return is_request_body_safe(
+        request_body=dict(body),
+        general_settings=dict(settings),
+        llm_router=_document_router(router),
+        model=str(body.get("model") or ""),
+    )
+
+
+def _assert_refused(body: Mapping[str, object], router: str | None, settings: Mapping[str, object]) -> None:
+    with pytest.raises(ValueError, match=_DOCUMENT_REFUSAL):
+        _is_safe(body, router, settings)
+
+
+_OTHER_MODEL_FALLBACK: Final = [{"model": "openai-grp", "custom_llm_provider": "openai"}]
+
+
+@pytest.mark.parametrize("document", _DOCUMENTS.values(), ids=_DOCUMENTS.keys())
+@pytest.mark.parametrize("router", [_NO_FALLBACKS, None])
+@pytest.mark.parametrize(
+    "routing",
+    [
+        {"model": "openai-grp"},
+        {"model": "sap-grp"},
+        {"model": "gdc-grp"},
+        {"model": "sap/gpt-4o"},
+        {"model": "model-a"},
+        {"model": ""},
+        {"model": None},
+        {},
+        {"model": "openai-grp", "fallbacks": _OTHER_MODEL_FALLBACK},
+        {"model": "openai-grp", "context_window_fallbacks": _OTHER_MODEL_FALLBACK},
+        {"model": "openai-grp", "content_policy_fallbacks": _OTHER_MODEL_FALLBACK},
+        {"model": "openai-grp", "router_settings_override": {"fallbacks": _OTHER_MODEL_FALLBACK}},
+    ],
+    ids=[
+        "non-provider-group",
+        "sap-group",
+        "gdc-group",
+        "sap-model-name",
+        "unknown-model",
+        "empty-model",
+        "null-model",
+        "no-model",
+        "fallbacks",
+        "context-window-fallbacks",
+        "content-policy-fallbacks",
+        "router-override-fallbacks",
+    ],
+)
+def test_a_credential_document_in_api_key_is_refused_whatever_the_model(
+    document: object, router: str | None, routing: Mapping[str, object]
+) -> None:
+    _assert_refused({**routing, "api_key": document}, router, {})
+
+
+@pytest.mark.parametrize("document", _DOCUMENTS.values(), ids=_DOCUMENTS.keys())
+@pytest.mark.parametrize(
+    ("routing", "router"),
+    [
+        ({"model": "openai-grp"}, _NO_FALLBACKS),
+        ({"model": "model-a"}, None),
+        ({}, _NO_FALLBACKS),
+        ({"model": None}, None),
+    ],
+)
+def test_a_credential_document_in_api_key_is_accepted_with_proxy_opt_in(
+    document: object, routing: Mapping[str, object], router: str | None
+) -> None:
+    assert _is_safe({**routing, "api_key": document}, router, _PROXY_WIDE_OPT_IN) is True
+
+
+@pytest.mark.parametrize("document", [_SAP_KEY_TEXT, _GDC_KEY_TEXT, _CUSTOM_KEY_TEXT], ids=["sap", "gdc", "custom"])
+@pytest.mark.parametrize(
+    ("routing", "router"),
+    [
+        ({"model": "openai-grp"}, _NO_FALLBACKS),
+        ({"model": "openai-opt-in"}, _NO_FALLBACKS),
+        ({"model": "sap-opt-in"}, _NO_FALLBACKS),
+        ({"model": "gdc-opt-in"}, _NO_FALLBACKS),
+        ({"model": "openai-opt-in", "fallbacks": ["sap-opt-in"]}, _NO_FALLBACKS),
+        ({"model": "openai-base-only"}, _NO_FALLBACKS),
+        ({"model": "model-a"}, _NO_FALLBACKS),
+        ({"model": None}, _NO_FALLBACKS),
+        ({}, _NO_FALLBACKS),
+        ({"model": "openai-opt-in"}, _OPT_IN_FALLS_BACK_TO_SAP),
+        ({"model": "openai-opt-in"}, _OPT_IN_FALLS_BACK_TO_OPTED_IN),
+        ({"model": "openai-opt-in", "fallbacks": ["sap-grp"]}, _NO_FALLBACKS),
+        ({"model": "openai-opt-in", "context_window_fallbacks": ["sap-grp"]}, _NO_FALLBACKS),
+        ({"model": "openai-opt-in", "content_policy_fallbacks": ["sap-grp"]}, _NO_FALLBACKS),
+        ({"model": "openai-opt-in", "fallbacks": [{"model": "gdc-grp"}]}, _NO_FALLBACKS),
+        ({"model": "openai-opt-in"}, _OPT_IN_CONTEXT_WINDOW_FALLS_BACK_TO_SAP),
+        ({"model": "openai-opt-in"}, _OPT_IN_CONTENT_POLICY_FALLS_BACK_TO_SAP),
+    ],
+    ids=[
+        "no-opt-in",
+        "opt-in-on-a-non-provider-group",
+        "opt-in-on-the-sap-group",
+        "opt-in-on-the-gdc-group",
+        "opt-in-on-the-group-and-its-fallback",
+        "opt-in-for-api-base-only",
+        "unknown-model",
+        "null-model",
+        "no-model",
+        "opt-in-does-not-cover-a-router-fallback-group",
+        "opt-in-on-all-router-groups",
+        "opt-in-does-not-cover-a-request-fallback-group",
+        "opt-in-does-not-cover-a-context-window-fallback-group",
+        "opt-in-does-not-cover-a-content-policy-fallback-group",
+        "opt-in-does-not-cover-a-fallback-target-group",
+        "opt-in-does-not-cover-a-router-context-window-fallback-group",
+        "opt-in-does-not-cover-a-router-content-policy-fallback-group",
+    ],
+)
+def test_the_per_group_opt_in_does_not_accept_a_credential_document(
+    document: str, routing: Mapping[str, object], router: str
+) -> None:
+    _assert_refused({**routing, "api_key": document}, router, {})
+
+
+@pytest.mark.parametrize("document", [_SAP_KEY_TEXT, _GDC_KEY_TEXT, _CUSTOM_KEY_TEXT], ids=["sap", "gdc", "custom"])
+def test_a_credential_document_with_a_null_body_model_is_refused_as_a_rejected_request(document: str) -> None:
+    with pytest.raises(ValueError, match=_DOCUMENT_REFUSAL):
+        is_request_body_safe(
+            request_body={"model": None, "api_key": document},
+            general_settings={},
+            llm_router=_document_router(_NO_FALLBACKS),
+            model=None,  # type: ignore[arg-type]  # the proxy passes the body's model as sent
+        )
+
+
+@pytest.mark.parametrize("document", [_SAP_KEY_TEXT, _GDC_KEY_TEXT, _CUSTOM_KEY_TEXT], ids=["sap", "gdc", "custom"])
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"allow_client_side_credentials": "true"},
+        {"allow_client_side_credentials": 1},
+        {"allow_client_side_credentials": False},
+        {},
+    ],
+    ids=["quoted-true", "integer", "false", "no-setting"],
+)
+def test_an_opt_in_setting_must_be_true_to_accept_a_credential_document(
+    document: str, settings: Mapping[str, object]
+) -> None:
+    _assert_refused({"model": "openai-grp", "api_key": document}, _NO_FALLBACKS, settings)
+
+
+@pytest.mark.parametrize("document", [_SAP_KEY_TEXT, _GDC_KEY_TEXT, _CUSTOM_KEY_TEXT], ids=["sap", "gdc", "custom"])
+@pytest.mark.parametrize(
+    "nest",
+    [
+        lambda document: {"metadata": {"api_key": document}},
+        lambda document: {"extra_body": {"api_key": document}},
+        lambda document: {"fallbacks": [{"model": "openai-grp", "api_key": document}]},
+        lambda document: {"router_settings_override": {"fallbacks": [{"model": "openai-grp", "api_key": document}]}},
+    ],
+    ids=["metadata", "extra-body", "fallback-target", "router-override-fallback-target"],
+)
+def test_a_credential_document_nested_in_the_request_is_refused_whatever_the_model(
+    document: str, nest: Callable[[str], dict[str, object]]
+) -> None:
+    _assert_refused({"model": "openai-grp", **nest(document)}, _NO_FALLBACKS, {})
+
+
+@pytest.mark.parametrize(
+    "api_key",
+    ["PLAIN_KEY_STUB", "1234", '"token"', "[]", "{opaque}", "", None, 7],
+    ids=["plain-key", "numeric-string", "quoted-token", "array", "malformed-json", "empty", "null", "number"],
+)
+@pytest.mark.parametrize("routing", [{"model": "sap-grp"}, {"model": "gdc-grp"}, {"model": None}, {}])
+def test_an_api_key_that_is_not_a_credential_document_is_accepted_for_any_model(
+    api_key: object, routing: Mapping[str, object]
+) -> None:
+    assert _is_safe({**routing, "api_key": api_key}, _NO_FALLBACKS, {"allow_client_side_credentials": False}) is True
+
+
+_SAP_KEY_NAMING_SERVER_FILES: Final = {
+    **_SAP_KEY,
+    "cert_file_path": "/server/cert.pem",
+    "key_file_path": "/server/key.pem",
+}
+_SERVER_FILE_DOCUMENTS: Final = {
+    "text": json.dumps(_SAP_KEY_NAMING_SERVER_FILES),
+    "dict": _SAP_KEY_NAMING_SERVER_FILES,
+    "double-encoded": json.dumps(json.dumps(_SAP_KEY_NAMING_SERVER_FILES)),
+    "key-file-only": json.dumps({**_SAP_KEY, "key_file_path": "/server/key.pem"}),
+    "binary": json.dumps(_SAP_KEY_NAMING_SERVER_FILES).encode(),
+}
+
+
+@pytest.mark.parametrize("document", _SERVER_FILE_DOCUMENTS.values(), ids=_SERVER_FILE_DOCUMENTS.keys())
+@pytest.mark.parametrize(
+    "nest",
+    [
+        lambda document: {"api_key": document},
+        lambda document: {"extra_body": {"api_key": document}},
+        lambda document: {"fallbacks": [{"model": "openai-grp", "api_key": document}]},
+        lambda document: {"user_config": {"model_list": [{"litellm_params": {"api_key": document}}]}},
+    ],
+    ids=["body", "extra-body", "fallback-target", "user-config"],
+)
+def test_a_credential_document_naming_server_files_is_refused_even_with_proxy_opt_in(
+    document: object, nest: Callable[[object], dict[str, object]]
+) -> None:
+    with pytest.raises(ValueError, match="cannot name certificate or key files"):
+        _is_safe({"model": "sap-grp", **nest(document)}, _NO_FALLBACKS, _PROXY_WIDE_OPT_IN)
+
+
+def test_a_request_without_an_api_key_is_accepted() -> None:
+    assert _is_safe({"model": "sap-grp", "messages": []}, _NO_FALLBACKS, {}) is True
+
+
+def test_is_request_body_safe_does_not_judge_the_deployment_params_an_admin_stores() -> None:
+    body: Final = {"model_name": "sap-new", "litellm_params": {"model": "sap/gpt-4o", "api_key": _SAP_KEY_TEXT}}
+
+    assert (
+        is_request_body_safe(request_body=body, general_settings={}, llm_router=None, model="", route="/model/new")
+        is True
+    )

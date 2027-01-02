@@ -11,7 +11,7 @@ import pytest
 import litellm
 from litellm.interactions.background_cost_polling import (
     _create_context,
-    _poll_intervals,
+    poll_intervals,
     _rebuild_logging_obj,
     BackgroundInteractionPollContext,
     InMemoryBackgroundSettlementStore,
@@ -25,6 +25,7 @@ from litellm.interactions.background_cost_polling import (
 )
 from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
+from litellm.litellm_core_utils.litellm_logging import resolve_vertex_location_for_cost
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.types.interactions import InteractionsAPIResponse
 from tests._support.clock_loops import AutojumpClockLoop
@@ -124,7 +125,7 @@ def _fetch_sequence(*responses):
     [(0.0, 0.002), (0.001, 0.0), (-1.0, 0.002), (0.0, 0.0)],
 )
 def test_poll_intervals_stops_instead_of_looping_on_a_non_positive_interval(initial, maximum):
-    intervals = list(islice(_poll_intervals(initial=initial, maximum=maximum, timeout=3600.0), 10))
+    intervals = list(islice(poll_intervals(initial=initial, maximum=maximum, timeout=3600.0), 10))
 
     assert len(intervals) < 10
     assert all(interval > 0 for interval in intervals)
@@ -807,7 +808,7 @@ def test_poll_intervals_double_up_to_the_cap_and_stay_inside_the_timeout():
     actually ships, so an off-by-one in the doubling or in the remaining-budget
     check cannot pass green.
     """
-    intervals = list(_poll_intervals(initial=5.0, maximum=60.0, timeout=3600.0))
+    intervals = list(poll_intervals(initial=5.0, maximum=60.0, timeout=3600.0))
 
     assert intervals[:6] == [5.0, 10.0, 20.0, 40.0, 60.0, 60.0]
     assert max(intervals) == 60.0
@@ -1114,6 +1115,15 @@ async def test_a_bill_settled_off_the_creating_worker_matches_the_creating_worke
 
     assert "team-a" in creator_row["request_tags"]
     assert rebuilt_row == creator_row
+
+
+def test_a_bill_settled_off_the_creating_worker_prices_the_vertex_location_the_create_was_sent_to(monkeypatch):
+    monkeypatch.setenv("VERTEXAI_LOCATION", "us-central1")
+    creator = _logging_obj(litellm_params={"vertex_location": "global"})
+
+    rebuilt = _rebuild_logging_obj(_create_context(creator, "vertex_ai"))
+
+    assert resolve_vertex_location_for_cost("vertex_ai", rebuilt.litellm_params, None, None) == "global"
 
 
 class _ClaimAnswersOnlyAfterTheLastFetch:

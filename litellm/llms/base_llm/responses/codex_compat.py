@@ -19,6 +19,11 @@ Codex also sends a ``web_search`` tool on every turn. api.openai.com runs that t
 itself; a backend with no server-side tools rejects the whole request over it, so
 the same providers drop the tool types their backend does not accept.
 
+Over a Responses WebSocket, Codex marks each turn of a Responses-Lite catalog model
+with a ``ws_request_header_x_openai_internal_codex_responses_lite`` entry in
+``client_metadata``. OpenAI and Azure read it, in any letter case, as that turn's request
+header, and a model that does not take Responses-Lite refuses the turn.
+
 Both helpers are pure transforms that report what they rewrote or dropped; callers
 do their own logging, so each provider keeps its own wording.
 """
@@ -35,6 +40,11 @@ from litellm.types.llms.openai import ResponseInputParam
 AGENT_MESSAGE_INPUT_ITEM_TYPE: Final = "agent_message"
 CONTEXT_COMPACTION_INPUT_ITEM_TYPE: Final = "context_compaction"
 LOCAL_SHELL_CALL_INPUT_ITEM_TYPE: Final = "local_shell_call"
+_CODEX_RESPONSES_LITE_METADATA_KEY: Final = "ws_request_header_x_openai_internal_codex_responses_lite"
+
+
+def is_codex_responses_lite_metadata_key(key: str) -> bool:
+    return key.lower() == _CODEX_RESPONSES_LITE_METADATA_KEY
 
 
 class _RewrittenOutputTextBlock(TypedDict):
@@ -60,12 +70,18 @@ class _RewrittenFunctionCallItem(TypedDict):
     arguments: ReadOnly[str]
 
 
+def _json_object(value: object) -> "Mapping[str, object] | None":
+    return value if isinstance(value, dict) else None
+
+
 def _agent_message_text(item: "Mapping[str, object]") -> str:
-    content: Final = item.get("content")
-    if not isinstance(content, list):
+    content: Final = as_object_list(item.get("content"))
+    if content is None:
         return ""
     return "".join(
-        str(block.get("text") or block.get("encrypted_content") or "") for block in content if isinstance(block, dict)
+        str(block.get("text") or block.get("encrypted_content") or "")
+        for block in map(_json_object, content)
+        if block is not None
     )
 
 
@@ -163,13 +179,17 @@ def drop_unsupported_tools(
 
     Returns the kept tools and the sorted set of dropped types.
     """
-    kept: Final = tuple(tool for tool in tools if not isinstance(tool, dict) or tool.get("type") in supported_types)
+    kept: Final = tuple(
+        tool
+        for tool in tools
+        if (tool_object := _json_object(tool)) is None or tool_object.get("type") in supported_types
+    )
     dropped_types: Final = tuple(
         sorted(
             frozenset(
-                str(tool.get("type"))
-                for tool in tools
-                if isinstance(tool, dict) and tool.get("type") not in supported_types
+                str(tool_object.get("type"))
+                for tool_object in map(_json_object, tools)
+                if tool_object is not None and tool_object.get("type") not in supported_types
             )
         )
     )

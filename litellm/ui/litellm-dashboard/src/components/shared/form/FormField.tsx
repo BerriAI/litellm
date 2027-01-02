@@ -18,6 +18,7 @@ export type FormFieldControlProps<
   id: string;
   "aria-invalid": true | undefined;
   "aria-describedby": string | undefined;
+  "aria-required": true | undefined;
 };
 
 export interface FormFieldProps<TFieldValues extends FieldValues, TName extends FieldPath<TFieldValues>> {
@@ -25,6 +26,7 @@ export interface FormFieldProps<TFieldValues extends FieldValues, TName extends 
   name: TName;
   label?: React.ReactNode;
   description?: React.ReactNode;
+  required?: boolean;
   orientation?: "vertical" | "horizontal" | "responsive";
   className?: string;
   children: (control: FormFieldControlProps<TFieldValues, TName>) => React.ReactNode;
@@ -35,6 +37,7 @@ export const FormField = <TFieldValues extends FieldValues, TName extends FieldP
   name,
   label,
   description,
+  required = false,
   orientation,
   className,
   children,
@@ -59,11 +62,22 @@ export const FormField = <TFieldValues extends FieldValues, TName extends FieldP
           id: controlId,
           "aria-invalid": invalid || undefined,
           "aria-describedby": describedBy,
+          "aria-required": required || undefined,
         };
 
         return (
           <Field orientation={orientation} data-invalid={invalid || undefined} className={className}>
-            {label !== undefined && <FieldLabel htmlFor={controlId}>{label}</FieldLabel>}
+            {label !== undefined &&
+              (required ? (
+                <div className="flex items-center gap-1">
+                  <FieldLabel htmlFor={controlId}>{label}</FieldLabel>
+                  <span aria-hidden="true" className="text-sm font-medium text-destructive">
+                    *
+                  </span>
+                </div>
+              ) : (
+                <FieldLabel htmlFor={controlId}>{label}</FieldLabel>
+              ))}
             {children(controlProps)}
             {description !== undefined && <FieldDescription id={descriptionId}>{description}</FieldDescription>}
             <FieldError id={errorId} errors={[fieldState.error]} />

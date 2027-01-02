@@ -1,3 +1,4 @@
+import { RequestLogTimeZone } from "../request/RequestLogTimeZone";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
@@ -99,6 +100,38 @@ describe("LogDetailContent", () => {
     expect(screen.getByText("Request Failed")).toBeInTheDocument();
     expect(screen.getByText("rate_limit")).toBeInTheDocument();
     expect(screen.getByText("Too many requests")).toBeInTheDocument();
+  });
+
+  it("should display provider_specific_fields in the error alert when present", () => {
+    render(
+      <LogDetailContent
+        logEntry={createLogEntry({
+          metadata: {
+            status: "failure",
+            error_information: {
+              error_code: "400",
+              error_message:
+                "The response was filtered due to the prompt triggering Azure OpenAI's content management policy.",
+              error_class: "ContentPolicyViolationError",
+              provider_specific_fields: {
+                innererror: {
+                  code: "ContentFiltered",
+                  content_filter_result: {
+                    jailbreak: { filtered: true, detected: true },
+                  },
+                },
+              },
+            },
+          },
+        })}
+      />,
+    );
+
+    const alert = screen.getByRole("alert");
+    expect(within(alert).getByText("Request Failed")).toBeInTheDocument();
+    expect(within(alert).getByText("Provider Details:")).toBeInTheDocument();
+    expect(within(alert).getByText(/ContentFiltered/)).toBeInTheDocument();
+    expect(within(alert).getByText(/"jailbreak"/)).toBeInTheDocument();
   });
 
   it("should display tags section when request_tags has entries", () => {
@@ -416,6 +449,29 @@ describe("LogDetailContent", () => {
     expect(screen.getByText("Response data not available")).toBeInTheDocument();
   });
 
+  it("should show a failed call's stored response next to its error in the JSON view", async () => {
+    const user = userEvent.setup();
+    render(
+      <LogDetailContent
+        logEntry={createLogEntry({
+          call_type: "call_mcp_tool",
+          response: { content: [{ type: "text", text: "order 4417 is locked by the warehouse" }], is_error: true },
+          metadata: {
+            status: "failure",
+            error_information: { error_message: "The MCP tool returned an error", error_class: "MCPToolResultError" },
+          },
+        })}
+      />,
+    );
+
+    await user.click(screen.getByRole("tab", { name: "JSON", exact: true }));
+    await user.click(screen.getByRole("tab", { name: "Response", exact: true }));
+
+    const responsePanel = screen.getByRole("tabpanel", { name: "Response" });
+    expect(within(responsePanel).getByText(/order 4417 is locked by the warehouse/)).toBeInTheDocument();
+    expect(within(responsePanel).getByText(/MCPToolResultError/)).toBeInTheDocument();
+  });
+
   it("should display Metadata section when metadata has keys", () => {
     render(
       <LogDetailContent
@@ -695,20 +751,19 @@ describe("LogDetailContent", () => {
     expect(within(retriesItem()).getByText("-")).toBeInTheDocument();
   });
 
-  it("should display start and end time in ISO format", () => {
-    render(
-      <LogDetailContent
-        logEntry={createLogEntry({
-          startTime: "2025-11-14T12:00:00.000Z",
-          endTime: "2025-11-14T12:00:01.500Z",
-        })}
-      />,
-    );
-
-    expect(screen.getByText("Start Time")).toBeInTheDocument();
-    expect(screen.getByText("End Time")).toBeInTheDocument();
-    const dateElements = screen.getAllByText((content) => content.includes("2025-11-14"));
-    expect(dateElements.length).toBeGreaterThanOrEqual(2);
+  it("renders the same start and end instants with the selected zone and accurate offset", () => {
+    vi.stubEnv("TZ", "America/Chicago");
+    try {
+      const detail = <LogDetailContent logEntry={createLogEntry()} />;
+      const view = render(<RequestLogTimeZone.Provider value="UTC">{detail}</RequestLogTimeZone.Provider>);
+      expect(screen.getByText("2025-11-14T00:00:00.000Z")).toBeInTheDocument();
+      expect(screen.getByText("2025-11-14T00:00:01.000Z")).toBeInTheDocument();
+      view.rerender(<RequestLogTimeZone.Provider value="local">{detail}</RequestLogTimeZone.Provider>);
+      expect(screen.getByText("2025-11-13T18:00:00.000-06:00")).toBeInTheDocument();
+      expect(screen.getByText("2025-11-13T18:00:01.000-06:00")).toBeInTheDocument();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("should display Vector Store Requests when vector store data exists", () => {

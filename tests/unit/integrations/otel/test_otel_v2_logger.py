@@ -10,42 +10,58 @@ import ast
 import asyncio
 import contextlib
 import contextvars
+import json
+import logging
 import os
 import re
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal, NoReturn
 from unittest.mock import patch
 
+import httpx
+import openai
 import pytest
+from fastapi import HTTPException
 
 pytest.importorskip("opentelemetry")
 
-from opentelemetry import trace  # noqa: E402
+from opentelemetry import baggage, trace  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
+from opentelemetry.context import attach  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
+from opentelemetry.sdk.trace import ReadableSpan  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E402
     InMemorySpanExporter,
 )
-from opentelemetry.trace import SpanKind  # noqa: E402
+from opentelemetry.trace import INVALID_SPAN, SpanKind  # noqa: E402
 from opentelemetry.trace.status import StatusCode  # noqa: E402
 
+import litellm  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
 from litellm._internal_context import (  # noqa: E402
     in_post_response_phase,
     post_response_phase,
     service_target,
 )
+from litellm.caching.caching import DualCache  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
 from litellm.constants import (  # noqa: E402
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
+    LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
     SESSION_ID_GENERATED_METADATA_KEY,
 )
+from litellm.exceptions import InternalServerError, NotFoundError, RateLimitError  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.otel import (  # noqa: E402
+    DEFAULT_BAGGAGE_METADATA_KEYS,
     GenAI,
     LiteLLM,
     OpenTelemetryV2Config,
 )
+from litellm.integrations.custom_logger import CustomLogger  # noqa: E402
 from litellm.integrations.otel.logger import OpenTelemetryV2  # noqa: E402
-from litellm.integrations.otel.model.config import CaptureMessageContent, ExporterSpec  # noqa: E402
+from litellm.litellm_core_utils.litellm_logging import UsageObservation  # noqa: E402
+from litellm.integrations.otel.model.config import CaptureMessageContent, ExporterOwner, ExporterSpec  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
 from litellm.integrations.otel.model.destination import OtelDestination  # noqa: E402
 from litellm.integrations.otel.model.spans import (  # noqa: E402
     LITELLM_PROXY_REQUEST_SPAN_NAME,
@@ -54,6 +70,7 @@ from litellm.integrations.otel.model.spans import (  # noqa: E402
 from litellm.integrations.otel.model.utils import to_ns, to_seconds  # noqa: E402
 from litellm.integrations.otel.plumbing import providers  # noqa: E402
 from litellm.integrations.otel.plumbing.context import (  # noqa: E402
+    request_trace_scope,
     reset_mcp_message_trace_carrier,
     reset_mcp_message_transport_span,
     set_mcp_message_trace_carrier,
@@ -61,6 +78,17 @@ from litellm.integrations.otel.plumbing.context import (  # noqa: E402
     set_request_destinations,
     set_request_root_span,
 )
+from litellm.llms.base_llm.chat.transformation import BaseLLMException  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
+from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
+from litellm.proxy.request_auth_context import (  # noqa: E402
+    REQUEST_AUTH,
+    RequestAuthSlot,
+    capture_request_auth,
+    set_request_auth,
+)
+from litellm.proxy.utils import ProxyLogging  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
 from litellm.types.utils import AUTOROUTER_CLASSIFIER_CALL_ORIGIN  # noqa: E402
 
 # --------------------------------------------------------------------------- #
@@ -126,8 +154,8 @@ def _kwargs(payload=None):
     }
 
 
-def _logger(legacy_compat=True, team_metadata_keys=None):
-    cfg = OpenTelemetryV2Config(
+def _logger(legacy_compat=True, team_metadata_keys=None, *, config: OpenTelemetryV2Config | None = None):
+    cfg = config or OpenTelemetryV2Config(
         exporter="in_memory",
         legacy_compat=legacy_compat,
         baggage_team_metadata_keys=team_metadata_keys or [],
@@ -154,6 +182,39 @@ def _emit_llm(logger, kwargs=None, *, ambient=None, fail=False):
 # --------------------------------------------------------------------------- #
 #  Time helpers
 # --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("call_metadata", "in_baggage", "expected"),
+    [
+        ({"user.id": "named-in-call"}, "in-baggage", "named-in-call"),
+        ({}, "in-baggage", "in-baggage"),
+        ({}, None, None),
+    ],
+    ids=["the-call-wins", "baggage-when-the-call-names-nobody", "neither"],
+)
+def test_an_sdk_call_names_its_user_in_the_call_or_in_the_baggage_around_it(
+    monkeypatch: pytest.MonkeyPatch, call_metadata: dict[str, str], in_baggage: str | None, expected: str | None
+) -> None:
+    exporter: Final = InMemorySpanExporter()
+    monkeypatch.setitem(providers._EXPORTER_FACTORIES, "sdk_mixpanel", lambda _spec: exporter)
+    cfg: Final = OpenTelemetryV2Config(
+        mapper_names=["genai", "mixpanel"],
+        exporters=[ExporterSpec(kind="sdk_mixpanel", owner=ExporterOwner.MIXPANEL)],
+    )
+    logger: Final = OpenTelemetryV2(
+        config=cfg, tracer_provider=providers.build_tracer_provider(cfg, use_simple_processor=True)
+    )
+
+    def emit() -> None:
+        if in_baggage is not None:
+            attach(baggage.set_baggage("user.id", in_baggage))
+        _emit_llm(logger, {**_kwargs(), "litellm_params": {"metadata": call_metadata}})
+
+    contextvars.copy_context().run(emit)
+
+    model_calls: Final = [span for span in exporter.get_finished_spans() if "gen_ai.operation.name" in span.attributes]
+    assert [span.attributes.get("user.id") for span in model_calls] == [expected]
 
 
 def test_to_ns_handles_datetime_and_float():
@@ -189,6 +250,159 @@ def test_async_log_success_event_emits_llm_call_span():
     assert not any(key.startswith("litellm.routing.") for key in span.attributes)
     # Success leaves status UNSET (semconv default), not forced OK.
     assert span.status.status_code is StatusCode.UNSET
+
+
+@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("boundary", [True, False])
+@pytest.mark.parametrize(
+    ("enabled", "model_group", "expected"),
+    [
+        (True, "support-bot", ("gpt-4o-mini", "support-bot")),
+        (True, None, ("gpt-4o-mini", None)),
+        (False, "support-bot", ("support-bot", None)),
+    ],
+    ids=["on", "on-without-a-group", "off"],
+)
+def test_provider_model_as_request_model_moves_the_group_to_its_own_attribute(
+    fail: bool, boundary: bool, enabled: bool, model_group: str | None, expected: tuple[str, str | None]
+) -> None:
+    logger, exporter = _logger(
+        config=OpenTelemetryV2Config(exporter="in_memory", provider_model_as_request_model=enabled)
+    )
+    payload: Final = _payload(model="openai/gpt-4o-mini", model_group=model_group)
+    kwargs: Final = {**_kwargs(payload), "model": "gpt-4o-mini", "api_call_start_time": datetime.now(timezone.utc)}
+    ambient: Final = logger.tracer.start_span("server") if boundary else None
+
+    _emit_llm(logger, kwargs, ambient=ambient, fail=fail)
+
+    (span,) = exporter.get_finished_spans()
+    assert (span.attributes[GenAI.REQUEST_MODEL], span.attributes.get("litellm.model_group")) == expected
+    assert span.name == f"chat {model_group or 'openai/gpt-4o-mini'}"
+    assert span.attributes[LiteLLM.PROVIDER_MODEL] == "openai/gpt-4o-mini"
+
+
+def test_provider_model_as_request_model_drops_the_prefix_a_sync_cache_hit_logs() -> None:
+    logger, exporter = _logger(config=OpenTelemetryV2Config(exporter="in_memory", provider_model_as_request_model=True))
+    kwargs: Final = {
+        **_kwargs(_payload(model="openai/gpt-4o-mini", model_group=None, cache_hit=True)),
+        "model": "openai/gpt-4o-mini",
+        "litellm_params": {"custom_llm_provider": "openai", "acompletion": False},
+    }
+
+    _emit_llm(logger, kwargs, ambient=None)
+
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes[GenAI.REQUEST_MODEL] == "gpt-4o-mini"
+
+
+def test_provider_model_as_request_model_keeps_the_known_name_of_a_failed_pass_through_call() -> None:
+    logger, exporter = _logger(config=OpenTelemetryV2Config(exporter="in_memory", provider_model_as_request_model=True))
+    kwargs: Final = {
+        **_kwargs(_payload(model="unknown", model_group="gemini-2.5-pro")),
+        "model": "unknown",
+        "api_call_start_time": datetime.now(timezone.utc),
+    }
+
+    _emit_llm(logger, kwargs, ambient=None, fail=True)
+
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes[GenAI.REQUEST_MODEL] == "gemini-2.5-pro"
+
+
+@pytest.mark.parametrize(
+    ("url", "body", "expected"),
+    [
+        ("https://api.anthropic.com/v1/messages", {"model": "claude-haiku-4-5"}, "claude-haiku-4-5"),
+        ("https://google.test/v1beta/models/gemini-flash-latest:generateContent", {}, "gemini-flash-latest"),
+        ("https://google.test/v1beta/models/gemini-flash-latest:x?alt=sse", {"model": "other"}, "gemini-flash-latest"),
+        ("https://google.test/v1beta/models/gemini-flash-latest:x/", {"model": "other"}, "gemini-flash-latest"),
+        ("https://custom.test/v1/chat", {"model": "models/foo"}, "models/foo"),
+        ("https://google.test/v1/publishers/anthropic/models/count-tokens:rawPredict", {"model": "claude"}, "claude"),
+        ("https://azure.test/openai/deployments/my-dep/chat/completions?api-version=1", {}, "my-dep"),
+        ("https://azure.test/openai/deployments/my-dep/chat/completions", {"model": "gpt-4o"}, "my-dep"),
+        ("https://openai.test/v1/models/ft:gpt-4o-mini:org::abc", {}, "served-model"),
+        ("https://custom.test/models/nova-lite-v1:0/chat?ref=/models/other:y", {"model": "nova"}, "nova"),
+        ("https://foundry.test/models/chat/completions", {}, "served-model"),
+        ("https://foundry.test/models/chat/completions", None, "served-model"),
+    ],
+    ids=[
+        "body",
+        "google-url",
+        "google-url-over-body",
+        "google-url-trailing-slash",
+        "prefix-on-another-host",
+        "vertex-count-tokens",
+        "azure-url",
+        "azure-url-over-body",
+        "fine-tuned-model-lookup",
+        "colon-in-another-host",
+        "no-model-sent",
+        "no-body",
+    ],
+)
+def test_provider_model_as_request_model_reports_the_model_a_pass_through_call_sent(
+    url: str, body: dict[str, str] | None, expected: str
+) -> None:
+    logger, exporter = _logger(config=OpenTelemetryV2Config(exporter="in_memory", provider_model_as_request_model=True))
+    kwargs: Final = {
+        **_kwargs(_payload(model="served-model", model_group="requested-group")),
+        "model": "served-model",
+        "passthrough_logging_payload": {"url": url, "request_body": body},
+    }
+
+    _emit_llm(logger, kwargs, ambient=None)
+
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes[GenAI.REQUEST_MODEL] == expected
+
+
+def test_provider_model_as_request_model_drops_the_models_prefix_a_gemini_body_carries() -> None:
+    logger, exporter = _logger(config=OpenTelemetryV2Config(exporter="in_memory", provider_model_as_request_model=True))
+    kwargs: Final = {
+        **_kwargs(_payload(model="served-model", model_group="requested-group")),
+        "model": "served-model",
+        "custom_llm_provider": "gemini",
+        "passthrough_logging_payload": {
+            "url": "https://google.test/v1beta/interactions",
+            "request_body": {"model": "models/gemini-flash-latest"},
+        },
+    }
+
+    _emit_llm(logger, kwargs, ambient=None)
+
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes[GenAI.REQUEST_MODEL] == "gemini-flash-latest"
+
+
+@pytest.mark.parametrize(
+    ("yaml_settings", "expected"),
+    [
+        ({}, True),
+        ({"provider_model_as_request_model": False}, False),
+        ({"LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL": "false"}, False),
+    ],
+    ids=["yaml-unset", "yaml-key", "yaml-env-name"],
+)
+def test_otel_callback_applies_yaml_provider_model_setting_to_reused_preset(
+    monkeypatch: pytest.MonkeyPatch, yaml_settings: dict[str, object], expected: bool
+) -> None:
+    import litellm
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+    from litellm.litellm_core_utils import litellm_logging
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "true")
+    monkeypatch.setenv("LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL", "true")
+    monkeypatch.setattr(litellm, "callback_settings", {"otel": yaml_settings})
+    preset, _ = _logger()
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [preset])
+    is_otel_v2_enabled.cache_clear()
+    try:
+        logger: Final = litellm_logging.init_custom_logger_compatible_class_at_startup("otel", None, None)
+    finally:
+        is_otel_v2_enabled.cache_clear()
+
+    assert logger is preset
+    assert preset.config.provider_model_as_request_model is expected
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -411,6 +625,44 @@ def test_async_log_failure_event_marks_error_status():
     assert span.attributes["error.type"] == "RateLimitError"
 
 
+@pytest.mark.parametrize("boundary", [True, False])
+def test_retried_call_emits_distinct_failure_spans_with_each_destination(boundary: bool) -> None:
+    logger, exporter = _logger()
+    root: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, "test root")
+    for index in range(3):
+        start: Final = 100.0 + index
+        kwargs: Final = {
+            **_kwargs(
+                _payload(
+                    status="failure",
+                    api_base=f"https://region-{index}.example/v1",
+                    error_information={"error_class": "ServiceUnavailableError", "error_message": f"outage-{index}"},
+                )
+            ),
+            "api_call_start_time": start,
+        }
+        if boundary:
+            with trace.use_span(root, end_on_exit=False):
+                logger.log_pre_api_call("gpt-4o", [], kwargs)
+        asyncio.run(logger.async_log_failure_event(kwargs, None, start, start + 0.5))
+        asyncio.run(logger.async_log_failure_event(kwargs, None, start, start + 0.5))
+    spans: Final = exporter.get_finished_spans()
+    assert len(spans) == 3
+    assert len({s.context.span_id for s in spans}) == 3
+    assert [s.attributes["server.address"] for s in spans] == [f"region-{i}.example" for i in range(3)]
+    assert [s.attributes["error.message"] for s in spans] == [f"outage-{i}" for i in range(3)]
+    assert all(s.status.status_code is StatusCode.ERROR for s in spans)
+    success_start: Final = 104.0
+    success_kwargs: Final = {**_kwargs(), "api_call_start_time": success_start}
+    with trace.use_span(root, end_on_exit=False):
+        logger.log_pre_api_call("gpt-4o", [], success_kwargs)
+    asyncio.run(logger.async_log_success_event(success_kwargs, None, success_start, success_start + 0.5))
+    success: Final = exporter.get_finished_spans()[-1]
+    assert success.start_time == to_ns(success_start)
+    assert success.status.status_code is not StatusCode.ERROR
+    root.end()
+
+
 def _logger_with_events(enable_events):
     from opentelemetry.sdk._logs.export import InMemoryLogExporter
 
@@ -511,9 +763,7 @@ def test_cache_hit_without_pre_call_emits_zero_cost_span():
         saved_cache_cost=0.002,
         cost_breakdown={"input_cost": 0.0, "output_cost": 0.0, "total_cost": 0.0, "tool_usage_cost": 0.0},
     )
-    asyncio.run(
-        logger.async_log_success_event(_kwargs(payload=payload), None, None, None)
-    )
+    asyncio.run(logger.async_log_success_event(_kwargs(payload=payload), None, None, None))
     (span,) = exporter.get_finished_spans()
     assert span.attributes[LiteLLM.CACHE_HIT] is True
     assert span.attributes[LiteLLM.SAVED_CACHE_COST] == 0.002
@@ -531,14 +781,28 @@ def test_cache_miss_span_reports_cache_hit_false():
     assert LiteLLM.SAVED_CACHE_COST not in span.attributes
 
 
+@pytest.mark.parametrize("used_client_oauth_token", (True, False))
+def test_llm_span_reports_whether_the_client_oauth_token_was_used(used_client_oauth_token: bool) -> None:
+    logger, exporter = _logger()
+    _emit_llm(logger, _kwargs(payload=_payload(metadata={"used_client_oauth_token": used_client_oauth_token})))
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes[LiteLLM.USED_CLIENT_OAUTH_TOKEN] is used_client_oauth_token
+
+
+@pytest.mark.parametrize("metadata", ({}, {"used_client_oauth_token": None}), ids=("missing", "none"))
+def test_llm_span_omits_the_client_oauth_token_attribute_when_unknown(metadata: dict[str, object]) -> None:
+    logger, exporter = _logger()
+    _emit_llm(logger, _kwargs(payload=_payload(metadata=metadata)))
+    (span,) = exporter.get_finished_spans()
+    assert LiteLLM.USED_CLIENT_OAUTH_TOKEN not in span.attributes
+
+
 def test_cache_miss_without_pre_call_still_emits_no_span():
     """The cache-hit relaxation is not a general loosening: a success callback
     with no ``pre_call`` carrier and no cache hit still emits nothing."""
     logger, exporter = _logger()
     payload: Final = _payload(cache_hit=False, response_cost=0.002)
-    asyncio.run(
-        logger.async_log_success_event(_kwargs(payload=payload), None, None, None)
-    )
+    asyncio.run(logger.async_log_success_event(_kwargs(payload=payload), None, None, None))
     assert exporter.get_finished_spans() == ()
 
 
@@ -1530,7 +1794,8 @@ def test_async_post_call_failure_hook_skips_a_transport_that_already_answered():
     assert "error.type" not in by_id[answered.get_span_context().span_id].attributes
 
 
-def test_record_error_attributes_on_span_decorates_without_ending():
+@pytest.mark.parametrize("passed_auth", (True, False))
+def test_record_error_attributes_on_span_decorates_without_ending(passed_auth):
     """PATH A: a failure that dies before any LLM-call span (malformed body,
     validation) is stamped onto the instrumentor-owned SERVER span. The method must
     not end the span, and must pin error.code to the real response status (not the
@@ -1540,9 +1805,14 @@ def test_record_error_attributes_on_span_decorates_without_ending():
     into a JSONResponse), so nothing else marks the span as failed; the status and
     the exception event have to come from here or the trace shows the error message
     on an otherwise successful-looking request."""
+    from litellm.proxy._types import UserAPIKeyAuth
+
     logger, exporter = _logger()
     server = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
-    logger.record_error_attributes_on_span(server, _proxy_exc("Invalid JSON body", 400), 422)
+    with capture_request_auth(RequestAuthSlot()):
+        if passed_auth:
+            set_request_auth(UserAPIKeyAuth())
+        logger.record_error_attributes_on_span(server, _proxy_exc("Invalid JSON body", 400), 422)
     assert server.is_recording()
     server.end()
     (span,) = exporter.get_finished_spans()
@@ -1572,6 +1842,400 @@ def test_record_error_attributes_on_span_does_not_duplicate_an_already_stamped_e
     assert [e.name for e in span.events] == ["exception"]
     assert span.attributes["litellm.provider.error.code"] == "400"
     assert span.status.status_code is StatusCode.ERROR
+
+
+class _ReplacesTheError(CustomLogger):
+    def __init__(self, replacement: HTTPException | None) -> None:
+        super().__init__()
+        self.replacement: Final = replacement
+
+    async def async_post_call_failure_hook(self, *_: object, **__: object) -> HTTPException | None:
+        return self.replacement
+
+
+async def _fail_provider_call(
+    logger: OpenTelemetryV2,
+    error: Exception,
+    call_id: str,
+    details: Mapping[str, object] = MappingProxyType({}),
+    on_retry: bool = False,
+) -> None:
+    kwargs: Final = {
+        "exception": error,
+        "litellm_call_id": call_id,
+        "current_attempt_api_call_start_time": datetime.now(timezone.utc),
+        **details,
+    }
+    if on_retry:
+        await logger.async_log_failed_attempt(kwargs, None, None)
+        return
+    await logger.async_log_failure_event(kwargs=kwargs, response_obj=None, start_time=None, end_time=None)
+
+
+def _answered_server_span(
+    original: Exception,
+    *,
+    passed_auth: bool = True,
+    replacement: HTTPException | None = None,
+    returned_by_route: bool = False,
+    failed_provider_call: str | None = "the-request",
+    route_type: str | None = None,
+    call_details: Mapping[str, object] = MappingProxyType({}),
+    on_retry: bool = False,
+) -> tuple[ReadableSpan, ProxyException]:
+    """The server span and client-facing error after ``original`` fails a request, through the proxy's real error path."""
+    logger, exporter = _logger()
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    auth: Final = UserAPIKeyAuth()
+
+    hooks: Final = ProxyLogging(user_api_key_cache=DualCache())
+    data: Final = {"litellm_call_id": "the-request"}
+
+    async def fail() -> ProxyException:
+        try:
+            raise original
+        except Exception as error:
+            if failed_provider_call is not None:
+                await _fail_provider_call(logger, error, failed_provider_call, call_details, on_retry)
+            if returned_by_route:
+                await hooks.post_call_failure_hook(user_api_key_dict=auth, original_exception=error, request_data=data)
+                unraised: Final = ProxyException(message=str(error), type="error", param=None, code=529)
+                logger.record_error_attributes_on_span(server, unraised, 529)
+                return unraised
+            with pytest.raises(ProxyException) as raised:
+                await ProxyBaseLLMRequestProcessing(data=data, route_type=route_type).handle_llm_api_exception(
+                    e=error, user_api_key_dict=auth, proxy_logging_obj=hooks
+                )
+        logger.record_error_attributes_on_span(server, raised.value, int(raised.value.code))
+        return raised.value
+
+    with (
+        patch.object(litellm, "callbacks", [logger, _ReplacesTheError(replacement)]),
+        capture_request_auth(RequestAuthSlot()),
+    ):
+        if passed_auth:
+            set_request_auth(auth)
+        answered: Final = asyncio.run(fail())
+    server.end()
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["litellm.provider.error.code"] == answered.code
+    assert span.status.status_code is StatusCode.ERROR
+    assert [e.attributes["exception.type"] for e in span.events] == [type(original).__name__]
+    return span, answered
+
+
+@pytest.mark.parametrize("returned_by_route", (True, False))
+@pytest.mark.parametrize("llm_provider", ("openai", None))
+@pytest.mark.parametrize("passed_auth", (True, False))
+def test_server_span_keeps_the_provider_error_class_once_auth_passed(
+    passed_auth: bool, llm_provider: str | None, returned_by_route: bool
+) -> None:
+    """LIT-12414: the exception handler sees the ``ProxyException`` built around the
+    provider's error, and used to overwrite the class the failure hook had stamped."""
+    span, answered = _answered_server_span(
+        RateLimitError(message="slow down", llm_provider=llm_provider, model="gpt-5.4-nano"),
+        passed_auth=passed_auth,
+        returned_by_route=returned_by_route,
+    )
+    assert span.attributes["error.type"] == ("RateLimitError" if passed_auth else "ProxyException")
+    assert span.attributes["error.message"] == answered.message
+
+
+@pytest.mark.parametrize(
+    "reply", ({"httpx_response": httpx.Response(429)}, {"httpx_response": httpx.Response(200), "stream": True})
+)
+def test_server_span_keeps_the_provider_error_class_when_the_reply_carried_the_error(reply: dict[str, object]) -> None:
+    span, _ = _answered_server_span(
+        RateLimitError(message="slow down", llm_provider="anthropic", model="claude-haiku-5-5"), call_details=reply
+    )
+    assert span.attributes["error.type"] == "RateLimitError"
+
+
+def test_server_span_keeps_the_provider_error_class_of_a_failed_retry() -> None:
+    span, _ = _answered_server_span(
+        RateLimitError(message="slow down", llm_provider="openai", model="gpt-5.4-nano"), on_retry=True
+    )
+    assert span.attributes["error.type"] == "RateLimitError"
+
+
+def test_server_span_keeps_the_provider_error_class_when_the_route_answers_an_overload_with_another_status() -> None:
+    span, answered = _answered_server_span(_overloaded(), route_type="acompletion")
+    assert answered.code == "503"
+    assert span.attributes["error.type"] == "InternalServerError"
+
+
+def test_server_span_the_hook_did_not_stamp_describes_the_error_the_handler_got() -> None:
+    logger, exporter = _logger()
+    hooked: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    unstamped: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(hooked)
+    auth: Final = UserAPIKeyAuth()
+    original: Final = BaseLLMException(status_code=429, message="slow down")
+    answered: Final = ProxyException(message="slow down", type="error", param=None, code=429)
+    answered.__cause__ = original
+    with capture_request_auth(RequestAuthSlot()):
+        set_request_auth(auth)
+        asyncio.run(_fail_provider_call(logger, original, "the-request"))
+        asyncio.run(
+            logger.async_post_call_failure_hook(
+                request_data={"litellm_call_id": "the-request"}, original_exception=original, user_api_key_dict=auth
+            )
+        )
+        logger.record_error_attributes_on_span(unstamped, answered, 429)
+    unstamped.end()
+    (span,) = exporter.get_finished_spans()
+    assert (span.attributes["error.type"], span.attributes["error.message"]) == ("ProxyException", "slow down")
+
+
+@pytest.mark.parametrize(
+    "original",
+    (
+        BaseLLMException(status_code=404, message="no such file"),
+        openai.NotFoundError(
+            "no such file", response=httpx.Response(404, request=httpx.Request("GET", "https://x")), body=None
+        ),
+    ),
+)
+def test_server_span_keeps_a_provider_error_litellm_did_not_map(original: Exception) -> None:
+    span, _ = _answered_server_span(original)
+    assert span.attributes["error.type"] == type(original).__name__
+
+
+@pytest.mark.parametrize("returned_by_route", (True, False))
+@pytest.mark.parametrize(
+    "call_details",
+    (
+        pytest.param({"current_attempt_api_call_start_time": None}, id="refused-before-the-call"),
+        pytest.param({LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL: True}, id="refused-by-the-proxy"),
+        pytest.param({"_accounting_usage_observed": UsageObservation.KNOWN}, id="failed-after-the-answer-was-priced"),
+        pytest.param({"httpx_response": httpx.Response(200)}, id="failed-after-the-provider-replied"),
+    ),
+)
+def test_server_span_of_a_failure_that_is_not_the_providers_does_not_blame_the_provider(
+    call_details: Mapping[str, object], returned_by_route: bool
+) -> None:
+    span, answered = _answered_server_span(
+        RateLimitError(message="Model rate limit exceeded", llm_provider="openai", model="gpt-5.4-nano"),
+        returned_by_route=returned_by_route,
+        call_details=call_details,
+    )
+    assert span.attributes["error.type"] == "ProxyException"
+    assert span.attributes["error.message"] == answered.message
+
+
+def _overloaded() -> InternalServerError:
+    return InternalServerError(
+        message="Overloaded", llm_provider="anthropic", model="claude-haiku-5-5", provider_status_code=529
+    )
+
+
+def _judge_not_found() -> NotFoundError:
+    return NotFoundError(message="no such judge", llm_provider="openai", model="judge")
+
+
+@pytest.mark.parametrize("returned_by_route", (True, False))
+@pytest.mark.parametrize("judge_error", (_judge_not_found, _overloaded))
+def test_server_span_of_a_guardrails_own_failed_model_call_does_not_blame_the_requests_provider(
+    judge_error: Callable[[], Exception], returned_by_route: bool
+) -> None:
+    span, answered = _answered_server_span(
+        judge_error(),
+        returned_by_route=returned_by_route,
+        failed_provider_call="the-guardrails-judge",
+        route_type="acompletion",
+    )
+    assert span.attributes["error.type"] == type(answered).__name__
+    assert span.attributes["error.message"] == answered.message
+
+
+def _provider(status: int) -> openai.AsyncOpenAI:
+    message: Final = {"role": "assistant", "content": "hi"}
+    reply: Final = {
+        "id": "c",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "m",
+        "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+    transport: Final = httpx.MockTransport(lambda _: httpx.Response(status, json=reply))
+    return openai.AsyncOpenAI(api_key="x", http_client=httpx.AsyncClient(transport=transport), max_retries=0)
+
+
+class _RejectsTheAnswer(CustomGuardrail):
+    async def async_post_call_success_deployment_hook(
+        self, request_data: dict[str, object], response: object, call_type: object
+    ) -> None:
+        raise _judge_not_found()
+
+
+class _AsksAJudgeFirst(CustomGuardrail):
+    async def async_pre_call_deployment_hook(self, kwargs: dict[str, object], call_type: object) -> None:
+        if kwargs["litellm_call_id"] == "the-request":
+            await litellm.acompletion(
+                model="openai/judge",
+                messages=[{"role": "user", "content": "ok?"}],
+                client=_provider(200),
+                litellm_call_id="the-judge",
+            )
+
+
+def _rejects_every_answer(_: str) -> bool:
+    return False
+
+
+def _server_span_after_a_routed_call_fails(
+    provider_status: int, callbacks: Sequence[CustomGuardrail], rules: Sequence[Callable[[str], bool]] = ()
+) -> tuple[ReadableSpan, ProxyException]:
+    logger, exporter = _logger()
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    auth: Final = UserAPIKeyAuth()
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "m", "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "x"}}],
+        num_retries=0,
+    )
+
+    async def fail() -> ProxyException:
+        try:
+            await router.acompletion(
+                model="m",
+                messages=[{"role": "user", "content": "hi"}],
+                client=_provider(provider_status),
+                litellm_call_id="the-request",
+            )
+        except Exception as error:
+            with pytest.raises(ProxyException) as raised:
+                await ProxyBaseLLMRequestProcessing(data={"litellm_call_id": "the-request"}).handle_llm_api_exception(
+                    e=error, user_api_key_dict=auth, proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache())
+                )
+            logger.record_error_attributes_on_span(server, raised.value, int(raised.value.code))
+            return raised.value
+        raise AssertionError("the call did not fail")
+
+    with (
+        patch.object(litellm, "callbacks", [logger, *callbacks]),
+        patch.object(litellm, "post_call_rules", list(rules)),
+        capture_request_auth(RequestAuthSlot()),
+    ):
+        set_request_auth(auth)
+        answered: Final = asyncio.run(fail())
+    server.end()
+    (span,) = (s for s in exporter.get_finished_spans() if s.name == LITELLM_PROXY_REQUEST_SPAN_NAME)
+    return span, answered
+
+
+@pytest.mark.parametrize(
+    ("callbacks", "rules"),
+    (
+        pytest.param((_RejectsTheAnswer(guardrail_name="judge"),), (), id="guardrail-on-the-deployment"),
+        pytest.param((), (_rejects_every_answer,), id="post-call-rule"),
+        pytest.param(
+            (_AsksAJudgeFirst(guardrail_name="first"), _RejectsTheAnswer(guardrail_name="judge")), (), id="both-ends"
+        ),
+    ),
+)
+def test_server_span_of_an_answer_litellm_rejects_does_not_blame_the_provider(
+    callbacks: Sequence[CustomGuardrail], rules: Sequence[Callable[[str], bool]]
+) -> None:
+    span, answered = _server_span_after_a_routed_call_fails(200, callbacks, rules)
+    assert span.attributes["error.type"] == type(answered).__name__
+    assert span.attributes["error.message"] == answered.message
+
+
+def test_server_span_names_the_provider_error_after_a_guardrails_own_model_call_was_answered() -> None:
+    span, _ = _server_span_after_a_routed_call_fails(429, (_AsksAJudgeFirst(guardrail_name="first"),))
+    assert span.attributes["error.type"] == "RateLimitError"
+
+
+@pytest.mark.parametrize(
+    ("failed_call", "expected"), (("the-request", "NotFoundError"), ("the-judge", "ProxyException"))
+)
+def test_server_span_of_a_failure_reported_after_it_was_handled_names_only_the_requests_own_provider_error(
+    failed_call: str, expected: str
+) -> None:
+    logger, exporter = _logger()
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    auth: Final = UserAPIKeyAuth()
+    original: Final = _judge_not_found()
+    answered: Final = ProxyException(message="no such judge", type="error", param=None, code=404)
+    answered.__cause__ = original
+    with capture_request_auth(RequestAuthSlot()):
+        set_request_auth(auth)
+        asyncio.run(_fail_provider_call(logger, original, failed_call))
+        asyncio.run(
+            logger.async_post_call_failure_hook(
+                request_data={"litellm_call_id": "the-request"}, original_exception=original, user_api_key_dict=auth
+            )
+        )
+        logger.record_error_attributes_on_span(server, answered, 404)
+    server.end()
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["error.type"] == expected
+
+
+def test_server_span_of_a_guardrail_that_wraps_its_own_failed_model_call_describes_the_error_the_handler_got() -> None:
+    logger, exporter = _logger()
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    auth: Final = UserAPIKeyAuth()
+    judge_error: Final = _judge_not_found()
+    wrapped: Final = ProxyException(message="judge is down", type="error", param=None, code=500)
+    wrapped.__cause__ = judge_error
+    with capture_request_auth(RequestAuthSlot()):
+        set_request_auth(auth)
+        asyncio.run(_fail_provider_call(logger, judge_error, "the-judge"))
+        asyncio.run(
+            logger.async_post_call_failure_hook(
+                request_data={"litellm_call_id": "the-request"},
+                original_exception=wrapped,
+                user_api_key_dict=auth,
+                traceback_str="the hook's traceback",
+            )
+        )
+        with pytest.raises(ProxyException) as answered:
+            raise wrapped
+        logger.record_error_attributes_on_span(server, answered.value, 500)
+    server.end()
+    (span,) = exporter.get_finished_spans()
+    assert "the hook's traceback" not in span.attributes.values()
+
+
+def _guardrail_block() -> HTTPException:
+    return HTTPException(400, {"error": "Blocked by policy blocker", "guardrail_name": "blocker"})
+
+
+def _own_rate_limit() -> HTTPException:
+    return ProxyRateLimitError(
+        detail={"error": "Key over its limit", "guardrail_name": "blocker"}, llm_provider="openai"
+    )
+
+
+@pytest.mark.parametrize(
+    ("refusal", "failed_provider_call"),
+    ((_guardrail_block, None), (_guardrail_block, "the-request"), (_own_rate_limit, None)),
+)
+def test_server_span_of_a_proxy_refusal_carries_the_message_and_fields_the_client_got(
+    refusal: Callable[[], HTTPException], failed_provider_call: str | None
+) -> None:
+    span, answered = _answered_server_span(refusal(), failed_provider_call=failed_provider_call)
+    assert span.attributes["error.type"] == "ProxyException"
+    assert span.attributes["error.message"] == span.status.description == answered.message
+    assert not answered.message.startswith(("400", "429", "litellm."))
+    fields = json.loads(span.attributes["litellm.provider.error.provider_specific_fields"])
+    assert fields["guardrail_name"] == "blocker"
+
+
+def test_server_span_describes_the_error_a_failure_callback_put_in_place_of_the_providers() -> None:
+    span, answered = _answered_server_span(
+        RateLimitError(message="slow down", llm_provider="openai", model="gpt-5.4-nano"),
+        replacement=HTTPException(400, "Request blocked by policy"),
+    )
+    assert (answered.code, answered.message) == ("400", "Request blocked by policy")
+    assert span.attributes["error.type"] == "ProxyException"
+    assert span.attributes["error.message"] == span.status.description == "Request blocked by policy"
 
 
 def test_record_error_attributes_on_span_ignores_below_400_and_missing_span():
@@ -1791,6 +2455,94 @@ def test_pre_call_hook_seeds_baggage_onto_server_and_child_spans():
         for s in (redis, srv)
         for k in s.attributes
     )
+
+
+_KEY_IDENTITY_ATTRIBUTES: Final = frozenset(
+    {
+        LiteLLM.TEAM_ID,
+        LiteLLM.TEAM_ALIAS,
+        LiteLLM.TEAM_METADATA,
+        LiteLLM.KEY_HASH,
+        LiteLLM.END_USER,
+        f"{LiteLLM.METADATA_PREFIX}team_id",
+        f"{LiteLLM.METADATA_PREFIX}team_alias",
+    }
+)
+
+
+def _key_identity_attributes(span: ReadableSpan) -> frozenset[str]:
+    return frozenset(
+        key
+        for key in span.attributes
+        if key in _KEY_IDENTITY_ATTRIBUTES or key.startswith(f"{LiteLLM.METADATA_PREFIX}user_api_key")
+    )
+
+
+@pytest.mark.parametrize("opened_at_provider_handoff", [True, False])
+def test_redact_user_api_key_info_keeps_key_identity_off_every_span(
+    monkeypatch: pytest.MonkeyPatch, opened_at_provider_handoff: bool
+) -> None:
+    import litellm
+
+    class _EndUserAuth(_Auth):
+        org_id = "o1"
+        end_user_id = "eu1"
+
+    monkeypatch.setattr(litellm, "redact_user_api_key_info", True)
+    logger, exporter = _logger(
+        config=OpenTelemetryV2Config(
+            exporter="in_memory",
+            baggage_promoted_keys=[
+                LiteLLM.TEAM_ID,
+                LiteLLM.TEAM_ALIAS,
+                LiteLLM.TEAM_METADATA,
+                LiteLLM.KEY_HASH,
+                LiteLLM.END_USER,
+                GenAI.REQUEST_MODEL,
+            ],
+            baggage_team_metadata_keys=["tier"],
+            baggage_metadata_keys=[*DEFAULT_BAGGAGE_METADATA_KEYS, "team_id", "team_alias"],
+        )
+    )
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    kwargs: Final = {
+        **_kwargs(
+            payload=_payload(
+                end_user="eu1",
+                metadata={
+                    "team_id": "t1",
+                    "team_alias": "team one",
+                    "user_api_key_team_id": "t1",
+                    "user_api_key_team_alias": "team one",
+                    "user_api_key_hash": "hash1",
+                    "user_api_key_user_id": "u1",
+                    "user_api_key_org_id": "o1",
+                    "user_api_key_alias": "k1",
+                    "user_api_key_end_user_id": "eu1",
+                    "user_api_key_team_metadata": {"tier": "gold"},
+                },
+            )
+        ),
+        "api_call_start_time": datetime(2026, 5, 26, 12, 0, 0, tzinfo=timezone.utc),
+    }
+
+    async def _flow() -> None:
+        await logger.async_pre_call_hook(_EndUserAuth(), None, {"model": "gpt-4o"}, "completion")
+        if opened_at_provider_handoff:
+            logger.log_pre_api_call(model="gpt-4o", messages=[], kwargs=kwargs)
+        await logger.async_log_success_event(kwargs, None, None, None)
+        await logger.async_service_success_hook(payload=_ServicePayload("redis", "set"), parent_otel_span=server)
+
+    with trace.use_span(server, end_on_exit=False):
+        asyncio.run(_flow())
+    server.end()
+
+    spans: Final = exporter.get_finished_spans()
+    assert {span.name for span in spans} == {LITELLM_PROXY_REQUEST_SPAN_NAME, "chat gpt-4o", "redis set"}
+    assert {span.name: _key_identity_attributes(span) for span in spans} == dict.fromkeys(
+        (span.name for span in spans), frozenset()
+    )
+    assert all(span.attributes[GenAI.REQUEST_MODEL] == "gpt-4o" for span in spans)
 
 
 @pytest.mark.parametrize("guardrails_only", [False, True])
@@ -2301,9 +3053,10 @@ def test_metrics_only_ping_without_timing_or_parent_is_noop():
     assert exporter.get_finished_spans() == ()
 
 
-def test_background_service_call_with_timing_emits_root_span():
+def test_background_service_call_with_timing_emits_root_span(monkeypatch):
     """A background datastore call (no request → no parent) but with real timing
     still emits — as its own root trace — instead of being dropped."""
+    monkeypatch.delenv("LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS", raising=False)
     logger, exporter = _logger()
     asyncio.run(
         logger.async_service_success_hook(
@@ -2318,6 +3071,492 @@ def test_background_service_call_with_timing_emits_root_span():
     # No parent → it's a root span of its own trace.
     assert spans[0].parent is None
     assert spans[0].kind is SpanKind.CLIENT
+
+
+@pytest.fixture
+def set_background_job_tracing(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[bool], None]]:
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+
+    def set_enabled(enabled: bool) -> None:
+        monkeypatch.setenv("LITELLM_OTEL_V2", str(enabled))
+        is_otel_v2_enabled.cache_clear()
+
+    yield set_enabled
+    is_otel_v2_enabled.cache_clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("v2_enabled", "config_value", "db_override", "tracing"),
+    [
+        (True, True, None, "grouped"),
+        (True, False, True, "grouped"),
+        (True, False, None, "off"),
+        (True, True, False, "off"),
+        (False, True, None, "unchanged"),
+    ],
+)
+async def test_each_background_job_run_groups_service_spans_only_when_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+    set_background_job_tracing: Callable[[bool], None],
+    v2_enabled: bool,
+    config_value: bool,
+    db_override: bool | None,
+    tracing: Literal["grouped", "off", "unchanged"],
+) -> None:
+    from litellm.integrations.otel.runtime import background_job_span, traced_background_job
+    from litellm.proxy import proxy_server
+
+    set_background_job_tracing(v2_enabled)
+    logger, exporter = _logger(
+        config=OpenTelemetryV2Config(exporter="in_memory", emit_background_service_spans=config_value)
+    )
+    logger.background_service_spans_db_override = db_override
+    monkeypatch.setattr(proxy_server, "open_telemetry_logger", logger)
+
+    async def flush(*, operation: str) -> str:
+        with background_job_span("nested_flush"):
+            for service in ("postgres", "redis"):
+                await logger.async_service_success_hook(
+                    payload=_ServicePayload(service, operation), start_time=1.0, end_time=2.0
+                )
+        return operation
+
+    run = traced_background_job("spend_flush", flush)
+    assert await run(operation="first") == "first"
+    assert await run(operation="second") == "second"
+    spans = exporter.get_finished_spans()
+    roots = [span for span in spans if span.parent is None]
+    if tracing == "grouped":
+        assert [(span.name, span.kind, span.links) for span in roots] == [
+            ("litellm.background.spend_flush", SpanKind.INTERNAL, ()),
+            ("litellm.background.spend_flush", SpanKind.INTERNAL, ()),
+        ]
+        assert roots[0].context.trace_id != roots[1].context.trace_id
+        assert len(spans) == 6
+        for root, operation in zip(roots, ("first", "second"), strict=True):
+            assert {span.name for span in spans if span.parent == root.context} == {
+                f"postgres {operation}",
+                f"redis {operation}",
+            }
+    elif tracing == "off":
+        assert spans == ()
+    else:
+        assert len(spans) == len(roots) == 4
+        assert {span.name for span in roots} == {"postgres first", "redis first", "postgres second", "redis second"}
+
+
+@pytest.mark.asyncio
+async def test_idle_spend_monitor_recovery_groups_the_baseline_transaction(
+    monkeypatch: pytest.MonkeyPatch, set_background_job_tracing: Callable[[bool], None]
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy.db.baseline_accounting import flush_baseline_accounting
+    from litellm.proxy.db.log_db_metrics import record_db_io
+
+    set_background_job_tracing(True)
+    logger, exporter = _logger()
+    monkeypatch.setattr(proxy_server, "open_telemetry_logger", logger)
+    monkeypatch.setattr(litellm, "service_callback", [logger])
+
+    async def claim(_statement: str) -> tuple[()]:
+        record_db_io()
+        return ()
+
+    @contextlib.asynccontextmanager
+    async def transaction(*, timeout: timedelta) -> AsyncIterator[SimpleNamespace]:
+        yield SimpleNamespace(execute_raw=AsyncMock(), query_raw=claim)
+
+    client = SimpleNamespace(
+        db=SimpleNamespace(tx=transaction),
+        baseline_accounting_lock=asyncio.Lock(),
+        baseline_accounting_transactions=[],
+        baseline_accounting_recovery_due_at=float("-inf"),
+    )
+    await flush_baseline_accounting(client)
+    await asyncio.sleep(0)
+
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    assert set(spans) == {
+        "litellm.background.flush_baseline_accounting",
+        "postgres.transaction LiteLLM_AutoRouterBaselineComparison",
+    }
+    root = spans["litellm.background.flush_baseline_accounting"]
+    assert root.parent is None
+    assert spans["postgres.transaction LiteLLM_AutoRouterBaselineComparison"].parent == root.context
+
+
+@pytest.mark.asyncio
+async def test_background_response_sweep_groups_the_prune_and_lookup(
+    monkeypatch: pytest.MonkeyPatch, set_background_job_tracing: Callable[[bool], None]
+) -> None:
+    from types import SimpleNamespace
+
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy.db.db_span import db_span
+    from litellm.proxy.db.log_db_metrics import record_db_io
+    from litellm.proxy.pass_through_endpoints.background_response_polling import (
+        BackgroundResponsePoller,
+        sweep_background_response_polls,
+    )
+
+    set_background_job_tracing(True)
+    logger, exporter = _logger()
+    monkeypatch.setattr(proxy_server, "open_telemetry_logger", logger)
+    monkeypatch.setattr(litellm, "service_callback", [logger])
+
+    async def prune(_created_before: datetime) -> None:
+        async with db_span("delete_many", "LiteLLM_BackgroundResponseCreator"):
+            record_db_io()
+
+    async def unleased(_created_after: datetime, _now: datetime) -> tuple[()]:
+        async with db_span("find_many", "LiteLLM_BackgroundResponseCreator"):
+            record_db_io()
+            return ()
+
+    async def unused(*_args: object) -> NoReturn:
+        pytest.fail("An empty sweep must not start polling")
+
+    assert (
+        await sweep_background_response_polls(
+            SimpleNamespace(prune=prune, unleased=unleased),
+            BackgroundResponsePoller(now=lambda: datetime(2025, 1, 1, tzinfo=timezone.utc)),
+            unused,
+            "https://api.example.com",
+            unused,
+            lambda creator: True,
+        )
+        == ()
+    )
+    await asyncio.sleep(0)
+
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    root = spans.pop("litellm.background.sweep_background_response_polls")
+    assert root.parent is None
+    assert {name: span.parent for name, span in spans.items()} == {
+        "postgres.delete LiteLLM_BackgroundResponseCreator": root.context,
+        "postgres.select LiteLLM_BackgroundResponseCreator": root.context,
+    }
+
+
+@pytest.mark.asyncio
+async def test_background_job_scope_does_not_change_request_service_parenting(
+    monkeypatch: pytest.MonkeyPatch, set_background_job_tracing: Callable[[bool], None]
+) -> None:
+    from litellm.integrations.otel.runtime import background_job_span
+    from litellm.proxy import proxy_server
+
+    set_background_job_tracing(True)
+    logger, exporter = _logger()
+    monkeypatch.setattr(proxy_server, "open_telemetry_logger", logger)
+    with logger.tracer_provider.get_tracer("test").start_as_current_span("request") as request:
+        with background_job_span("redis_cache_flush"):
+            await logger.async_service_success_hook(
+                payload=_ServicePayload("redis", "write"), start_time=1.0, end_time=2.0
+            )
+
+    redis, request_span = exporter.get_finished_spans()
+    assert redis.name == "redis write"
+    assert redis.parent == request_span.context == request.get_span_context()
+
+
+@pytest.mark.parametrize("config_source", ["env", "yaml"])
+def test_disabled_background_service_spans_drop_parentless_successes_and_failures(monkeypatch, config_source):
+    if config_source == "env":
+        monkeypatch.setenv("LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS", "false")
+        logger, exporter = _logger()
+    else:
+        logger, exporter = _logger(
+            config=OpenTelemetryV2Config(exporter="in_memory", emit_background_service_spans=False)
+        )
+
+    payload = _ServicePayload("postgres", "query")
+    asyncio.run(logger.async_service_success_hook(payload=payload, start_time=1.0, end_time=2.0))
+    asyncio.run(logger.async_service_failure_hook(payload=payload, error="failed", start_time=1.0, end_time=2.0))
+
+    assert exporter.get_finished_spans() == ()
+
+
+@pytest.mark.asyncio
+async def test_operator_filter_preserves_request_postgres_with_background_spans_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS", "false")
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis")
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", "operator")
+    exporter: Final = InMemorySpanExporter()
+    monkeypatch.setitem(providers._EXPORTER_FACTORIES, "in_memory", lambda _spec: exporter)
+    logger: Final = OpenTelemetryV2(config=OpenTelemetryV2Config(exporter="in_memory"))
+    tracer: Final = logger.tracer_provider.get_tracer(__name__)
+    postgres: Final = _ServicePayload("postgres", "query")
+    try:
+        await logger.async_service_success_hook(payload=postgres, start_time=1.0, end_time=2.0)
+        with tracer.start_as_current_span("request"):
+            await logger.async_service_success_hook(payload=_ServicePayload(), start_time=1.0, end_time=2.0)
+            await logger.async_service_failure_hook(payload=postgres, error="failed", start_time=1.0, end_time=2.0)
+        assert logger.tracer_provider.force_flush()
+        failure, request = exporter.get_finished_spans()
+        assert (failure.name, failure.parent, failure.status.status_code, request.name) == (
+            "postgres query",
+            request.context,
+            StatusCode.ERROR,
+            "request",
+        )
+    finally:
+        logger.tracer_provider.shutdown()
+
+
+def _logger_without_background_service_spans() -> tuple[OpenTelemetryV2, InMemorySpanExporter]:
+    return _logger(config=OpenTelemetryV2Config(exporter="in_memory", emit_background_service_spans=False))
+
+
+@pytest.mark.parametrize("parent_source", ["ambient", "threaded"])
+@pytest.mark.parametrize("detached_by", ["post_response_phase", "ended_request"])
+def test_disabled_background_service_spans_drop_service_calls_detached_from_their_request(
+    parent_source: str, detached_by: str
+) -> None:
+    logger, exporter = _logger_without_background_service_spans()
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    payload: Final = _ServicePayload("redis", "async_set_cache")
+    parent: Final = server if parent_source == "threaded" else None
+    ambient: Final = server if parent_source == "ambient" else None
+    if detached_by == "post_response_phase":
+        try:
+            _service_hook_from_post_response_task(
+                logger, payload, parent=parent, ambient=ambient, end_time=_REQUEST_END
+            )
+        finally:
+            server.end(end_time=to_ns(_REQUEST_END + 1))
+    else:
+        server.end(end_time=to_ns(_REQUEST_END))
+        hook: Final = logger.async_service_success_hook(
+            payload=payload, parent_otel_span=parent, start_time=_REQUEST_END + 0.1, end_time=_REQUEST_END + 0.5
+        )
+        with trace.use_span(ambient or INVALID_SPAN, end_on_exit=False):
+            asyncio.run(hook)
+
+    assert [s.name for s in exporter.get_finished_spans()] == [LITELLM_PROXY_REQUEST_SPAN_NAME]
+
+
+@pytest.mark.parametrize("write_fails", [False, True])
+def test_disabled_background_service_spans_drop_the_post_response_cache_write_but_keep_request_cache_reads(
+    write_fails: bool,
+) -> None:
+    logger, exporter = _logger_without_background_service_spans()
+    server: Final = _service_parent(logger)
+
+    async def _write_task() -> None:
+        payload: Final = _ServicePayload("redis", "async_set_cache", target="llm_response")
+        with logger.start_phase_span("cache.set llm_response"):
+            await (
+                logger.async_service_failure_hook(payload=payload, error="redis down", parent_otel_span=server)
+                if write_fails
+                else logger.async_service_success_hook(payload=payload, parent_otel_span=server)
+            )
+
+    async def _request() -> None:
+        with logger.start_phase_span("cache.get llm_response"):
+            await logger.async_service_success_hook(
+                payload=_ServicePayload("redis", "async_get_cache", target="llm_response"),
+                parent_otel_span=server,
+            )
+        with post_response_phase():
+            task: Final = asyncio.create_task(_write_task())
+        await task
+
+    try:
+        with trace.use_span(server, end_on_exit=False):
+            asyncio.run(_request())
+    finally:
+        server.end()
+    spans: Final = {s.name: s for s in exporter.get_finished_spans()}
+    assert set(spans) == {LITELLM_PROXY_REQUEST_SPAN_NAME, "cache.get llm_response", "redis.get llm_response"}
+    assert spans["cache.get llm_response"].parent.span_id == server.get_span_context().span_id
+    assert spans["redis.get llm_response"].parent.span_id == spans["cache.get llm_response"].context.span_id
+
+
+@pytest.mark.parametrize("opened_at_boundary", [True, False])
+def test_disabled_background_service_spans_keep_model_calls_from_a_dropped_post_response_phase_in_the_request(
+    opened_at_boundary: bool,
+) -> None:
+    logger, exporter = _logger_without_background_service_spans()
+    root: Final = logger.tracer.start_span("POST /v1/chat/completions", kind=SpanKind.SERVER)
+    set_request_root_span(root)
+    classifier_kwargs: Final = {
+        **_kwargs(_payload(model="gpt-4o-mini", litellm_call_id="call_classifier")),
+        "api_call_start_time": datetime(2026, 5, 26, 12, 0, 0, tzinfo=timezone.utc),
+    }
+    classifier_kwargs["litellm_params"]["metadata"][INTERNAL_CALL_ORIGIN_METADATA_KEY] = (
+        AUTOROUTER_CLASSIFIER_CALL_ORIGIN
+    )
+
+    with trace.use_span(root, end_on_exit=True), post_response_phase():
+        with logger.start_phase_span("route auto-router"):
+            if opened_at_boundary:
+                _emit_llm(logger, classifier_kwargs)
+            else:
+                asyncio.run(logger.async_log_success_event(classifier_kwargs, None, None, None))
+            redis_call: Final = logger.async_service_success_hook(
+                payload=_ServicePayload("redis", "async_get_cache"), start_time=1.0, end_time=2.0
+            )
+            asyncio.run(redis_call)
+
+    spans: Final = {s.name: s for s in exporter.get_finished_spans()}
+    assert set(spans) == {"POST /v1/chat/completions", "chat gpt-4o-mini"}
+    assert spans["chat gpt-4o-mini"].parent.span_id == root.get_span_context().span_id
+
+
+@pytest.mark.parametrize("after_response", [False, True])
+def test_disabled_background_service_spans_drop_phases_with_no_parent_and_their_service_calls(
+    after_response: bool,
+) -> None:
+    logger, exporter = _logger_without_background_service_spans()
+
+    async def _sdk_call() -> None:
+        with post_response_phase() if after_response else contextlib.nullcontext():
+            with logger.start_phase_span("cache.set llm_response" if after_response else "route chat-model"):
+                await logger.async_service_success_hook(
+                    payload=_ServicePayload("redis", "async_get_cache"), start_time=1.0, end_time=2.0
+                )
+
+    asyncio.run(_sdk_call())
+    assert exporter.get_finished_spans() == ()
+
+
+@pytest.mark.parametrize("emit_background_service_spans", [True, False])
+def test_a_route_excluded_from_tracing_still_anchors_its_request_trace_id(emit_background_service_spans: bool) -> None:
+    logger, exporter = _logger(
+        config=OpenTelemetryV2Config(exporter="in_memory", emit_background_service_spans=emit_background_service_spans)
+    )
+
+    with request_trace_scope(True), logger.start_phase_span("auth /v1/chat/completions"):
+        anchored: Final = logger.create_litellm_proxy_request_started_span(start_time=datetime.now(), headers=None)
+
+    assert anchored is not None and anchored.get_span_context().is_valid
+    assert exporter.get_finished_spans() == ()
+
+
+@pytest.mark.parametrize("yaml_setting", [None, True])
+def test_admin_background_service_span_toggle_updates_existing_logger_unless_yaml_configures_it(
+    monkeypatch, yaml_setting
+):
+    from litellm.proxy import proxy_server
+
+    env_var = "LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS"
+    monkeypatch.setenv(env_var, "true")
+    settings = {} if yaml_setting is None else {"emit_background_service_spans": yaml_setting}
+    monkeypatch.setattr(proxy_server.litellm, "callback_settings", {"otel": settings})
+    logger, exporter = _logger(config=OpenTelemetryV2Config(exporter="in_memory", **settings))
+    monkeypatch.setattr(proxy_server, "open_telemetry_logger", logger)
+    proxy_server.ProxyConfig()._apply_db_environment_variables(
+        {env_var: "false"}, revision=None, environment_before_db={}, read=1
+    )
+
+    asyncio.run(
+        logger.async_service_success_hook(payload=_ServicePayload("postgres", "query"), start_time=1.0, end_time=2.0)
+    )
+
+    assert [span.name for span in exporter.get_finished_spans()] == ([] if yaml_setting is None else ["postgres query"])
+
+
+@pytest.mark.parametrize(
+    ("startup_env", "saved_value", "before", "after"),
+    [
+        (None, "false", [], ["postgres after"]),
+        ("true", "false", [], ["postgres after"]),
+        ("false", "true", ["postgres before"], []),
+    ],
+)
+def test_removing_saved_background_service_span_setting_restores_env_or_default(
+    monkeypatch, startup_env, saved_value, before, after
+):
+    from litellm.proxy import proxy_server
+
+    env_var = "LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS"
+    monkeypatch.delenv(env_var, raising=False)
+    if startup_env is not None:
+        monkeypatch.setenv(env_var, startup_env)
+    environment_before_db = {} if startup_env is None else {env_var: startup_env}
+    monkeypatch.setattr(proxy_server.litellm, "callback_settings", {"otel": {}})
+    monkeypatch.setattr(proxy_server, "open_telemetry_logger", None)
+    proxy_config = proxy_server.ProxyConfig()
+    proxy_config._apply_db_environment_variables({env_var: saved_value}, 1, environment_before_db, 1)
+    logger, exporter = _logger()
+    monkeypatch.setattr(proxy_server, "open_telemetry_logger", logger)
+
+    asyncio.run(
+        logger.async_service_success_hook(payload=_ServicePayload("postgres", "before"), start_time=1.0, end_time=2.0)
+    )
+    assert [span.name for span in exporter.get_finished_spans()] == before
+    proxy_config._apply_db_environment_variables({}, 2, environment_before_db, 2)
+    asyncio.run(
+        logger.async_service_success_hook(payload=_ServicePayload("postgres", "after"), start_time=3.0, end_time=4.0)
+    )
+    assert [span.name for span in exporter.get_finished_spans()] == before + after
+
+
+@pytest.mark.parametrize(
+    "yaml_keys", [(), ("emit_background_service_spans",), ("LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS",)]
+)
+def test_otel_callback_applies_yaml_background_span_setting_to_reused_preset(monkeypatch, yaml_keys):
+    import litellm
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+    from litellm.litellm_core_utils import litellm_logging
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "true")
+    monkeypatch.setenv("LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS", "true")
+    monkeypatch.setattr(litellm, "callback_settings", {"otel": dict.fromkeys(yaml_keys, False)})
+    preset, exporter = _logger()
+    preset.callback_name = "langfuse_otel"
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [preset])
+    is_otel_v2_enabled.cache_clear()
+    try:
+        logger = litellm_logging.init_custom_logger_compatible_class_at_startup("otel", None, None)
+        assert logger is preset
+        asyncio.run(
+            preset.async_service_success_hook(
+                payload=_ServicePayload("postgres", "query"), start_time=1.0, end_time=2.0
+            )
+        )
+    finally:
+        is_otel_v2_enabled.cache_clear()
+
+    assert [span.name for span in exporter.get_finished_spans()] == ([] if yaml_keys else ["postgres query"])
+
+
+@pytest.mark.parametrize(
+    ("yaml_settings", "expected"),
+    [
+        ({}, ("spend_logs_metadata.from_env",)),
+        ({"server_span_metadata_keys": ["spend_logs_metadata.decision"]}, ("spend_logs_metadata.decision",)),
+        ({"LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS": "spend_logs_metadata.decision"}, ("spend_logs_metadata.decision",)),
+    ],
+    ids=["yaml-unset", "yaml-list", "yaml-env-name"],
+)
+def test_otel_callback_applies_yaml_server_span_metadata_keys_to_reused_preset(monkeypatch, yaml_settings, expected):
+    import litellm
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+    from litellm.litellm_core_utils import litellm_logging
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "true")
+    monkeypatch.setenv("LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS", "spend_logs_metadata.from_env")
+    monkeypatch.setattr(litellm, "callback_settings", {"otel": yaml_settings})
+    preset, _ = _logger()
+    preset.callback_name = "langfuse_otel"
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [preset])
+    is_otel_v2_enabled.cache_clear()
+    try:
+        logger = litellm_logging.init_custom_logger_compatible_class_at_startup("otel", None, None)
+    finally:
+        is_otel_v2_enabled.cache_clear()
+
+    assert logger is preset
+    assert preset.config.server_span_metadata_keys == expected
 
 
 def test_internal_service_call_is_internal_kind_without_db_attrs():
@@ -2354,7 +3593,9 @@ def test_metrics_only_services_emit_no_span():
         assert exporter.get_finished_spans() == (), f"{service} should emit no span"
 
 
-def test_service_span_inherits_parent_when_provided():
+@pytest.mark.parametrize("emit_background", ["true", "false"])
+def test_service_span_inherits_parent_when_provided(monkeypatch, emit_background):
+    monkeypatch.setenv("LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS", emit_background)
     logger, exporter = _logger()
     parent = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
     try:
@@ -2498,9 +3739,7 @@ def _service_hook_from_post_response_task(logger, payload, *, parent, ambient, e
 
 
 @pytest.mark.parametrize("parent_source", ["ambient", "threaded"])
-def test_service_call_from_the_post_response_phase_detaches_before_the_server_span_ends(
-    parent_source,
-):
+def test_service_call_from_the_post_response_phase_detaches_before_the_server_span_ends(parent_source: str) -> None:
     """The streaming tail: the response-cache write and the success callbacks run
     after the client has the whole response but before the ASGI server span closes,
     so the call ends before its parent does. Timing alone would keep it a child;
@@ -3709,7 +4948,8 @@ def test_every_prisma_crud_call_site_names_a_known_table_so_no_half_named_postgr
     repo = Path(__file__).resolve().parents[4]
     per_file = (_crud_call_sites_in(path, repo) for path in _source_files(repo))
     sites = tuple(site for sites_in_file in per_file for site in sites_in_file)  # comprehension-ok: flatten
-    assert len(sites) >= 40, f"the scan lost the PrismaClient call sites: {sites}"
+    found_helpers: Final = {site.call_type for site in sites}
+    assert found_helpers == _GENERIC_CRUD_HELPERS, f"the scan lost the PrismaClient call sites: {sites}"
 
     unresolved = [site for site in sites if site.table_name not in _PRISMA_MODEL_BY_TABLE_NAME]
     assert unresolved == [], f"PrismaClient CRUD calls whose table the schema cannot resolve: {unresolved}"
@@ -3728,3 +4968,464 @@ def test_every_prisma_crud_call_site_names_a_known_table_so_no_half_named_postgr
         if re.fullmatch(r"postgres\.(select|insert|update|delete) LiteLLM_\w+", name) is None
     }
     assert half_named == {}, half_named
+
+
+def test_the_prisma_crud_scan_finds_every_receiver_and_table_form_and_reports_a_missing_table(tmp_path: Path) -> None:
+    from litellm.integrations.otel.model.spans import _PRISMA_MODEL_BY_TABLE_NAME
+
+    sources: Final = {
+        "litellm/proxy/calls.py": (
+            'prisma_client.get_data(token="t")\n'
+            'self.update_data(team_id="t", data={})\n'
+            'db.delete_data(user_id="u")\n'
+            'proxy_server.prisma_client.insert_data(data={}, table_name="spend")\n'
+            'prisma_client.get_generic_data(key="k", value="v", table_name="config")\n'
+            "prisma_client.insert_data(data={})\n"
+            'self.get_data(query_type="find_all")\n'
+            'cache.get_data(token="t")\n'
+            "prisma_client.connect()\n"
+        ),
+        "enterprise/hooks.py": 'prisma_client.get_data(user_id="u")\n',
+        "litellm-proxy-extras/extras.py": 'db.update_data(token="t", data={})\n',
+        "litellm/tests/ignored.py": "prisma_client.insert_data(data={})\n",
+        "litellm/ui/node_modules/ignored.py": "prisma_client.insert_data(data={})\n",
+    }
+    for relative, text in sources.items():
+        path: Final = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    per_file: Final = (_crud_call_sites_in(path, tmp_path) for path in _source_files(tmp_path))
+    sites: Final = tuple(site for sites_in_file in per_file for site in sites_in_file)  # comprehension-ok: flatten
+
+    assert {(site.location, site.call_type, site.table_name) for site in sites} == {
+        ("litellm/proxy/calls.py:1", "get_data", "key"),
+        ("litellm/proxy/calls.py:2", "update_data", "team"),
+        ("litellm/proxy/calls.py:3", "delete_data", "user"),
+        ("litellm/proxy/calls.py:4", "insert_data", "spend"),
+        ("litellm/proxy/calls.py:5", "get_generic_data", "config"),
+        ("litellm/proxy/calls.py:6", "insert_data", None),
+        ("litellm/proxy/calls.py:7", "get_data", None),
+        ("enterprise/hooks.py:1", "get_data", "user"),
+        ("litellm-proxy-extras/extras.py:1", "update_data", "key"),
+    }
+    unresolved: Final = sorted(site.location for site in sites if site.table_name not in _PRISMA_MODEL_BY_TABLE_NAME)
+    assert unresolved == ["litellm/proxy/calls.py:6", "litellm/proxy/calls.py:7"]
+
+
+# --------------------------------------------------------------------------- #
+#  server_span_metadata_keys
+# --------------------------------------------------------------------------- #
+
+_SERVER_SPAN_KEYS: Final = ("spend_logs_metadata.decision", "spend_logs_metadata.detail.rule")
+_STAMPED_PREFIX: Final = "litellm.spend_logs_metadata."
+
+
+def _registered_logger_listing(
+    monkeypatch: pytest.MonkeyPatch, keys: tuple[str, ...]
+) -> tuple[OpenTelemetryV2, InMemorySpanExporter]:
+    from litellm.proxy import proxy_server
+
+    logger, exporter = _logger(config=OpenTelemetryV2Config(exporter="in_memory", server_span_metadata_keys=keys))
+    monkeypatch.setattr(proxy_server, "open_telemetry_logger", logger)
+    return logger, exporter
+
+
+def _stamped_spend_logs_metadata(span: ReadableSpan) -> dict[str, object]:
+    return {name: value for name, value in (span.attributes or {}).items() if "spend_logs_metadata" in name}
+
+
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+def test_listed_spend_logs_metadata_is_stamped_on_the_server_span_alone(monkeypatch: pytest.MonkeyPatch, field: str):
+    from litellm.integrations.otel import runtime
+
+    logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    values: Final = {"decision": "allow", "detail": {"rule": "pii", "score": 0.5}, "private": "unlisted"}
+    with trace.use_span(server, end_on_exit=False), logger.start_phase_span("auth /chat/completions"):
+        runtime.stamp_server_span_metadata({"model": "gpt-4o", field: {"spend_logs_metadata": values}})
+    server.end()
+
+    by_name: Final = {span.name: span for span in exporter.get_finished_spans()}
+    assert _stamped_spend_logs_metadata(by_name[LITELLM_PROXY_REQUEST_SPAN_NAME]) == {
+        _STAMPED_PREFIX + "decision": "allow",
+        _STAMPED_PREFIX + "detail.rule": "pii",
+    }
+    assert _stamped_spend_logs_metadata(by_name["auth /chat/completions"]) == {}
+
+
+def test_a_later_stamp_replaces_the_value_and_adds_the_keys_written_since(monkeypatch: pytest.MonkeyPatch):
+    from litellm.integrations.otel import runtime
+
+    logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    data: Final[dict[str, dict[str, dict[str, object]]]] = {
+        "metadata": {"spend_logs_metadata": {"decision": "pending"}}
+    }
+    runtime.stamp_server_span_metadata(data)
+    data["metadata"]["spend_logs_metadata"].update({"decision": "block", "detail": {"rule": "secrets"}})
+    runtime.stamp_server_span_metadata(data)
+    server.end()
+
+    (span,) = exporter.get_finished_spans()
+    assert _stamped_spend_logs_metadata(span) == {
+        _STAMPED_PREFIX + "decision": "block",
+        _STAMPED_PREFIX + "detail.rule": "secrets",
+    }
+
+
+@pytest.mark.parametrize(
+    "values,stamped",
+    [
+        ({"decision": "x" * 128}, {_STAMPED_PREFIX + "decision": "x" * 128}),
+        (
+            {"decision": "x" * 4096, "detail": {"rule": "pii"}},
+            {_STAMPED_PREFIX + "decision": "x" * 4096, _STAMPED_PREFIX + "detail.rule": "pii"},
+        ),
+        (
+            {"decision": 3, "detail": {"rule": False}},
+            {_STAMPED_PREFIX + "decision": "3", _STAMPED_PREFIX + "detail.rule": "False"},
+        ),
+        ({"decision": ["allow"], "detail": {"rule": {"id": "pii"}}}, {}),
+        ({"decision": "", "detail": "not-an-object"}, {}),
+        ({"detail": {"rule": "pii"}, "detail.rule": "forged"}, {_STAMPED_PREFIX + "detail.rule": "pii"}),
+        ({"detail.rule": "forged"}, {}),
+        ({"other": "allow"}, {}),
+        ("decision=allow", {}),
+        (None, {}),
+    ],
+)
+def test_server_span_metadata_values_that_are_stamped(
+    monkeypatch: pytest.MonkeyPatch, values: object, stamped: dict[str, object]
+):
+    from litellm.integrations.otel import runtime
+
+    logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    runtime.stamp_server_span_metadata({"metadata": {"spend_logs_metadata": values}})
+    server.end()
+
+    (span,) = exporter.get_finished_spans()
+    assert _stamped_spend_logs_metadata(span) == stamped
+
+
+def test_a_request_that_turned_logging_off_with_no_log_is_not_stamped(monkeypatch: pytest.MonkeyPatch):
+    from litellm.integrations.otel import runtime
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    logging_obj: Final = Logging(
+        model="gpt-4o",
+        messages=[],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="no-log-call",
+        function_id="no-log-fn",
+    )
+    logging_obj.model_call_details["litellm_params"] = {"no-log": True}
+    logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    runtime.stamp_server_span_metadata(
+        {"metadata": {"spend_logs_metadata": {"decision": "allow"}}, "litellm_logging_obj": logging_obj}
+    )
+    server.end()
+
+    (span,) = exporter.get_finished_spans()
+    assert _stamped_spend_logs_metadata(span) == {}
+
+
+def test_a_stamp_that_fails_is_logged_and_does_not_raise(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    from litellm.integrations.otel import logger as v2_logger
+    from litellm.integrations.otel import runtime
+
+    def broken(scope: object, key: str) -> object:
+        raise RuntimeError("unreadable metadata")
+
+    monkeypatch.setattr(v2_logger, "get_nested_value", broken)
+    logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    with caplog.at_level(logging.ERROR, logger="LiteLLM"):
+        runtime.stamp_server_span_metadata({"metadata": {"spend_logs_metadata": {"decision": "allow"}}})
+    server.end()
+
+    (span,) = exporter.get_finished_spans()
+    assert _stamped_spend_logs_metadata(span) == {}
+    assert any("stamping the server span failed" in record.message for record in caplog.records)
+
+
+def test_the_sdk_attribute_length_limit_caps_a_stamped_value(monkeypatch: pytest.MonkeyPatch):
+    from litellm.integrations.otel import runtime
+
+    monkeypatch.setenv("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", "16")
+    logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    runtime.stamp_server_span_metadata({"metadata": {"spend_logs_metadata": {"decision": "x" * 4096}}})
+    server.end()
+
+    (span,) = exporter.get_finished_spans()
+    assert _stamped_spend_logs_metadata(span) == {_STAMPED_PREFIX + "decision": "x" * 16}
+
+
+def test_an_escaped_dot_reads_the_key_that_holds_the_dot(monkeypatch: pytest.MonkeyPatch):
+    from litellm.integrations.otel import runtime
+
+    logger, exporter = _registered_logger_listing(monkeypatch, ("spend_logs_metadata.detail\\.rule",))
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    runtime.stamp_server_span_metadata(
+        {"metadata": {"spend_logs_metadata": {"detail.rule": "literal", "detail": {"rule": "nested"}}}}
+    )
+    server.end()
+
+    (span,) = exporter.get_finished_spans()
+    assert _stamped_spend_logs_metadata(span) == {_STAMPED_PREFIX + "detail\\.rule": "literal"}
+
+
+def test_no_listed_key_stamps_nothing(monkeypatch: pytest.MonkeyPatch):
+    from litellm.integrations.otel import runtime
+
+    logger, exporter = _registered_logger_listing(monkeypatch, ())
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    runtime.stamp_server_span_metadata({"metadata": {"spend_logs_metadata": {"decision": "allow"}}})
+    server.end()
+
+    (span,) = exporter.get_finished_spans()
+    assert dict(span.attributes or {}) == {}
+
+
+def test_stamp_after_the_server_span_ended_is_dropped_without_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    from litellm.integrations.otel import runtime
+
+    logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    server.end()
+    with caplog.at_level(logging.WARNING):
+        runtime.stamp_server_span_metadata({"metadata": {"spend_logs_metadata": {"decision": "allow"}}})
+
+    (span,) = exporter.get_finished_spans()
+    assert dict(span.attributes or {}) == {}
+    assert [record.message for record in caplog.records] == []
+
+
+@pytest.mark.parametrize(
+    "passed_auth,stamped",
+    [(True, {_STAMPED_PREFIX + "decision": "block"}), (False, {})],
+    ids=["passed auth", "refused at auth"],
+)
+def test_failed_request_carries_the_listed_spend_logs_metadata_only_once_auth_passed(
+    monkeypatch: pytest.MonkeyPatch, passed_auth: bool, stamped: dict[str, object]
+):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+
+    async def fail() -> None:
+        REQUEST_AUTH.set(UserAPIKeyAuth() if passed_auth else None)
+        await logger.async_post_call_failure_hook(
+            request_data={"litellm_metadata": {"spend_logs_metadata": {"decision": "block"}}},
+            original_exception=_proxy_exc("blocked", 400),
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+
+    asyncio.run(fail())
+    server.end()
+
+    (span,) = exporter.get_finished_spans()
+    assert _stamped_spend_logs_metadata(span) == stamped
+    assert span.attributes["litellm.provider.error.code"] == "400"
+
+
+def test_a_failed_request_sent_with_no_log_is_not_stamped(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+
+    async def fail() -> None:
+        REQUEST_AUTH.set(UserAPIKeyAuth())
+        await logger.async_post_call_failure_hook(
+            request_data={"no-log": True, "metadata": {"spend_logs_metadata": {"decision": "block"}}},
+            original_exception=_proxy_exc("blocked", 400),
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+
+    asyncio.run(fail())
+    server.end()
+
+    (span,) = exporter.get_finished_spans()
+    assert _stamped_spend_logs_metadata(span) == {}
+    assert span.attributes["litellm.provider.error.code"] == "400"
+
+
+def test_a_failed_request_gets_the_registered_loggers_list_like_a_successful_one(monkeypatch: pytest.MonkeyPatch):
+    from litellm.integrations.otel import runtime
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    registered, exporter = _registered_logger_listing(monkeypatch, ("spend_logs_metadata.decision",))
+    other, _ = _logger(
+        config=OpenTelemetryV2Config(
+            exporter="in_memory", server_span_metadata_keys=("spend_logs_metadata.detail.rule",)
+        )
+    )
+    request_data: Final = {"metadata": {"spend_logs_metadata": {"decision": "block", "detail": {"rule": "pii"}}}}
+
+    def served(failed: bool) -> dict[str, object]:
+        server: Final = registered._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+        set_request_root_span(server)
+
+        async def fail() -> None:
+            REQUEST_AUTH.set(UserAPIKeyAuth())
+            for logger in (registered, other):
+                await logger.async_post_call_failure_hook(
+                    request_data=request_data,
+                    original_exception=_proxy_exc("blocked", 400),
+                    user_api_key_dict=UserAPIKeyAuth(),
+                )
+
+        if failed:
+            asyncio.run(fail())
+        else:
+            runtime.stamp_server_span_metadata(request_data)
+        server.end()
+        return _stamped_spend_logs_metadata(exporter.get_finished_spans()[-1])
+
+    assert served(failed=True) == served(failed=False) == {_STAMPED_PREFIX + "decision": "block"}
+
+
+class _RewritesAfterTheCall(CustomLogger):
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        logged = data["metadata"]["spend_logs_metadata"]
+        logged["decision"] = "block"
+        del logged["detail"]
+
+
+class _WritesAtStreamEnd(CustomLogger):
+    async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        async for chunk in response:
+            yield chunk
+        request_data["metadata"]["spend_logs_metadata"]["decision"] = "block"
+
+
+async def _two_chunks() -> AsyncIterator[str]:
+    yield "first"
+    yield "second"
+
+
+def _request_writing_allow() -> dict[str, dict[str, dict[str, object]]]:
+    return {"metadata": {"spend_logs_metadata": {"decision": "allow", "detail": {"rule": "pii"}}}}
+
+
+def _stamped_after(
+    monkeypatch: pytest.MonkeyPatch, callbacks: list[CustomLogger], drive: Callable[[], object]
+) -> dict[str, object]:
+    import litellm
+    from litellm.proxy.utils import ProxyLogging
+
+    logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
+    monkeypatch.setattr(litellm, "callbacks", callbacks)
+    ProxyLogging._callback_capabilities_cache.clear()
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    asyncio.run(drive())
+    server.end()
+    ProxyLogging._callback_capabilities_cache.clear()
+    (span,) = exporter.get_finished_spans()
+    return _stamped_spend_logs_metadata(span)
+
+
+def test_post_call_success_hook_stamps_what_the_post_call_callbacks_leave(monkeypatch: pytest.MonkeyPatch):
+    from litellm.caching.caching import DualCache
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.types.utils import ModelResponse
+
+    async def drive() -> None:
+        await ProxyLogging(user_api_key_cache=DualCache()).post_call_success_hook(
+            data=_request_writing_allow(), response=ModelResponse(), user_api_key_dict=UserAPIKeyAuth()
+        )
+
+    assert _stamped_after(monkeypatch, [_RewritesAfterTheCall()], drive) == {_STAMPED_PREFIX + "decision": "block"}
+
+
+@pytest.mark.parametrize(
+    "callbacks,stamped",
+    [
+        ([], {_STAMPED_PREFIX + "decision": "allow", _STAMPED_PREFIX + "detail.rule": "pii"}),
+        ([_WritesAtStreamEnd()], {_STAMPED_PREFIX + "decision": "block", _STAMPED_PREFIX + "detail.rule": "pii"}),
+    ],
+    ids=["no stream hook", "hook writes at stream end"],
+)
+def test_stream_end_stamps_what_the_stream_hooks_leave(
+    monkeypatch: pytest.MonkeyPatch, callbacks: list[CustomLogger], stamped: dict[str, object]
+):
+    from litellm.caching.caching import DualCache
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.utils import ProxyLogging
+
+    async def drive() -> None:
+        async for _ in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(), response=_two_chunks(), request_data=_request_writing_allow()
+        ):
+            pass
+
+    assert _stamped_after(monkeypatch, callbacks, drive) == stamped
+
+
+async def _two_chat_chunks() -> AsyncIterator[dict[str, object]]:
+    yield {"choices": [{"index": 0, "delta": {"content": "Hello"}}]}
+    yield {"choices": [{"index": 0, "delta": {"content": " world"}}]}
+
+
+def test_a_chat_stream_no_hook_wraps_stamps_at_its_end(monkeypatch: pytest.MonkeyPatch):
+    from litellm.caching.caching import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+
+    async def drive() -> None:
+        async for _ in proxy_server.async_data_generator(
+            _two_chat_chunks(), UserAPIKeyAuth(), _request_writing_allow()
+        ):
+            pass
+
+    assert _stamped_after(monkeypatch, [], drive) == {
+        _STAMPED_PREFIX + "decision": "allow",
+        _STAMPED_PREFIX + "detail.rule": "pii",
+    }
+
+
+def test_relayed_event_stream_stamps_at_its_end(monkeypatch: pytest.MonkeyPatch):
+    from litellm.caching.caching import DualCache
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.utils import ProxyLogging
+
+    async def drive() -> None:
+        async for _ in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_event_stream_iterator_hook(
+            response=_two_chunks(),
+            user_api_key_dict=UserAPIKeyAuth(),
+            request_data=_request_writing_allow(),
+            guardrails=(),
+        ):
+            pass
+
+    assert _stamped_after(monkeypatch, [], drive) == {
+        _STAMPED_PREFIX + "decision": "allow",
+        _STAMPED_PREFIX + "detail.rule": "pii",
+    }

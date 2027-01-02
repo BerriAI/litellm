@@ -19,6 +19,8 @@ import type { ParseKeys, TFunction } from "i18next";
 import { CircleHelp } from "lucide-react";
 import { useMemo, useState, type ComponentProps } from "react";
 import { Trans, useTranslation } from "react-i18next";
+import { BulkAddMembersButton } from "./BulkAddMembersDialog";
+import { BulkGenerateKeysButton } from "./BulkGenerateKeysDialog";
 import { TeamData, TeamMemberBudgetSource, TeamMembership } from "./TeamInfo";
 
 const BUDGET_SOURCE_LABEL_KEYS: Record<Exclude<TeamMemberBudgetSource, "none">, ParseKeys> = {
@@ -55,22 +57,28 @@ export const seedMemberBudgetFields = (
 interface TeamMemberTabProps {
   teamData: TeamData;
   canEditTeam: boolean;
+  canCreateMemberKeys: boolean;
   handleMemberDelete: (member: Member) => void;
   setSelectedEditMember: (member: Member) => void;
   setIsEditMemberModalVisible: (visible: boolean) => void;
   setIsAddMemberModalVisible: (visible: boolean) => void;
   onMemberSpendReset: () => void;
   onMemberBudgetReset: () => void;
+  onMemberKeysCreated: () => void;
+  onMembersAdded: () => void;
 }
 
 export default function TeamMemberTab({
   teamData,
   canEditTeam,
+  canCreateMemberKeys,
   handleMemberDelete,
   setSelectedEditMember,
   setIsEditMemberModalVisible,
   setIsAddMemberModalVisible,
   onMemberSpendReset,
+  onMemberKeysCreated,
+  onMembersAdded,
   onMemberBudgetReset,
 }: TeamMemberTabProps) {
   const { t } = useTranslation();
@@ -124,7 +132,8 @@ export default function TeamMemberTab({
 
   const getUserBudget = (userId: string | null): number | null => {
     if (!userId) return null;
-    return findMembership(userId)?.litellm_budget_table?.max_budget ?? teamDefaultBudget;
+    const membership = findMembership(userId);
+    return membership?.effective_max_budget ?? membership?.litellm_budget_table?.max_budget ?? teamDefaultBudget;
   };
 
   // Helper function to get rate limits for a user
@@ -250,14 +259,22 @@ export default function TeamMemberTab({
       sortValue: (record: Member) => getUserBudget(record.user_id),
       render: (record: Member) => {
         const source = getUserBudgetSource(record.user_id);
+        const credit = findMembership(record.user_id)?.rollover_credit;
         return (
           <span className="flex items-center justify-end gap-2">
-            <MoneyCell
-              value={getUserBudget(record.user_id)}
-              decimals={2}
-              emptyText={t("teams.memberTab.unlimited")}
-              showZero
-            />
+            <span>
+              <MoneyCell
+                value={getUserBudget(record.user_id)}
+                decimals={2}
+                emptyText={t("teams.memberTab.unlimited")}
+                showZero
+              />
+              {credit != null && (
+                <span className="block text-xs text-muted-foreground">
+                  {t("teams.memberTab.rolledOver", { amount: formatNumberWithCommas(credit, 2) })}
+                </span>
+              )}
+            </span>
             {source !== "none" && (
               <Badge variant={source === "custom" ? "outline" : "secondary"} data-testid="member-budget-source">
                 {t(BUDGET_SOURCE_LABEL_KEYS[source])}
@@ -338,6 +355,20 @@ export default function TeamMemberTab({
 
   return (
     <>
+      <div className="mb-4 flex justify-end gap-2 empty:hidden">
+        <BulkAddMembersButton
+          canEdit={canEditTeam}
+          teamId={teamData.team_id}
+          members={teamData.team_info.members_with_roles}
+          onMembersAdded={onMembersAdded}
+        />
+        <BulkGenerateKeysButton
+          teamId={teamData.team_id}
+          members={teamData.team_info.members_with_roles}
+          canEdit={canCreateMemberKeys}
+          onKeysCreated={onMemberKeysCreated}
+        />
+      </div>
       <MemberTable
         key={teamData.team_id}
         members={teamData.team_info.members_with_roles}

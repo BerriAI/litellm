@@ -32,21 +32,21 @@ if TYPE_CHECKING:
 MESSAGES: Final = [{"role": "user", "content": "hi"}]
 
 
-def install_orjson_stub_if_missing() -> None:
+def install_meteorjson_stub_if_missing() -> None:
     """
-    The /v1/messages stream wrapper imports proxy modules that import ``orjson`` and ``soundfile`` at load
+    The /v1/messages stream wrapper imports proxy modules that import ``meteorjson`` and ``soundfile`` at load
     time. Where either is not installed (some dev containers), a stand-in is registered so the wrapper can
-    load (json-backed for ``orjson``, empty for ``soundfile``, which only audio passthrough logging uses);
+    load (json-backed for ``meteorjson``, empty for ``soundfile``, which only audio passthrough logging uses);
     where they are installed (CI), nothing changes.
     """
     try:
-        import orjson  # noqa: F401  # pyright: ignore[reportUnusedImport]  # only probing for the module
+        import meteorjson  # noqa: F401  # pyright: ignore[reportUnusedImport]  # only probing for the module
     except ImportError:
-        stub: Final = types.ModuleType("orjson")
+        stub: Final = types.ModuleType("meteorjson")
         stub.loads = json.loads  # pyright: ignore[reportAttributeAccessIssue]  # module attribute
         stub.dumps = lambda value, **_options: json.dumps(value).encode()  # pyright: ignore[reportAttributeAccessIssue]  # module attribute
         stub.JSONDecodeError = json.JSONDecodeError  # pyright: ignore[reportAttributeAccessIssue]  # module attribute
-        sys.modules["orjson"] = stub
+        sys.modules["meteorjson"] = stub
     try:
         import soundfile  # noqa: F401  # pyright: ignore[reportUnusedImport, reportMissingImports]  # only probing for the module
     except (ImportError, OSError):
@@ -163,6 +163,7 @@ def chat_stream(
     error: BaseException | None = None,
     fail_after: int | None = None,
     finish: bool = True,
+    finish_reason: str = "stop",
     leading_role_chunk: bool = False,
     model: str = "d1",
     hidden_params: Mapping[str, object] | None = None,
@@ -192,7 +193,7 @@ def chat_stream(
             if error is not None:
                 raise error
             if finish:
-                yield finish_chunk(usage=usage)
+                yield finish_chunk(finish_reason, usage=usage)
 
         async def achunks() -> AsyncIterator[ModelResponseStream]:
             for chunk in items():
@@ -281,9 +282,11 @@ class ByteStream:
         hidden_params: Mapping[str, object] | None,
         logged: bool = False,
         total_tokens: int = 0,
+        stream_failure: Exception | None = None,
     ) -> None:
         self._frames: Final = list(frames)
         self._error: Final = error
+        self.stream_failure: Final = stream_failure
         self._index = 0
         self.closed = False
         self._end: Final = _EndLogged("d1", "anthropic_messages", logged, total_tokens)
@@ -315,9 +318,10 @@ def anthropic_stream(
     opened: list[ByteStream] | None = None,
     logged: bool = False,
     total_tokens: int = 0,
+    stream_failure: Exception | None = None,
 ) -> Callable[..., ByteStream]:
     def answer(**_request: object) -> ByteStream:  # kwargs-ok: the host passes the request kwargs
-        stream: Final = ByteStream(frames, error, hidden_params, logged, total_tokens)
+        stream: Final = ByteStream(frames, error, hidden_params, logged, total_tokens, stream_failure)
         if opened is not None:
             opened.append(stream)
         return stream
@@ -464,7 +468,7 @@ __all__ = [
     "drain_into",
     "error_frame",
     "finish_chunk",
-    "install_orjson_stub_if_missing",
+    "install_meteorjson_stub_if_missing",
     "refusal_delta",
     "responses_stream",
     "role_chunk",

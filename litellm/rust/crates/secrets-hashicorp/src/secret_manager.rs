@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use litellm_core_utils::settings::Lookup;
+use litellm_env::Lookup;
 use litellm_secret_value::SecretValue;
 use litellm_secrets_types::{
     BaseSecretManager, HashicorpOperationContext, RotationError, SecretCache, SecretDeleter,
@@ -52,7 +52,8 @@ pub struct SecretLocation {
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct CacheKey {
     location: SecretLocation,
-    data_key: String,
+    /// The field read from the secret, or `None` for the whole secret.
+    data_key: Option<String>,
 }
 
 #[derive(Clone)]
@@ -151,14 +152,14 @@ fn path_component(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-fn data_key(context: &HashicorpOperationContext) -> String {
+fn data_key(context: &HashicorpOperationContext, default: &str) -> String {
     context
         .data_key
         .as_deref()
         .map(str::trim)
         .filter(|data_key| !data_key.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| "key".to_owned())
+        .unwrap_or_else(|| default.to_owned())
 }
 
 async fn with_timeout<T>(

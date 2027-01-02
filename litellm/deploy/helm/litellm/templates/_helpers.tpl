@@ -6,13 +6,17 @@ Common naming + label helpers shared by gateway, backend, ui, and monolith templ
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- define "litellm.image.tag" -}}
+{{- .Values.image.tag | default .Chart.AppVersion -}}
+{{- end -}}
+
 {{/*
 The one image reference every container in the chart uses. `repository:tag`,
 or `repository:tag@digest` when image.digest is set; the tag falls back to
 the chart appVersion.
 */}}
 {{- define "litellm.image" -}}
-{{- $tag := .Values.image.tag | default .Chart.AppVersion -}}
+{{- $tag := include "litellm.image.tag" . -}}
 {{- if .Values.image.digest -}}
 {{- printf "%s:%s@%s" .Values.image.repository $tag .Values.image.digest -}}
 {{- else -}}
@@ -47,8 +51,7 @@ resolve their name, component label and selector through these.
 {{- end -}}
 
 {{- define "litellm.proxy.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "litellm.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+{{ include "litellm.releaseLabels" . }}
 app.kubernetes.io/component: proxy
 {{- end -}}
 
@@ -62,6 +65,20 @@ app.kubernetes.io/component: proxy
 {{- else -}}
 {{- include "litellm.gateway.fullname" . -}}
 {{- end -}}
+{{- end -}}
+
+{{- define "litellm.suffixedName" -}}
+{{- $full := printf "%s%s" .name .suffix -}}
+{{- if le (len $full) 63 -}}
+{{- $full -}}
+{{- else -}}
+{{- $keep := sub 54 (len .suffix) | int -}}
+{{- printf "%s-%s%s" (.name | trunc $keep | trimSuffix "-") (.name | sha256sum | trunc 8) .suffix -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "litellm.metricsServiceName" -}}
+{{- include "litellm.suffixedName" (dict "name" . "suffix" "-metrics") -}}
 {{- end -}}
 
 {{- define "litellm.workload.selectorLabels" -}}
@@ -132,6 +149,10 @@ Secret the chart generates when `masterKey.generate` is true.
 {{- printf "%s-ui" (include "litellm.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- define "litellm.controlPlane.fullname" -}}
+{{- printf "%s-control-plane" (include "litellm.fullname" . | trunc 49 | trimSuffix "-") -}}
+{{- end -}}
+
 {{- define "litellm.ui.publicOrigin" -}}
 {{- $origin := .Values.ui.publicUrl | trim | trimSuffix "/" -}}
 {{- if not (regexMatch "^https?://[^/\\s]+$" $origin) -}}
@@ -156,9 +177,34 @@ Secret the chart generates when `masterKey.generate` is true.
 {{- $origin -}}
 {{- end -}}
 
+{{/*
+Quotes only text that YAML would read as a boolean or a number, or cannot load
+(.inf). All of those fail to install unquoted. Everything else stays as written,
+so values that install today render the same on upgrade.
+*/}}
+{{- define "litellm.stringScalar" -}}
+{{- $doc := dict -}}
+{{- if kindIs "string" . -}}
+{{- $doc = fromYaml (printf "value: %s" .) -}}
+{{- end -}}
+{{- if or (hasKey $doc "Error") (has (kindOf $doc.value) (list "bool" "float64")) -}}
+{{- quote . -}}
+{{- else -}}
+{{- . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "litellm.releaseLabels" -}}
+app.kubernetes.io/name: {{ include "litellm.name" . | include "litellm.stringScalar" }}
+app.kubernetes.io/instance: {{ include "litellm.stringScalar" .Release.Name }}
+{{- end -}}
+
 {{- define "litellm.commonLabels" -}}
-app.kubernetes.io/name: {{ include "litellm.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+{{ include "litellm.releaseLabels" . }}
+{{ include "litellm.chartLabels" . }}
+{{- end -}}
+
+{{- define "litellm.chartLabels" -}}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 {{- end -}}
@@ -171,12 +217,12 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 - name: LITELLM_BILLING_METRICS_CLIENT_ID
   valueFrom:
     secretKeyRef:
-      name: {{ required "billingMetrics.secretName is required when billingMetrics.enabled is true" .Values.billingMetrics.secretName }}
+      name: {{ required "billingMetrics.secretName is required when billingMetrics.enabled is true" .Values.billingMetrics.secretName | include "litellm.stringScalar" }}
       key: client-id
 - name: LITELLM_BILLING_METRICS_CLIENT_SECRET
   valueFrom:
     secretKeyRef:
-      name: {{ required "billingMetrics.secretName is required when billingMetrics.enabled is true" .Values.billingMetrics.secretName }}
+      name: {{ required "billingMetrics.secretName is required when billingMetrics.enabled is true" .Values.billingMetrics.secretName | include "litellm.stringScalar" }}
       key: client-secret
 {{- with .Values.billingMetrics.exportIntervalMs }}
 - name: LITELLM_BILLING_METRICS_EXPORT_INTERVAL_MS
@@ -189,21 +235,37 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 Per-component selector labels — used in both Service selectors and Deployment matchLabels.
 */}}
 {{- define "litellm.gateway.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "litellm.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+{{ include "litellm.releaseLabels" . }}
 app.kubernetes.io/component: gateway
 {{- end -}}
 
 {{- define "litellm.backend.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "litellm.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+{{ include "litellm.releaseLabels" . }}
 app.kubernetes.io/component: backend
 {{- end -}}
 
 {{- define "litellm.ui.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "litellm.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+{{ include "litellm.releaseLabels" . }}
 app.kubernetes.io/component: ui
+{{- end -}}
+
+{{- define "litellm.controlPlane.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "litellm.name" . | include "litellm.stringScalar" }}
+app.kubernetes.io/instance: {{ .Release.Name | quote }}
+app.kubernetes.io/component: control-plane
+{{- end -}}
+
+{{- define "litellm.controlPlane.labels" -}}
+{{ include "litellm.controlPlane.selectorLabels" . }}
+{{ include "litellm.chartLabels" . }}
+{{- end -}}
+
+{{- define "litellm.controlPlane.probe" -}}
+{{- if and .tls .probe.httpGet -}}
+{{- toYaml (mergeOverwrite (deepCopy .probe) (dict "httpGet" (dict "scheme" "HTTPS"))) -}}
+{{- else -}}
+{{- toYaml .probe -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -303,8 +365,8 @@ litellm/runtime/migrations/run.py never reads the key, so the Job must not refer
 - name: {{ . }}
   valueFrom:
     secretKeyRef:
-      name: {{ include "litellm.masterKey.secretName" $ }}
-      key: {{ $.Values.masterKey.secretKey | default "master-key" }}
+      name: {{ include "litellm.masterKey.secretName" $ | include "litellm.stringScalar" }}
+      key: {{ $.Values.masterKey.secretKey | default "master-key" | include "litellm.stringScalar" }}
 {{- end }}
 {{- end -}}
 
@@ -391,13 +453,13 @@ IAM_TOKEN_DB_AUTH / AZURE_POSTGRESQL_AUTH toggle that only the writer sets.
 - name: DATABASE_USER
   valueFrom:
     secretKeyRef:
-      name: {{ required "database.writer.passwordSecret.name is required" .passwordSecret.name }}
-      key: {{ .passwordSecret.usernameKey | default "username" }}
+      name: {{ required "database.writer.passwordSecret.name is required" .passwordSecret.name | include "litellm.stringScalar" }}
+      key: {{ .passwordSecret.usernameKey | default "username" | include "litellm.stringScalar" }}
 - name: DATABASE_USERNAME
   valueFrom:
     secretKeyRef:
-      name: {{ .passwordSecret.name }}
-      key: {{ .passwordSecret.usernameKey | default "username" }}
+      name: {{ include "litellm.stringScalar" .passwordSecret.name }}
+      key: {{ .passwordSecret.usernameKey | default "username" | include "litellm.stringScalar" }}
 - name: DATABASE_NAME
   value: {{ required "database.writer.dbname is required" .dbname | quote }}
 {{- if .schema }}
@@ -425,8 +487,8 @@ IAM_TOKEN_DB_AUTH / AZURE_POSTGRESQL_AUTH toggle that only the writer sets.
 - name: DATABASE_PASSWORD
   valueFrom:
     secretKeyRef:
-      name: {{ .passwordSecret.name }}
-      key: {{ .passwordSecret.passwordKey | default "password" }}
+      name: {{ include "litellm.stringScalar" .passwordSecret.name }}
+      key: {{ .passwordSecret.passwordKey | default "password" | include "litellm.stringScalar" }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -480,8 +542,8 @@ IAM_TOKEN_DB_AUTH / AZURE_POSTGRESQL_AUTH toggle that only the writer sets.
 - name: DATABASE_USER_READ_REPLICA
   valueFrom:
     secretKeyRef:
-      name: {{ .passwordSecret.name }}
-      key: {{ .passwordSecret.usernameKey | default "username" }}
+      name: {{ include "litellm.stringScalar" .passwordSecret.name }}
+      key: {{ .passwordSecret.usernameKey | default "username" | include "litellm.stringScalar" }}
 {{- end }}
 {{- else }}
 {{- if not .passwordSecret.name }}
@@ -490,13 +552,13 @@ IAM_TOKEN_DB_AUTH / AZURE_POSTGRESQL_AUTH toggle that only the writer sets.
 - name: DATABASE_USER_READ_REPLICA
   valueFrom:
     secretKeyRef:
-      name: {{ .passwordSecret.name }}
-      key: {{ .passwordSecret.usernameKey | default "username" }}
+      name: {{ include "litellm.stringScalar" .passwordSecret.name }}
+      key: {{ .passwordSecret.usernameKey | default "username" | include "litellm.stringScalar" }}
 - name: DATABASE_PASSWORD_READ_REPLICA
   valueFrom:
     secretKeyRef:
-      name: {{ .passwordSecret.name }}
-      key: {{ .passwordSecret.passwordKey | default "password" }}
+      name: {{ include "litellm.stringScalar" .passwordSecret.name }}
+      key: {{ .passwordSecret.passwordKey | default "password" | include "litellm.stringScalar" }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -551,8 +613,8 @@ harmless no-op for the Job and authoritative for the app pods.
 - name: REDIS_PASSWORD
   valueFrom:
     secretKeyRef:
-      name: {{ $root.Values.redis.passwordSecret.name }}
-      key: {{ $root.Values.redis.passwordSecret.passwordKey | default "password" }}
+      name: {{ include "litellm.stringScalar" $root.Values.redis.passwordSecret.name }}
+      key: {{ $root.Values.redis.passwordSecret.passwordKey | default "password" | include "litellm.stringScalar" }}
 {{- end }}
 {{- if $root.Values.redis.cluster }}
 {{/* The proxy falls back to REDIS_CLUSTER_NODES (JSON) to build a cluster-mode
@@ -589,9 +651,87 @@ harmless no-op for the Job and authoritative for the app pods.
   value: {{ $root.Values.redis.sslCaCerts | quote }}
 {{- end }}
 {{- end }}
-{{- with $component.extraEnv }}
-{{ toYaml . }}
+{{- with include "litellm.extraEnv" $component }}
+{{ . }}
 {{- end }}
+{{- end -}}
+
+{{- define "litellm.envValue" -}}
+{{- $rendered := toString . -}}
+{{- if kindIs "float64" . -}}
+{{- if and (eq . (floor .)) (lt . 9007199254740992.0) (gt . -9007199254740992.0) -}}
+{{- $rendered = printf "%.0f" . -}}
+{{- end -}}
+{{- end -}}
+{{- $rendered -}}
+{{- end -}}
+
+{{- define "litellm.extraEnv" -}}
+{{- $envMap := .extraEnvMap | default dict -}}
+{{- $listEntries := list -}}
+{{- $lines := list -}}
+{{- $replaced := dict -}}
+{{- range .extraEnv -}}
+{{- if not (hasKey $envMap .name) -}}
+{{- $listEntries = append $listEntries . -}}
+{{- else if not (hasKey $replaced .name) -}}
+{{- $_ := set $replaced .name true -}}
+{{- $value := index $envMap .name -}}
+{{- if ne $value nil -}}
+{{- if $listEntries -}}
+{{- $lines = append $lines (toYaml $listEntries) -}}
+{{- $listEntries = list -}}
+{{- end -}}
+{{- $lines = append $lines (printf "- name: %s\n  value: %s" (.name | quote) (include "litellm.envValue" $value | quote)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $listEntries -}}
+{{- $lines = append $lines (toYaml $listEntries) -}}
+{{- end -}}
+{{- range $name, $value := $envMap -}}
+{{- if and (ne $value nil) (not (hasKey $replaced $name)) -}}
+{{- $lines = append $lines (printf "- name: %s\n  value: %s" ($name | quote) (include "litellm.envValue" $value | quote)) -}}
+{{- end -}}
+{{- end -}}
+{{- join "\n" $lines -}}
+{{- end -}}
+
+{{- define "litellm.proxyConfig" -}}
+{{- $marker := printf "litellmfloat%s" (uuidv4 | replace "-" "") -}}
+{{- $holder := dict "config" (deepCopy .) -}}
+{{- include "litellm.markExponentFloats" (dict "parent" $holder "key" "config" "marker" $marker) -}}
+{{- regexReplaceAll (printf "%s_([-+.0-9e]+)_" $marker) (toYaml $holder.config) "${1}" -}}
+{{- end -}}
+
+{{- define "litellm.markExponentFloats" -}}
+{{- $value := index .parent .key -}}
+{{- if kindIs "float64" $value -}}
+{{- $text := printf "%v" $value -}}
+{{- if contains "e" $text -}}
+{{- if eq $value (floor $value) -}}
+{{- $text = printf "%.0f" $value -}}
+{{- else if not (contains "." $text) -}}
+{{- $text = replace "e" ".0e" $text -}}
+{{- end -}}
+{{- $_ := set .parent .key (printf "%s_%s_" .marker $text) -}}
+{{- end -}}
+{{- else if kindIs "map" $value -}}
+{{- range $key, $_ := $value -}}
+{{- include "litellm.markExponentFloats" (dict "parent" $value "key" $key "marker" $.marker) -}}
+{{- end -}}
+{{- else if kindIs "slice" $value -}}
+{{- $items := dict -}}
+{{- range $index, $item := $value -}}
+{{- $_ := set $items (toString $index) $item -}}
+{{- include "litellm.markExponentFloats" (dict "parent" $items "key" (toString $index) "marker" $.marker) -}}
+{{- end -}}
+{{- $marked := list -}}
+{{- range $index, $_ := $value -}}
+{{- $marked = append $marked (get $items (toString $index)) -}}
+{{- end -}}
+{{- $_ := set .parent .key $marked -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -636,7 +776,7 @@ than silently replaced by the fallback.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ .fullname }}
+  name: {{ include "litellm.stringScalar" .fullname }}
   labels:
     {{- include "litellm.commonLabels" $root | nindent 4 }}
     app.kubernetes.io/component: {{ .componentName }}
@@ -668,11 +808,11 @@ when both lists are empty so the container spec stays clean.
 envFrom:
 {{- range $component.envConfigMaps }}
   - configMapRef:
-      name: {{ . }}
+      name: {{ include "litellm.stringScalar" . }}
 {{- end }}
 {{- range $component.envSecrets }}
   - secretRef:
-      name: {{ . }}
+      name: {{ include "litellm.stringScalar" . }}
 {{- end }}
 {{- end }}
 {{- end -}}
@@ -767,12 +907,15 @@ shutdown drain window.
 - name: ADMIN_AGENT_SERVICE_TOKEN
   valueFrom:
     secretKeyRef:
-      name: {{ required "liteadmin.existingSecret is required" .existingSecret }}
+      name: {{ required "liteadmin.existingSecret is required" .existingSecret | include "litellm.stringScalar" }}
       key: ADMIN_AGENT_SERVICE_TOKEN
-{{- $hasProxyBaseUrl := false }}
+{{- $envMap := $.component.extraEnvMap | default dict }}
+{{- $hasProxyBaseUrl := ne (index $envMap "PROXY_BASE_URL") nil }}
+{{- if not (hasKey $envMap "PROXY_BASE_URL") }}
 {{- range $.component.extraEnv }}
 {{- if eq .name "PROXY_BASE_URL" }}
 {{- $hasProxyBaseUrl = true }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- if not $hasProxyBaseUrl }}

@@ -4,9 +4,7 @@ import asyncio
 from datetime import datetime
 from typing import Final
 
-import orjson
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from fastapi.responses import ORJSONResponse
 from pydantic import TypeAdapter
 
 import litellm
@@ -15,14 +13,19 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
     await_llm_call_cancelling_on_disconnect,
+    cancel_on_disconnect_enabled,
     log_llm_api_exception,
     resolve_litellm_call_id,
 )
+from litellm.proxy.common_utils.http_parsing_utils import read_json_route_object
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.openai_error_payload import (
     error_status_code,
     litellm_call_id_headers,
     openai_error_param,
     openai_error_type,
+    relayable_raised_headers,
+    under_caller_headers,
 )
 from litellm.types.utils import CallTypes
 
@@ -33,19 +36,19 @@ _DECODED_JSON: Final = TypeAdapter(object)
 @router.post(
     "/v2/rerank",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["rerank"],
 )
 @router.post(
     "/v1/rerank",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["rerank"],
 )
 @router.post(
     "/rerank",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["rerank"],
 )
 async def rerank(
@@ -67,8 +70,8 @@ async def rerank(
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
     data = {"litellm_call_id": litellm_call_id}
     try:
-        body: Final = await request.body()
-        data = orjson.loads(body) | data
+        parsed: Final = await read_json_route_object(request)
+        data = {**parsed, "litellm_call_id": litellm_call_id}  # rebind-ok: keep ID on error
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -83,7 +86,7 @@ async def rerank(
         ### CALL HOOKS ### - modify incoming data / reject request before calling the model
         data = await proxy_logging_obj.pre_call_hook(user_api_key_dict=user_api_key_dict, data=data, call_type="rerank")
 
-        cancel_on_disconnect: Final = bool(general_settings.get("cancel_on_disconnect", False))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped general_settings
+        cancel_on_disconnect: Final = cancel_on_disconnect_enabled(general_settings.get("cancel_on_disconnect", False))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped general_settings
         if cancel_on_disconnect:
             logging_obj, data = litellm.utils.function_setup(  # rebind-ok: the except block logs this request data
                 original_function=CallTypes.arerank.value,
@@ -145,7 +148,9 @@ async def rerank(
                 message=getattr(e, "message", str(e)),
                 type=openai_error_type(e, error_status_code(e, status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
-                headers=litellm_call_id_headers(litellm_call_id),
+                headers=under_caller_headers(
+                    relayable_raised_headers(e), litellm_call_id_headers(litellm_call_id) or {}
+                ),
                 code=error_status_code(e, status.HTTP_400_BAD_REQUEST),
             )
         else:
@@ -154,6 +159,8 @@ async def rerank(
                 message=getattr(e, "message", error_msg),
                 type=openai_error_type(e, error_status_code(e, 500)),
                 param=openai_error_param(e),
-                headers=litellm_call_id_headers(litellm_call_id),
+                headers=under_caller_headers(
+                    relayable_raised_headers(e), litellm_call_id_headers(litellm_call_id) or {}
+                ),
                 code=error_status_code(e, 500),
             )
