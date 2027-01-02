@@ -131,17 +131,20 @@ def fit_jev_request(
     system_prompt: str | None,
     targets: Sequence[JevInputTarget],
     truncate: Callable[[str, int], str],
+    max_prompt_chars: int | None = None,
 ) -> JevBudgetedRequest:
+    capped_prompt: Final = prompt if max_prompt_chars is None else truncate(prompt, max_prompt_chars)
     known: Final = tuple(target for target in targets if target.max_tokens is not None)
     if not known:
         return JevBudgetedRequest(
-            build_request(prompt, system_prompt),
+            build_request(capped_prompt, system_prompt),
             {"classifier_input_budget_status": "unknown_limits", "classifier_input_truncated": False},
         )
     budget: Final = max(1, int(min(target.max_tokens for target in known if target.max_tokens is not None) * 0.75))
     models: Final = tuple(dict.fromkeys(target.model for target in known))
     initial_cap: Final = max(120, budget * 8)
-    bounded_prompt: Final = truncate(prompt, initial_cap)
+    prompt_initial_cap: Final = initial_cap if max_prompt_chars is None else min(initial_cap, max_prompt_chars)
+    bounded_prompt: Final = truncate(prompt, prompt_initial_cap)
     bounded_system: Final = truncate(system_prompt, initial_cap) if system_prompt is not None else None
     return _fit_jev_components(
         build_request,
@@ -151,7 +154,7 @@ def fit_jev_request(
         budget,
         truncate,
         len(known) != len(targets),
-        bounded_prompt != prompt or bounded_system != system_prompt,
+        bounded_prompt != capped_prompt or bounded_system != system_prompt,
     )
 
 

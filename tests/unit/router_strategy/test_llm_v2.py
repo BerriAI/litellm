@@ -1,5 +1,6 @@
 import asyncio
 import json
+from copy import deepcopy
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -681,3 +682,37 @@ async def test_v2_forwards_inline_images_only_when_vision_is_enabled(vision_enab
     else:
         assert isinstance(sent, str)
         assert "data:image" not in sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_chars", [None, 100])
+async def test_v2_classifier_current_ask_max_chars_caps_only_newest_ask_and_preserves_routed_messages(
+    max_chars: int | None,
+) -> None:
+    router, client = _router(
+        _verdict().model_dump_json(),
+        _config(classifier_current_ask_max_chars=max_chars, session_affinity=False),
+    )
+    earlier_ask: Final = "EARLIER_OPENING_ASK_KEPT_WHOLE"
+    current_ask: Final = "HEAD_OPENING_" + ("MIDDLE_LOG_LINE " * 30) + "_TAIL_CLOSING_ASK"
+    messages: Final[list[dict[str, object]]] = [
+        {"role": "user", "content": earlier_ask},
+        {"role": "user", "content": current_ask},
+    ]
+    original: Final = deepcopy(messages)
+
+    result: Final = await router.async_pre_routing_hook(
+        model="v2-router",
+        request_kwargs={"messages": messages},
+        messages=messages,
+    )
+
+    assert result is not None and result.model == "efficient"
+    assert result.routing_decision is not None and result.routing_decision.get("cause") == "llm_v2_classifier"
+    assert messages == original
+    assert result.messages == original
+    payload: Final = json.loads(str(client.acompletion.call_args.kwargs["messages"][1]["content"]))
+    expected_current: Final = (
+        current_ask if max_chars is None else f"{current_ask[:30]}...{current_ask[len(current_ask) - 70 :]}"
+    )
+    assert payload["task_and_follow_ups"] == [earlier_ask, expected_current]

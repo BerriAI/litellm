@@ -1427,9 +1427,10 @@ class ComplexityRouterConfig(LiteLLMBaseModel):
             "context window, per classification call. Turns are taken newest first and quoted whole "
             "while they fit, so a conversation small enough to quote entirely is never cut; once the "
             "budget runs out the older turns are dropped whole and only the turn straddling the "
-            "boundary is truncated, into whatever space is left. The current ask and, except for Claude "
-            "Code requests, the extracted system-role text sit outside this budget and are sent in full, as does "
-            "the numbering each quoted turn carries. A budget under 120 leaves no room to quote a turn and "
+            "boundary is truncated, into whatever space is left. The current ask (unless capped by "
+            "classifier_current_ask_max_chars) and, except for Claude Code requests, the extracted "
+            "system-role text sit outside this budget and are sent in full, as does the numbering "
+            "each quoted turn carries. A budget under 120 leaves no room to quote a turn and "
             "suppresses the block; set classifier_context_window_size to 0 to turn context off "
             "deliberately. Applies to LLM and JEV classification."
         ),
@@ -1443,6 +1444,18 @@ class ComplexityRouterConfig(LiteLLMBaseModel):
             "spend the whole budget, which is usually what a follow-up needs; set it when no single "
             "turn should dominate the context the classifier sees. A capped turn keeps its opening "
             "and its ending with the middle elided. Applies to LLM and JEV classification."
+        ),
+    )
+    classifier_current_ask_max_chars: int | None = Field(
+        default=None,
+        gt=0,
+        strict=True,
+        description=(
+            "Optional cap on the current user ask quoted to the LLM or open-source classifier. "
+            "Unset by default, sending the ask in full unless bounded by the open-source classifier's "
+            "input token budget. When set, an ask above this length keeps its opening and its ending "
+            "with the middle elided, while the routed completion still receives the original ask "
+            "unchanged. Applies to LLM and open-source classification."
         ),
     )
     classifier_context_include_assistant_turns: bool = Field(
