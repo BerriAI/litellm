@@ -58,6 +58,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     _request_stash,
     atomic_check_and_increment_by_n,
     borrowing_request_slot,
+    caller_model_rate_limit_response,
     current_time,
     enforce_mcp_server_rate_limits,
     estimate_input_and_output_tokens,
@@ -99,6 +100,7 @@ from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagem
 from litellm.types.utils import (
     CallTypes,
     ModelResponse,
+    PromptTokensDetailsWrapper,
     Usage,
 )
 from tests._support.clock_loops import AutojumpClockLoop
@@ -9084,3 +9086,104 @@ def test_ratelimit_headers_report_the_tightest_counter_sharing_a_descriptor_key(
         "x-ratelimit-model_per_key-remaining-requests": 0,
         "x-ratelimit-model_per_key-limit-requests": 2,
     }
+
+
+def _caller_with_io_limits(scope: str, model: str, limits: Mapping[str, int]) -> tuple[UserAPIKeyAuth, str]:
+    configured: Final = {metric: {model: limit} for metric, limit in limits.items()}
+    metadata_field, entity = {
+        "project": ("project_metadata", "proj-sub-call"),
+        "key": ("metadata", "hashed-sub-call-key"),
+        "team": ("team_metadata", "team-sub-call"),
+    }[scope]
+    caller: Final = UserAPIKeyAuth(api_key="hashed-sub-call-key", project_id="proj-sub-call", team_id="team-sub-call")
+    return caller.model_copy(update={metadata_field: configured}), f"{entity}:{model}"
+
+
+def _logged_sub_call(caller: UserAPIKeyAuth, model: str, **overrides: object) -> dict[str, object]:
+    metadata: Final = {"user_api_key_auth": caller, "model_group": model, **overrides}
+    return {
+        "litellm_call_id": "summary-sub-call",
+        "call_type": "acompletion",
+        "model": model,
+        "litellm_params": {"metadata": metadata},
+        "standard_logging_object": {"metadata": {"user_api_key_hash": caller.api_key}},
+    }
+
+
+_SUB_CALL_RESPONSE: Final = ModelResponse(
+    usage=Usage(
+        prompt_tokens=100,
+        completion_tokens=7,
+        total_tokens=107,
+        prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=40),
+    )
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["project", "key", "team"])
+@pytest.mark.parametrize(("metric", "charged"), [("model_itpm_limit", 60), ("model_otpm_limit", 7)])
+async def test_a_sub_call_is_charged_to_and_gated_by_input_and_output_token_limits(
+    scope: str, metric: str, charged: int
+) -> None:
+    model: Final = "summary-model"
+    caller, value = _caller_with_io_limits(scope, model, {metric: charged})
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    counter: Final = _counter(f"model_per_{scope}_{metric.split('_')[1]}", value)
+    now: Final = datetime.now()
+
+    before: Final = await caller_model_rate_limit_response(handler, caller, model)
+    await handler.async_log_success_event(
+        kwargs=_logged_sub_call(caller, model), response_obj=_SUB_CALL_RESPONSE, start_time=now, end_time=now
+    )
+    after: Final = await caller_model_rate_limit_response(handler, caller, model)
+
+    assert before["overall_code"] == "OK"
+    assert int(_local(handler, counter) or 0) == charged
+    assert after["overall_code"] == "OVER_LIMIT"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "metadata"),
+    [
+        ("aretrieve_batch", {}),
+        ("_arealtime", {}),
+        ("acompletion", {"internal_call_origin": "shadow_eval_judge"}),
+    ],
+)
+async def test_tokens_charged_elsewhere_or_exempt_are_not_charged_to_io_limits_again(
+    call_type: str, metadata: Mapping[str, object]
+) -> None:
+    model: Final = "summary-model"
+    caller, value = _caller_with_io_limits("project", model, {"model_itpm_limit": 1000, "model_otpm_limit": 1000})
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    now: Final = datetime.now()
+
+    await handler.async_log_success_event(
+        kwargs={**_logged_sub_call(caller, model, **metadata), "call_type": call_type},
+        response_obj=_SUB_CALL_RESPONSE,
+        start_time=now,
+        end_time=now,
+    )
+
+    assert _local(handler, _counter("model_per_project_itpm", value)) is None
+    assert _local(handler, _counter("model_per_project_otpm", value)) is None
+
+
+@pytest.mark.asyncio
+async def test_a_sub_call_on_a_model_the_key_limits_itself_leaves_the_team_quota_alone() -> None:
+    model: Final = "summary-model"
+    limits: Final = {"model_itpm_limit": {model: 1000}}
+    caller: Final = UserAPIKeyAuth(
+        api_key="hashed-sub-call-key", team_id="team-sub-call", metadata=limits, team_metadata=limits
+    )
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    now: Final = datetime.now()
+
+    await handler.async_log_success_event(
+        kwargs=_logged_sub_call(caller, model), response_obj=_SUB_CALL_RESPONSE, start_time=now, end_time=now
+    )
+
+    assert int(_local(handler, _counter("model_per_key_itpm", f"{caller.api_key}:{model}")) or 0) == 60
+    assert _local(handler, _counter("model_per_team_itpm", f"{caller.team_id}:{model}")) is None

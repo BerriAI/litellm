@@ -148,6 +148,18 @@ pub struct IoUsage {
     pub aggregate_total: i64,
 }
 
+impl IoUsage {
+    /// The input and output tokens a call is charged, `None` when it reported no usage.
+    fn tokens(&self) -> Option<(i64, i64)> {
+        match self.response.or(self.combined) {
+            Some(usage) => Some((usage.billable_input_tokens(), usage.completion_tokens)),
+            None => {
+                (self.aggregate_total > 0).then_some((self.aggregate_total, self.aggregate_total))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallIdFacts {
     #[serde(default)]
@@ -1602,9 +1614,28 @@ impl ParallelRequestLimiter {
     }
 
     /// Settles a call that ran with no reservation held for it: its usage is charged in full.
-    async fn settle_unreserved(&self, facts: SuccessFacts, request: Option<&RequestRedis>) {
+    async fn settle_unreserved(
+        &self,
+        facts: SuccessFacts,
+        io_scopes: &[(String, String)],
+        request: Option<&RequestRedis>,
+    ) {
+        let ctx = Ctx {
+            policy: facts.policy.into(),
+            request,
+        };
+        let io_tokens = if facts.exempt {
+            None
+        } else {
+            facts.io_usage.tokens()
+        };
         self.settle_turn(&LimiterState::default(), facts, request)
             .await;
+        if let Some((input, output)) = io_tokens {
+            self.engine
+                .settle_io_tokens(io_scopes, input, output, ctx)
+                .await;
+        }
     }
 
     /// Settles a logged success: against the request's own reservation when this limiter holds
@@ -1630,8 +1661,12 @@ impl ParallelRequestLimiter {
                 self.settle_success(state, facts, request).await;
             }
             None => {
-                self.settle_unreserved(call.success_facts(resolved, kind, true), request)
-                    .await;
+                self.settle_unreserved(
+                    call.success_facts(resolved, kind, true),
+                    &resolved.unreserved_io_scopes,
+                    request,
+                )
+                .await;
             }
         }
     }
@@ -1671,8 +1706,12 @@ impl ParallelRequestLimiter {
                 self.settle_turn(connection, facts, request).await;
             }
             None => {
-                self.settle_unreserved(call.success_facts(resolved, kind, true), request)
-                    .await;
+                self.settle_unreserved(
+                    call.success_facts(resolved, kind, true),
+                    &resolved.unreserved_io_scopes,
+                    request,
+                )
+                .await;
             }
         }
     }
@@ -1695,17 +1734,10 @@ impl ParallelRequestLimiter {
             return None;
         }
         let released = stash.io_reservation_released;
-        if usage.response.is_none()
-            && usage.combined.is_none()
-            && usage.aggregate_total <= 0
-            && !released
-        {
-            return None;
-        }
-        let (billable, completion) = match usage.response.or(usage.combined) {
-            Some(resolved) => (resolved.billable_input_tokens(), resolved.completion_tokens),
-            None if usage.aggregate_total > 0 => (usage.aggregate_total, usage.aggregate_total),
-            None => (itpm, otpm),
+        let (billable, completion) = match usage.tokens() {
+            Some(tokens) => tokens,
+            None if released => (itpm, otpm),
+            None => return None,
         };
         let empty = BTreeSet::new();
         let reserved_scopes = |reservation: &IoReservation| {

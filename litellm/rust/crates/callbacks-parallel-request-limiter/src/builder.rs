@@ -1204,6 +1204,7 @@ impl Request<'_> {
                 descriptors.extend(self.project_models()?);
                 descriptors.extend(organization);
                 descriptors.extend(self.organization_models()?);
+                descriptors.extend(self.io()?);
                 Ok(descriptors.iter().map(sub_call_descriptor).collect())
             }
             Selection::Batch { tpd_limits } => Ok(batch_descriptors(self.base()?.0, tpd_limits)),

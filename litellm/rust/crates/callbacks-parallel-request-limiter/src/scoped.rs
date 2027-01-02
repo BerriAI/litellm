@@ -285,8 +285,12 @@ impl ParallelRequestLimiter {
                 input_tokens,
                 output_tokens,
             } => {
+                let scopes: Vec<(String, String)> = descriptors
+                    .iter()
+                    .map(|descriptor| (descriptor.key.clone(), descriptor.value.clone()))
+                    .collect();
                 self.engine()
-                    .settle_io_tokens(&descriptors, input_tokens, output_tokens, ctx)
+                    .settle_io_tokens(&scopes, input_tokens, output_tokens, ctx)
                     .await;
                 Outcome::Checked(Ok(Response::ok(Vec::new())))
             }

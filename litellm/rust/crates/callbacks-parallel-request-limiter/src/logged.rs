@@ -138,6 +138,9 @@ pub struct Resolved {
     pub models: BTreeMap<String, SettledModel>,
     #[serde(default)]
     pub policy: PolicyFacts,
+    /// The ITPM and OTPM scopes a call that reserved nothing is charged against.
+    #[serde(default)]
+    pub unreserved_io_scopes: Vec<(String, String)>,
 }
 
 /// Python's `first or second`.
