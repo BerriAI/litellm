@@ -76,6 +76,18 @@ def _ttft_seconds(elapsed: timedelta | float) -> float:
     return float(elapsed)
 
 
+def _is_caller_set_timeout(kwargs: Mapping[str, object], exception: BaseException, end_time: object) -> bool:
+    """The caller's own deadline is not a deployment signal, so its 408 earns no penalty (#63009)."""
+    from litellm.router_utils.cooldown_handlers import is_caller_timeout_408
+
+    return is_caller_timeout_408(
+        kwargs,
+        408,
+        end_time if isinstance(end_time, datetime) else None,
+        exception=exception,
+    )
+
+
 SHARED_USAGE_TTL_SECONDS: Final = 60
 _SHARED_USAGE_KEY_PREFIX: Final = "lowest_latency_usage"
 _NO_SHARED_USAGE: Final[Mapping[str, tuple[int, int]]] = MappingProxyType({})
@@ -584,7 +596,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
             if metadata_field is None:
                 return
             _exception: Final = kwargs.get("exception", None)
-            if isinstance(_exception, litellm.Timeout):
+            if isinstance(_exception, litellm.Timeout) and not _is_caller_set_timeout(kwargs, _exception, end_time):
                 litellm_params: Final = kwargs["litellm_params"]
                 if require_get(litellm_params).get(metadata_field) is None:
                     pass

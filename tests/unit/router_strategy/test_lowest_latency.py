@@ -1791,6 +1791,44 @@ async def test_timeout_penalty_updates_normalized_latency_and_avoids_failed_depl
     assert selected["model_info"]["id"] == "bridge"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("client_side_timeout", "timeout", "elapsed", "expected"),
+    [
+        (True, 1.0, 1.02, [0.02, 0.02]),
+        (True, 10.0, 2.0, [0.02, 1000.0]),
+        (None, None, 2.0, [0.02, 1000.0]),
+    ],
+    ids=["caller-deadline-elapsed", "deployment-timeout-under-caller-deadline", "no-caller-timeout"],
+)
+async def test_caller_set_timeout_does_not_penalize_the_deployment(
+    client_side_timeout: bool | None, timeout: float | None, elapsed: float, expected: list[float]
+) -> None:
+    """The caller's own deadline is not a deployment signal, so it earns no 1000 s penalty (#63009).
+
+    A timeout the call hit before the caller's deadline - the deployment's own timeout - still does."""
+    cache: Final = DualCache()
+    handler: Final = LowestLatencyLoggingHandler(router_cache=cache, routing_args={"max_latency_list_size": 2})
+    cache.set_cache(key="caller_map", value={"fast": {"latency_normalized": [0.02, 0.02]}})
+    started: Final = datetime(2027, 1, 1, 12, 0, 0)
+    litellm_params: dict[str, object] = {"metadata": {"model_group": "caller"}, "model_info": {"id": "fast"}}
+    if timeout is not None:
+        litellm_params["timeout"] = timeout
+    if client_side_timeout is not None:
+        litellm_params["client_side_timeout"] = client_side_timeout
+    await handler.async_log_failure_event(
+        kwargs={
+            "exception": litellm.Timeout(message="Request timed out", model="m", llm_provider="openai"),
+            "litellm_params": litellm_params,
+            "api_call_start_time": started,
+        },
+        response_obj=None,
+        start_time=started,
+        end_time=started + timedelta(seconds=elapsed),
+    )
+    assert cache.get_cache(key="caller_map")["fast"]["latency_normalized"] == expected
+
+
 async def _log_speech_clip(
     handler: LowestLatencyLoggingHandler, sync_mode: bool, seconds: float, metadata: Mapping[str, object]
 ) -> None:
