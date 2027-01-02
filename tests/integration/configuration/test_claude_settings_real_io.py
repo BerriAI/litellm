@@ -52,6 +52,20 @@ class TestLiteApiKeyHelper:
         )
         assert ran.stdout == "mine\n"
 
+    @pytest.mark.skipif(sys.platform.startswith("win"), reason="runs the command through sh, as Claude Code does on POSIX")
+    def test_the_helper_waits_for_an_upgrade_to_put_lite_back(self, tmp_path):
+        lite = tmp_path / "bin" / "lite"
+        lite.parent.mkdir()
+        helper = lite_api_key_helper("https://proxy.example.com", platform="linux", which=lambda name: str(lite))
+        assert helper is not None
+
+        running = subprocess.Popen(["sh", "-c", helper.command], stdout=subprocess.PIPE, text=True)
+        time.sleep(1)
+        lite.write_text("#!/bin/sh\necho sk-renewed\n")
+        lite.chmod(0o700)
+
+        assert (running.communicate(timeout=30)[0], running.returncode) == ("sk-renewed\n", 0)
+
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="runs the command through sh, as Claude Code does on POSIX")
 class TestInstalledExecutable:

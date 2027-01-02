@@ -4,6 +4,7 @@ import atexit
 import importlib
 import importlib.util
 import os
+import re
 import signal
 import stat
 import subprocess
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Final
 
@@ -22,6 +24,7 @@ DEFAULT_LOCAL_HOST: Final = "127.0.0.1"
 DEFAULT_LOCAL_PORT: Final = 4000
 LOCAL_API_KEY: Final = "litellm-local"
 LOCAL_STATE_DIR_ENV_VAR: Final = "LITELLM_LOCAL_STATE_DIR"
+LOCAL_PROXY_RENDEZVOUS_NAME: Final = re.compile(r"local-proxy-(\d+)\.json")
 
 _ENTER_CUSTOM_CHOICE: Final = "__enter_custom__"
 _SKIP_MODEL_CHOICE: Final = "__skip__"
@@ -171,6 +174,22 @@ def has_owned_local_proxy_rendezvous(port: int, environ: Mapping[str, str] | Non
     return _read_local_proxy_rendezvous_payload(port, environ) is not None
 
 
+def _rendezvous_port(path: Path) -> int | None:
+    match: Final = LOCAL_PROXY_RENDEZVOUS_NAME.fullmatch(path.name)
+    return None if match is None else int(match.group(1))
+
+
+def local_proxy_is_running(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether a `--local` proxy this user started is alive on any port, read from the rendezvous files it writes"""
+    state_dir: Final = local_proxy_rendezvous_path(DEFAULT_LOCAL_PORT, environ).parent
+    try:
+        paths: Final = tuple(state_dir.iterdir())
+    except OSError:
+        return False
+    ports: Final = tuple(port for port in map(_rendezvous_port, paths) if port is not None)
+    return any(has_owned_local_proxy_rendezvous(port, environ) for port in ports)
+
+
 def explicit_cli_api_key(ctx: click.Context) -> str | None:
     """Return an API key only when explicitly passed via `--api-key`, never from stored remote logins or remote env."""
     from .auth import cli_context_obj
@@ -244,6 +263,16 @@ def _default_resolve_token(explicit: str | None, target_port: int) -> str | None
     return resolve_local_api_key(explicit, port=target_port)
 
 
+def no_upgrade_while_the_proxy_boots() -> AbstractContextManager[None]:
+    """Keeps lite's daily upgrade from replacing the files a local proxy is still importing, until the proxy has
+    written the rendezvous file the upgrade checks for, the way `lite autoroute start` does"""
+    from .update import no_upgrade_meanwhile
+
+    return no_upgrade_meanwhile(
+        "Waiting for a lite upgrade or another proxy start to finish before starting the local proxy"
+    )
+
+
 def ensure_local_proxy(
     port: int = DEFAULT_LOCAL_PORT,
     *,
@@ -255,6 +284,7 @@ def ensure_local_proxy(
     resolve_token: Callable[[str | None, int], str | None] | None = None,
     has_proxy_runtime: Callable[[], bool] = proxy_runtime_installed,
     popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
+    boot_guard: Callable[[], AbstractContextManager[object]] = no_upgrade_while_the_proxy_boots,
 ) -> tuple[str, str, subprocess.Popen[bytes] | None]:
     base_url: Final = local_proxy_url(port)
     token_resolver: Final[Callable[[str | None, int], str | None]] = (
@@ -296,7 +326,7 @@ def ensure_local_proxy(
         if sys.platform == "win32"
         else {"start_new_session": True}
     )
-    with tempfile.TemporaryFile() as stderr_log:
+    with boot_guard(), tempfile.TemporaryFile() as stderr_log:
         proc: Final = popen(
             cmd,
             stdout=subprocess.DEVNULL,

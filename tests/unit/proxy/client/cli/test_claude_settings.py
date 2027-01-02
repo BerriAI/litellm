@@ -196,6 +196,17 @@ class TestLiteApiKeyHelper:
     def test_no_lite_on_path_means_no_helper(self):
         assert lite_api_key_helper("https://proxy.example.com", which=lambda name: None) is None
 
+    @pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+    def test_recognizes_the_helper_this_lite_writes_for_its_proxy_only(self, platform):
+        helper = lite_api_key_helper(
+            "https://proxy.example.com/", platform=platform, which=lambda name: "/opt/my tools/lite"
+        )
+
+        assert helper is not None
+        assert is_lite_api_key_helper(helper.command)
+        assert is_lite_api_key_helper_for(helper.command, "https://proxy.example.com")
+        assert not is_lite_api_key_helper_for(helper.command, "https://other.example.com")
+
     @pytest.mark.parametrize(
         "command",
         [

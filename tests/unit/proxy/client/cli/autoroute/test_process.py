@@ -27,6 +27,7 @@ from litellm.proxy.client.cli.commands.autoroute.process import (
     missing_proxy_runtime_modules,
     poll_liveliness,
     read_pid_record,
+    recorded_proxy_is_running,
     terminate,
     write_pid_record,
 )
@@ -647,6 +648,36 @@ class TestPidRecordRoundTrip:
         write_pid_record(PidRecord(pid=1, port=1, config_path="a", log_path="b"), path)
 
         assert path.exists()
+
+
+class TestRecordedProxyIsRunning:
+    def test_true_while_the_recorded_proxy_runs(self, tmp_path):
+        path = tmp_path / "pid.json"
+        write_pid_record(PidRecord(pid=os.getpid(), port=4321, config_path="a", log_path="b"), path)
+
+        assert recorded_proxy_is_running(path) is True
+
+    def test_false_once_the_recorded_proxy_is_gone(self, tmp_path):
+        path = tmp_path / "pid.json"
+        write_pid_record(PidRecord(pid=2**30, port=4321, config_path="a", log_path="b"), path)
+
+        assert recorded_proxy_is_running(path) is False
+
+    def test_false_without_a_record(self, tmp_path):
+        assert recorded_proxy_is_running(tmp_path / "pid.json") is False
+
+    @pytest.mark.parametrize("content", [b"not json at all {{{", b"\xff\xfe\x00"])
+    def test_a_record_that_cannot_be_read_counts_as_a_running_proxy(self, tmp_path, content):
+        path = tmp_path / "pid.json"
+        path.write_bytes(content)
+
+        assert recorded_proxy_is_running(path) is True
+
+    def test_a_record_that_cannot_be_opened_counts_as_a_running_proxy(self, tmp_path):
+        path = tmp_path / "pid.json"
+        path.mkdir()
+
+        assert recorded_proxy_is_running(path) is True
 
 
 class TestIsRunning:

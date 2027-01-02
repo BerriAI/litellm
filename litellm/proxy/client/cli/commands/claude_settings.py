@@ -390,6 +390,7 @@ def installed_executable(
 
 
 _HELPER_SUBCOMMAND: Final = ("auth", "print-token")
+_WAIT_FOR_LITE: Final = 'n=0; until [ -x "$0" ] || [ "$n" -ge 100 ]; do sleep 0.1; n=$((n+1)); done; exec "$0" "$@"'
 
 
 def _helper_args(base_url: str) -> tuple[str, ...]:
@@ -400,14 +401,18 @@ def lite_api_key_helper(
     base_url: str, platform: str = sys.platform, which: Callable[[str], str | None] = installed_executable
 ) -> ApiKeyHelper | None:
     """Quoted for the shell Claude Code runs it in, `sh` on POSIX and cmd.exe on Windows, with an absolute path
-    so the directory Claude Code starts in cannot pick another `lite`."""
+    so the directory Claude Code starts in cannot pick another `lite`. On POSIX it waits up to 10 s for that `lite`
+    to exist, since an upgrade deletes and recreates it and a new session whose helper fails cannot start"""
     lite_path: Final = which("lite")
     if lite_path is None:
         return None
-    windows: Final = platform.startswith("win")
-    quote: Final = quote_for_cmd if windows else shlex.quote
-    absolute_path: Final = (ntpath if windows else posixpath).abspath(lite_path)
-    return ApiKeyHelper(" ".join(quote(token) for token in (absolute_path, *_helper_args(base_url))))
+    if platform.startswith("win"):
+        return ApiKeyHelper(
+            " ".join(quote_for_cmd(token) for token in (ntpath.abspath(lite_path), *_helper_args(base_url)))
+        )
+    return ApiKeyHelper(
+        shlex.join(("/bin/sh", "-c", _WAIT_FOR_LITE, posixpath.abspath(lite_path), *_helper_args(base_url)))
+    )
 
 
 def _runs_lite_with(command: JsonValue, args: tuple[str, ...]) -> bool:

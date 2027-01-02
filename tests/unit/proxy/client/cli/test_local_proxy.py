@@ -1,10 +1,19 @@
 """Unit tests for `lite --local` local proxy attach/spawn and interactive model picker."""
 
 import io
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
+from filelock import FileLock, Timeout
 
 from litellm.proxy.client.cli.commands.local_proxy import (
     LOCAL_API_KEY,
@@ -14,7 +23,9 @@ from litellm.proxy.client.cli.commands.local_proxy import (
     has_explicit_model_arg,
     is_local_proxy_running,
     local_model_launch_overrides,
+    local_proxy_is_running,
     local_proxy_url,
+    no_upgrade_while_the_proxy_boots,
     pick_local_model,
 )
 
@@ -122,6 +133,7 @@ def test_ensure_local_proxy_spawns_and_waits_for_readiness(monkeypatch: pytest.M
         verify_token=lambda _u, tok: tok == "rendezvous-token-from-child",
         has_proxy_runtime=lambda: True,
         popen=_fake_popen,
+        boot_guard=nullcontext,
     )
     assert url == local_proxy_url(4000)
     assert token == "rendezvous-token-from-child"
@@ -600,3 +612,70 @@ def test_claude_settings_model_pin_triggers_overlay(tmp_path: object) -> None:
     remote_overlay = json.loads(next(iter(written.values())))
     assert "model" not in remote_overlay
     assert "ANTHROPIC_MODEL" not in remote_overlay["env"]
+
+
+def _rendezvous(state_dir: Path, port: int, pid: int) -> None:
+    path: Final = state_dir / f"local-proxy-{port}.json"
+    path.write_text(json.dumps({"pid": pid, "port": port, "token": "rendezvous-token"}), encoding="utf-8")
+    path.chmod(0o600)
+
+
+def _exited_pid() -> int:
+    process: Final = subprocess.Popen((sys.executable, "-I", "-c", "pass"))
+    process.wait()
+    return process.pid
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="lite only upgrades itself on macOS and Linux")
+def test_a_local_proxy_on_any_port_counts_as_running_while_its_process_lives(tmp_path: Path) -> None:
+    _rendezvous(tmp_path, 4123, os.getpid())
+    assert local_proxy_is_running({"LITELLM_LOCAL_STATE_DIR": str(tmp_path)}) is True
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="lite only upgrades itself on macOS and Linux")
+def test_a_local_proxy_whose_process_exited_does_not_count_as_running(tmp_path: Path) -> None:
+    _rendezvous(tmp_path, 4123, _exited_pid())
+    assert local_proxy_is_running({"LITELLM_LOCAL_STATE_DIR": str(tmp_path)}) is False
+
+
+def test_no_local_proxy_state_folder_means_no_local_proxy(tmp_path: Path) -> None:
+    assert local_proxy_is_running({"LITELLM_LOCAL_STATE_DIR": str(tmp_path / "missing")}) is False
+
+
+def test_a_local_proxy_starts_only_while_lites_upgrade_is_held_off(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_STATE_DIR", str(tmp_path))
+    events: Final[list[str]] = []
+    checks: Final = iter([False, True])
+
+    @contextmanager
+    def boot_guard() -> Iterator[None]:
+        events.append("upgrade held off")
+        yield
+        events.append("upgrade allowed")
+
+    def popen(cmd: list[str], **kwargs: object) -> MagicMock:
+        events.append("proxy started")
+        proc: Final = MagicMock()
+        proc.poll.return_value = None
+        return proc
+
+    ensure_local_proxy(
+        port=4123,
+        poll_interval_s=0.0,
+        is_running=lambda _: next(checks),
+        resolve_token=lambda _explicit, _port: "rendezvous-token",
+        verify_token=lambda _u, _tok: True,
+        has_proxy_runtime=lambda: True,
+        popen=popen,
+        boot_guard=boot_guard,
+    )
+    assert events == ["upgrade held off", "proxy started", "upgrade allowed"]
+
+
+def test_lites_upgrade_lock_is_held_while_a_local_proxy_boots(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with no_upgrade_while_the_proxy_boots():
+        with pytest.raises(Timeout):
+            FileLock(str(tmp_path / ".litellm" / "upgrade.lock"), timeout=0).acquire()
+    with FileLock(str(tmp_path / ".litellm" / "upgrade.lock"), timeout=0):
+        pass
