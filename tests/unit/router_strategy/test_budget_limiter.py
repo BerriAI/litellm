@@ -152,7 +152,11 @@ _SERVED: Final = ModelResponse(model="gpt-4o-mini", usage=Usage(prompt_tokens=10
 
 
 def _openai_attempt(
-    limiter: RouterBudgetLimiting, *, stream: bool, call_id: str, request_params: Mapping[str, object] = MappingProxyType({})
+    limiter: RouterBudgetLimiting,
+    *,
+    stream: bool,
+    call_id: str,
+    request_params: Mapping[str, object] = MappingProxyType({}),
 ) -> LitellmLogging:
     logging_obj: Final = LitellmLogging(
         model="gpt-4o-mini",
@@ -858,7 +862,9 @@ async def test_batch_charge_is_shared_across_workers_and_requires_redis_confirma
 
 _IMAGE_USAGE: Final = {"promptTokenCount": 9, "candidatesTokenCount": 7, "totalTokenCount": 16}
 _SERVED_IMAGE: Final = {
-    "candidates": [{"finishReason": "STOP", "content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}],
+    "candidates": [
+        {"finishReason": "STOP", "content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}
+    ],
     "usageMetadata": _IMAGE_USAGE,
 }
 _BILLED_REFUSAL: Final = {
@@ -904,7 +910,9 @@ async def _billed_image_request(
     )
     with respx.mock(assert_all_called=False) as upstream:
         for group, answer in zip(_IMAGE_GROUPS, answers, strict=False):
-            upstream.post(url__startswith=f"https://{group}.invalid/").mock(side_effect=partial(_upstream_answer, answer))
+            upstream.post(url__startswith=f"https://{group}.invalid/").mock(
+                side_effect=partial(_upstream_answer, answer)
+            )
         try:
             await router.aimage_generation(**request, litellm_logging_obj=logging_obj)
         except litellm.ContentPolicyViolationError:
@@ -957,7 +965,9 @@ async def test_billed_image_refusals_count_toward_router_budgets_once_each(disab
 
 
 @pytest.mark.asyncio
-async def test_each_refusal_before_a_served_fallback_counts_once_toward_router_budgets(disable_budget_sync, monkeypatch):
+async def test_each_refusal_before_a_served_fallback_counts_once_toward_router_budgets(
+    disable_budget_sync, monkeypatch
+):
     router, served, limiter = _budgeted_image_router(monkeypatch, deployments=3)
 
     served_alone: Final = await _billed_image_request(router, served, "served", (_SERVED_IMAGE,) * 3)
@@ -1229,3 +1239,85 @@ async def test_billed_call_type_without_standard_logging_payload_raises_value_er
 
     with pytest.raises(ValueError, match="standard_logging_payload is required"):
         await _log_success(limiter, kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["provider", "deployment", "tag"])
+@pytest.mark.parametrize("current_spend", [0.0, 5.0])
+async def test_zero_max_budget_excludes_deployment_across_all_scopes(
+    disable_budget_sync: None,
+    scope: str,
+    current_spend: float,
+) -> None:
+    cache: Final = DualCache()
+    deployment: Final[dict[str, object]] = {
+        "model_name": "shared",
+        "litellm_params": {
+            "model": "openai/gpt-4o-mini",
+            **({"max_budget": 0.0, "budget_duration": "1d"} if scope == "deployment" else {}),
+        },
+        "model_info": {"id": "dep-zero"},
+    }
+    request_kwargs: Final[dict[str, object]] = {"metadata": {"tags": ["frozen"]}} if scope == "tag" else {}
+
+    if scope == "provider":
+        await cache.async_set_cache(key="provider_spend:openai:1d", value=current_spend)
+        limiter: Final = RouterBudgetLimiting(
+            dual_cache=cache,
+            provider_budget_config={"openai": {"budget_limit": 0.0, "time_period": "1d"}},
+        )
+    elif scope == "deployment":
+        await cache.async_set_cache(key="deployment_spend:dep-zero:1d", value=current_spend)
+        limiter = RouterBudgetLimiting(dual_cache=cache, provider_budget_config=None, model_list=[deployment])
+    else:
+        await cache.async_set_cache(key="tag_spend:frozen:1d", value=current_spend)
+        limiter = RouterBudgetLimiting(dual_cache=cache, provider_budget_config=None)
+        limiter.tag_budget_config = {"frozen": BudgetConfig(max_budget=0.0, budget_duration="1d")}
+
+    with pytest.raises(ValueError, match="No deployments available - crossed budget"):
+        await limiter.async_filter_deployments(
+            model="shared",
+            healthy_deployments=[deployment],
+            messages=None,
+            request_kwargs=request_kwargs,
+        )
+
+
+@pytest.mark.asyncio
+async def test_provider_with_none_max_budget_keeps_healthy_deployments(disable_budget_sync: None) -> None:
+    cache: Final = DualCache()
+    deployment: Final[dict[str, object]] = {
+        "model_name": "shared",
+        "litellm_params": {"model": "openai/gpt-4o-mini"},
+        "model_info": {"id": "dep-unlimited"},
+    }
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=cache,
+        provider_budget_config={"openai": {"budget_limit": None, "time_period": "1d"}},
+    )
+
+    filtered: Final = await limiter.async_filter_deployments(
+        model="shared",
+        healthy_deployments=[deployment],
+        messages=None,
+    )
+
+    assert filtered == [deployment]
+
+
+def test_should_init_router_budget_limiter_treats_zero_max_budget_as_configured() -> None:
+    model_list: Final = [
+        {
+            "model_name": "shared",
+            "litellm_params": {"model": "openai/gpt-4o-mini", "max_budget": 0.0},
+            "model_info": {"id": "dep-zero-only"},
+        }
+    ]
+
+    assert (
+        RouterBudgetLimiting.should_init_router_budget_limiter(
+            provider_budget_config=None,
+            model_list=model_list,
+        )
+        is True
+    )
