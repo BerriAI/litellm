@@ -12428,6 +12428,10 @@ class ProviderConfigManager:
             from litellm.llms.sail.responses.transformation import SailResponsesAPIConfig
 
             return SailResponsesAPIConfig()
+        elif litellm.LlmProviders.MINIMAX == provider:
+            from litellm.llms.minimax.responses.transformation import MinimaxResponsesAPIConfig
+
+            return MinimaxResponsesAPIConfig()
         elif litellm.LlmProviders.GITHUB_COPILOT == provider:
             from litellm.llms.github_copilot.responses.transformation import (
                 github_copilot_supports_responses_api,
