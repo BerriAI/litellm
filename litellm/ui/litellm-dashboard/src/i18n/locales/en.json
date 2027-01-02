@@ -2597,6 +2597,9 @@
     },
     "settings": {
       "title": "Artifact settings",
+      "capacity": "Maximum artifacts per user",
+      "capacityHelp": "Existing artifacts stay available when you lower the limit.",
+      "capacityInvalid": "Enter a whole number greater than zero.",
       "description": "These settings apply across this gateway when signed-in readers open an artifact. Previews and public artifacts always block external access.",
       "data": "External data",
       "specificOrigins": "Specific HTTPS origins",

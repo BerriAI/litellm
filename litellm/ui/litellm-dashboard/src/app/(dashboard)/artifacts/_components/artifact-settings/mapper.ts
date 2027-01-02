@@ -43,5 +43,5 @@ export function toChangedDomains(values: ArtifactSettingsValues, policy: Artifac
     if (!entries) return null;
     if (entries.join() !== (policy[name] ?? []).join()) changes[name] = entries;
   }
-  return Object.keys(changes).length ? changes : null;
+  return changes;
 }

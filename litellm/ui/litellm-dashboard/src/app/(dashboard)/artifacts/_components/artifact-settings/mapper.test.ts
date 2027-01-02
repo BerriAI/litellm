@@ -19,7 +19,7 @@ describe("artifact settings mapper", () => {
   });
 
   it("has nothing to save until a field differs from the saved policy", () => {
-    expect(toChangedDomains(toArtifactSettingsForm(policy), policy, [])).toBeNull();
+    expect(toChangedDomains(toArtifactSettingsForm(policy), policy, [])).toEqual({});
   });
 
   it("sends only the changed list, lowercased and without repeats", () => {

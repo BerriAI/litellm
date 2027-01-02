@@ -8,6 +8,13 @@ export const artifactSettingsSchema = z.object({
   data: domainDraftSchema,
 });
 
+export const artifactCapacityValue = z.number().int().positive();
+export const artifactCapacitySchema = z.object({
+  managed_by_config: z.boolean(),
+  max_artifacts_per_user: artifactCapacityValue,
+});
+
 export type ArtifactSettingsValues = z.output<typeof artifactSettingsSchema>;
+export type ArtifactCapacity = z.output<typeof artifactCapacitySchema>;
 export type DomainKind = keyof ArtifactSettingsValues;
 export type DomainDraft = z.output<typeof domainDraftSchema>;
