@@ -1078,6 +1078,170 @@ def test_an_image_or_search_result_kept_whole_counts_toward_the_compression_targ
     assert result["compressed_tokens"] < 1000
 
 
+_ONE_LINE_RECORDS: Final = "".join(f"record {i} shipped; " for i in range(6_000))
+_MANY_SHORT_LINES: Final = "\n".join(f"record {i} shipped to the warehouse" for i in range(3_000))
+_CUT_MARKER: Final = re.compile(r"\n\.\.\.\[truncated for context window[^\]]*\]\.\.\.\n")
+_CUT_TARGET: Final = 2_000
+
+
+def _cut_single_relevant_message(history: str, compression_target: int = _CUT_TARGET) -> tuple[str, str, int]:
+    result: Final = compress(
+        [
+            {"role": "user", "content": history},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "which record shipped"},
+        ],
+        model="gpt-4o",
+        call_type=CallTypes.completion,
+        compression_trigger=5_000,
+        compression_target=compression_target,
+    )
+    assert list(result["cache"].values()) == [history]
+    head, tail = _CUT_MARKER.split(str(result["messages"][0]["content"]))
+    return head, tail, result["compressed_tokens"]
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        pytest.param(_ONE_LINE_RECORDS, id="single_line"),
+        pytest.param(
+            "\n".join(f"record {i} shipped" for i in range(20)) + "\n" + _ONE_LINE_RECORDS,
+            id="one_giant_line_after_short_lines",
+        ),
+        pytest.param("```json\n" + _ONE_LINE_RECORDS + "\n```", id="giant_line_in_a_code_fence"),
+        pytest.param(
+            "Response from the records API:\n" + _ONE_LINE_RECORDS + "\nDone in 2.1s",
+            id="giant_line_between_a_header_and_a_footer",
+        ),
+        pytest.param("这批记录已经发货。" * 6_000, id="one_line_of_chinese_text"),
+        pytest.param(
+            "\n".join(_ONE_LINE_RECORDS[start : start + 1_000] for start in range(0, 5_000, 1_000))
+            + "\n"
+            + _MANY_SHORT_LINES,
+            id="long_lines_ahead_of_many_short_ones",
+        ),
+    ],
+)
+def test_a_relevant_message_with_lines_too_long_to_keep_whole_is_cut_to_the_target(history: str) -> None:
+    head, tail, compressed_tokens = _cut_single_relevant_message(history)
+
+    assert history.startswith(head) and history.endswith(tail)
+    assert len(head) > len(tail) > len(head) // 4
+    assert _CUT_TARGET * 4 // 5 < compressed_tokens <= _CUT_TARGET * 11 // 10
+
+
+def test_a_long_line_mixing_dense_and_sparse_text_is_cut_to_the_target() -> None:
+    history: Final = "这批记录已经发货。" * 1_000 + _ONE_LINE_RECORDS + "这批记录已经发货。" * 1_000
+
+    head, tail, compressed_tokens = _cut_single_relevant_message(history)
+
+    assert history.startswith(head) and history.endswith(tail)
+    assert compressed_tokens <= _CUT_TARGET * 11 // 10
+
+
+def test_dense_text_with_fewer_characters_than_three_per_token_of_the_target_is_still_cut() -> None:
+    target: Final = 4_000
+    history: Final = "这批记录已经发货。" * 1_200
+
+    head, tail, compressed_tokens = _cut_single_relevant_message(history, compression_target=target)
+
+    assert history.startswith(head) and history.endswith(tail)
+    assert compressed_tokens <= target * 11 // 10
+
+
+def test_a_character_cut_keeps_the_same_bytes_as_the_conversation_grows() -> None:
+    first_turn: Final = [
+        {"role": "user", "content": _ONE_LINE_RECORDS},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "which record shipped"},
+    ]
+    later_turn: Final = [
+        *first_turn,
+        {"role": "assistant", "content": "Record 0 shipped."},
+        {"role": "user", "content": "and which record shipped right after that one?"},
+    ]
+
+    cuts: Final = [
+        str(
+            compress(
+                turn,
+                model="gpt-4o",
+                call_type=CallTypes.completion,
+                compression_trigger=5_000,
+                compression_target=_CUT_TARGET,
+            )["messages"][0]["content"]
+        )
+        for turn in (first_turn, later_turn)
+    ]
+
+    assert _CUT_MARKER.search(cuts[0])
+    assert cuts[0] == cuts[1], "a provider's prompt cache only matches a cut that stays byte-identical"
+
+
+def test_a_continued_conversation_sends_every_message_up_to_its_cut_byte_identical() -> None:
+    chatter: Final = [
+        {
+            "role": "user" if day % 2 == 0 else "assistant",
+            "content": f"chit chat about the weather on day {day}. " * 300,
+        }
+        for day in range(6)
+    ]
+    first_turn: Final = [
+        *chatter,
+        {"role": "user", "content": _ONE_LINE_RECORDS},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "which record shipped on day 0"},
+    ]
+    later_turn: Final = [
+        *first_turn,
+        {"role": "assistant", "content": "Record 0 shipped."},
+        {"role": "user", "content": "and which record shipped on day 1"},
+    ]
+
+    sent: Final = [
+        compress(
+            turn,
+            model="gpt-4o",
+            call_type=CallTypes.completion,
+            compression_trigger=5_000,
+            compression_target=_CUT_TARGET,
+        )["messages"][: len(chatter) + 1]
+        for turn in (first_turn, later_turn)
+    ]
+
+    assert _CUT_MARKER.search(str(sent[0][-1]["content"]))
+    assert sent[0] == sent[1], "a provider's prompt cache misses from the first message that differs"
+
+
+@pytest.mark.parametrize("cuts_by_characters", [True, False])
+def test_a_one_line_message_is_cut_by_characters_only_where_the_caller_allows_it(cuts_by_characters: bool) -> None:
+    result: Final = compress(
+        [
+            {"role": "user", "content": _ONE_LINE_RECORDS},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "which record shipped"},
+        ],
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=5_000,
+        compression_target=_CUT_TARGET,
+        drops_left_out_tool_exchanges=True,
+        cuts_by_characters=cuts_by_characters,
+    )
+
+    assert (result["messages"][0]["content"] != _ONE_LINE_RECORDS) is cuts_by_characters
+
+
+def test_a_multi_line_message_is_still_cut_at_line_breaks() -> None:
+    head, tail, compressed_tokens = _cut_single_relevant_message(_MANY_SHORT_LINES)
+
+    whole_lines: Final = set(_MANY_SHORT_LINES.split("\n"))
+    assert set(head.split("\n")) <= whole_lines
+    assert set(tail.split("\n")) <= whole_lines
+    assert compressed_tokens <= _CUT_TARGET
+
+
 def test_a_left_out_image_stays_until_the_request_could_overflow() -> None:
     floor_plan: Final = {
         "role": "user",
@@ -1319,8 +1483,9 @@ def test_embedding_scorer(respx_mock: respx.MockRouter) -> None:
             "Fix auth",
         ],
     }
-    assert result["messages"] == [
-        {"role": "user", "content": auth_context},
+    kept_head, kept_tail = _CUT_MARKER.split(str(result["messages"][0]["content"]))
+    assert auth_context.startswith(kept_head) and auth_context.endswith(kept_tail)
+    assert result["messages"][1:] == [
         {
             "role": "user",
             "content": (
@@ -1329,7 +1494,7 @@ def test_embedding_scorer(respx_mock: respx.MockRouter) -> None:
         },
         {"role": "user", "content": "Fix auth"},
     ]
-    assert result["cache"] == {"message_1": recipe_context}
+    assert result["cache"] == {"message_0": auth_context, "message_1": recipe_context}
 
 
 _TURN_ONE: Final = (
@@ -1672,12 +1837,19 @@ def test_session_whose_first_compressed_turn_overshot_the_trigger_drops_thinking
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
-    first: Final = compress(list(_TURN_ONE), model="gpt-4o", compression_trigger=2000, compression_target=1000)
+    turn_one: Final = (
+        *_TURN_ONE[:-1],
+        {
+            "role": "user",
+            "content": "Call get_weather for the capital of France. " + "Forecast notes for Paris. " * 400,
+        },
+    )
+    first: Final = compress(list(turn_one), model="gpt-4o", compression_trigger=2000, compression_target=1000)
     within_headroom: Final = compress(
-        [*_TURN_ONE, _MODEL_TURN, _SHORT_TOOL_RESULT], model="gpt-4o", compression_trigger=2000, compression_target=1000
+        [*turn_one, _MODEL_TURN, _SHORT_TOOL_RESULT], model="gpt-4o", compression_trigger=2000, compression_target=1000
     )
     past_headroom: Final = compress(
-        [*_TURN_ONE, _MODEL_TURN, _TOOL_RESULT], model="gpt-4o", compression_trigger=2000, compression_target=1000
+        [*turn_one, _MODEL_TURN, _TOOL_RESULT], model="gpt-4o", compression_trigger=2000, compression_target=1000
     )
 
     assert first["compressed_tokens"] > 2000

@@ -2,13 +2,16 @@
 Unit tests for Compression Interception Handler.
 """
 
+import copy
 from collections.abc import Iterator, Mapping
+from itertools import chain
 from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
 from pydantic import TypeAdapter
 
+from litellm import Router
 from litellm.compression import compress
 from litellm.compression.message_stubbing import UNREADABLE_TOOL_RESULT_STUB
 from litellm.integrations.compression_interception.handler import (
@@ -741,6 +744,7 @@ async def test_follow_up_resends_the_compressed_history_its_replayed_thinking_wa
 
 
 _MESSAGES: Final = TypeAdapter(list[dict[str, object]])
+_MODEL_INFO: Final = TypeAdapter(dict[str, object])
 _SAVINGS_METADATA: Final = TypeAdapter(dict[str, CompressionSavingsMetadata])
 
 
@@ -965,6 +969,9 @@ async def test_a_github_copilot_request_keeps_its_tool_result_whole_and_is_offer
     assert sent == request
 
 
+_ONE_LINE_EXPORT: Final = "".join(f"record {i} shipped; " for i in range(6_000))
+
+
 def _listing(topic: str) -> str:
     return "\n".join(f"{topic} alpha bravo charlie delta echo foxtrot golf hotel {line}" for line in range(400))
 
@@ -974,6 +981,222 @@ def _tool_exchange(tool_use_id: str, result: str) -> tuple[dict[str, object], ..
         {"role": "assistant", "content": [{"type": "tool_use", "id": tool_use_id, "name": "search", "input": {}}]},
         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": result}]},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("max_input_tokens", "chit_chat_turns", "cut_by_characters"),
+    [(48_000, 3, False), (20_000, 3, True), (20_000, 0, True)],
+    ids=["request_past_half_the_window_but_fits_it", "request_past_the_window", "lone_paste_past_the_window"],
+)
+async def test_a_github_copilot_request_cuts_a_long_line_by_characters_only_when_it_would_overflow(
+    max_input_tokens: int, chit_chat_turns: int, cut_by_characters: bool
+) -> None:
+    chit_chat: Final = tuple(
+        {"role": "user", "content": f"chit chat about weather number {i} " * 200} for i in range(chit_chat_turns)
+    )
+    logger: Final = CompressionInterceptionLogger(compression_trigger=5000, compression_target=2000)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "github_copilot/claude-sonnet-4-5",
+            "litellm_credential_name": "copilot-team",
+            "github_copilot_auth_type": "per_user_oauth",
+            "model_info": {"max_input_tokens": max_input_tokens},
+            "messages": [
+                *chit_chat,
+                *(({"role": "assistant", "content": "ok"},) if chit_chat else ()),
+                {"role": "user", "content": _ONE_LINE_EXPORT},
+                {"role": "assistant", "content": "got it"},
+                {"role": "user", "content": "which record shipped"},
+            ],
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert sent is not None
+    sent_texts: Final = [str(message.get("content")) for message in _MESSAGES.validate_python(sent["messages"])]
+    assert (_ONE_LINE_EXPORT not in sent_texts) is cut_by_characters
+
+
+_ONE_LINE_EXPORT_PAST_THE_ASSUMED_WINDOW: Final = "".join(f"record {i} shipped; " for i in range(40_000))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment", "cut_by_characters"),
+    [
+        ({"model": "openai/my-company-finetune"}, False),
+        ({"model": "openrouter/anthropic/claude-sonnet-99"}, False),
+        ({"model": "openai/ft:gpt-4o-mini-2024-07-18:my-company::abc123"}, True),
+        ({"model": "openai/my-company-finetune", "model_info": {"max_input_tokens": 128_000}}, True),
+        (
+            {
+                "model": "github_copilot/my-company-model",
+                "litellm_credential_name": "copilot-team",
+                "github_copilot_auth_type": "per_user_oauth",
+            },
+            False,
+        ),
+        ({"model": "openai/claude-haiku-5-5"}, False),
+        ({"model": "hosted_vllm/claude-haiku-5-5"}, False),
+        ({"model": "hosted_vllm/my-company-model", "model_info": {"base_model": "gpt-4o"}}, True),
+    ],
+    ids=[
+        "unmapped_model",
+        "unmapped_model_with_a_family_default_window",
+        "fine_tune_of_a_mapped_model",
+        "declared_window",
+        "unmapped_github_copilot_model",
+        "openai_compatible_model_named_like_another_providers_model",
+        "self_hosted_model_named_like_another_providers_model",
+        "base_model_with_a_mapped_window",
+    ],
+)
+async def test_a_route_that_cannot_read_a_cut_back_cuts_a_long_line_only_past_a_known_window(
+    deployment: dict[str, object], cut_by_characters: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_cost_map_field(monkeypatch, "ft:gpt-4o-mini-2024-07-18", "max_input_tokens", 128_000)
+    write_cost_map_field(monkeypatch, "gpt-4o", "max_input_tokens", 128_000)
+    write_cost_map_field(monkeypatch, "claude-haiku-5-5", "max_input_tokens", 1_000_000)
+    Router(
+        model_list=[
+            {
+                "model_name": "deployment-under-test",
+                "litellm_params": {"model": str(deployment["model"])},
+                "model_info": _MODEL_INFO.validate_python(deployment.get("model_info", {})),
+            }
+        ]
+    )
+    logger: Final = CompressionInterceptionLogger(compression_trigger=5000, compression_target=2000)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            **deployment,
+            "messages": [
+                {"role": "user", "content": _ONE_LINE_EXPORT_PAST_THE_ASSUMED_WINDOW},
+                {"role": "assistant", "content": "got it"},
+                {"role": "user", "content": "which record shipped"},
+            ],
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    sent_texts: Final = (
+        [str(message.get("content")) for message in _MESSAGES.validate_python(sent["messages"])] if sent else []
+    )
+    assert (_ONE_LINE_EXPORT_PAST_THE_ASSUMED_WINDOW not in sent_texts) is cut_by_characters
+
+
+_COPILOT_SCREENSHOT: Final = {
+    "type": "image",
+    "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="},
+}
+
+
+@pytest.mark.asyncio
+async def test_a_github_copilot_request_past_an_assumed_window_is_sent_as_before() -> None:
+    messages: Final = [
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": _ONE_LINE_EXPORT_PAST_THE_ASSUMED_WINDOW}, _COPILOT_SCREENSHOT],
+        },
+        {"role": "assistant", "content": "got it"},
+        {"role": "user", "content": "which record shipped"},
+    ]
+    logger: Final = CompressionInterceptionLogger(compression_trigger=5000, compression_target=2000)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "github_copilot/my-company-model",
+            "litellm_credential_name": "copilot-team",
+            "github_copilot_auth_type": "per_user_oauth",
+            "messages": copy.deepcopy(messages),
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert sent is not None
+    assert sent["messages"] == messages
+
+
+def _write_file_exchange(index: int, functions: int = 1_250, narrated: bool = False) -> tuple[dict[str, object], ...]:
+    source: Final = "\n".join(f"def function_{index}_{line}():\n    return {line}" for line in range(functions))
+    tool_use_id: Final = f"toolu_write_{index}"
+    return (
+        {
+            "role": "assistant",
+            "content": [
+                *([{"type": "text", "text": f"Writing module {index}."}] if narrated else []),
+                {
+                    "type": "tool_use",
+                    "id": tool_use_id,
+                    "name": "write_file",
+                    "input": {"path": f"module_{index}.py", "content": source},
+                },
+            ],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": "written"}]},
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_request_whose_old_tool_calls_alone_overflow_the_window_is_sent_within_it() -> None:
+    window: Final = 60_000
+    logger: Final = CompressionInterceptionLogger(compression_trigger=5000, compression_target=2000)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "anthropic/claude-haiku-5-5",
+            "model_info": {"max_input_tokens": window},
+            "messages": [
+                {"role": "user", "content": "write the project modules"},
+                *(message for index in range(6) for message in _write_file_exchange(index)),
+                {"role": "user", "content": _ONE_LINE_EXPORT},
+                {"role": "assistant", "content": "got it"},
+                {"role": "user", "content": "which record shipped"},
+            ],
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert sent is not None
+    assert token_counter(model="anthropic/claude-haiku-5-5", messages=sent["messages"]) <= window
+
+
+@pytest.mark.asyncio
+async def test_a_github_copilot_session_below_its_window_keeps_its_old_tool_calls() -> None:
+    chatter: Final = chain.from_iterable(
+        (
+            {"role": "user", "content": f"chit chat about the weather on day {day}\n" * 200},
+            {"role": "assistant", "content": "ok"},
+        )
+        for day in range(6)
+    )
+    messages: Final = [
+        *chatter,
+        {"role": "user", "content": "write the project modules"},
+        *chain.from_iterable(_write_file_exchange(index, functions=120, narrated=True) for index in range(30)),
+        {"role": "user", "content": "which module defines function_3_7"},
+    ]
+    logger: Final = CompressionInterceptionLogger(compression_trigger=20_000, compression_target=14_000)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "github_copilot/my-company-model",
+            "model_info": {"max_input_tokens": 900_000},
+            "messages": copy.deepcopy(messages),
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    blocks: Final = chain.from_iterable(
+        _MESSAGES.validate_python(message["content"])
+        for message in _MESSAGES.validate_python(sent["messages"] if sent else messages)
+        if isinstance(message.get("content"), list)
+    )
+    tool_call_ids: Final = [block.get("id") for block in blocks if block.get("type") == "tool_use"]
+    assert tool_call_ids == [f"toolu_write_{index}" for index in range(30)]
 
 
 @pytest.mark.asyncio

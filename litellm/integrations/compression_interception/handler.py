@@ -39,6 +39,7 @@ from litellm.types.integrations.custom_logger import (
     AgenticLoopRequestPatch,
 )
 from litellm.types.utils import CallTypes
+from litellm.utils import catalog_token_limit
 
 LITELLM_CONTENT_RETRIEVE_TOOL_NAME: Final = "litellm_content_retrieve"
 _CACHE_TTL_SECONDS: Final = 15 * 60
@@ -99,9 +100,17 @@ def _is_github_copilot(model: str, kwargs: Mapping[str, object]) -> bool:
     return provider == "github_copilot"
 
 
-def _context_window(model: str, model_info: Mapping[str, object]) -> int:
+def _known_window(model: str, custom_llm_provider: str | None, model_info: Mapping[str, object]) -> int | None:
     deployment_limit: Final = model_info.get("max_input_tokens")
-    limit: Final = deployment_limit if isinstance(deployment_limit, int) else max_input_tokens(model)
+    return (
+        deployment_limit
+        if isinstance(deployment_limit, int)
+        else catalog_token_limit(model, custom_llm_provider, "max_input_tokens")
+    )
+
+
+def _context_window(model: str, known_window: int | None) -> int:
+    limit: Final = known_window if known_window is not None else max_input_tokens(model)
     return _ASSUMED_CONTEXT_WINDOW if limit is None else limit
 
 
@@ -235,15 +244,23 @@ class CompressionInterceptionLogger(CustomLogger):
             )
         )
         # TODO(#61439): compress GitHub Copilot like every other route once a Copilot login that can call Claude on
-        # /v1/messages gives live proof there. Until then its requests are compressed exactly as before that change.
-        context_window: Final = _context_window(catalog_model, model_info)
+        # /v1/messages gives live proof there. Until then its requests are compressed as before that change, apart
+        # from the character cut, and the tool call input counted with it, on a request that would overflow a known
+        # window.
+        known_window: Final = _known_window(
+            catalog_model, optional_str(custom_llm_provider) if catalog_model == model else None, model_info
+        )
+        context_window: Final = _context_window(catalog_model, known_window)
+        window_is_known: Final = known_window is not None
         reads_back: Final = not _is_github_copilot(model, kwargs)
         left_whole_until_overflow: Final = reads_back and (
             not self._route_answers_retrieval(model, kwargs)
             or _read_back_breaks_thinking(catalog_model, kwargs, binds_thinking)
         )
 
-        async def compress_request(drops_left_out_tool_exchanges: bool, trigger: int) -> CompressedResult:
+        async def compress_request(
+            drops_left_out_tool_exchanges: bool, trigger: int, cuts_by_characters: bool
+        ) -> CompressedResult:
             return await asyncify(compress)(
                 messages=messages,
                 model=model,
@@ -260,25 +277,36 @@ class CompressionInterceptionLogger(CustomLogger):
                 stub_attachments_past_tokens=int(context_window * COUNTED_SHARE_OF_CONTEXT_WINDOW),
                 drops_left_out_tool_exchanges=drops_left_out_tool_exchanges,
                 harness_markers=reminder_markers_for_request(kwargs),
+                cuts_by_characters=cuts_by_characters,
             )
 
         # The local count never reads above the provider's, so a request it puts past the window is one the provider
         # rejects. That request is compressed as before #61439, dropping left-out tool exchanges: one on a route
         # left whole below that size, and one whose kept tool calls alone still overflow the window. A route left
-        # whole cannot answer a read-back, so its request is never offered the retrieval tool.
+        # whole cannot answer a read-back, so its request is never offered the retrieval tool. A GitHub Copilot
+        # request cannot read a cut back either, so it gets the second pass, the only one that cuts its messages by
+        # characters, only past a known window. A pass that cannot read its cut back cuts by characters only past a
+        # window from the deployment or a cost map row for the model's own provider, never the copy a Router writes
+        # for it or another provider's row under the same name, since a request past an assumed or family-default
+        # window may still fit the real one.
         first_pass: Final = await compress_request(
             drops_left_out_tool_exchanges=not reads_back or left_whole_until_overflow,
             trigger=max(self.compression_trigger, context_window)
             if left_whole_until_overflow
             else self.compression_trigger,
+            cuts_by_characters=reads_back and (not left_whole_until_overflow or window_is_known),
         )
         still_overflows: Final = (
-            reads_back
-            and not left_whole_until_overflow
+            not left_whole_until_overflow
             and _counts_past(first_pass.get("compressed_tokens"), context_window)
+            and (reads_back or window_is_known)
         )
         compressed: Final = (
-            await compress_request(drops_left_out_tool_exchanges=True, trigger=self.compression_trigger)
+            await compress_request(
+                drops_left_out_tool_exchanges=True,
+                trigger=self.compression_trigger,
+                cuts_by_characters=window_is_known,
+            )
             if still_overflows
             else first_pass
         )
@@ -294,7 +322,9 @@ class CompressionInterceptionLogger(CustomLogger):
         # ``tools: []`` onto a request that originally had no tools breaks
         # Anthropic Messages requests.
         rewrites_request: Final = (
-            skip_reason is None if reads_back else bool(cache or compressed.get("replayed_thinking_dropped"))
+            skip_reason is None
+            if reads_back or still_overflows
+            else bool(cache or compressed.get("replayed_thinking_dropped"))
         )
         if rewrites_request:
             kwargs["messages"] = compressed["messages"]
