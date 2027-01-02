@@ -67,7 +67,8 @@ def test_opencode_price_catalog_matches_backup_and_tracks_live_models() -> None:
     assert transcription["input_cost_per_second"] > 0
     speech: Final = prices["opencode/gemini-3.8-flash-tts"]
     assert speech["mode"] == "audio_speech"
-    assert speech["scheduled_pricing"]
+    assert speech["input_cost_per_token"] > 0
+    assert speech["output_cost_per_audio_token"] > 0
 
 
 def test_opencode_provider_endpoint_support_matches_backup() -> None:
