@@ -1279,7 +1279,6 @@ class ProxyChatCompletionRequest(LiteLLMPydanticObjectBase):
     guardrails: list[str] | None = None
     caching: bool | None = None
     num_retries: int | None = None
-    context_window_fallback_dict: dict[str, str] | None = None
     fallbacks: list[str] | None = None
 
 

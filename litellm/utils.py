@@ -119,7 +119,6 @@ from litellm.litellm_core_utils.core_helpers import (
     json_contains,
     normalize_drop_params,
     require_attributes,
-    subscript,
     unbind_budget_reservation_from_callbacks,
 )
 from litellm.litellm_core_utils.fallback_generalizations import (
@@ -127,8 +126,12 @@ from litellm.litellm_core_utils.fallback_generalizations import (
     match_fill_missing_generalizations,
 )
 from litellm.litellm_core_utils.fallback_utils import (
+    acompletion_with_context_window_fallback,
     aopen_fallback_attempt_stream,
     checked_fallback_attempt,
+    completion_with_context_window_fallback,
+    context_window_fallback_snapshot,
+    context_window_fallback_target,
     open_fallback_attempt_stream,
     report_failed_sync_fallback_attempt,
     uses_fallbacks,
@@ -2960,7 +2963,6 @@ def client(original_function):
             _close_unread_speech_sync(result, call_type, "stream" in kwargs and kwargs["stream"] is True)
             if call_type == CallTypes.completion.value:
                 num_retries, _ = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
-                context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict", {})
 
                 is_completion_litellm_router_call: Final = _is_litellm_router_call(kwargs)
                 if (
@@ -2976,15 +2978,15 @@ def client(original_function):
                     verbose_logger.warning(_SYNC_RETRIES_NEED_TENACITY)
                 if (
                     isinstance(e, litellm.exceptions.ContextWindowExceededError)
-                    and context_window_fallback_dict
-                    and model in context_window_fallback_dict
+                    and (context_window_target := context_window_fallback_target(kwargs, model)) is not None  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
                     and not is_completion_litellm_router_call
                 ):
-                    if len(args) > 0:
-                        args[0] = context_window_fallback_dict[model]
-                    else:
-                        kwargs["model"] = context_window_fallback_dict[model]
-                    return original_function(*args, **kwargs)
+                    return completion_with_context_window_fallback(
+                        original_function,
+                        args,
+                        kwargs,
+                        context_window_target,
+                    )
             elif call_type == CallTypes.responses.value:
                 num_retries, _ = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
 
@@ -3041,6 +3043,7 @@ def client(original_function):
         kwargs.pop("_is_litellm_internal_call", None)  # discard if injected
         _is_litellm_internal_call: Final = is_internal_call.get()
         _deployment_call_end_time: datetime.datetime | None = None
+        request_before_deployment_hooks: Mapping[str, object] = kwargs  # pyright: ignore[reportUnknownVariableType]  # kwargs is the untyped request dict
 
         try:
             if logging_obj is None:
@@ -3057,6 +3060,7 @@ def client(original_function):
                 bind_budget_reservation_to_callbacks(logging_obj.litellm_params)
 
             kwargs["litellm_logging_obj"] = logging_obj
+            request_before_deployment_hooks = context_window_fallback_snapshot(kwargs, model)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict  # rebind-ok: the request before deployment hooks edit it
             modified_kwargs: Final = await async_pre_call_deployment_hook(kwargs, call_type, include_v2=True)
             transcription_runs_unstreamed: Final = _transcription_runs_unstreamed(call_type, kwargs, modified_kwargs)
             if modified_kwargs is not None:
@@ -3333,8 +3337,6 @@ def client(original_function):
 
             num_retries, kwargs = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)
             if retry_call_type == CallTypes.acompletion.value:
-                context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict")
-
                 is_acompletion_litellm_router_call: Final = _is_litellm_router_call(kwargs)
 
                 if (
@@ -3359,16 +3361,15 @@ def client(original_function):
                         return result
                 elif (
                     isinstance(e, litellm.exceptions.ContextWindowExceededError)
-                    and context_window_fallback_dict
-                    and json_contains(context_window_fallback_dict, model)
+                    and (context_window_target := context_window_fallback_target(kwargs, model)) is not None  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
                     and not is_acompletion_litellm_router_call
                 ):
-                    if len(args) > 0:
-                        args[0] = subscript(context_window_fallback_dict, model)
-                    else:
-                        kwargs["model"] = subscript(context_window_fallback_dict, model)
-                    result = await retried_function(*args, **kwargs)  # pyright: ignore[reportUnknownArgumentType]  # args is the untyped request tuple
-                    return result
+                    return await acompletion_with_context_window_fallback(
+                        original_function,
+                        args,
+                        request_before_deployment_hooks,  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+                        context_window_target,
+                    )
             elif retry_call_type == CallTypes.aresponses.value:
                 is_aresponses_litellm_router_call: Final = _is_litellm_router_call(kwargs)
 

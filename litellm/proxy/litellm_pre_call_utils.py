@@ -1208,6 +1208,50 @@ def strip_queued_request_callback_credentials(
     _strip_client_callback_credentials(data)
 
 
+_SDK_CONTEXT_WINDOW_FALLBACKS: Final = "context_window_fallback_dict"
+_REQUEST_FALLBACK_FIELDS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+
+
+def _without_sdk_context_window_fallbacks(entry: object) -> object:
+    fields: Final = as_str_mapping(entry)
+    if fields is None:
+        return entry
+    return {key: value for key, value in fields.items() if key != _SDK_CONTEXT_WINDOW_FALLBACKS}
+
+
+def _fallback_entry_without_sdk_context_window_fallbacks(entry: object) -> object:
+    fields: Final = as_str_mapping(entry)
+    if not fields or not all(isinstance(targets, list) for targets in fields.values()):
+        return _without_sdk_context_window_fallbacks(entry)
+    return {
+        group: [
+            _without_sdk_context_window_fallbacks(target) for target in _OBJECT_LIST_ADAPTER.validate_python(targets)
+        ]
+        for group, targets in fields.items()
+    }
+
+
+def _strip_client_sdk_context_window_fallbacks(
+    data: dict[str, object],  # mutable-ok: strips in place on the request body the pre-call pipeline threads through
+) -> None:
+    stripped_root: Final = data.pop(_SDK_CONTEXT_WINDOW_FALLBACKS, None) is not None
+    data.update(
+        {
+            field: [
+                _fallback_entry_without_sdk_context_window_fallbacks(entry)
+                for entry in _OBJECT_LIST_ADAPTER.validate_python(entries)
+            ]
+            for field in _REQUEST_FALLBACK_FIELDS
+            if isinstance(entries := data.get(field), list)
+        }
+    )
+    if stripped_root:
+        verbose_proxy_logger.debug(
+            "Stripped client-supplied context_window_fallback_dict from the request body. "
+            "Configure context_window_fallbacks in router_settings instead."
+        )
+
+
 async def _usd_request_prices(
     data: Mapping[str, object], route: str, rates: ReferenceRateLookup
 ) -> Mapping[str, float]:
@@ -4414,6 +4458,7 @@ async def add_litellm_data_to_request(
     # Same reason as the strips above: runs after the metadata string-to-dict parse
     # so JSON-string metadata cannot smuggle callback credentials past the dict guard.
     _strip_client_callback_credentials(data)
+    _strip_client_sdk_context_window_fallbacks(data)  # pyright: ignore[reportUnknownArgumentType]  # the request body is untyped here
 
     if not _allow_client_message_redaction_opt_out and litellm.turn_off_message_logging is True:
         _strip_client_message_redaction_opt_out(data)

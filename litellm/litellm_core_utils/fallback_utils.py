@@ -23,6 +23,7 @@ from litellm.litellm_core_utils.core_helpers import (
     filter_internal_params,
     prompt_management_callback_names,
     safe_deep_copy,
+    without,
 )
 from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED_FIELD
 from litellm.types.utils import CallTypes, CustomPricingLiteLLMParams
@@ -327,3 +328,52 @@ def completion_with_fallbacks(**kwargs: object) -> object:
                 verbose_logger.exception("Fallback attempt failed for model %s: %s", attempt.model, fallback_error)
                 last_error = fallback_error
         raise _all_attempts_failed(last_error) from last_error
+
+
+def context_window_fallback_target(request_kwargs: Mapping[str, object], model: object) -> str | None:
+    targets: Final = as_str_mapping(request_kwargs.get("context_window_fallback_dict"))
+    target: Final = targets.get(model) if targets is not None and isinstance(model, str) else None
+    return target if isinstance(target, str) else None
+
+
+def context_window_fallback_snapshot(request_kwargs: Mapping[str, object], model: object) -> Mapping[str, object]:
+    if context_window_fallback_target(request_kwargs, model) is None:
+        return request_kwargs
+    copied: Final = _REQUEST_KWARGS.validate_python(safe_deep_copy(without(request_kwargs, "litellm_logging_obj")))
+    return {**copied, "litellm_logging_obj": request_kwargs.get("litellm_logging_obj")}
+
+
+def _reaches_another_provider(plan: _FallbackPlan, target: str) -> bool:
+    requested_provider: Final = plan.base_kwargs.get("custom_llm_provider")
+    original_provider: Final = _provider_of(plan.original_model, requested_provider)
+    return original_provider is None or original_provider != _provider_of(target, requested_provider)
+
+
+def _context_window_fallback(
+    call: Callable[..., object], args: tuple[object, ...], request_kwargs: Mapping[str, object], target: str
+) -> tuple[_FallbackPlan, _FallbackAttempt]:
+    positional: Final[Mapping[str, object]] = inspect.signature(call).bind_partial(*args).arguments
+    plan: Final = _fallback_plan({**positional, **without(request_kwargs, "context_window_fallback_dict")})
+    provider_bound: Final = _PROVIDER_BOUND_PARAMS if _reaches_another_provider(plan, target) else frozenset[str]()
+    inherited: Final = without(plan.base_kwargs, *_MODEL_BOUND_PARAMS, "model_info", *provider_bound)
+    request: Final = filter_internal_params(_REQUEST_KWARGS.validate_python(safe_deep_copy(inherited)))
+    return plan, _FallbackAttempt(
+        model=target,
+        kwargs={**request, "model": target, "litellm_logging_obj": plan.logging_obj, FALLBACK_ATTEMPT_KWARG: True},
+    )
+
+
+async def acompletion_with_context_window_fallback(
+    call: Callable[..., object], args: tuple[object, ...], request_kwargs: Mapping[str, object], target: str
+) -> object:
+    plan, attempt = _context_window_fallback(call, args, request_kwargs, target)
+    return add_fallback_headers_to_response(response=await _fallback_response(plan, attempt), attempted_fallbacks=1)
+
+
+def completion_with_context_window_fallback(
+    call: Callable[..., object], args: tuple[object, ...], request_kwargs: Mapping[str, object], target: str
+) -> object:
+    _, attempt = _context_window_fallback(call, args, request_kwargs, target)
+    return add_fallback_headers_to_response(
+        response=_completion_with_pre_call_hooks(attempt.kwargs), attempted_fallbacks=1
+    )

@@ -1781,3 +1781,325 @@ async def test_acompletion_falls_back_from_a_chatgpt_model_that_is_not_signed_in
 
     assert response.choices[0].message.content == "fallback answer"
     assert _requested_models(route) == ("second",)
+
+
+SMALL_CONTEXT_MODEL: Final = "openai/gpt-5.4-nano"
+LARGE_CONTEXT_MODEL: Final = "openai/gpt-6-luna"
+
+
+def _context_window_exceeded() -> httpx.Response:
+    return httpx.Response(
+        400,
+        json={
+            "error": {
+                "message": "This model's maximum context length is 10 tokens.",
+                "type": "invalid_request_error",
+                "param": "messages",
+                "code": "context_length_exceeded",
+            }
+        },
+    )
+
+
+def _overflow_then_answer() -> tuple[httpx.Response, ...]:
+    return (_context_window_exceeded(), *_replies(("fallback answer",)))
+
+
+class _ContextWindowFallbackRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.hooked: list[object] = []
+        self.billed: list[tuple[object, object]] = []
+
+    async def async_post_call_success_deployment_hook(
+        self, request_data: dict[str, object], response: LLMResponseTypes, call_type: CallTypes | None
+    ) -> LLMResponseTypes | None:
+        self.hooked.append(request_data.get("model"))
+        return response
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.billed.append((kwargs.get("model"), kwargs.get("response_cost")))
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.billed.append((kwargs.get("model"), kwargs.get("response_cost")))
+
+
+def _billed_models(recorder: _ContextWindowFallbackRecorder) -> list[tuple[object, bool]]:
+    return [(model, isinstance(cost, float) and cost > 0) for model, cost in recorder.billed]
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.asyncio
+async def test_acompletion_context_window_fallback_answer_runs_the_deployment_hook_and_is_billed(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = _ContextWindowFallbackRecorder()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=_overflow_then_answer()
+    )
+
+    response: Final = await python_acompletion(
+        model=SMALL_CONTEXT_MODEL,
+        messages=[{"role": "user", "content": "hello"}],
+        api_key="test-key",
+        context_window_fallback_dict={SMALL_CONTEXT_MODEL: LARGE_CONTEXT_MODEL},
+    )
+    await _flush_success_logs()
+
+    assert response.choices[0].message.content == "fallback answer"
+    assert _requested_models(route) == ("gpt-5.4-nano", "gpt-6-luna")
+    assert recorder.hooked == [LARGE_CONTEXT_MODEL]
+    assert _billed_models(recorder) == [("gpt-6-luna", True)]
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.parametrize(
+    ("positional", "keywords"),
+    [
+        pytest.param(
+            (), {"model": SMALL_CONTEXT_MODEL, "messages": [{"role": "user", "content": "hello"}]}, id="keywords"
+        ),
+        pytest.param((SMALL_CONTEXT_MODEL, [{"role": "user", "content": "hello"}]), {}, id="positional"),
+    ],
+)
+def test_completion_context_window_fallback_answer_runs_the_deployment_hook_and_is_billed(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    positional: tuple[object, ...],
+    keywords: dict[str, object],
+) -> None:
+    recorder: Final = _ContextWindowFallbackRecorder()
+    logging_executor: Final = ThreadPoolExecutor(max_workers=2)
+    monkeypatch.setattr(litellm.utils, "executor", logging_executor)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=_overflow_then_answer()
+    )
+
+    response: Final = python_completion(
+        *positional,
+        **keywords,
+        api_key="test-key",
+        context_window_fallback_dict={SMALL_CONTEXT_MODEL: LARGE_CONTEXT_MODEL},
+    )
+    logging_executor.shutdown(wait=True)
+
+    assert response.choices[0].message.content == "fallback answer"
+    assert _requested_models(route) == ("gpt-5.4-nano", "gpt-6-luna")
+    assert recorder.hooked == [LARGE_CONTEXT_MODEL]
+    assert _billed_models(recorder) == [("gpt-6-luna", True)]
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+def test_context_window_fallback_answer_is_checked_by_the_requested_guardrail(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setattr(litellm, "callbacks", [_RejectingGuardrail()])
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=_overflow_then_answer()
+    )
+    request: Final = {
+        "model": SMALL_CONTEXT_MODEL,
+        "messages": [{"role": "user", "content": "hello"}],
+        "api_key": "test-key",
+        "context_window_fallback_dict": {SMALL_CONTEXT_MODEL: LARGE_CONTEXT_MODEL},
+        "guardrails": ["reject"],
+    }
+
+    with pytest.raises(Exception, match="answer rejected"):
+        _ = python_completion(**request) if sync else asyncio.run(python_acompletion(**request))
+
+    assert _requested_models(route) == ("gpt-5.4-nano", "gpt-6-luna")
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+def test_context_window_fallback_dict_cycle_tries_each_model_once(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "num_retries", None)
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=(_context_window_exceeded(), _context_window_exceeded(), _context_window_exceeded())
+    )
+    request: Final = {
+        "model": SMALL_CONTEXT_MODEL,
+        "messages": [{"role": "user", "content": "hello"}],
+        "api_key": "test-key",
+        "context_window_fallback_dict": {
+            SMALL_CONTEXT_MODEL: LARGE_CONTEXT_MODEL,
+            LARGE_CONTEXT_MODEL: SMALL_CONTEXT_MODEL,
+        },
+    }
+
+    with pytest.raises(litellm.ContextWindowExceededError):
+        _ = python_completion(**request) if sync else asyncio.run(python_acompletion(**request))
+
+    assert _requested_models(route) == ("gpt-5.4-nano", "gpt-6-luna")
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.asyncio
+async def test_acompletion_context_window_fallback_keeps_the_requests_provider_and_credentials(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.delenv("AZURE_API_KEY", raising=False)
+    deployments: Final = "https://example-resource.openai.azure.com/openai/deployments"
+    small: Final = respx_mock.post(f"{deployments}/small-deployment/chat/completions").mock(
+        return_value=_context_window_exceeded()
+    )
+    large: Final = respx_mock.post(f"{deployments}/gpt-4o/chat/completions").mock(
+        side_effect=_replies(("fallback answer",))
+    )
+
+    response: Final = await python_acompletion(
+        model="small-deployment",
+        custom_llm_provider="azure",
+        api_base="https://example-resource.openai.azure.com",
+        api_version="2025-04-01-preview",
+        api_key="caller-key",
+        messages=[{"role": "user", "content": "hello"}],
+        context_window_fallback_dict={"small-deployment": "gpt-4o"},
+    )
+
+    assert response.choices[0].message.content == "fallback answer"
+    assert small.call_count == 1
+    assert [call.request.headers.get("api-key") for call in large.calls] == ["caller-key"]
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.asyncio
+async def test_acompletion_context_window_fallback_bills_the_target_at_its_own_price(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = _ContextWindowFallbackRecorder()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    _ = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=(*_overflow_then_answer(), *_overflow_then_answer(), *_overflow_then_answer())
+    )
+
+    for custom_prices in (
+        {"input_cost_per_token": 1.0, "output_cost_per_token": 1.0},
+        {"model_info": {"base_model": SMALL_CONTEXT_MODEL}},
+        {},
+    ):
+        _ = await python_acompletion(
+            model=SMALL_CONTEXT_MODEL,
+            messages=[{"role": "user", "content": "hello"}],
+            api_key="test-key",
+            context_window_fallback_dict={SMALL_CONTEXT_MODEL: LARGE_CONTEXT_MODEL},
+            **custom_prices,
+        )
+        await _flush_success_logs()
+
+    custom_priced, base_model_priced, priced_without = recorder.billed
+    assert custom_priced == priced_without
+    assert base_model_priced == priced_without
+
+
+class _SystemPromptAdder(CustomLogger):
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: CallTypes | None
+    ) -> dict[str, object] | None:
+        messages = LITELLM_PARAMS.validate_python({"messages": kwargs.get("messages")})["messages"]
+        return {**kwargs, "messages": [{"role": "system", "content": "be brief"}, *messages]}
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.asyncio
+async def test_acompletion_context_window_fallback_runs_the_pre_call_deployment_hook_once_per_model(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setattr(litellm, "callbacks", [_SystemPromptAdder()])
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=_overflow_then_answer()
+    )
+
+    _ = await python_acompletion(
+        model=SMALL_CONTEXT_MODEL,
+        messages=[{"role": "user", "content": "hello"}],
+        api_key="test-key",
+        context_window_fallback_dict={SMALL_CONTEXT_MODEL: LARGE_CONTEXT_MODEL},
+    )
+
+    assert [[message["role"] for message in json.loads(call.request.content)["messages"]] for call in route.calls] == [
+        ["system", "user"],
+        ["system", "user"],
+    ]
+
+
+class _SystemPromptInserter(CustomLogger):
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: CallTypes | None
+    ) -> dict[str, object] | None:
+        messages = kwargs.get("messages")
+        if isinstance(messages, list):
+            messages.insert(0, {"role": "system", "content": "be brief"})
+        return kwargs
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.asyncio
+async def test_acompletion_context_window_fallback_runs_a_hook_that_edits_messages_in_place_once_per_model(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setattr(litellm, "callbacks", [_SystemPromptInserter()])
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=_overflow_then_answer()
+    )
+
+    _ = await python_acompletion(
+        model=SMALL_CONTEXT_MODEL,
+        messages=[{"role": "user", "content": "hello"}],
+        api_key="test-key",
+        context_window_fallback_dict={SMALL_CONTEXT_MODEL: LARGE_CONTEXT_MODEL},
+    )
+
+    assert [[message["role"] for message in json.loads(call.request.content)["messages"]] for call in route.calls] == [
+        ["system", "user"],
+        ["system", "user"],
+    ]
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["anthropic/claude-haiku-5-5", "claude-haiku-5-5"])
+async def test_acompletion_context_window_fallback_to_another_provider_uses_that_providers_credentials(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-env-key")
+    _ = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(return_value=_context_window_exceeded())
+    anthropic: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=ANTHROPIC_ANSWER)
+    )
+
+    _ = await python_acompletion(
+        model=SMALL_CONTEXT_MODEL,
+        messages=[{"role": "user", "content": "hello"}],
+        api_key="caller-openai-key",
+        context_window_fallback_dict={SMALL_CONTEXT_MODEL: target},
+    )
+
+    assert [call.request.headers.get("x-api-key") for call in anthropic.calls] == ["anthropic-env-key"]
