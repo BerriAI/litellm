@@ -1,7 +1,6 @@
 import asyncio
 import copy
 import enum
-import gc
 import importlib
 import inspect
 import io
@@ -659,7 +658,7 @@ from litellm.proxy.common_utils.config_includes import resolve_include_file_path
 from litellm.proxy.common_utils.config_sync_pubsub import ConfigSyncSubscriber
 from litellm.proxy.common_utils.credential_hydration import decrypted_or_stored, resolved_credentials
 from litellm.proxy.common_utils.custom_openapi_spec import JsonObject
-from litellm.proxy.common_utils.debug_utils import init_verbose_loggers
+from litellm.proxy.common_utils.debug_utils import freeze_gc_after_startup, init_verbose_loggers
 from litellm.proxy.common_utils.debug_utils import router as debugging_endpoints_router
 from litellm.proxy.common_utils.discoverable_model_filter import (
     discoverable_rows,
@@ -2447,8 +2446,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                         started: Final = discovery_lifespan(app, lambda: prisma_client)
                         discovery = await admin_mcp_stack.enter_async_context(started)  # rebind-ok: started here
                     await setup_proxy_callbacks(app, startup_callbacks)
-                    gc.freeze()
-                    verbose_proxy_logger.warning("gc.freeze pinned %d startup objects", gc.get_freeze_count())
+                    freeze_gc_after_startup()
                     yield state
                 finally:
                     if bucket_config_scheduler is not None and bucket_config_scheduler.running:
