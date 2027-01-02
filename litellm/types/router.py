@@ -424,6 +424,18 @@ class ModelInfo(MirroredPricingParams):
             id = str(id)
         super().__init__(id=id, **params)
 
+    @field_validator("id")
+    @classmethod
+    def _id_must_be_sendable_as_a_header(cls, value: str | None) -> str | None:
+        if value is not None and (
+            value != value.strip() or any(ord(character) < 0x20 or ord(character) == 0x7F for character in value)
+        ):
+            raise ValueError(
+                "model_info.id must not have leading or trailing whitespace or control characters, "
+                "it is sent as the x-litellm-model-id response header"
+            )
+        return value
+
     @model_validator(mode="after")
     def _validate_ptu_bounds(self) -> "ModelInfo":
         if self.ptu_count is not None and not 0 < self.ptu_count <= self.MAX_PTU_COUNT:
