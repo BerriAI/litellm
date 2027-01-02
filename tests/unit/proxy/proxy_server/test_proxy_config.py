@@ -1636,6 +1636,117 @@ async def test_ProxyConfig_save_config_invalid_path_raises(monkeypatch):
         await pc.save_config({"x": 1})
 
 
+def _file_mode_config(marker: int) -> dict[str, object]:
+    return {
+        "model_list": [
+            {"model_name": f"model-{index}", "litellm_params": {"model": "openai/gpt-4o-mini", "rpm": index}}
+            for index in range(150)
+        ],
+        "litellm_settings": {"marker": marker},
+    }
+
+
+def _use_file_mode(monkeypatch: pytest.MonkeyPatch, config_file: Path) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_config_file_path", str(config_file))
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no flock, so saves there still write unlocked")
+def test_concurrent_file_mode_saves_never_let_a_reader_or_a_restart_see_a_partial_config_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(yaml.dump(_file_mode_config(0)))
+    _use_file_mode(monkeypatch, config_file)
+    saved_markers: Final = tuple(range(1, 21))
+    observed: Final[list[tuple[object, int]]] = []
+    read_errors: Final[list[Exception]] = []
+    saving_done: Final = threading.Event()
+
+    def save(markers: Sequence[int]) -> None:
+        proxy_config: Final = ProxyConfig()
+        for marker in markers:
+            asyncio.run(proxy_config.save_config(_file_mode_config(marker)))
+
+    def read() -> None:
+        proxy_config: Final = ProxyConfig()
+        while not saving_done.is_set():
+            try:
+                config = asyncio.run(proxy_config._get_config_from_file(str(config_file)))
+                observed.append((config["litellm_settings"]["marker"], len(config["model_list"])))
+            except Exception as read_error:
+                read_errors.append(read_error)
+
+    savers: Final = [threading.Thread(target=save, args=(saved_markers[start::2],)) for start in range(2)]
+    readers: Final = [threading.Thread(target=read) for _ in range(2)]
+    for thread in (*savers, *readers):
+        thread.start()
+    for saver in savers:
+        saver.join()
+    saving_done.set()
+    for reader in readers:
+        reader.join()
+
+    assert read_errors == []
+    assert observed
+    assert {model_count for _, model_count in observed} == {150}
+    assert {marker for marker, _ in observed} <= {0, *saved_markers}
+    restarted: Final = yaml.safe_load(config_file.read_text())
+    assert restarted in [_file_mode_config(marker) for marker in saved_markers]
+
+
+@pytest.mark.asyncio
+async def test_two_file_mode_saves_from_one_worker_at_once_keep_both_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(yaml.dump(_file_mode_config(0)))
+    _use_file_mode(monkeypatch, config_file)
+    proxy_config: Final = ProxyConfig()
+
+    async def turn_on(setting: str) -> None:
+        config = await proxy_config.get_config(config_file_path=str(config_file))
+        config["litellm_settings"][setting] = True
+        await proxy_config.save_config(new_config=config)
+
+    await asyncio.gather(turn_on("enable_anthropic_prompt_caching"), turn_on("openai_system_messages_first"))
+
+    saved: Final = yaml.safe_load(config_file.read_text())["litellm_settings"]
+    assert saved["enable_anthropic_prompt_caching"] is True
+    assert saved["openai_system_messages_first"] is True
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs RLIMIT_FSIZE, which Windows lacks")
+@pytest.mark.asyncio
+async def test_a_file_mode_save_that_runs_out_of_space_leaves_the_config_file_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+    import resource
+    import signal
+
+    config_file: Final = tmp_path / "config.yaml"
+    original: Final = yaml.dump(_file_mode_config(0))
+    config_file.write_text(original)
+    _use_file_mode(monkeypatch, config_file)
+    proxy_config: Final = ProxyConfig()
+    larger: Final = {**_file_mode_config(1), "general_settings": {"note": "x" * len(original)}}
+    soft_limit, hard_limit = resource.getrlimit(resource.RLIMIT_FSIZE)
+    previous_handler: Final = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (len(original) + len(original) // 2, hard_limit))
+    try:
+        with pytest.raises(OSError, match=os.strerror(errno.EFBIG)):
+            await proxy_config.save_config(larger)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft_limit, hard_limit))
+        signal.signal(signal.SIGXFSZ, previous_handler)
+
+    assert config_file.read_text() == original
+    assert list(tmp_path.iterdir()) == [config_file]
+
+
 @pytest.mark.asyncio
 async def test_ProxyConfig_save_config_db_omits_environment_variables_by_default(monkeypatch):
     proxy_config, table = _db_backed_proxy_config(monkeypatch, {})

@@ -655,6 +655,7 @@ from litellm.proxy.common_utils.callback_lifecycle import (
 from litellm.proxy.common_utils.callback_utils import initialize_callbacks_on_proxy
 from litellm.proxy.common_utils.codex_catalog_source import codex_catalog_source
 from litellm.proxy.common_utils.codex_model_catalog import CodexCatalogRow, codex_catalog_rows, codex_model_list_body
+from litellm.proxy.common_utils.config_file_io import open_config_file, write_config_file
 from litellm.proxy.common_utils.config_includes import resolve_include_file_path, resolve_includes
 from litellm.proxy.common_utils.config_sync_pubsub import ConfigSyncSubscriber
 from litellm.proxy.common_utils.credential_hydration import decrypted_or_stored, resolved_credentials
@@ -6766,7 +6767,7 @@ class ProxyConfig:
         Load and parse a YAML file
         """
         try:
-            with open(file_path, "rb") as file:
+            with open_config_file(file_path) as file:
                 return yaml.safe_load(config_file_text(file)) or {}
         except Exception as e:
             raise Exception(f"Error loading yaml file {file_path}: {e}")
@@ -6787,7 +6788,7 @@ class ProxyConfig:
         # Load existing config
         ## Yaml
         if os.path.exists(f"{file_path}"):
-            with open(f"{file_path}", "rb") as config_file:
+            with open_config_file(f"{file_path}") as config_file:
                 config = yaml.safe_load(config_file_text(config_file))
         elif file_path is not None:
             raise Exception(f"Config file not found: {file_path}")
@@ -6889,8 +6890,7 @@ class ProxyConfig:
                 new_config.update_baseline(config=next_config)
             return
 
-        with open(f"{user_config_file_path}", "w") as config_file:
-            yaml.dump(dict(new_config), config_file, default_flow_style=False)
+        write_config_file(f"{user_config_file_path}", new_config)
 
     async def _save_changed_config_section(
         self,

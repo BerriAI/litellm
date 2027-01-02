@@ -2,12 +2,12 @@ import shutil
 import tempfile
 from collections.abc import Generator, Mapping, MutableMapping
 from contextlib import contextmanager
-from pathlib import Path
 from typing import Final
 
 import yaml
 from pydantic import TypeAdapter, ValidationError
 
+from litellm.proxy.common_utils.config_file_io import open_config_file
 from litellm.proxy.prometheus_cleanup import (
     configured_directory,
     forget_directory_when_only_pushed,
@@ -20,7 +20,7 @@ _SETTINGS: Final = TypeAdapter[Mapping[str, object]](Mapping[str, object])
 
 def _litellm_settings(config_path: str) -> Mapping[str, object] | None:
     try:
-        loaded: Final = _SETTINGS.validate_python(yaml.safe_load(Path(config_path).read_text()))
+        loaded: Final = _SETTINGS.validate_python(yaml.safe_load(open_config_file(config_path)))
         return _SETTINGS.validate_python(loaded.get("litellm_settings"))
     except (OSError, yaml.YAMLError, ValidationError):
         return None

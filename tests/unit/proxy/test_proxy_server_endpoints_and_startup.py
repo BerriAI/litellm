@@ -5059,47 +5059,22 @@ async def test_write_config_to_file(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_write_config_to_file_when_store_model_in_db_false(monkeypatch):
+async def test_write_config_to_file_when_store_model_in_db_false(monkeypatch, tmp_path):
     """
     Test that config IS written to file when store_model_in_db is False
     """
-    from unittest.mock import patch
-
     from litellm.proxy.proxy_server import ProxyConfig
 
-    # Set store_model_in_db to False
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
-
-    # Mock prisma_client to be None (so file path is taken)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"store_model_in_db": False})
+    config_file = tmp_path / "config.yaml"
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_config_file_path", str(config_file))
 
-    # Mock general_settings
-    mock_general_settings = {"store_model_in_db": False}
-    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", mock_general_settings)
+    test_config = {"key": "value", "other_key": "other_value"}
+    await ProxyConfig().save_config(new_config=test_config)
 
-    # Mock user_config_file_path
-    test_config_path = "/tmp/test_config.yaml"
-    monkeypatch.setattr("litellm.proxy.proxy_server.user_config_file_path", test_config_path)
-
-    proxy_config = ProxyConfig()
-
-    # Mock the open function and yaml.dump
-    mock_file_open = mock_open()
-
-    with patch("builtins.open", mock_file_open), patch("yaml.dump") as mock_yaml_dump:
-        # Call save_config with test data
-        test_config = {"key": "value", "other_key": "other_value"}
-        await proxy_config.save_config(new_config=test_config)
-
-        # Verify that file WAS opened for writing (since store_model_in_db=False)
-        mock_file_open.assert_called_once_with(f"{test_config_path}", "w")
-
-        # Verify yaml.dump was called with the config
-        mock_yaml_dump.assert_called_once_with(
-            test_config,
-            mock_file_open.return_value.__enter__.return_value,
-            default_flow_style=False,
-        )
+    assert yaml.safe_load(config_file.read_text()) == test_config
 
 
 @pytest.mark.asyncio
