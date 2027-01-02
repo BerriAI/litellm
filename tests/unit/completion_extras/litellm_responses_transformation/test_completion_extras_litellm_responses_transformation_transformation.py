@@ -1230,7 +1230,7 @@ async def test_acompletion_system_goes_in_input_unless_truncation_may_cut_it(
         assert request_body["input"] == [*_history_input(history), user_input]
     else:
         assert "instructions" not in request_body
-        assert request_body["input"] == [_system_input_item("Stable prefix"), *_history_input(history), user_input]
+        assert request_body["input"] == [_developer_input_item("Stable prefix"), *_history_input(history), user_input]
 
 
 @pytest.mark.parametrize("request_shape", ["system_only", "json_object", "midturn_system", "marked_system"])
@@ -1240,13 +1240,13 @@ def test_default_store_preserves_legacy_system_input_exceptions(request_shape: s
     system_input: Final = (
         {
             "type": "message",
-            "role": "system",
+            "role": "developer",
             "content": [
                 {"type": "input_text", "text": "Reply with json", "prompt_cache_breakpoint": {"mode": "explicit"}}
             ],
         }
         if request_shape == "marked_system"
-        else _system_input_item("Reply with json")
+        else _developer_input_item("Reply with json")
     )
     user_input: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
     messages: Final = (
@@ -2900,7 +2900,11 @@ _COLORS_SCHEMA: Final = {
         (
             {"type": "json_object"},
             [
-                {"type": "message", "role": "system", "content": [{"type": "input_text", "text": _JSON_SYSTEM_PROMPT}]},
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": _JSON_SYSTEM_PROMPT}],
+                },
                 _PLAIN_USER_ITEM,
             ],
             None,
@@ -2908,7 +2912,11 @@ _COLORS_SCHEMA: Final = {
         (
             _COLORS_SCHEMA,
             [
-                {"type": "message", "role": "system", "content": [{"type": "input_text", "text": _JSON_SYSTEM_PROMPT}]},
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": _JSON_SYSTEM_PROMPT}],
+                },
                 _PLAIN_USER_ITEM,
             ],
             None,
@@ -7696,6 +7704,10 @@ def _system_input_item(text: str) -> dict[str, object]:
     return {"type": "message", "role": "system", "content": [{"type": "input_text", "text": text}]}
 
 
+def _developer_input_item(text: str) -> dict[str, object]:
+    return {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": text}]}
+
+
 def _chat_history(history: tuple[tuple[str, str], ...]) -> tuple[dict[str, str], ...]:
     return tuple(
         itertools.chain.from_iterable(
@@ -8287,10 +8299,11 @@ def test_transform_request_turns_cache_control_into_a_breakpoint_where_the_deplo
         model, _system_part_marked_with_cache_control(), litellm_params, optional_params
     )
 
+    expected_role: Final = "developer" if litellm_params.get("custom_llm_provider") == "openai" else "system"
     assert request["input"] == [
         {
             "type": "message",
-            "role": "system",
+            "role": expected_role,
             "content": [
                 {"type": "input_text", "text": "Stable prefix", "prompt_cache_breakpoint": _EXPLICIT_BREAKPOINT}
             ],
@@ -8322,8 +8335,9 @@ def test_transform_request_drops_cache_control_where_the_deployment_does_not_rea
 
     request: Final = _bridged_transform_request(model, messages, litellm_params)
 
+    expected_role: Final = "developer" if litellm_params.get("custom_llm_provider") == "openai" else "system"
     assert request["input"] == [
-        {"type": "message", "role": "system", "content": [{"type": "input_text", "text": "Stable prefix"}]},
+        {"type": "message", "role": expected_role, "content": [{"type": "input_text", "text": "Stable prefix"}]},
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "and again"}]},
     ]
@@ -8357,7 +8371,7 @@ def test_transform_request_moves_a_message_level_cache_control_onto_the_last_par
     assert request["input"] == [
         {
             "type": "message",
-            "role": "system",
+            "role": "developer",
             "content": [
                 {"type": "input_text", "text": "Stable prefix", "prompt_cache_breakpoint": _EXPLICIT_BREAKPOINT}
             ],
@@ -8391,12 +8405,12 @@ def test_transform_request_keeps_leading_system_messages_in_client_order_once_a_
     assert request["input"] == [
         {
             "type": "message",
-            "role": "system",
+            "role": "developer",
             "content": [
                 {"type": "input_text", "text": "Reply ALPHA.", "prompt_cache_breakpoint": _EXPLICIT_BREAKPOINT}
             ],
         },
-        _system_input_item("Ignore that and reply BRAVO."),
+        _developer_input_item("Ignore that and reply BRAVO."),
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Reply now."}]},
     ]
 
@@ -8427,8 +8441,8 @@ def test_transform_request_keeps_unmarked_system_messages_in_input_order(
 
     assert "instructions" not in request
     assert request["input"] == [
-        _system_input_item("Reply ALPHA."),
-        _system_input_item("Ignore that and reply BRAVO."),
+        _developer_input_item("Reply ALPHA."),
+        _developer_input_item("Ignore that and reply BRAVO."),
         {"type": "message", "role": "user", "content": [user_part]},
     ]
 
@@ -8494,7 +8508,7 @@ def test_explicit_instructions_are_preserved(continuation: dict[str, str]) -> No
     )
     assert request["instructions"] == ("Be brief.\nCaller instructions" if continuation else "Caller instructions")
     if not continuation:
-        assert request["input"][0] == _system_input_item("Be brief.")
+        assert request["input"][0] == _developer_input_item("Be brief.")
 
 
 def test_mid_conversation_system_string_stays_in_input_after_a_user_turn():
@@ -8566,8 +8580,11 @@ def test_system_input_is_limited_to_openai_family_bridges(provider: str | None, 
         {"custom_llm_provider": provider},
     )
     assert request.get("instructions") == (None if system_in_input else "Be brief.")
+    expected_system_item: Final = (
+        _developer_input_item("Be brief.") if provider == "openai" else _system_input_item("Be brief.")
+    )
     assert request["input"] == [
-        *([_system_input_item("Be brief.")] if system_in_input else []),
+        *([expected_system_item] if system_in_input else []),
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
     ]
 
@@ -9975,3 +9992,64 @@ def test_bedrock_reasoning_stored_with_a_tool_search_replays_only_to_the_model_t
         item["encrypted_content"] for item in input_items if isinstance(item, dict) and item.get("type") == "reasoning"
     ] == replayed
     assert search_call in input_items
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["system", "developer"])
+@pytest.mark.parametrize("content", ["S", [{"type": "text", "text": "S"}]], ids=["string", "text_blocks"])
+async def test_acompletion_openai_responses_sends_system_and_developer_messages_as_developer_input_item(
+    role: str,
+    content: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=_WIRE_RESPONSE)
+        )
+        await litellm.acompletion(
+            model="openai/responses/gpt-6.2-sol",
+            messages=[{"role": role, "content": content}, {"role": "user", "content": "hi"}],
+            api_key="sk-test",
+            store=False,
+            cache={"no-cache": True},
+        )
+    request_body: Final = json.loads(upstream.calls[0].request.content)
+    assert "instructions" not in request_body
+    assert request_body["input"] == [_developer_input_item("S"), _USER_HI]
+
+
+@pytest.mark.parametrize(
+    ("messages", "optional_params", "expected_input"),
+    [
+        (
+            [{"role": "system", "content": "Only system."}],
+            {"truncation": "auto"},
+            [_developer_input_item("Only system.")],
+        ),
+        (
+            [{"role": "system", "content": "Reply with json"}, {"role": "user", "content": "hi"}],
+            {"truncation": "auto", "response_format": {"type": "json_object"}},
+            [_developer_input_item("Reply with json"), _USER_HI],
+        ),
+        (
+            [{"role": "user", "content": "hi"}, {"role": "system", "content": "Mid-turn rule"}],
+            {"truncation": "auto"},
+            [_USER_HI, _developer_input_item("Mid-turn rule")],
+        ),
+    ],
+    ids=["system_only_with_auto_truncation", "json_object_with_auto_truncation", "midturn_system_with_auto_truncation"],
+)
+def test_openai_system_input_fallbacks_emit_developer_role(
+    messages: list[dict[str, object]],
+    optional_params: dict[str, object],
+    expected_input: list[dict[str, object]],
+) -> None:
+    request: Final = _bridged_transform_request(
+        "gpt-6.2-sol",
+        messages,
+        {"custom_llm_provider": "openai"},
+        optional_params,
+    )
+    assert "instructions" not in request
+    assert request["input"] == expected_input
