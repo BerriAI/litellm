@@ -17278,24 +17278,24 @@ def test_enterprise_alerting_loggers_falls_back_without_disabling_callback_contr
         logging_module._enterprise_alerting_loggers.cache_clear()
 
 
-@pytest.mark.parametrize("integration", ("smtp_email", "resend_email", "sendgrid_email"))
+@pytest.mark.parametrize("integration", ("smtp_email", "resend_email", "sendgrid_email", "ses_email"))
 def test_init_email_alerting_logger_reuses_instance(
-    integration: Literal["smtp_email", "resend_email", "sendgrid_email"],
+    integration: Literal["smtp_email", "resend_email", "sendgrid_email", "ses_email"],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm_enterprise.enterprise_callbacks.send_emails.resend_email import ResendEmailLogger
     from litellm_enterprise.enterprise_callbacks.send_emails.sendgrid_email import SendGridEmailLogger
+    from litellm_enterprise.enterprise_callbacks.send_emails.ses_email import SESEmailLogger
     from litellm_enterprise.enterprise_callbacks.send_emails.smtp_email import SMTPEmailLogger
 
     from litellm.litellm_core_utils import litellm_logging as logging_module
 
-    logger_class: Final = (
-        SMTPEmailLogger
-        if integration == "smtp_email"
-        else ResendEmailLogger
-        if integration == "resend_email"
-        else SendGridEmailLogger
-    )
+    logger_class: Final = {
+        "smtp_email": SMTPEmailLogger,
+        "resend_email": ResendEmailLogger,
+        "sendgrid_email": SendGridEmailLogger,
+        "ses_email": SESEmailLogger,
+    }[integration]
     monkeypatch.setenv("RESEND_API_KEY", "test-resend-key")
     monkeypatch.setenv("SENDGRID_API_KEY", "test-sendgrid-key")
     logging_module._in_memory_loggers.clear()
@@ -17361,9 +17361,9 @@ def test_init_pagerduty_logger_reuses_instance(monkeypatch):
         logging_module._in_memory_loggers.clear()
 
 
-@pytest.mark.parametrize("integration", ("smtp_email", "pagerduty", "resend_email", "sendgrid_email"))
+@pytest.mark.parametrize("integration", ("smtp_email", "pagerduty", "resend_email", "sendgrid_email", "ses_email"))
 def test_get_custom_logger_compatible_class_does_not_match_generic_api_logger(
-    integration: Literal["smtp_email", "pagerduty", "resend_email", "sendgrid_email"],
+    integration: Literal["smtp_email", "pagerduty", "resend_email", "sendgrid_email", "ses_email"],
     monkeypatch: pytest.MonkeyPatch,
 ):
     from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger

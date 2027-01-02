@@ -259,6 +259,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     Logging,
     deployment_pricing_model_info,
     registered_model_info,
+    ses_email_logger_class,
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
@@ -582,7 +583,7 @@ def print_verbose(print_statement: object):
 def _get_email_logger_class():
     """
     Determine which email logger class to use based on environment variables.
-    Priority: SendGrid > Resend > SMTP > BaseEmailLogger (fallback)
+    Priority: SendGrid > Resend > SMTP > SES > BaseEmailLogger (fallback)
 
     Returns:
         The email logger class to use, or None if BaseEmailLogger is not available
@@ -601,6 +602,10 @@ def _get_email_logger_class():
     # Check for SMTP configuration
     if SMTPEmailLogger is not None and os.getenv("SMTP_HOST"):
         return SMTPEmailLogger
+
+    # Check for AWS SES configuration
+    if os.getenv("AWS_SES_SENDER_EMAIL") and (ses_logger_class := ses_email_logger_class()) is not None:
+        return ses_logger_class
 
     # Fallback to BaseEmailLogger (though it won't actually send emails)
     return BaseEmailLogger

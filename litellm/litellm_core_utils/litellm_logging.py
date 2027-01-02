@@ -446,6 +446,16 @@ def _enterprise_alerting_loggers() -> _EnterpriseAlertingLoggers:
     return _EnterpriseAlertingLoggers(PagerDutyAlerting, ResendEmailLogger, SendGridEmailLogger, SMTPEmailLogger)
 
 
+@functools.cache
+def ses_email_logger_class() -> type[CustomLogger] | None:
+    try:
+        from litellm_enterprise.enterprise_callbacks.send_emails.ses_email import SESEmailLogger
+    except ImportError as e:
+        verbose_logger.warning("AWS SES email needs a litellm-enterprise release that includes it: %s", e)
+        return None
+    return SESEmailLogger
+
+
 if TYPE_CHECKING:
     from litellm.integrations.generic_api.generic_api_callback import (
         GenericAPILogger as _GenericAPILoggerCls,
@@ -8827,6 +8837,16 @@ def build_custom_logger_compatible_class(
         smtp_email_logger: Final = smtp_email_loggers.smtp_email()
         _in_memory_loggers.append(smtp_email_logger)
         return smtp_email_logger
+    elif logging_integration == "ses_email":
+        ses_logger_class: Final = ses_email_logger_class()
+        if ses_logger_class is None:
+            return None
+        for callback in _in_memory_loggers:
+            if isinstance(callback, ses_logger_class):
+                return callback
+        ses_email_logger: Final = ses_logger_class()
+        _in_memory_loggers.append(ses_email_logger)
+        return ses_email_logger
     elif logging_integration == "humanloop":
         for callback in _in_memory_loggers:
             if isinstance(callback, HumanloopLogger):
@@ -9318,6 +9338,13 @@ def get_custom_logger_compatible_class(
             smtp_email_loggers: Final = _enterprise_alerting_loggers()
             for callback in _in_memory_loggers:
                 if isinstance(callback, smtp_email_loggers.smtp_email):
+                    return callback
+        elif logging_integration == "ses_email":
+            ses_logger_class: Final = ses_email_logger_class()
+            if ses_logger_class is None:
+                return None
+            for callback in _in_memory_loggers:
+                if isinstance(callback, ses_logger_class):
                     return callback
         elif logging_integration == "newrelic":
             from litellm.integrations.otel.logger import OpenTelemetryV2
