@@ -145,8 +145,8 @@ class BudgetManager:
         duration: Literal["daily", "weekly", "monthly", "yearly"] | None = None,
         created_at: float = time.time(),
     ):
-        self.user_dict[user] = {"total_budget": total_budget}
         if duration is None:
+            self.user_dict[user] = {"total_budget": total_budget}
             return self.user_dict[user]
 
         if duration == "daily":
