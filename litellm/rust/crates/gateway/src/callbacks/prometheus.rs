@@ -310,6 +310,7 @@ impl Metrics {
                 metadata["requester_ip_address"].clone(),
             ),
             ("user_agent".to_owned(), metadata["user_agent"].clone()),
+            ("call_type".to_owned(), Value::from(call_type(payload))),
         ]);
         let deployment = match is_selected {
             true => [
@@ -433,6 +434,7 @@ impl Metrics {
             "user_agent": metadata["user_agent"],
             "model_id": payload["model_id"],
             "api_provider": payload["custom_llm_provider"],
+            "call_type": call_type(payload),
             "service_tier": service_tier,
             "stream": match configured.settings.emit_stream_label {
                 true => Value::from(
@@ -477,6 +479,16 @@ fn cache_hit(payload: &Value) -> Option<bool> {
         Value::Null => None,
         Value::Bool(true) => Some(true),
         _ => Some(false),
+    }
+}
+
+/// `_normalize_call_type`: the sync name of the payload's `call_type`, so a call counted here and
+/// one the proxy counts share a series. `aocr` is the only async name the gateway logs.
+fn call_type(payload: &Value) -> Option<String> {
+    match payload["call_type"].as_str()? {
+        "" => None,
+        "aocr" => Some("ocr".to_owned()),
+        name => Some(name.to_owned()),
     }
 }
 
@@ -558,6 +570,7 @@ fn host_facts(payload: &Value, settings: &Settings) -> HostFacts {
     HostFacts {
         settings: settings.clone(),
         deployment_labels,
+        call_type: call_type(payload),
         now: Some(now()),
     }
 }

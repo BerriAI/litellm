@@ -21,6 +21,7 @@
         "model_id",
         "api_provider",
         "service_tier",
+        "call_type",
         "org_id",
         "org_alias"
       ]
@@ -44,6 +45,7 @@
         "user_agent",
         "model_id",
         "api_provider",
+        "call_type",
         "org_id",
         "org_alias"
       ]
@@ -65,6 +67,7 @@
         "model_id",
         "api_provider",
         "service_tier",
+        "call_type",
         "org_id",
         "org_alias"
       ],
@@ -105,6 +108,7 @@
         "model_id",
         "api_provider",
         "service_tier",
+        "call_type",
         "org_id",
         "org_alias"
       ],
@@ -145,6 +149,7 @@
         "model_id",
         "api_provider",
         "service_tier",
+        "call_type",
         "org_id",
         "org_alias"
       ],
@@ -187,6 +192,7 @@
         "model_id",
         "api_provider",
         "service_tier",
+        "call_type",
         "org_id",
         "org_alias"
       ]
@@ -207,6 +213,7 @@
         "requested_model",
         "model_id",
         "api_provider",
+        "call_type",
         "org_id",
         "org_alias"
       ]
@@ -227,6 +234,7 @@
         "requested_model",
         "model_id",
         "api_provider",
+        "call_type",
         "org_id",
         "org_alias"
       ]
@@ -247,6 +255,7 @@
         "requested_model",
         "model_id",
         "api_provider",
+        "call_type",
         "org_id",
         "org_alias"
       ]
@@ -266,7 +275,8 @@
         "user_email",
         "requested_model",
         "model_id",
-        "api_provider"
+        "api_provider",
+        "call_type"
       ]
     },
     {
@@ -284,7 +294,8 @@
         "user_email",
         "requested_model",
         "model_id",
-        "api_provider"
+        "api_provider",
+        "call_type"
       ]
     },
     {
@@ -302,7 +313,8 @@
         "user_email",
         "requested_model",
         "model_id",
-        "api_provider"
+        "api_provider",
+        "call_type"
       ]
     },
     {
@@ -320,7 +332,8 @@
         "user_email",
         "requested_model",
         "model_id",
-        "api_provider"
+        "api_provider",
+        "call_type"
       ]
     },
     {
@@ -338,7 +351,8 @@
         "user_email",
         "requested_model",
         "model_id",
-        "api_provider"
+        "api_provider",
+        "call_type"
       ]
     },
     {
@@ -357,6 +371,7 @@
         "requested_model",
         "model_id",
         "api_provider",
+        "call_type",
         "org_id",
         "org_alias"
       ]
@@ -377,6 +392,7 @@
         "requested_model",
         "model_id",
         "api_provider",
+        "call_type",
         "org_id",
         "org_alias"
       ]
@@ -642,7 +658,8 @@
         "litellm_model_name",
         "hashed_api_key",
         "api_key_alias",
-        "model_id"
+        "model_id",
+        "call_type"
       ],
       "buckets": [
         0.005,
@@ -675,7 +692,8 @@
         "litellm_model_name",
         "hashed_api_key",
         "api_key_alias",
-        "model_id"
+        "model_id",
+        "call_type"
       ],
       "buckets": [
         0.005,
@@ -712,6 +730,7 @@
         "model",
         "model_id",
         "api_provider",
+        "call_type",
         "org_id",
         "org_alias"
       ],
@@ -884,7 +903,8 @@
         "team",
         "team_alias",
         "client_ip",
-        "user_agent"
+        "user_agent",
+        "call_type"
       ]
     },
     {
@@ -905,7 +925,8 @@
         "team",
         "team_alias",
         "client_ip",
-        "user_agent"
+        "user_agent",
+        "call_type"
       ]
     },
     {
@@ -924,7 +945,8 @@
         "team",
         "team_alias",
         "client_ip",
-        "user_agent"
+        "user_agent",
+        "call_type"
       ]
     },
     {
@@ -941,6 +963,7 @@
         "api_key_alias",
         "team",
         "team_alias",
+        "call_type",
         "org_id",
         "org_alias"
       ],
@@ -1084,6 +1107,7 @@
         "requested_model",
         "model_id",
         "api_provider",
+        "call_type",
         "org_id",
         "org_alias"
       ]
@@ -1364,6 +1388,7 @@
       "model_id",
       "api_provider",
       "service_tier",
+      "call_type",
       "org_id",
       "org_alias"
     ],
@@ -1380,6 +1405,7 @@
       "model_id",
       "api_provider",
       "service_tier",
+      "call_type",
       "org_id",
       "org_alias"
     ],
@@ -1396,6 +1422,7 @@
       "model_id",
       "api_provider",
       "service_tier",
+      "call_type",
       "org_id",
       "org_alias"
     ],
@@ -1406,7 +1433,8 @@
       "litellm_model_name",
       "hashed_api_key",
       "api_key_alias",
-      "model_id"
+      "model_id",
+      "call_type"
     ],
     "litellm_overhead_with_guardrails_latency_metric": [
       "model_group",
@@ -1415,7 +1443,8 @@
       "litellm_model_name",
       "hashed_api_key",
       "api_key_alias",
-      "model_id"
+      "model_id",
+      "call_type"
     ],
     "litellm_remaining_requests_metric": [
       "model_group",
@@ -1450,6 +1479,7 @@
       "user_agent",
       "model_id",
       "api_provider",
+      "call_type",
       "org_id",
       "org_alias"
     ],
@@ -1470,6 +1500,7 @@
       "model_id",
       "api_provider",
       "service_tier",
+      "call_type",
       "org_id",
       "org_alias"
     ],
@@ -1483,6 +1514,7 @@
       "api_key_alias",
       "team",
       "team_alias",
+      "call_type",
       "org_id",
       "org_alias"
     ],
@@ -1500,6 +1532,7 @@
       "requested_model",
       "model_id",
       "api_provider",
+      "call_type",
       "org_id",
       "org_alias"
     ],
@@ -1518,6 +1551,7 @@
       "model_id",
       "api_provider",
       "service_tier",
+      "call_type",
       "org_id",
       "org_alias"
     ],
@@ -1533,6 +1567,7 @@
       "requested_model",
       "model_id",
       "api_provider",
+      "call_type",
       "org_id",
       "org_alias"
     ],
@@ -1548,6 +1583,7 @@
       "requested_model",
       "model_id",
       "api_provider",
+      "call_type",
       "org_id",
       "org_alias"
     ],
@@ -1563,6 +1599,7 @@
       "requested_model",
       "model_id",
       "api_provider",
+      "call_type",
       "org_id",
       "org_alias"
     ],
@@ -1577,7 +1614,8 @@
       "user_email",
       "requested_model",
       "model_id",
-      "api_provider"
+      "api_provider",
+      "call_type"
     ],
     "litellm_input_cache_creation_tokens_metric": [
       "end_user",
@@ -1590,7 +1628,8 @@
       "user_email",
       "requested_model",
       "model_id",
-      "api_provider"
+      "api_provider",
+      "call_type"
     ],
     "litellm_input_audio_tokens_metric": [
       "end_user",
@@ -1603,7 +1642,8 @@
       "user_email",
       "requested_model",
       "model_id",
-      "api_provider"
+      "api_provider",
+      "call_type"
     ],
     "litellm_output_reasoning_tokens_metric": [
       "end_user",
@@ -1616,7 +1656,8 @@
       "user_email",
       "requested_model",
       "model_id",
-      "api_provider"
+      "api_provider",
+      "call_type"
     ],
     "litellm_output_audio_tokens_metric": [
       "end_user",
@@ -1629,7 +1670,8 @@
       "user_email",
       "requested_model",
       "model_id",
-      "api_provider"
+      "api_provider",
+      "call_type"
     ],
     "litellm_video_duration_seconds_metric": [
       "end_user",
@@ -1643,6 +1685,7 @@
       "requested_model",
       "model_id",
       "api_provider",
+      "call_type",
       "org_id",
       "org_alias"
     ],
@@ -1658,6 +1701,7 @@
       "requested_model",
       "model_id",
       "api_provider",
+      "call_type",
       "org_id",
       "org_alias"
     ],
@@ -1793,7 +1837,8 @@
       "team",
       "team_alias",
       "client_ip",
-      "user_agent"
+      "user_agent",
+      "call_type"
     ],
     "litellm_deployment_total_requests": [
       "model_group",
@@ -1807,7 +1852,8 @@
       "team",
       "team_alias",
       "client_ip",
-      "user_agent"
+      "user_agent",
+      "call_type"
     ],
     "litellm_deployment_success_responses": [
       "model_group",
@@ -1821,7 +1867,8 @@
       "team",
       "team_alias",
       "client_ip",
-      "user_agent"
+      "user_agent",
+      "call_type"
     ],
     "litellm_deployment_cooled_down": [
       "litellm_model_name",
@@ -1864,6 +1911,7 @@
       "model",
       "model_id",
       "api_provider",
+      "call_type",
       "org_id",
       "org_alias"
     ],
@@ -2067,6 +2115,7 @@
     "api_base",
     "api_key_alias",
     "api_provider",
+    "call_type",
     "callback_name",
     "client_ip",
     "customer_org_alias",
