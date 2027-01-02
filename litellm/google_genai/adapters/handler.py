@@ -113,6 +113,8 @@ class GenerateContentToCompletionHandler:
                 completion_kwargs["proxy_server_request"] = extra_kwargs["proxy_server_request"]
             if "litellm_metadata" in extra_kwargs:
                 completion_kwargs["litellm_metadata"] = extra_kwargs["litellm_metadata"]
+            if "litellm_call_id" in extra_kwargs:
+                completion_kwargs["litellm_call_id"] = extra_kwargs["litellm_call_id"]
             # The inner completion call is the one the response cache serves, so it keeps the caller's
             # cache controls, such as the namespace that keeps one tenant's replies from another's
             completion_kwargs.update(

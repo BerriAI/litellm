@@ -402,6 +402,7 @@ _DECLINED: Final = frozenset(
     {"MalformedRequestFieldError", "UnsupportedEndpointError", "DocumentFetchError", *_IMAGE_ANSWERS_WITHOUT_AN_IMAGE}
 )
 _BATCH_API_KINDS: Final = frozenset({"batch", "cancel_batch", "create_file"})
+_ASSIGNED_PICKS: Final = frozenset({"get_available_deployment", "_core_async_get_available_deployment"})
 _BATCH_API_HANDLERS: Final = frozenset(
     {
         "afile_content",
@@ -2274,6 +2275,9 @@ class RustCore(
         # It replaces an async pick assigned through the deprecated attribute, as Python's does.
         if "_core_async_get_available_deployment" in self.__dict__:
             del self.__dict__["_core_async_get_available_deployment"]
+
+    def picks_through_custom_code(self) -> bool:
+        return self._custom_strategy is not None or not _ASSIGNED_PICKS.isdisjoint(self.__dict__)
 
     def _custom_sync_pick(self, plugin: "CustomRoutingStrategyBase") -> object:
         discovery: Final = self._custom_discovery

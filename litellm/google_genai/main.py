@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import contextvars
+import itertools
 import json
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Generator, Iterator, Mapping, Sequence
 from contextlib import suppress
@@ -23,6 +24,7 @@ from litellm.google_genai.adapters.transformation import (
 )
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of, optional_str
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, has_attributes
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
 from litellm.litellm_core_utils.token_counter import token_counter
@@ -87,6 +89,39 @@ def _custom_generate_content_handler(provider: str) -> CustomLLM | None:
     if provider in _BUILT_IN_PROVIDERS:
         return None
     return ProviderConfigManager.get_custom_llm_handler(provider)
+
+
+def _overrides_native_content_hook(handler: CustomLLM, is_async: bool) -> bool:
+    if is_async:
+        return type(handler).agenerate_content is not CustomLLM.agenerate_content
+    return type(handler).generate_content is not CustomLLM.generate_content
+
+
+def _native_generate_content_config(
+    model: str, custom_llm_provider: str, litellm_params: GenericLiteLLMParams
+) -> BaseGoogleGenAIGenerateContentConfig | None:
+    if _custom_generate_content_handler(custom_llm_provider) is not None:
+        return None
+    return ProviderConfigManager.get_provider_google_genai_generate_content_config(
+        model=model,
+        provider=litellm.LlmProviders(custom_llm_provider),
+        litellm_params=litellm_params.model_dump(include={"base_model", "api_base"}),
+    )
+
+
+def generate_content_returns_every_candidate(model: str, litellm_params: GenericLiteLLMParams) -> bool:
+    resolved_model, provider = resolve_model_and_provider_for_metadata(
+        model, litellm_params.custom_llm_provider, litellm_params.api_base
+    )
+    custom_handler: Final = _custom_generate_content_handler(provider)
+    if custom_handler is not None:
+        return any(
+            overrides(custom_handler, is_async)
+            for overrides, is_async in itertools.product(
+                (_overrides_native_content_hook, _overrides_native_stream_hook), (True, False)
+            )
+        )
+    return _native_generate_content_config(resolved_model, provider, litellm_params) is not None
 
 
 def _mark_async_entrypoint(raw_logging_obj: object, marker: str, is_async: object) -> None:
@@ -204,16 +239,7 @@ class GenerateContentHelper:
             )
 
         custom_handler: Final = _custom_generate_content_handler(custom_llm_provider)
-        # get provider config
-        native_provider_config: Final[BaseGoogleGenAIGenerateContentConfig | None] = (
-            ProviderConfigManager.get_provider_google_genai_generate_content_config(
-                model=model,
-                provider=litellm.LlmProviders(custom_llm_provider),
-                litellm_params=litellm_params.model_dump(include={"base_model", "api_base"}),
-            )
-            if custom_handler is None
-            else None
-        )
+        native_provider_config: Final = _native_generate_content_config(model, custom_llm_provider, litellm_params)
         routed_request: Final[Mapping[str, object]] = {
             **_STR_KEYED_MAPPING.validate_python(kwargs),
             "extra_body": extra_body,
@@ -786,10 +812,8 @@ def generate_content(
         )
 
         custom_handler: Final = _custom_generate_content_handler(setup_result.custom_llm_provider)
-        native_hook_overridden: Final = custom_handler is not None and (
-            type(custom_handler).agenerate_content is not CustomLLM.agenerate_content
-            if _is_async
-            else type(custom_handler).generate_content is not CustomLLM.generate_content
+        native_hook_overridden: Final = custom_handler is not None and _overrides_native_content_hook(
+            custom_handler, is_async=bool(_is_async)
         )
         if custom_handler is not None and native_hook_overridden:
             native_call: Final = _custom_native_call(

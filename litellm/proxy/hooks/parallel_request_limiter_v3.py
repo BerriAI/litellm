@@ -5,11 +5,14 @@ This is currently in development and not yet ready for production.
 """
 
 import asyncio
+import functools
+import inspect
+import itertools
 import json
 import logging
 import os
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -52,14 +55,18 @@ from litellm.google_genai.adapters.transformation import (
     google_genai_request_config,
 )
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger_v2 import CustomLoggerV2
+from litellm.integrations.custom_logger_v2.enums import Hook
+from litellm.integrations.custom_logger_v2.hooks import HOOK_SPECS
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     ensure_response_additional_headers,
     response_has_hidden_params,
 )
 from litellm.litellm_core_utils.attempt_settlement import release_in_background
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping
 from litellm.litellm_core_utils.deployment_pricing import provider_qualified_model
 from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_TPM_RESERVATION_ID_KEY
+from litellm.litellm_core_utils.model_cost_table import ModelCostVersion, model_cost_version
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
@@ -142,6 +149,7 @@ if TYPE_CHECKING:
     )
     from litellm.types.agents import AgentResponse
     from litellm.types.responses.streaming_websocket import ResponsesWsFrameQuotaSettlement
+    from litellm.types.router import Deployment, GenericLiteLLMParams, LiteLLM_Params
 
     Span = _Span
     InternalUsageCache = _InternalUsageCache
@@ -150,7 +158,10 @@ else:
     InternalUsageCache = Any
 
 
+RequestedOutputs: TypeAlias = Literal["candidates", "choices"]
+ReturnedOutputsResolver: TypeAlias = Callable[[str, Mapping[str, object], str | None, RequestedOutputs], bool]
 _REQUEST_RATE_LIMIT_DATA: Final = TypeAdapter(Mapping[str, object])
+_SUPPORTED_PARAMS: Final[TypeAdapter[frozenset[str] | None]] = TypeAdapter(frozenset[str] | None)
 _MCP_KEY_RPM_LIMITS: Final[TypeAdapter[dict[str, int] | None]] = TypeAdapter(dict[str, int] | None)
 
 
@@ -398,6 +409,370 @@ def _resolve_media_models_via_proxy_router(model: str, team_id: str | None) -> t
     return _resolve_media_models(llm_router, model, team_id)
 
 
+_COMPLETION_REROUTE_FIELDS: Final = ("prompt_id", "deployment_id", "azure", "mock_response", "mock_tool_calls")
+_ROUTE_CHANGING_FIELDS: Final = (
+    "custom_llm_provider",
+    "user_config",
+    "litellm_credential_name",
+    "specific_deployment",
+    *_COMPLETION_REROUTE_FIELDS,
+)
+_CALL_TIME_REROUTE_FIELDS: Final = ("fallbacks", "silent_model", *_COMPLETION_REROUTE_FIELDS)
+_REQUEST_ENDPOINT_FIELDS: Final = ("api_base", "base_url")
+
+
+def forwards_every_choice(params: Mapping[str, object]) -> bool:
+    extra_body: Final = as_str_mapping(params.get("extra_body"))
+    return "n" in allowed_openai_param_names(params.get("allowed_openai_params")) or (
+        extra_body is not None and "n" in extra_body
+    )
+
+
+def keeps_every_output(params: Mapping[str, object], outputs: RequestedOutputs) -> bool:
+    return (outputs == "choices" and forwards_every_choice(params)) or any(
+        params.get(name) for name in _ROUTE_CHANGING_FIELDS
+    )
+
+
+def request_keeps_every_output(request: Mapping[str, object], outputs: RequestedOutputs) -> bool:
+    return keeps_every_output(request, outputs) or any(request.get(name) for name in _REQUEST_ENDPOINT_FIELDS)
+
+
+def reroutes_at_call_time(params: Mapping[str, object]) -> bool:
+    return any(params.get(name) for name in _CALL_TIME_REROUTE_FIELDS)
+
+
+def _returns_every_chat_choice(model: str, litellm_params: "GenericLiteLLMParams") -> bool:
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
+    if forwards_every_choice(_REQUEST_RATE_LIMIT_DATA.validate_python(litellm_params.model_extra or {})):
+        return True
+    extra: Final = litellm_params.model_extra or {}
+    base_url: Final = extra.get("base_url")
+    resolved_model, provider = resolve_model_and_provider_for_metadata(
+        model, litellm_params.custom_llm_provider, base_url if isinstance(base_url, str) else litellm_params.api_base
+    )
+    supported: Final = _SUPPORTED_PARAMS.validate_python(
+        litellm.get_supported_openai_params(model=resolved_model, custom_llm_provider=provider)
+    )
+    return supported is None or "n" in supported
+
+
+def _route_returns_every_output(model: str, litellm_params: "GenericLiteLLMParams", outputs: RequestedOutputs) -> bool:
+    from litellm.google_genai.main import generate_content_returns_every_candidate
+    from litellm.router_strategy.auto_router.auto_router_model_naming import classify_strategy_router_model
+
+    if classify_strategy_router_model(model) is not None:
+        return True
+    try:
+        if reroutes_at_call_time(litellm_params.model_dump(exclude_none=True)):
+            return True
+        match outputs:
+            case "candidates":
+                return generate_content_returns_every_candidate(model, litellm_params)
+            case "choices":
+                return _returns_every_chat_choice(model, litellm_params)
+    except Exception:  # noqa: BLE001  # a failed lookup only means this check cannot lower the hold
+        return True
+
+
+_ROUTE_FIELDS: Final = (
+    "model",
+    "custom_llm_provider",
+    "api_base",
+    "base_url",
+    "base_model",
+    "allowed_openai_params",
+    "extra_body",
+    "fallbacks",
+    "prompt_id",
+    "deployment_id",
+    "azure",
+    "mock_response",
+    "mock_tool_calls",
+    "silent_model",
+)
+
+
+def _route_params(entry: "Mapping[str, object] | Deployment") -> Mapping[str, object]:
+    from litellm.types.router import Deployment
+
+    listed: Final = None if isinstance(entry, Deployment) else as_str_mapping(entry.get("litellm_params"))
+    if listed is not None:
+        return listed
+    return Deployment.model_validate(entry).litellm_params.model_dump(exclude_none=True)
+
+
+def _as_called(params: Mapping[str, object]) -> Mapping[str, object] | None:
+    from litellm.utils import with_named_credential
+
+    try:
+        credentialed: Final = with_named_credential(params)
+    except Exception:  # noqa: BLE001  # a credential the SDK cannot load only means this check cannot lower the hold
+        return None
+    model: Final = credentialed.get("model")
+    if not isinstance(model, str) or model not in litellm.model_alias_map:
+        return credentialed
+    return {**credentialed, "model": litellm.model_alias_map[model]}
+
+
+def _as_listed_and_as_called(
+    entry: "Mapping[str, object] | Deployment", defaults: Mapping[str, object]
+) -> tuple[Mapping[str, object] | None, ...]:
+    listed: Final = {**_route_params(entry), **defaults}
+    return (listed, _as_called(listed))
+
+
+def _route_key(params: Mapping[str, object]) -> str:
+    return repr(tuple(params.get(field) for field in _ROUTE_FIELDS))
+
+
+@dataclass(frozen=True, slots=True)
+class _Route:
+    key: str
+    custom_handlers: tuple[tuple[str, type], ...]
+    cost_map: ModelCostVersion
+    params: Mapping[str, object] = field(compare=False)
+
+
+def _custom_handler_types() -> tuple[tuple[str, type], ...]:
+    return tuple((entry["provider"], type(entry["custom_handler"])) for entry in litellm.custom_provider_map)
+
+
+@functools.lru_cache(maxsize=4096)
+def _route_returns_every_output_cached(route: _Route, outputs: RequestedOutputs) -> bool:
+    litellm_params: Final = _validated_route_params(route.params)
+    return litellm_params is None or _route_returns_every_output(litellm_params.model, litellm_params, outputs)
+
+
+def _validated_route_params(params: Mapping[str, object]) -> "LiteLLM_Params | None":
+    from litellm.types.router import LiteLLM_Params
+
+    try:
+        return LiteLLM_Params.model_validate(params)
+    except ValidationError:
+        return None
+
+
+def group_returns_every_output(
+    router: "Router | None", model: str, team_id: str | None, outputs: RequestedOutputs
+) -> bool:
+    from litellm.router_api import RoutingContext
+
+    if router is None or _custom_code_can_change_the_model(router):
+        return True
+    defaults: Final = RoutingContext(router).default_litellm_params()
+    if keeps_every_output(defaults, outputs) or reroutes_at_call_time(defaults):
+        return True
+    registry: Final = router.registry()
+    if router.settings().router_general_settings.pass_through_all_models and model not in registry.names(
+        kind="group_set"
+    ):
+        return True
+    named: Final = (
+        None
+        if model in registry.names(kind="group_set") or not registry.has_deployment(model)
+        else registry.deployment(model)
+    )
+    serving: Final = (named,) if named is not None else tuple(registry.deployments(model, team_id=team_id) or ())
+    called: Final = tuple(itertools.chain.from_iterable(_as_listed_and_as_called(entry, defaults) for entry in serving))
+    if not called or None in called:
+        return True
+    routes: Final = MappingProxyType({_route_key(params): params for params in called if params is not None})
+    handlers: Final = _custom_handler_types()
+    cost_map: Final = model_cost_version()
+    return any(
+        _route_returns_every_output_cached(_Route(key, handlers, cost_map, params), outputs)
+        for key, params in routes.items()
+    )
+
+
+_MODEL_CHANGING_HOOKS: Final = (Hook.prompt_resolve, Hook.pre_route, Hook.pre_call, Hook.pre_deployment_call)
+_MODEL_CHANGING_METHODS: Final = frozenset(
+    itertools.chain(
+        itertools.chain.from_iterable(HOOK_SPECS[hook].legacy_methods for hook in _MODEL_CHANGING_HOOKS),
+        (
+            "apply_guardrail",
+            "async_should_run_agentic_loop",
+            "async_run_agentic_loop",
+            "async_build_agentic_loop_plan",
+            "async_should_run_chat_completion_agentic_loop",
+            "async_run_chat_completion_agentic_loop",
+            "async_build_chat_completion_agentic_loop_plan",
+        ),
+    )
+)
+
+
+def _custom_code_can_change_the_model(router: "Router") -> bool:
+    from litellm.router_api import RoutingContext
+
+    return RoutingContext(router).picks_through_custom_code() or any(
+        _callback_can_change_the_model(callback) for callback in litellm.logging_callback_manager.get_all_callbacks()
+    )
+
+
+def _callback_can_change_the_model(callback: object) -> bool:
+    own_methods: Final[Mapping[str, object]] = getattr(callback, "__dict__", None) or {}
+    return _hook_type_can_change_the_model(type(callback)) or not _model_changing_methods(type(callback)).isdisjoint(
+        own_methods
+    )
+
+
+@functools.lru_cache(maxsize=256)
+def _hook_type_can_change_the_model(callback_type: type) -> bool:
+    from litellm.integrations.prompt_management_base import PromptManagementBase
+
+    if issubclass(callback_type, PromptManagementBase) and not _ships_with_litellm(callback_type):
+        return True
+    not_shipped: Final = (klass for klass in callback_type.__mro__ if not _ships_with_litellm(klass))
+    defined: Final = frozenset(itertools.chain.from_iterable(map(vars, not_shipped)))
+    return not defined.isdisjoint(_model_changing_methods(callback_type))
+
+
+@functools.lru_cache(maxsize=256)
+def _model_changing_methods(callback_type: type) -> frozenset[str]:
+    from litellm.integrations.prompt_management_base import PromptManagementBase
+
+    if issubclass(callback_type, CustomLoggerV2):
+        return frozenset(
+            sub.handler
+            for hook, sub in callback_type.subscriptions.items()
+            if hook in _MODEL_CHANGING_HOOKS and sub.writes
+        )
+    prompt_methods: Final[frozenset[str]] = (
+        frozenset(name for name, _ in inspect.getmembers(PromptManagementBase, inspect.isfunction))
+        if issubclass(callback_type, PromptManagementBase)
+        else frozenset()
+    )
+    logger_methods: Final[frozenset[str]] = (
+        _MODEL_CHANGING_METHODS if issubclass(callback_type, CustomLogger) else frozenset()
+    )
+    return prompt_methods | logger_methods
+
+
+def _ships_with_litellm(klass: type) -> bool:
+    return klass.__module__.partition(".")[0] in ("litellm", "litellm_enterprise")
+
+
+_MOST_GROUPS_JUDGED: Final = 32
+
+
+def resolve_returned_outputs(
+    router: "Router | None",
+    model: str,
+    request: Mapping[str, object],
+    team_id: str | None,
+    outputs: RequestedOutputs,
+) -> bool:
+    from litellm.integrations.custom_guardrail import get_session_id_from_request_data
+    from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request
+    from litellm.proxy.litellm_pre_call_utils import fallback_targets_carry_params
+
+    if router is None or "," in model or request_keeps_every_output(request, outputs):
+        return True
+    if _custom_code_can_change_the_model(router) or fallback_targets_carry_params(router, request):
+        return True
+    if get_session_id_from_request_data(request) is not None:
+        return True
+    override: Final = as_str_mapping(request.get("router_settings_override")) or {}
+    alias_maps: Final = (router.registry().aliases(), override.get("model_group_alias"))  # pyright: ignore[reportUnknownMemberType]  # registry().aliases() is the untyped model_group_alias dict
+    named: Final = frozenset((model, *_sensitive_data_route_targets()))
+    groups: Final = _reachable_groups(router, request, team_id, alias_maps, named)
+    if len(groups) > _MOST_GROUPS_JUDGED:
+        return True
+    registry: Final = router.registry()
+    if team_id is None and is_proxy_admin_request(request):
+        unlisted: Final = groups - frozenset(registry.names(kind="group_set"))
+        if not unlisted.isdisjoint(registry.names(kind="team_public")):
+            return True
+    served: Final = sorted(
+        group for group in groups if _alias_target(alias_maps, group) is None or _serves(router, group, team_id)
+    )
+    return any(group_returns_every_output(router, group, team_id, outputs) for group in served)
+
+
+def _sensitive_data_route_targets() -> tuple[str, ...]:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+
+    guardrails: Final = (callback for callback in litellm.callbacks if isinstance(callback, CustomGuardrail))
+    return tuple(
+        filter(
+            None,
+            (
+                guardrail.sensitive_data_route_to_model
+                for guardrail in guardrails
+                if guardrail.should_route_on_sensitive_data()
+            ),
+        )
+    )
+
+
+def _serves(router: "Router", name: str, team_id: str | None) -> bool:
+    registry: Final = router.registry()
+    return registry.has_deployment(name) or bool(registry.deployments(name, team_id=team_id))
+
+
+def _alias_target(alias_maps: Sequence[object], group: str) -> str | None:
+    return next(filter(None, (resolve_model_group_alias(alias_map, group) for alias_map in alias_maps)), None)
+
+
+def _reachable_groups(
+    router: "Router",
+    request: Mapping[str, object],
+    team_id: str | None,
+    alias_maps: Sequence[object],
+    named: frozenset[str],
+) -> frozenset[str]:
+    walk: Final = itertools.accumulate(
+        itertools.repeat(None),
+        lambda state, _: _with_next_hops(router, request, team_id, alias_maps, state),
+        initial=(named, named),
+    )
+    return next(seen for seen, frontier in walk if not frontier)
+
+
+def _with_next_hops(
+    router: "Router",
+    request: Mapping[str, object],
+    team_id: str | None,
+    alias_maps: Sequence[object],
+    state: tuple[frozenset[str], frozenset[str]],
+) -> tuple[frozenset[str], frozenset[str]]:
+    from litellm.proxy.litellm_pre_call_utils import reachable_fallback_groups
+
+    seen, frontier = state
+    hops: Final = frozenset(
+        itertools.chain(
+            itertools.chain.from_iterable(_next_groups(router, team_id, alias_maps, group) for group in frontier),
+            reachable_fallback_groups(router, request, frontier, stop_after=_MOST_GROUPS_JUDGED),
+        )
+    )
+    reached: Final = seen | hops
+    return reached, hops - seen if len(reached) <= _MOST_GROUPS_JUDGED else frozenset()
+
+
+def _next_groups(router: "Router", team_id: str | None, alias_maps: Sequence[object], group: str) -> Iterator[str]:
+    target: Final = _alias_target(alias_maps, group)
+    if target is not None:
+        yield target
+    yield from map(_group_of, router.registry().deployments(group, team_id=team_id) or ())
+
+
+def _group_of(entry: "Mapping[str, object] | Deployment") -> str:
+    from litellm.types.router import Deployment
+
+    return entry.model_name if isinstance(entry, Deployment) else str(entry.get("model_name"))
+
+
+def _resolve_returned_outputs_via_proxy_router(
+    model: str, request: Mapping[str, object], team_id: str | None, outputs: RequestedOutputs
+) -> bool:
+    from litellm.proxy.proxy_server import llm_router
+
+    return resolve_returned_outputs(llm_router, model, request, team_id, outputs)
+
+
 def resolve_deployment_id_group(router: "Router | None", model: str) -> str | None:
     """The model group of the deployment ``model`` names by id, or None when ``model`` is a group name or unknown."""
     if router is None:
@@ -506,6 +881,7 @@ CHAT_COMPLETION_API_CALL_TYPES: Final = (CallTypes.completion.value, CallTypes.a
 ANTHROPIC_MESSAGES_CALL_TYPES: Final = (CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value)
 EMBEDDING_API_CALL_TYPES: Final = ("aembedding", "embedding")
 TEXT_COMPLETION_API_CALL_TYPES: Final = ("atext_completion", "text_completion")
+CHOICE_CALL_TYPES: Final = (*CHAT_COMPLETION_API_CALL_TYPES, *TEXT_COMPLETION_API_CALL_TYPES)
 RERANK_API_CALL_TYPES: Final = (CallTypes.rerank.value, CallTypes.arerank.value)
 EXTRACTION_API_CALL_TYPES: Final = (CallTypes.extraction.value, CallTypes.aextraction.value)
 REALTIME_API_CALL_TYPES: Final = (CallTypes.arealtime.value,)
@@ -516,6 +892,7 @@ GOOGLE_GENAI_NATIVE_CALL_TYPES: Final = (
     CallTypes.generate_content_stream.value,
     CallTypes.agenerate_content_stream.value,
 )
+GOOGLE_GENAI_CANDIDATE_COUNT_KEYS: Final = ("candidateCount", "candidate_count")
 RESPONSES_API_MIN_OUTPUT_TOKENS: Final = 16
 # The reservation for an "input_audio" block without a base64 payload. A block
 # with one is reserved by its decoded byte count instead.
@@ -1259,6 +1636,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         deployment_id_group_resolver: Callable[[str], str | None] = _resolve_deployment_id_group_via_proxy_router,
         counted_models_resolver: Callable[[str, str | None], Sequence[str]] = _resolve_counted_models_via_proxy_router,
         media_model_resolver: Callable[[str, str | None], tuple[str, ...]] = _resolve_media_models_via_proxy_router,
+        returned_outputs_resolver: ReturnedOutputsResolver = _resolve_returned_outputs_via_proxy_router,
         ptu_team_ceiling_resolver: Callable[
             [str, str], PTUTeamCeiling | None
         ] = _resolve_ptu_team_ceiling_via_proxy_router,
@@ -1273,6 +1651,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         self.deployment_id_group_resolver = deployment_id_group_resolver
         self.counted_models_resolver = counted_models_resolver
         self.media_model_resolver = media_model_resolver
+        self.returned_outputs_resolver = returned_outputs_resolver
         self.ptu_team_ceiling_resolver = ptu_team_ceiling_resolver
         self.fail_closed_resolver = fail_closed_resolver
         self.force_hash_tag_grouping_resolver = force_hash_tag_grouping_resolver
@@ -1828,8 +2207,7 @@ def get_output_candidate_count(data: object, call_type: str | None = None) -> in
     candidate_values: Final = (
         data.get("n"),
         data.get("best_of"),
-        config.get("candidateCount") if isinstance(config, dict) else None,
-        config.get("candidate_count") if isinstance(config, dict) else None,
+        *(config.get(key) if isinstance(config, dict) else None for key in GOOGLE_GENAI_CANDIDATE_COUNT_KEYS),
     )
     candidate_count = 1  # rebind-ok: running maximum across candidate-count aliases
     for value in candidate_values:
@@ -1838,6 +2216,39 @@ def get_output_candidate_count(data: object, call_type: str | None = None) -> in
         except (TypeError, ValueError, OverflowError):
             continue
     return candidate_count
+
+
+def with_outputs_the_route_returns(
+    data: Mapping[str, object],
+    call_type: str | None,
+    team_id: str | None,
+    returned_outputs_resolver: ReturnedOutputsResolver | None,
+) -> Mapping[str, object]:
+    model: Final = data.get("model")
+    if returned_outputs_resolver is None or not isinstance(model, str):
+        return data
+    if get_output_candidate_count(data, call_type) <= 1:
+        return data
+    if call_type in GOOGLE_GENAI_NATIVE_CALL_TYPES:
+        return _with_genai_candidates_the_route_returns(data, model, team_id, returned_outputs_resolver)
+    if (
+        call_type not in CHOICE_CALL_TYPES
+        or "n" not in data
+        or returned_outputs_resolver(model, data, team_id, "choices")
+    ):
+        return data
+    return {**data, "n": 1}
+
+
+def _with_genai_candidates_the_route_returns(
+    data: Mapping[str, object], model: str, team_id: str | None, returned_outputs_resolver: ReturnedOutputsResolver
+) -> Mapping[str, object]:
+    config_field: Final = google_genai_config_field(data)
+    config: Final = as_str_mapping(data.get(config_field)) if config_field is not None else None
+    if config_field is None or config is None or returned_outputs_resolver(model, data, team_id, "candidates"):
+        return data
+    asked: Final = tuple(key for key in GOOGLE_GENAI_CANDIDATE_COUNT_KEYS if key in config)
+    return {**data, config_field: {**config, **dict.fromkeys(asked, 1)}}
 
 
 def write_implicit_output_cap(data: object, call_type: str | None, effective_cap: int) -> bool:
@@ -1878,6 +2289,7 @@ def estimate_request_tokens(
         team_id=team_id,
         rate_limit_type=rate_limit_type,
         media_model_resolver=limiter.media_model_resolver,
+        returned_outputs_resolver=limiter.returned_outputs_resolver,
     )
 
 
@@ -3032,6 +3444,7 @@ def estimate_input_and_output_tokens(
     include_media: bool = True,
     team_id: str | None = None,
     media_model_resolver: Callable[[str, str | None], tuple[str, ...]] | None = None,
+    returned_outputs_resolver: ReturnedOutputsResolver | None = None,
 ) -> tuple[int, int]:
     estimate: Final = estimate_tokens_and_unpriced_media(
         data=data,
@@ -3041,6 +3454,7 @@ def estimate_input_and_output_tokens(
         include_media=include_media,
         team_id=team_id,
         media_model_resolver=media_model_resolver,
+        returned_outputs_resolver=returned_outputs_resolver,
     )
     return estimate.input_tokens, estimate.output_tokens
 
@@ -3053,6 +3467,7 @@ def estimate_tokens_and_unpriced_media(
     include_media: bool = True,
     team_id: str | None = None,
     media_model_resolver: Callable[[str, str | None], tuple[str, ...]] | None = None,
+    returned_outputs_resolver: ReturnedOutputsResolver | None = None,
 ) -> RequestTokenEstimate:
     """
     Estimate input tokens and output (max_tokens) budget separately, so
@@ -3179,7 +3594,11 @@ def estimate_tokens_and_unpriced_media(
 
     return RequestTokenEstimate(
         estimated_input_tokens,
-        max_tokens_estimate * get_output_candidate_count(request_data, call_type),
+        max_tokens_estimate
+        * get_output_candidate_count(
+            with_outputs_the_route_returns(request_data, call_type, team_id, returned_outputs_resolver),
+            call_type,
+        ),
         unpriced_media,
     )
 
@@ -3192,6 +3611,7 @@ def estimate_tokens_for_request(
     configured_output_tokens: int | None = None,
     team_id: str | None = None,
     media_model_resolver: Callable[[str, str | None], tuple[str, ...]] = _resolve_media_models_via_proxy_router,
+    returned_outputs_resolver: ReturnedOutputsResolver = _resolve_returned_outputs_via_proxy_router,
 ) -> int:
     """
     Estimate total tokens this request will consume so we can reserve them
@@ -3220,6 +3640,7 @@ def estimate_tokens_for_request(
         configured_output_tokens=configured_output_tokens,
         team_id=team_id,
         media_model_resolver=media_model_resolver,
+        returned_outputs_resolver=returned_outputs_resolver,
     )
     total_estimated: Final = estimated_input_tokens + max_tokens_estimate
 
@@ -3241,10 +3662,11 @@ def request_token_estimate(
     team_id: str | None,
     rate_limit_type: str = "total",
     media_model_resolver: Callable[[str, str | None], tuple[str, ...]] = _resolve_media_models_via_proxy_router,
+    returned_outputs_resolver: ReturnedOutputsResolver = _resolve_returned_outputs_via_proxy_router,
 ) -> int:
-    return dispatched_token_estimate(data, min_configured_tpm_limit, call_type, team_id, media_model_resolver).charged(
-        rate_limit_type
-    )
+    return dispatched_token_estimate(
+        data, min_configured_tpm_limit, call_type, team_id, media_model_resolver, returned_outputs_resolver
+    ).charged(rate_limit_type)
 
 
 def socket_turn_estimate(estimate: RequestTokenEstimate, turn: Mapping[str, object]) -> RequestTokenEstimate:
@@ -3257,10 +3679,16 @@ def dispatched_token_estimate(
     call_type: str | None,
     team_id: str | None,
     media_model_resolver: Callable[[str, str | None], tuple[str, ...]] = _resolve_media_models_via_proxy_router,
+    returned_outputs_resolver: ReturnedOutputsResolver = _resolve_returned_outputs_via_proxy_router,
 ) -> RequestTokenEstimate:
     """The reservation this limiter would hold for the request, for another limiter settling the same call."""
     return estimate_tokens_and_unpriced_media(
-        data, min_configured_tpm_limit, call_type, team_id=team_id, media_model_resolver=media_model_resolver
+        data,
+        min_configured_tpm_limit,
+        call_type,
+        team_id=team_id,
+        media_model_resolver=media_model_resolver,
+        returned_outputs_resolver=returned_outputs_resolver,
     )
 
 

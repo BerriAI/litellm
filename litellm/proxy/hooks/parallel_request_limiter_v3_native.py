@@ -49,6 +49,8 @@ from litellm.proxy.hooks.batch_enqueued_tokens import (
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     ITPM_DESCRIPTOR_KEYS,
     OTPM_DESCRIPTOR_KEYS,
+    RequestedOutputs,
+    ReturnedOutputsResolver,
 )
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     PROJECT_OTPM_DESCRIPTOR_KEY as V3_PROJECT_OTPM_DESCRIPTOR_KEY,
@@ -508,7 +510,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
             host,
             request=pre_call_request(),
             inputs=inputs,
-            body=host.data,
+            body=host.estimated_body(),
         )
         return verdict(await drive(execution, _streamless))
 
@@ -543,8 +545,19 @@ def _streamless(execution: object, head: object) -> object:
     raise RuntimeError("the native limiter's pre-call cannot open a stream")
 
 
+def _asked_once_per_model(resolver: ReturnedOutputsResolver, request: Mapping[str, object]) -> ReturnedOutputsResolver:
+    @functools.cache
+    def verdict(model: str, team_id: str | None, outputs: RequestedOutputs) -> bool:
+        return resolver(model, request, team_id, outputs)
+
+    def resolve(model: str, _request: Mapping[str, object], team_id: str | None, outputs: RequestedOutputs) -> bool:
+        return verdict(model, team_id, outputs)
+
+    return resolve
+
+
 class _PreCallHost:
-    __slots__ = ("auth", "call_type", "data", "limiter", "model", "team_id")
+    __slots__ = ("auth", "call_type", "data", "limiter", "model", "returned_outputs_resolver", "team_id")
 
     def __init__(
         self,
@@ -559,6 +572,12 @@ class _PreCallHost:
         self.model: Final = ctx.call.target.model if ctx.call is not None and ctx.call.target.model else None
         self.auth: Final = auth
         self.team_id: Final = None if auth is None else auth.team_id
+        self.returned_outputs_resolver: Final = _asked_once_per_model(limiter.returned_outputs_resolver, data)
+
+    def estimated_body(self) -> Mapping[str, object]:
+        from litellm.proxy.hooks.parallel_request_limiter_v3 import with_outputs_the_route_returns
+
+        return with_outputs_the_route_returns(self.data, self.call_type, self.team_id, self.returned_outputs_resolver)
 
     def configured_output_tokens(self, request: Mapping[str, object]) -> int | None:
         from litellm.proxy.auth.auth_utils import get_estimated_output_tokens
@@ -592,6 +611,7 @@ class _PreCallHost:
             include_media=include_media,
             team_id=self.team_id,
             media_model_resolver=self.limiter.media_model_resolver,
+            returned_outputs_resolver=self.returned_outputs_resolver,
         )
         stash: Final = get_request_stash()
         model: Final = self.data.get("model")

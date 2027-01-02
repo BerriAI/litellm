@@ -55,6 +55,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     RateLimitedModel,
     RateLimitUnverifiableError,
     RememberedTokenEstimate,
+    RequestedOutputs,
     RequestRateLimiterStash,
     callback_kwargs_mapping,
     cap_output_for_limit,
@@ -62,10 +63,12 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     dispatched_token_estimate,
     get_or_create_request_stash,
     get_request_stash,
+    group_returns_every_output,
     limiter_post_call_success,
     model_limit_borrowers,
     native_rate_limit_store,
     rate_limit_window_size,
+    request_keeps_every_output,
     request_stash_for_callback,
     resolve_rate_limited_model,
     socket_turn_estimate,
@@ -360,6 +363,13 @@ class CapacityHost:
         self.deferred_touches: Final[dict[int, tuple[str, str, object, int]]] = {}
         self.llm_router: Router | None = None
 
+    def _dispatched_group_returns_every_output(
+        self, model: str, request: Mapping[str, object], team_id: str | None, outputs: RequestedOutputs
+    ) -> bool:
+        return request_keeps_every_output(request, outputs) or group_returns_every_output(
+            self.llm_router, model, team_id, outputs
+        )
+
     def _router(self) -> Router:
         if self.llm_router is None:
             raise AttributeError("'CapacityHost' object has no attribute 'llm_router'")
@@ -465,6 +475,7 @@ class CapacityHost:
                     min_configured_tpm_limit=tpm_share,
                     call_type=call_type,
                     team_id=team_id,
+                    returned_outputs_resolver=self._dispatched_group_returns_every_output,
                     **media_model_resolver,
                 )
             )

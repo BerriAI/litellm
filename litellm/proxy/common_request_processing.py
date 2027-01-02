@@ -4552,6 +4552,18 @@ class ProxyBaseLLMRequestProcessing:
         return configured or None
 
     @staticmethod
+    def rate_limit_fallback_names(
+        llm_router: Router, router_settings: Mapping[str, object] | None, model: str
+    ) -> tuple[str, ...]:
+        configured: Final = ProxyBaseLLMRequestProcessing._configured_fallbacks(llm_router, router_settings)
+        targets: Final = (
+            ProxyBaseLLMRequestProcessing._resolve_fallback_models(model=model, fallbacks=configured)
+            if configured
+            else None
+        )
+        return tuple(name for name in map(fallback_target_name, targets or ()) if name is not None)
+
+    @staticmethod
     def _resolve_fallback_models(model: str, fallbacks: list) -> Sequence[object] | None:
         from litellm.router_api import fallback_chain
 

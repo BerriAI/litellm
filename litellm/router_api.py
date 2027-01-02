@@ -332,6 +332,14 @@ def fallback_target_name(target: object) -> str | None:
     return target_name(target)
 
 
+def fallbacks_are_client_side_targets(fallbacks: Sequence[object]) -> bool:
+    """Whether the router tries each entry of a fallback list in turn, rather than reading ``{group: [targets]}`` entries
+    (was ``check_non_standard_fallback_format``). Needs no router instance."""
+    from litellm.router_utils.fallback_event_handlers import check_non_standard_fallback_format
+
+    return check_non_standard_fallback_format(fallbacks=fallbacks)
+
+
 def request_fallback_chain(
     fallbacks: Sequence[Mapping[str, list[str]]],  # mutable-ok: the fallbacks config shape
     request_kwargs: Mapping[str, object],
@@ -356,6 +364,13 @@ def fallbacks_disabled(request_kwargs: Mapping[str, object]) -> bool:
     from litellm.router_utils.fallback_event_handlers import fallbacks_disabled_for_request
 
     return fallbacks_disabled_for_request(kwargs=request_kwargs)
+
+
+def provider_stripped_fallback_keys(model_group: str) -> frozenset[str]:
+    """The fallback keys ``model_group`` matches once a provider prefix is stripped, every copy of it included."""
+    from litellm.router_utils.fallback_event_handlers import provider_stripped_model_groups
+
+    return provider_stripped_model_groups(model_group)
 
 
 def references_provider_scoped_resource(request_kwargs: Mapping[str, object]) -> bool:
@@ -1860,6 +1875,9 @@ class RoutingContext:
 
     def settings(self) -> RouterSettings:
         return self._router.settings()
+
+    def picks_through_custom_code(self) -> bool:
+        return self._router.picks_through_custom_code()
 
     def health(self) -> RouterHealth:
         return self._router.health()

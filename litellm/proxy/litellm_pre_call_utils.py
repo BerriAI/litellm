@@ -4004,7 +4004,7 @@ def _reject_unopted_credential_document(api_key: str, general_settings: Mapping[
         )
 
 
-def _forwards_llm_provider_auth_headers(general_settings: Mapping[str, object] | None) -> bool:
+def forwards_llm_provider_auth_headers(general_settings: Mapping[str, object] | None) -> bool:
     general_settings_view: Final = as_str_mapping(general_settings)
     return bool(
         (general_settings_view.get("forward_llm_provider_auth_headers", False) if general_settings_view else False)
@@ -4023,7 +4023,7 @@ def _cleaned_request_headers(
     headers: Final = clean_headers(
         request.headers,
         litellm_key_header_name=custom_header,
-        forward_llm_provider_auth_headers=_forwards_llm_provider_auth_headers(general_settings),
+        forward_llm_provider_auth_headers=forwards_llm_provider_auth_headers(general_settings),
         authenticated_with_header=litellm_auth_header_name(
             request.headers, custom_header if iap_authenticated else None
         ),
@@ -4187,7 +4187,7 @@ async def add_litellm_data_to_request(
     if iap_authenticated:
         await _reject_iap_proxy_credentials_in_body(request, data, general_settings_view or {})
     _raw_headers: Final = RedactedDict(safe_get_request_headers(request))
-    forward_llm_auth: Final = _forwards_llm_provider_auth_headers(general_settings)
+    forward_llm_auth: Final = forwards_llm_provider_auth_headers(general_settings)
     _headers: Final = await filter_iap_provider_headers(
         request,
         _cleaned_request_headers(
@@ -4899,14 +4899,14 @@ def _fallback_edges(
     and its provider-stripped suffix, plus the router matcher run over the fuzzy
     entries that have not fired yet (tracked in ``fired_fuzzy`` by
     ``(list_index, entry_index)``), so each entry's targets are expanded once."""
-    from litellm.router_api import fallback_chain
+    from litellm.router_api import fallback_chain, provider_stripped_fallback_keys
 
-    stripped: Final = model_group.split("/", 1)[1] if "/" in model_group else None
+    stripped: Final = frozenset(model_group.split("/", 1)[1:]) | provider_stripped_fallback_keys(model_group)
     targets: Final[set[str]] = set()  # mutable-ok: accumulates fallback targets
     for list_index, (exact, fuzzy) in enumerate(indexed_lists):
         targets.update(exact.get(model_group, ()))
-        if stripped is not None:
-            targets.update(exact.get(stripped, ()))
+        for stripped_group in stripped:
+            targets.update(exact.get(stripped_group, ()))
         pending = tuple(index for index in range(len(fuzzy)) if (list_index, index) not in fired_fuzzy)
         if not pending:
             continue
@@ -4949,16 +4949,73 @@ def _fallback_target_groups(
         _index_fallback_list(fallback_list)
         for fallback_list in _fallback_lists(data, llm_router, router_settings, team_router_settings)
     )
+    return _fallback_closure(indexed, frozenset((model_group,)))
+
+
+def _fallback_closure(
+    indexed: Sequence[_FallbackIndex], starts: frozenset[str], stop_after: int | None = None
+) -> frozenset[str]:
     seen: Final[set[str]] = set()  # mutable-ok: BFS visited set
-    frontier: Final[list[str]] = [model_group]  # mutable-ok: BFS work list
+    frontier: Final[list[str]] = list(starts)  # mutable-ok: BFS work list
     fired_fuzzy: Final[set[tuple[int, int]]] = set()  # mutable-ok: fired (list, entry) indexes
-    while frontier:
+    while frontier and (stop_after is None or len(seen) <= stop_after):
         group = frontier.pop()
         for target in _fallback_edges(indexed, group, fired_fuzzy):
-            if target not in seen and target != model_group:
+            if target not in seen and target not in starts:
                 seen.add(target)
                 frontier.append(target)
     return frozenset(seen)
+
+
+def reachable_fallback_groups(
+    llm_router: litellm.Router, data: Mapping[str, object], model_groups: Iterable[str], stop_after: int
+) -> frozenset[str]:
+    """Fallback groups routing can reach from ``model_groups``, cut short once more than ``stop_after`` turn up."""
+    if data.get("disable_fallbacks") is True:
+        return frozenset()
+    override: Final = as_str_mapping(data.get("router_settings_override"))
+    fallback_lists: Final = _fallback_lists(data, llm_router, override, None)
+    named: Final = frozenset(filter(None, map(_fallback_target_name, itertools.chain.from_iterable(fallback_lists))))
+    if len(named) > stop_after:
+        return named
+    indexed: Final = tuple(map(_index_fallback_list, fallback_lists))
+    return named | _fallback_closure(indexed, frozenset((*model_groups, *named)), stop_after)
+
+
+def fallback_targets_carry_params(llm_router: litellm.Router, data: Mapping[str, object]) -> bool:
+    if data.get("disable_fallbacks") is True:
+        return False
+    override: Final = as_str_mapping(data.get("router_settings_override"))
+    return any(map(_fallback_list_carries_params, _fallback_lists(data, llm_router, override, None)))
+
+
+def _fallback_list_carries_params(entries: Sequence[object]) -> bool:
+    from litellm.router_api import fallbacks_are_client_side_targets
+
+    if fallbacks_are_client_side_targets(entries):
+        return any(map(_carries_its_own_params, entries))
+    return any(map(_names_a_target_with_its_own_params, entries))
+
+
+def _names_a_target_with_its_own_params(value: object) -> bool:
+    if as_object_list(value) is not None:
+        return True
+    entry: Final = as_str_mapping(value)
+    if entry is None:
+        return False
+    if "model" in entry:
+        return len(entry) > 1
+    return any(map(_is_not_a_list_of_bare_targets, entry.values()))
+
+
+def _is_not_a_list_of_bare_targets(value: object) -> bool:
+    targets: Final = as_object_list(value)
+    return targets is None or any(map(_carries_its_own_params, targets))
+
+
+def _carries_its_own_params(target: object) -> bool:
+    fields: Final = as_str_mapping(target)
+    return fields is not None and any(name != "model" for name in fields)
 
 
 def _per_user_credential_names_for_groups(
@@ -5350,19 +5407,20 @@ def pre_call_served_model(model: str, user_api_key_dict: UserAPIKeyAuth, model_g
     return resolve_model_group_alias(model_group_alias, prepared) or prepared
 
 
-def _request_session_id(request: Request, body: Mapping[str, object]) -> str | None:
+def request_session_id(request: Request, body: Mapping[str, object]) -> str | None:
+    headers: Final = dict(request.headers.items())
     return (
-        get_chain_id_from_headers(dict(request.headers))
+        get_chain_id_from_headers(headers)
         or _get_anthropic_session_id_from_metadata(body.get("metadata"))
         or _caller_body_session_id(body, "litellm_metadata")
-        or _session_id_from_baggage(request.headers.get("baggage", ""))
+        or _session_id_from_baggage(headers.get("baggage", ""))
     )
 
 
 def request_routing_metadata(
     request: Request, body: Mapping[str, object], caller: UserAPIKeyAuth
 ) -> Mapping[str, object]:
-    session_id: Final = _request_session_id(request, body)
+    session_id: Final = request_session_id(request, body)
     metadata_buckets: Final = tuple(
         bucket
         for bucket in (as_str_mapping(body.get("metadata")), as_str_mapping(body.get("litellm_metadata")))
@@ -5406,56 +5464,12 @@ def _apply_credential_overrides_from_model_config(
     5. Team default override (defaultconfig)
     6. Deployment default (no action needed)
     """
-    # Feature flag gate — disabled by default, opt in with litellm.enable_model_config_credential_overrides = True
-    if not litellm.enable_model_config_credential_overrides:
-        return
-
-    # Respect clientside credentials — highest precedence
-    fields: Final = _REQUEST_FIELDS.validate_python(data)
-    caller_api_key: Final = fields.get("api_key")
-    if not is_blank_credential(fields.get("api_base")):
-        return
-    if not is_blank_credential(caller_api_key) and not is_whitespace_only(caller_api_key):
-        return
-
-    model_name: Final = data.get("model")
-    if not model_name:
-        return
-
-    project_metadata: Final = user_api_key_dict.project_metadata or {}
-    team_metadata: Final = user_api_key_dict.team_metadata or {}
-
-    project_model_config: Final = project_metadata.get("model_config")
-    team_model_config: Final = team_metadata.get("model_config")
-
-    if not project_model_config and not team_model_config:
-        return
-
-    # Extract provider hint from model name (e.g. "azure/gpt-4" -> "azure").
-    # When the user-facing name has no provider prefix, fall back to the
-    # deployment's litellm_params so multi-provider defaultconfig entries
-    # don't silently match the first dict key (#27516).
-    provider: str | None = None
-    if "/" in model_name:
-        provider = model_name.split("/", 1)[0]
-    elif llm_router is not None:
-        provider = _resolve_provider_from_deployment(
-            llm_router=llm_router,
-            model_name=model_name,
-            pre_alias_model_name=pre_alias_model_name,
-        )
-
-    credential_name: Final = _resolve_credential_from_model_config(
-        model_name=model_name,
-        project_model_config=project_model_config,
-        team_model_config=team_model_config,
-        pre_alias_model_name=pre_alias_model_name,
-        provider=provider,
-    )
-
+    credential_name: Final = model_config_credential_name(data, user_api_key_dict, pre_alias_model_name, llm_router)
     if not credential_name:
         return
 
+    fields: Final = _REQUEST_FIELDS.validate_python(data)
+    caller_api_key: Final = fields.get("api_key")
     credential_values: Final = CredentialAccessor.get_credential_values(credential_name)
     if not credential_values:
         _safe_cred = str(credential_name).replace("\n", "").replace("\r", "")
@@ -5482,13 +5496,69 @@ def _apply_credential_overrides_from_model_config(
         if key in credential_values and is_blank_credential(fields.get(key)):
             data[key] = credential_values[key]
 
-    _safe_model: Final = str(model_name).replace("\n", "").replace("\r", "")
+    _safe_model: Final = str(data.get("model")).replace("\n", "").replace("\r", "")
     _safe_cred = str(credential_name).replace("\n", "").replace("\r", "")
     verbose_proxy_logger.debug(
         "Applied credential override '%s' for model '%s'",
         _safe_cred,
         _safe_model,
     )
+
+
+def model_config_credential_name(
+    data: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    pre_alias_model_name: str | None = None,
+    llm_router: Router | None = None,
+) -> str | None:
+    # Feature flag gate — disabled by default, opt in with litellm.enable_model_config_credential_overrides = True
+    if not litellm.enable_model_config_credential_overrides:
+        return None
+
+    # Respect clientside credentials — highest precedence
+    fields: Final = _REQUEST_FIELDS.validate_python(data)
+    caller_api_key: Final = fields.get("api_key")
+    if not is_blank_credential(fields.get("api_base")):
+        return None
+    if not is_blank_credential(caller_api_key) and not is_whitespace_only(caller_api_key):
+        return None
+
+    model_name: Final = data.get("model")
+    if not isinstance(model_name, str) or not model_name:
+        return None
+
+    project_metadata: Final = user_api_key_dict.project_metadata or {}
+    team_metadata: Final = user_api_key_dict.team_metadata or {}
+
+    project_model_config: Final = project_metadata.get("model_config")
+    team_model_config: Final = team_metadata.get("model_config")
+
+    if not project_model_config and not team_model_config:
+        return None
+
+    # Extract provider hint from model name (e.g. "azure/gpt-4" -> "azure").
+    # When the user-facing name has no provider prefix, fall back to the
+    # deployment's litellm_params so multi-provider defaultconfig entries
+    # don't silently match the first dict key (#27516).
+    provider: str | None = None
+    if "/" in model_name:
+        provider = model_name.split("/", 1)[0]
+    elif llm_router is not None:
+        provider = _resolve_provider_from_deployment(
+            llm_router=llm_router,
+            model_name=model_name,
+            pre_alias_model_name=pre_alias_model_name,
+        )
+
+    credential_name: Final = _resolve_credential_from_model_config(
+        model_name=model_name,
+        project_model_config=project_model_config,
+        team_model_config=team_model_config,
+        pre_alias_model_name=pre_alias_model_name,
+        provider=provider,
+    )
+
+    return credential_name or None
 
 
 def _resolve_provider_from_deployment(

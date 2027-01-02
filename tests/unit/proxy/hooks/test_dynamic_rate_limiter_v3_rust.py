@@ -5,10 +5,11 @@ Core tests to validate that priority weights are respected (0.9/0.1) instead of 
 """
 
 import asyncio
+import contextvars
 import time
 from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timedelta
-from types import ModuleType
+from types import MappingProxyType, ModuleType
 from typing import Final
 from unittest.mock import patch
 
@@ -2058,6 +2059,79 @@ async def test_an_embedding_counts_media_only_its_teams_deployments_price_toward
     )
     assert estimate > 0
     assert set(counted.values()) == {estimate}
+
+
+def _many_outputs_request(
+    model: str, call_type: str, count: int, extra: Mapping[str, object]
+) -> dict[str, object]:
+    if call_type == "agenerate_content":
+        return {
+            "model": model,
+            "contents": [{"role": "user", "parts": [{"text": "Name one primary color."}]}],
+            "config": {"maxOutputTokens": 800, "candidateCount": count},
+            **extra,
+        }
+    return {
+        "model": model,
+        "messages": [{"role": "user", "content": "Name one primary color."}],
+        "max_tokens": 800,
+        "n": count,
+        **extra,
+    }
+
+
+async def _capacity_hold(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    call_type: str,
+    count: int,
+    extra: Mapping[str, object] = MappingProxyType({}),
+) -> int:
+    handler: Final = _borrowing_handler(monkeypatch, borrows=True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-group",
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "k", "tpm": 100_000},
+            },
+            {"model_name": "gemini-group", "litellm_params": {"model": "vertex_ai/gemini-3.8-flash", "tpm": 100_000}},
+        ],
+        fallbacks=[{"claude-group": ["gemini-group"]}],
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    handler.update_variables(llm_router=router)
+    key: Final = _team_key(team_limits={"model_tpm_limit": {model: 10_000}})
+    data: Final = _many_outputs_request(model, call_type, count, extra)
+    with handler.saturation_redis().answering(saturation_reads(handler, model, 0.5)):
+        await asyncio.create_task(
+            handler.async_pre_call_hook(key, DualCache(), data, call_type), context=contextvars.Context()
+        )
+    return 10_000 - await _team_tokens_remaining(handler, key, model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ["agenerate_content", "acompletion"])
+@pytest.mark.parametrize(("model", "returned_outputs"), [("claude-group", 1), ("gemini-group", 3)])
+async def test_a_capacity_hold_counts_only_the_outputs_the_dispatched_group_returns(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, model: str, returned_outputs: int
+) -> None:
+    one_output: Final = await _capacity_hold(monkeypatch, model, call_type, 1)
+    three_outputs: Final = await _capacity_hold(monkeypatch, model, call_type, 3)
+
+    assert one_output > 800
+    assert three_outputs - one_output == 800 * (returned_outputs - 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint_field", ["api_base", "base_url"])
+async def test_a_capacity_hold_counts_every_output_when_the_request_sets_its_own_endpoint(
+    monkeypatch: pytest.MonkeyPatch, endpoint_field: str
+) -> None:
+    endpoint: Final = MappingProxyType({endpoint_field: "https://api.deepseek.com/v1"})
+    one_output: Final = await _capacity_hold(monkeypatch, "claude-group", "acompletion", 1, endpoint)
+    three_outputs: Final = await _capacity_hold(monkeypatch, "claude-group", "acompletion", 3, endpoint)
+
+    assert three_outputs - one_output == 800 * 2
 
 
 @pytest.mark.asyncio

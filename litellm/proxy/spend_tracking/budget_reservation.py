@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial
 from itertools import accumulate, chain, product
 from types import MappingProxyType
-from typing import Final, Literal, NoReturn, SupportsFloat, SupportsIndex, SupportsInt, TypeAlias, cast
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, SupportsFloat, SupportsIndex, SupportsInt, TypeAlias, cast
 
 from fastapi import HTTPException, Request, status
 from pydantic import ConfigDict, TypeAdapter
@@ -22,7 +22,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import BadRequestError
 from litellm.google_genai.adapters.transformation import GOOGLE_GENAI_CONFIG_FIELDS
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, float_of
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.duration_parser import (
     duration_in_seconds,
@@ -107,6 +107,9 @@ from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
 from litellm.types.router import DeploymentPricing, DeploymentTypedDict, ModelGroupInfo
 from litellm.types.utils import CallTypes, LlmProviders
 from litellm.utils import ProviderConfigManager
+
+if TYPE_CHECKING:
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import RequestedOutputs
 
 
 @dataclass
@@ -318,8 +321,19 @@ async def reserve_budget_for_request(
     if not counters:
         return None
 
-    sent_bodies: Final = _sent_generate_content_bodies(
+    reachable_bodies: Final = _sent_generate_content_bodies(
         _sent_responses_body(_WINDOW_OBJECT.validate_python(request_body), route), route
+    )
+    sent_bodies: Final = await _with_outputs_a_reachable_route_returns(
+        reachable_bodies,
+        request_body,
+        route,
+        (model, *_path_models(path_params)),
+        llm_router,
+        valid_token,
+        prisma_client,
+        proxy_logging_obj,
+        request,
     )
     estimates: Final = await asyncio.gather(
         *(
@@ -375,6 +389,208 @@ def _sent_generate_content_bodies(request_body: Mapping[str, object], route: str
         {key: value for key, value in request_body.items() if key != "extra_body"},
         {**{key: value for key, value in request_body.items() if key not in replaced}, **extra_body},
     )
+
+
+async def _with_outputs_a_reachable_route_returns(
+    reachable_bodies: Sequence[Mapping[str, object]],
+    request_body: Mapping[str, object],
+    route: str,
+    models: Sequence[object],
+    llm_router: Router | None,
+    valid_token: UserAPIKeyAuth,
+    prisma_client: PrismaClient | None,
+    proxy_logging_obj: ProxyLogging,
+    request: Request | None,
+) -> tuple[Mapping[str, object], ...]:
+    outputs: Final = _asked_outputs(reachable_bodies, route)
+    if outputs is None or llm_router is None or not all(isinstance(model, str) for model in models):
+        return tuple(reachable_bodies)
+    if not _router_serves(route) or _gets_a_session_id(request, request_body):
+        return tuple(reachable_bodies)
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import resolve_returned_outputs
+    from litellm.proxy.proxy_server import proxy_config
+
+    router_settings: Final = await proxy_config.get_hierarchical_router_settings(
+        user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
+    )
+    key_disables_fallbacks: Final = (as_str_mapping(attribute_or_none(valid_token, "metadata")) or {}).get(
+        "disable_fallbacks"
+    )
+    fallbacks_disabled: Final = (
+        key_disables_fallbacks
+        if isinstance(key_disables_fallbacks, bool)
+        else request_body.get("disable_fallbacks") is True
+    )
+    judged_models: Final = (
+        *models,
+        *(
+            ()
+            if fallbacks_disabled
+            else _rate_limit_fallback_names(
+                _served_models(models, valid_token, llm_router, router_settings), llm_router, router_settings
+            )
+        ),
+    )
+    if _proxy_sets_the_endpoint(
+        judged_models, _bodies_the_credential_override_can_see(request_body, request), valid_token, llm_router
+    ):
+        return tuple(reachable_bodies)
+    served_models: Final = _served_models(judged_models, valid_token, llm_router, router_settings)
+    routed: Final = {
+        **request_body,
+        "metadata": {**(as_str_mapping(request_body.get("metadata")) or {}), "user_api_key_auth": valid_token},
+        **(
+            {"litellm_metadata": as_str_mapping(request_body.get("litellm_metadata")) or {}}
+            if "litellm_metadata" in request_body
+            else {}
+        ),
+        **({} if router_settings is None else {"router_settings_override": router_settings}),
+        **({"disable_fallbacks": key_disables_fallbacks} if isinstance(key_disables_fallbacks, bool) else {}),
+    }
+    if any(
+        not isinstance(served, str)
+        or resolve_returned_outputs(llm_router, served, routed, valid_token.team_id, outputs)
+        for served in served_models
+    ):
+        return tuple(reachable_bodies)
+    return tuple(_with_one_output(body, outputs) for body in reachable_bodies)
+
+
+def _served_models(
+    models: Sequence[object],
+    valid_token: UserAPIKeyAuth,
+    llm_router: Router,
+    router_settings: Mapping[str, object] | None,
+) -> tuple[object, ...]:
+    from litellm.proxy.litellm_pre_call_utils import caller_alias_target
+
+    prepared_models: Final = tuple(
+        chain.from_iterable(
+            (model, caller_alias_target(model, valid_token, llm_router)) for model in models if isinstance(model, str)
+        )
+    )
+    return tuple(_served_model(prepared, valid_token, router_settings) for prepared in dict.fromkeys(prepared_models))
+
+
+def _rate_limit_fallback_names(
+    served_models: Sequence[object], llm_router: Router, router_settings: Mapping[str, object] | None
+) -> tuple[str, ...]:
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+
+    names: Final = (
+        ProxyBaseLLMRequestProcessing.rate_limit_fallback_names(llm_router, router_settings, served)
+        for served in served_models
+        if isinstance(served, str)
+    )
+    return tuple(dict.fromkeys(chain.from_iterable(names)))
+
+
+def _bodies_the_credential_override_can_see(
+    request_body: Mapping[str, object], request: Request | None
+) -> tuple[Mapping[str, object], ...]:
+    from litellm.proxy.litellm_pre_call_utils import forwards_llm_provider_auth_headers
+    from litellm.proxy.proxy_server import general_settings_view
+
+    header_api_keys: Final = dict.fromkeys(request.headers.getlist("x-api-key")) if request is not None else {}
+    if not header_api_keys or not forwards_llm_provider_auth_headers(general_settings_view()):
+        return (request_body,)
+    return (request_body, *({**request_body, "api_key": header_api_key} for header_api_key in header_api_keys))
+
+
+def _proxy_sets_the_endpoint(
+    models: Sequence[object],
+    request_bodies: Sequence[Mapping[str, object]],
+    valid_token: UserAPIKeyAuth,
+    llm_router: Router,
+) -> bool:
+    from litellm.proxy.litellm_pre_call_utils import caller_alias_target, model_config_credential_name
+    from litellm.proxy.proxy_server import user_api_base
+
+    if user_api_base:
+        return True
+    credential_names: Final = (
+        model_config_credential_name(
+            {**body, "model": caller_alias_target(model, valid_token, llm_router)},
+            valid_token,
+            model,
+            llm_router,
+        )
+        for body, model in product(request_bodies, models)
+        if isinstance(model, str)
+    )
+    return any(
+        bool(CredentialAccessor.get_credential_values(name).get("api_base")) for name in credential_names if name
+    )
+
+
+def _path_models(path_params: Mapping[str, object] | None) -> tuple[str, ...]:
+    return tuple(
+        model
+        for model in ((path_params or {}).get(name) for name in ("model", "model_name"))
+        if isinstance(model, str) and model
+    )
+
+
+def _router_serves(route: str) -> bool:
+    call_types: Final = get_call_types_for_route(route.removeprefix(CLAUDE_CODE_GATEWAY_PREFIX)) or ()
+    return CURSOR_CHAT_COMPLETIONS_ROUTE in route or not _ROUTER_OUTPUT_CALL_TYPES.isdisjoint(call_types)
+
+
+def _gets_a_session_id(request: Request | None, request_body: Mapping[str, object]) -> bool:
+    from litellm.proxy.litellm_pre_call_utils import request_session_id
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("missing_session_id") == "generate" or (
+        request is not None and request_session_id(request, request_body) is not None
+    )
+
+
+def _served_model(
+    prepared_model: str, valid_token: UserAPIKeyAuth, router_settings: Mapping[str, object] | None
+) -> object:
+    from litellm.proxy.common_utils.http_parsing_utils import resolve_inference_model
+    from litellm.proxy.litellm_pre_call_utils import pre_call_served_model
+    from litellm.proxy.proxy_server import general_settings_view, user_model_view
+
+    inference_model: Final = resolve_inference_model(prepared_model, general_settings_view(), user_model_view())
+    model_group_alias: Final = router_settings.get("model_group_alias") if router_settings is not None else None
+    return (
+        pre_call_served_model(inference_model, valid_token, model_group_alias)
+        if isinstance(inference_model, str)
+        else inference_model
+    )
+
+
+def _asked_outputs(reachable_bodies: Sequence[Mapping[str, object]], route: str) -> RequestedOutputs | None:
+    match _output_cap_surface(route, reachable_bodies[0]):
+        case "generate_content":
+            asked: Final = (_gemini_config_values(body, _GEMINI_CANDIDATE_COUNT_FIELDS) for body in reachable_bodies)
+            return "candidates" if (_largest_int(chain.from_iterable(asked)) or 1) > 1 else None
+        case "completion":
+            return "choices" if (_largest_int(body.get("n") for body in reachable_bodies) or 1) > 1 else None
+        case _:
+            return None
+
+
+def _with_one_output(request_body: Mapping[str, object], outputs: RequestedOutputs) -> Mapping[str, object]:
+    match outputs:
+        case "choices":
+            return {**request_body, "n": 1}
+        case "candidates":
+            return _with_one_genai_candidate(request_body)
+
+
+def _with_one_genai_candidate(request_body: Mapping[str, object]) -> Mapping[str, object]:
+    configs: Final = (
+        (field, config) for field in GOOGLE_GENAI_CONFIG_FIELDS if (config := as_str_mapping(request_body.get(field)))
+    )
+    return {
+        **request_body,
+        **{
+            field: {**config, **dict.fromkeys((key for key in _GEMINI_CANDIDATE_COUNT_FIELDS if key in config), 1)}
+            for field, config in configs
+        },
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -445,11 +661,7 @@ async def _forwards_subscription_oauth(
     if route.startswith("/antigravity/code-assist/v1internal:"):
         return True
     from litellm.llms.anthropic.common_utils import is_anthropic_oauth_key
-    from litellm.proxy.litellm_pre_call_utils import (
-        caller_alias_target,
-        forwarded_request_anthropic_oauth_token,
-        pre_call_served_model,
-    )
+    from litellm.proxy.litellm_pre_call_utils import caller_alias_target, forwarded_request_anthropic_oauth_token
 
     if not any(is_anthropic_oauth_key(request.headers.get(name)) for name in ("authorization", "x-api-key")):
         return False
@@ -463,14 +675,7 @@ async def _forwards_subscription_oauth(
         return False
     if request_body.get("user_config") is not None:
         return False
-    from litellm.proxy.common_utils.http_parsing_utils import resolve_inference_model
-    from litellm.proxy.proxy_server import (
-        general_settings_view,
-        prisma_client,
-        proxy_config,
-        proxy_logging_obj,
-        user_model_view,
-    )
+    from litellm.proxy.proxy_server import general_settings_view, prisma_client, proxy_config, proxy_logging_obj
     from litellm.proxy.route_llm_request import router_settings_override_updates
 
     hierarchical_settings: Final = await proxy_config.get_hierarchical_router_settings(
@@ -498,16 +703,11 @@ async def _forwards_subscription_oauth(
     general_settings: Final = general_settings_view()
     if await forwarded_request_anthropic_oauth_token(request, general_settings) is None:
         return False
-    prepared_model: Final = resolve_inference_model(
-        caller_alias_target(model, valid_token, llm_router), general_settings, user_model_view()
+    served_model: Final = _served_model(
+        caller_alias_target(model, valid_token, llm_router), valid_token, hierarchical_settings
     )
-    if not isinstance(prepared_model, str):
+    if not isinstance(served_model, str):
         return False
-    served_model: Final = pre_call_served_model(
-        prepared_model,
-        valid_token,
-        hierarchical_settings.get("model_group_alias") if hierarchical_settings is not None else None,
-    )
     if llm_router is not None:
         deployments: Final = llm_router.registry().deployments(
             served_model, source="routable", request={"metadata": {"user_api_key_team_id": valid_token.team_id}}
@@ -1780,6 +1980,14 @@ _RESPONSES_CREATE_ROUTES: Final = frozenset({"/responses", "/v1/responses", "/op
 _ANTHROPIC_MESSAGES_CALL_TYPES: Final = frozenset({CallTypes.anthropic_messages, CallTypes.aanthropic_messages})
 _COMPLETION_CALL_TYPES: Final = frozenset(
     {CallTypes.acompletion, CallTypes.completion, CallTypes.atext_completion, CallTypes.text_completion}
+)
+_ROUTER_OUTPUT_CALL_TYPES: Final = _COMPLETION_CALL_TYPES | frozenset(
+    {
+        CallTypes.agenerate_content,
+        CallTypes.generate_content,
+        CallTypes.agenerate_content_stream,
+        CallTypes.generate_content_stream,
+    }
 )
 _INFERENCE_CONFIG_MAX_TOKENS: Final = "inferenceConfig.maxTokens"
 _GENERATION_CONFIG_MAX_OUTPUT_TOKENS: Final = "generationConfig.maxOutputTokens"
