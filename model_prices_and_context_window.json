@@ -72365,6 +72365,2103 @@
             "video"
         ]
     },
+    "runaiapi/claude-sonnet-5-5": {
+        "input_cost_per_token": 1.8e-06,
+        "output_cost_per_token": 9e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/messages"
+        ],
+        "cache_read_input_token_cost": 9e-08,
+        "cache_creation_input_token_cost": 2.25e-06,
+        "cache_creation_input_token_cost_above_1hr": 3.6e-06,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/claude-opus-5-6": {
+        "input_cost_per_token": 3.6e-06,
+        "output_cost_per_token": 1.8e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/messages"
+        ],
+        "cache_read_input_token_cost": 1.8e-07,
+        "cache_creation_input_token_cost": 4.5e-06,
+        "cache_creation_input_token_cost_above_1hr": 7.2e-06,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/claude-sonnet-5-6": {
+        "input_cost_per_token": 1.8e-06,
+        "output_cost_per_token": 9e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/messages"
+        ],
+        "cache_read_input_token_cost": 9e-08,
+        "cache_creation_input_token_cost": 2.25e-06,
+        "cache_creation_input_token_cost_above_1hr": 3.6e-06,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_adaptive_thinking": true,
+        "thinking_always_on": true,
+        "supports_between_tools_thinking": false
+    },
+    "runaiapi/claude-opus-5-5": {
+        "input_cost_per_token": 3.6e-06,
+        "output_cost_per_token": 1.8e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/messages"
+        ],
+        "cache_read_input_token_cost": 1.8e-07,
+        "cache_creation_input_token_cost": 4.5e-06,
+        "cache_creation_input_token_cost_above_1hr": 7.2e-06,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/claude-fable-5-2": {
+        "input_cost_per_token": 7.2e-06,
+        "output_cost_per_token": 3.6e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/messages"
+        ],
+        "cache_read_input_token_cost": 1.8e-07,
+        "cache_creation_input_token_cost": 9e-06,
+        "cache_creation_input_token_cost_above_1hr": 1.44e-05,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/claude-haiku-5-5": {
+        "input_cost_per_token": 9e-08,
+        "output_cost_per_token": 4.5e-07,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/messages"
+        ],
+        "cache_read_input_token_cost": 1e-08,
+        "cache_creation_input_token_cost": 1.125e-07,
+        "cache_creation_input_token_cost_above_1hr": 1.8e-07,
+        "supports_prompt_caching": true,
+        "input_cost_per_token_above_100k_tokens": 4.5e-07,
+        "output_cost_per_token_above_100k_tokens": 2.25e-06
+    },
+    "runaiapi/codex-gpt-6.3-astra": {
+        "input_cost_per_token": 6e-06,
+        "output_cost_per_token": 3e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "responses",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/responses"
+        ],
+        "cache_read_input_token_cost": 3e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/codex-gpt-6.2-sol": {
+        "input_cost_per_token": 1.6e-06,
+        "output_cost_per_token": 8e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "responses",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/responses"
+        ]
+    },
+    "runaiapi/gpt-5.4": {
+        "input_cost_per_token": 2.25e-06,
+        "output_cost_per_token": 1.35e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "responses",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/responses"
+        ]
+    },
+    "runaiapi/gpt-5.5": {
+        "input_cost_per_token": 4.4e-06,
+        "output_cost_per_token": 2.64e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 4.4e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-4o": {
+        "input_cost_per_token": 2.2e-06,
+        "output_cost_per_token": 8.8e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.1e-06,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/deepseek-v4-pro": {
+        "input_cost_per_token": 1.05e-06,
+        "output_cost_per_token": 3.15e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/deepseek-v4.1-flash": {
+        "input_cost_per_token": 2.4e-07,
+        "output_cost_per_token": 9.6e-07,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 2.4e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/deepseek-v3.2": {
+        "input_cost_per_token": 2e-07,
+        "output_cost_per_token": 2.8e-07,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 2e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/kimi-k3.1-pro": {
+        "input_cost_per_token": 1.64e-06,
+        "output_cost_per_token": 8.2e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.6e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/kimi-k2.5": {
+        "input_cost_per_token": 4.9e-07,
+        "output_cost_per_token": 2.46e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 8e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/glm-5.4": {
+        "input_cost_per_token": 1.23e-06,
+        "output_cost_per_token": 3.87e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 2.3e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/glm-5": {
+        "input_cost_per_token": 8.5e-07,
+        "output_cost_per_token": 2.72e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ]
+    },
+    "runaiapi/glm-5.3-flash": {
+        "input_cost_per_token": 1.3e-07,
+        "output_cost_per_token": 4.3e-07,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ]
+    },
+    "runaiapi/qwen4-max": {
+        "input_cost_per_token": 1.32e-06,
+        "output_cost_per_token": 3.96e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 6.6e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/grok-4.7": {
+        "input_cost_per_token": 1.76e-06,
+        "output_cost_per_token": 5.28e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 4.4e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gemini-4-neon": {
+        "input_cost_per_token": 2.76e-06,
+        "output_cost_per_token": 1.38e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.38e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gemini-4-hydrogen": {
+        "input_cost_per_token": 1.38e-06,
+        "output_cost_per_token": 6.9e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 6.9e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gemini-helium": {
+        "input_cost_per_token": 1.38e-06,
+        "output_cost_per_token": 6.9e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 6.9e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gemini-2.5-pro": {
+        "input_cost_per_token": 1.15e-06,
+        "output_cost_per_token": 9.2e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.2e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gemini-3.8-flash": {
+        "input_cost_per_token": 6.9e-07,
+        "output_cost_per_token": 3.45e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 7e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-6.3-astra": {
+        "input_cost_per_token": 7.6e-06,
+        "output_cost_per_token": 3.8e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 3.8e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/MiniMax-M4": {
+        "input_cost_per_token": 7.6e-07,
+        "output_cost_per_token": 2.945e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 4.75e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/codex-gpt-6.2-astra": {
+        "input_cost_per_token": 7.6e-06,
+        "output_cost_per_token": 3.8e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "responses",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/responses"
+        ],
+        "cache_read_input_token_cost": 3.8e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-6.2-sol": {
+        "input_cost_per_token": 1.9e-06,
+        "output_cost_per_token": 9.5e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 9.5e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-6.2-astra": {
+        "input_cost_per_token": 7.6e-06,
+        "output_cost_per_token": 3.8e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 3.8e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/codex-gpt-6.1-terra": {
+        "input_cost_per_token": 9.5e-07,
+        "output_cost_per_token": 4.75e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "responses",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/responses"
+        ],
+        "cache_read_input_token_cost": 9.5e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-6.1-terra": {
+        "input_cost_per_token": 9.5e-07,
+        "output_cost_per_token": 4.75e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 4.75e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/kimi-k3.1-pro-highspeed": {
+        "input_cost_per_token": 2.85e-06,
+        "output_cost_per_token": 1.14e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 2.85e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gemini-4-carbon": {
+        "input_cost_per_token": 3.8e-06,
+        "output_cost_per_token": 1.9e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.9e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/glm-5.3-flashx": {
+        "input_cost_per_token": 3.515e-07,
+        "output_cost_per_token": 1.1875e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 7.12e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gemini-4-argon": {
+        "input_cost_per_token": 3.8e-06,
+        "output_cost_per_token": 1.9e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.9e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/codex-gpt-6.1-sol": {
+        "input_cost_per_token": 1.9e-06,
+        "output_cost_per_token": 9.5e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "responses",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/responses"
+        ],
+        "cache_read_input_token_cost": 9.5e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-6.1-sol": {
+        "input_cost_per_token": 1.9e-06,
+        "output_cost_per_token": 9.5e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 9.5e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/codex-gpt-6-sol": {
+        "input_cost_per_token": 1.9e-06,
+        "output_cost_per_token": 9.5e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "responses",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/responses"
+        ],
+        "cache_read_input_token_cost": 3.8e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-6-luna": {
+        "input_cost_per_token": 1.9e-07,
+        "output_cost_per_token": 1.14e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 9.5e-09,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-6-sol": {
+        "input_cost_per_token": 1.9e-06,
+        "output_cost_per_token": 9.5e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.9e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/codex-gpt-6-astra": {
+        "input_cost_per_token": 9.5e-06,
+        "output_cost_per_token": 4.75e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "responses",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/responses"
+        ],
+        "cache_read_input_token_cost": 9.5e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-6-astra": {
+        "input_cost_per_token": 9.5e-06,
+        "output_cost_per_token": 7.125e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 9.5e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/claude-fable-5-1": {
+        "input_cost_per_token": 9.5e-06,
+        "output_cost_per_token": 4.75e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/messages"
+        ],
+        "cache_read_input_token_cost": 2.375e-07,
+        "cache_creation_input_token_cost": 1.1875e-05,
+        "cache_creation_input_token_cost_above_1hr": 1.9e-05,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/qwen3.8-flash": {
+        "input_cost_per_token": 2.375e-07,
+        "output_cost_per_token": 9.5e-07,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 2.38e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/GLM-5.3": {
+        "input_cost_per_token": 1.33e-06,
+        "output_cost_per_token": 4.18e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 2.47e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gemini-3.7-flash": {
+        "input_cost_per_token": 7.125e-07,
+        "output_cost_per_token": 3.5625e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 7.12e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/grok-4.6": {
+        "input_cost_per_token": 1.9e-06,
+        "output_cost_per_token": 5.7e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 4.18e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/qwen3.8-max": {
+        "input_cost_per_token": 1.71e-06,
+        "output_cost_per_token": 5.13e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.71e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/claude-opus-5": {
+        "input_cost_per_token": 4.75e-06,
+        "output_cost_per_token": 2.375e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/messages"
+        ],
+        "cache_read_input_token_cost": 4.75e-07,
+        "cache_creation_input_token_cost": 5.9375e-06,
+        "cache_creation_input_token_cost_above_1hr": 9.5e-06,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/Kimi-K3": {
+        "input_cost_per_token": 2.85e-06,
+        "output_cost_per_token": 1.425e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 2.85e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-5.6-luna": {
+        "input_cost_per_token": 1.9e-07,
+        "output_cost_per_token": 1.14e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.9e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-5.6-terra": {
+        "input_cost_per_token": 1.9e-06,
+        "output_cost_per_token": 1.14e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.9e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-5.6-sol": {
+        "input_cost_per_token": 4.75e-06,
+        "output_cost_per_token": 1.9e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 3.8e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/claude-sonnet-5": {
+        "input_cost_per_token": 1.9e-06,
+        "output_cost_per_token": 9.5e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/messages"
+        ],
+        "cache_read_input_token_cost": 1.9e-07,
+        "cache_creation_input_token_cost": 2.375e-06,
+        "cache_creation_input_token_cost_above_1hr": 3.8e-06,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/GLM-5.2": {
+        "input_cost_per_token": 1.0858e-06,
+        "output_cost_per_token": 3.8e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 2.714e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/claude-fable-5": {
+        "input_cost_per_token": 9.5e-06,
+        "output_cost_per_token": 4.75e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/messages"
+        ],
+        "cache_read_input_token_cost": 9.5e-07,
+        "cache_creation_input_token_cost": 1.1875e-05,
+        "cache_creation_input_token_cost_above_1hr": 1.9e-05,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/claude-opus-4-8": {
+        "input_cost_per_token": 4.75e-06,
+        "output_cost_per_token": 2.375e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/messages"
+        ],
+        "cache_read_input_token_cost": 4.75e-07,
+        "cache_creation_input_token_cost": 5.9375e-06,
+        "cache_creation_input_token_cost_above_1hr": 9.5e-06,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/qwen3.7-max": {
+        "input_cost_per_token": 2.375e-06,
+        "output_cost_per_token": 7.125e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 2.375e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gemini-3.5-flash": {
+        "input_cost_per_token": 4.75e-07,
+        "output_cost_per_token": 2.375e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 4.75e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-5.5-pro": {
+        "input_cost_per_token": 2.85e-05,
+        "output_cost_per_token": 0.000171,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ]
+    },
+    "runaiapi/Kimi-K2.6": {
+        "input_cost_per_token": 9.025e-07,
+        "output_cost_per_token": 3.8e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.52e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/claude-opus-4-7": {
+        "input_cost_per_token": 4.75e-06,
+        "output_cost_per_token": 2.375e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/messages"
+        ],
+        "cache_read_input_token_cost": 4.75e-07,
+        "cache_creation_input_token_cost": 5.9375e-06,
+        "cache_creation_input_token_cost_above_1hr": 9.5e-06,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/GLM-5.1": {
+        "input_cost_per_token": 7.837e-07,
+        "output_cost_per_token": 3.1359e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.568e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/qwen3.6-plus": {
+        "input_cost_per_token": 2.622e-07,
+        "output_cost_per_token": 1.5684e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 4.75e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-5.4-pro": {
+        "input_cost_per_token": 2.85e-05,
+        "output_cost_per_token": 0.000171,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ]
+    },
+    "runaiapi/gpt-5.4-nano": {
+        "input_cost_per_token": 1.9e-07,
+        "output_cost_per_token": 1.1875e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.9e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-5.4-mini": {
+        "input_cost_per_token": 7.125e-07,
+        "output_cost_per_token": 4.275e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 7.12e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gemini-3.1-flash-lite": {
+        "input_cost_per_token": 2.375e-07,
+        "output_cost_per_token": 1.425e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 2.38e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gemini-3.1-pro-preview-customtools": {
+        "input_cost_per_token": 1.9e-06,
+        "output_cost_per_token": 1.14e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.9e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gemini-3.1-pro-preview": {
+        "input_cost_per_token": 3.8e-06,
+        "output_cost_per_token": 1.71e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 3.8e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/claude-sonnet-4-6": {
+        "input_cost_per_token": 2.85e-06,
+        "output_cost_per_token": 1.425e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/messages"
+        ],
+        "cache_read_input_token_cost": 2.85e-07,
+        "cache_creation_input_token_cost": 3.5625e-06,
+        "cache_creation_input_token_cost_above_1hr": 5.7e-06,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/Minimax-M2.5": {
+        "input_cost_per_token": 2.85e-07,
+        "output_cost_per_token": 1.14e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 2.85e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/claude-opus-4-6": {
+        "input_cost_per_token": 4.75e-06,
+        "output_cost_per_token": 2.375e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/messages"
+        ],
+        "cache_read_input_token_cost": 4.75e-07,
+        "cache_creation_input_token_cost": 5.9375e-06,
+        "cache_creation_input_token_cost_above_1hr": 9.5e-06,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gemini-3-flash-preview": {
+        "input_cost_per_token": 4.75e-07,
+        "output_cost_per_token": 2.85e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 4.75e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-5.2-chat": {
+        "input_cost_per_token": 1.6625e-06,
+        "output_cost_per_token": 1.33e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.71e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-5.2": {
+        "input_cost_per_token": 1.6625e-06,
+        "output_cost_per_token": 1.33e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.71e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/claude-opus-4-5-20251101": {
+        "input_cost_per_token": 4.75e-06,
+        "output_cost_per_token": 2.375e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/messages"
+        ],
+        "cache_read_input_token_cost": 4.75e-07,
+        "cache_creation_input_token_cost": 5.9375e-06,
+        "cache_creation_input_token_cost_above_1hr": 9.5e-06,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gemini-3-pro-preview": {
+        "input_cost_per_token": 3.8e-06,
+        "output_cost_per_token": 1.71e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 3.8e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-5.1-chat": {
+        "input_cost_per_token": 1.1875e-06,
+        "output_cost_per_token": 9.5e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.235e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-5.1": {
+        "input_cost_per_token": 1.1875e-06,
+        "output_cost_per_token": 9.5e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.235e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/Kimi-K2-Thinking": {
+        "input_cost_per_token": 5.7e-07,
+        "output_cost_per_token": 2.375e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.425e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/claude-haiku-4-5-20251001": {
+        "input_cost_per_token": 9.5e-07,
+        "output_cost_per_token": 4.75e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/messages"
+        ],
+        "cache_read_input_token_cost": 9.5e-08,
+        "cache_creation_input_token_cost": 1.1875e-06,
+        "cache_creation_input_token_cost_above_1hr": 1.9e-06,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-5-chat": {
+        "input_cost_per_token": 1.1875e-06,
+        "output_cost_per_token": 9.5e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.235e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-5": {
+        "input_cost_per_token": 1.1875e-06,
+        "output_cost_per_token": 9.5e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 1.235e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gemini-2.5-flash-lite": {
+        "input_cost_per_token": 9.5e-08,
+        "output_cost_per_token": 3.8e-07,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 9.5e-09,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gemini-2.5-flash": {
+        "input_cost_per_token": 2.85e-07,
+        "output_cost_per_token": 2.375e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 2.85e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/o3": {
+        "input_cost_per_token": 1.9e-06,
+        "output_cost_per_token": 7.6e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ]
+    },
+    "runaiapi/gpt-4.1-nano": {
+        "input_cost_per_token": 9.5e-08,
+        "output_cost_per_token": 3.8e-07,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 2.85e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-4.1-mini": {
+        "input_cost_per_token": 3.8e-07,
+        "output_cost_per_token": 1.52e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 9.5e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/gpt-4.1": {
+        "input_cost_per_token": 1.9e-06,
+        "output_cost_per_token": 7.6e-06,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 4.75e-07,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/o1": {
+        "input_cost_per_token": 1.425e-05,
+        "output_cost_per_token": 5.7e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ]
+    },
+    "runaiapi/gpt-4o-mini": {
+        "input_cost_per_token": 1.425e-07,
+        "output_cost_per_token": 5.7e-07,
+        "litellm_provider": "runaiapi",
+        "mode": "chat",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "cache_read_input_token_cost": 7.12e-08,
+        "supports_prompt_caching": true
+    },
+    "runaiapi/image-pro": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.02,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/gpt-image-2": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.03,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/gpt-image-2.6-sunburst": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.03,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/gemini-nano-banana-3": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.04,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/qwen-image-3.0": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.03,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/doubao-seedream-5-0-pro": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.04,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/gpt-image-2.6-flare": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.03,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/gpt-image-2.5-sunburst": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.03,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/gpt-image-2.5-flare": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.03,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/gemini-nano-banana-2.1": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.04,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/gemini-3.1-flash-image": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.06,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/gemini-3.1-flash-lite-image": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.03,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/gemini-3-pro-image": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.12,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/gemini-2.5-flash-image": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.03,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/qwen-image-3.0-pro": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.04,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/qwen-image-2.0": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.03,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/qwen-image-edit-special": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.04,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/z-image-turbo": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.02,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/grok-imagine-image-2.0": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.04,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/grok-imagine-image": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.02,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/MiniMax-Hailuo-image-01": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.01,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/MiniMax-Hailuo-image-01-live": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.01,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/Midjourney": {
+        "litellm_provider": "runaiapi",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.09,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "runaiapi/seedance-2-0": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.144,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_480p": 0.066,
+        "output_cost_per_second_720p": 0.144,
+        "output_cost_per_second_1080p": 0.356,
+        "output_cost_per_second_4k": 0.74
+    },
+    "runaiapi/seedance-2-0-fast": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.114,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_480p": 0.054,
+        "output_cost_per_second_720p": 0.114
+    },
+    "runaiapi/seedance-2-5": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.22,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_480p": 0.098,
+        "output_cost_per_second_720p": 0.22,
+        "output_cost_per_second_1080p": 0.54,
+        "output_cost_per_second_4k": 0.868
+    },
+    "runaiapi/seedance-2-5-flash": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.144,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_480p": 0.066,
+        "output_cost_per_second_720p": 0.144
+    },
+    "runaiapi/seedance-2-6": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.24,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.24,
+        "output_cost_per_second_1080p": 0.59,
+        "output_cost_per_second_4k": 0.96
+    },
+    "runaiapi/kling-3": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.076,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.076,
+        "output_cost_per_second_1080p": 0.1
+    },
+    "runaiapi/kling-4": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.176,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.176,
+        "output_cost_per_second_1080p": 0.264
+    },
+    "runaiapi/kling-4-omni": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.176,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.176,
+        "output_cost_per_second_1080p": 0.264
+    },
+    "runaiapi/vidu-q3-turbo": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.048,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.048,
+        "output_cost_per_second_1080p": 0.056
+    },
+    "runaiapi/vidu-q3-pro": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.1,
+        "output_cost_per_second_1080p": 0.12
+    },
+    "runaiapi/wan-3-0": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.09,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_480p": 0.046,
+        "output_cost_per_second_720p": 0.09,
+        "output_cost_per_second_1080p": 0.18
+    },
+    "runaiapi/wan-2-6": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.07,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.07,
+        "output_cost_per_second_1080p": 0.104
+    },
+    "runaiapi/hailuo-h3": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.07,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.07,
+        "output_cost_per_second_1080p": 0.114
+    },
+    "runaiapi/happyhorse-1-1": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.074,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.074,
+        "output_cost_per_second_1080p": 0.094
+    },
+    "runaiapi/seedance-2-6-flash": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.096,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.096,
+        "output_cost_per_second_1080p": 0.194
+    },
+    "runaiapi/seedance-2-0-mini": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.076,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_480p": 0.036,
+        "output_cost_per_second_720p": 0.076
+    },
+    "runaiapi/veo-3.1": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.162,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.162,
+        "output_cost_per_second_1080p": 0.162
+    },
+    "runaiapi/veo-3.1-fast": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.082,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.082,
+        "output_cost_per_second_1080p": 0.082
+    },
+    "runaiapi/veo-3.1-lite": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.03,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.03,
+        "output_cost_per_second_1080p": 0.048
+    },
+    "runaiapi/grok-imagine-video": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.068,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_480p": 0.048,
+        "output_cost_per_second_720p": 0.068
+    },
+    "runaiapi/kling-3-omni": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.08,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.08,
+        "output_cost_per_second_1080p": 0.108,
+        "output_cost_per_second_4k": 0.4
+    },
+    "runaiapi/kling-v2-6": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.068,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.068,
+        "output_cost_per_second_1080p": 0.108
+    },
+    "runaiapi/kling-video-o1": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.08,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.08,
+        "output_cost_per_second_1080p": 0.108
+    },
+    "runaiapi/kling-v2-5-turbo": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.04,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.04,
+        "output_cost_per_second_1080p": 0.068
+    },
+    "runaiapi/kling-avatar": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.054,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.054,
+        "output_cost_per_second_1080p": 0.108
+    },
+    "runaiapi/kling-v2-1-master": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.266,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.266,
+        "output_cost_per_second_1080p": 0.266
+    },
+    "runaiapi/kling-v2-1": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.054,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.054,
+        "output_cost_per_second_1080p": 0.094
+    },
+    "runaiapi/kling-v2-master": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.266,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.266,
+        "output_cost_per_second_1080p": 0.266
+    },
+    "runaiapi/kling-v1-6": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.054,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.054,
+        "output_cost_per_second_1080p": 0.094
+    },
+    "runaiapi/kling-v1-5": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.054,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.054,
+        "output_cost_per_second_1080p": 0.094
+    },
+    "runaiapi/kling-v1": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.028,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.028,
+        "output_cost_per_second_1080p": 0.094
+    },
+    "runaiapi/viduq3-mix": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.12,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.12,
+        "output_cost_per_second_1080p": 0.144
+    },
+    "runaiapi/viduq3-pro-fast": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.096,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.096,
+        "output_cost_per_second_1080p": 0.12
+    },
+    "runaiapi/viduq3": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.096,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.096,
+        "output_cost_per_second_1080p": 0.12
+    },
+    "runaiapi/viduq2": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.048,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.048,
+        "output_cost_per_second_1080p": 0.072
+    },
+    "runaiapi/viduq2-pro-fast": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.028,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.028,
+        "output_cost_per_second_1080p": 0.04
+    },
+    "runaiapi/viduq2-turbo": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.048,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.048,
+        "output_cost_per_second_1080p": 0.082
+    },
+    "runaiapi/viduq2-pro": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.068,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.068,
+        "output_cost_per_second_1080p": 0.096
+    },
+    "runaiapi/viduq1": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.076,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_1080p": 0.076
+    },
+    "runaiapi/viduq1-classic": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.076,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_1080p": 0.076
+    },
+    "runaiapi/vidu2.0": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.06,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_480p": 0.028,
+        "output_cost_per_second_720p": 0.06
+    },
+    "runaiapi/vidu1.5": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.06,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_480p": 0.028,
+        "output_cost_per_second_720p": 0.06
+    },
+    "runaiapi/wan3.0-video-prime": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.134,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_480p": 0.066,
+        "output_cost_per_second_720p": 0.134,
+        "output_cost_per_second_1080p": 0.266
+    },
+    "runaiapi/wan2.6-i2v": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.076,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.076,
+        "output_cost_per_second_1080p": 0.114
+    },
+    "runaiapi/wan2.6-i2v-flash": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.048,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.048,
+        "output_cost_per_second_1080p": 0.072
+    },
+    "runaiapi/wan2.5-t2v-preview": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.076,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_480p": 0.038,
+        "output_cost_per_second_720p": 0.076,
+        "output_cost_per_second_1080p": 0.114
+    },
+    "runaiapi/wan2.5-i2v-preview": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.076,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_480p": 0.038,
+        "output_cost_per_second_720p": 0.076,
+        "output_cost_per_second_1080p": 0.114
+    },
+    "runaiapi/MiniMax-Hailuo-2.3": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.044,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.044,
+        "output_cost_per_second_1080p": 0.064
+    },
+    "runaiapi/MiniMax-Hailuo-2.3-Fast": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.026,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.026,
+        "output_cost_per_second_1080p": 0.042
+    },
+    "runaiapi/MiniMax-Hailuo-02": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.044,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_480p": 0.014,
+        "output_cost_per_second_720p": 0.044,
+        "output_cost_per_second_1080p": 0.064
+    },
+    "runaiapi/happyhorse-1.1-i2v": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.08,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.08,
+        "output_cost_per_second_1080p": 0.104
+    },
+    "runaiapi/happyhorse-1.1-r2v": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.08,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.08,
+        "output_cost_per_second_1080p": 0.104
+    },
+    "runaiapi/happyhorse-1.0-t2v": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.134,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.134,
+        "output_cost_per_second_1080p": 0.228
+    },
+    "runaiapi/happyhorse-1.0-i2v": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.134,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.134,
+        "output_cost_per_second_1080p": 0.228
+    },
+    "runaiapi/happyhorse-1.0-r2v": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.134,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.134,
+        "output_cost_per_second_1080p": 0.228
+    },
+    "runaiapi/happyhorse-1.0-video-edit": {
+        "litellm_provider": "runaiapi",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.134,
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "output_cost_per_second_720p": 0.134,
+        "output_cost_per_second_1080p": 0.228
+    },
+    "runaiapi/speech-2.6-turbo": {
+        "input_cost_per_character": 4.8e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "audio_speech",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "runaiapi/speech-2.6-hd": {
+        "input_cost_per_character": 8e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "audio_speech",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "runaiapi/speech-2.8-turbo": {
+        "input_cost_per_character": 5.7e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "audio_speech",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "runaiapi/speech-2.8-hd": {
+        "input_cost_per_character": 9.5e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "audio_speech",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "runaiapi/speech-02-turbo": {
+        "input_cost_per_character": 3.5e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "audio_speech",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "runaiapi/speech-02-hd": {
+        "input_cost_per_character": 5.7e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "audio_speech",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "runaiapi/minimax-voice_clone": {
+        "input_cost_per_character": 5.7e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "audio_speech",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "runaiapi/gemini-2.5-flash-preview-tts": {
+        "input_cost_per_character": 2e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "audio_speech",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "runaiapi/gemini-2.5-pro-preview-tts": {
+        "input_cost_per_character": 3.8e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "audio_speech",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "runaiapi/eleven_v4": {
+        "input_cost_per_character": 0.000114,
+        "litellm_provider": "runaiapi",
+        "mode": "audio_speech",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "runaiapi/eleven_v4_turbo": {
+        "input_cost_per_character": 5.7e-05,
+        "litellm_provider": "runaiapi",
+        "mode": "audio_speech",
+        "source": "https://runaiapi.com/pricing.json",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
     "runwayml/gen4_turbo": {
         "litellm_provider": "runwayml",
         "mode": "video_generation",
