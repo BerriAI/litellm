@@ -55,6 +55,7 @@ from litellm.types.router import LiteLLM_Params
 from litellm.types.utils import SelectTokenizerResponse
 
 if TYPE_CHECKING:
+    from litellm.decisions.google_format import GoogleClip
     from litellm.router_python_host import PythonHost
     from litellm.types.utils import LlmProviders
 
@@ -1055,6 +1056,7 @@ def refuses_decisions_media(
     videos: bool,
     documents: bool = False,
     decision_input: DecisionsIRState | DecisionsIRMessages | None,
+    as_sent_clips: frozenset["GoogleClip"] = frozenset(),
 ) -> bool:
     """``_decisions_deployment_refuses_media``, JSON and file input parts included."""
     from litellm.decisions.call import deployment_refuses_media
@@ -1072,6 +1074,7 @@ def refuses_decisions_media(
             videos=videos,
             documents=documents,
             decision_input=decision_input,
+            as_sent_clips=as_sent_clips,
         )
     except Exception as e:  # noqa: BLE001  # best-effort filter: a deployment it cannot resolve answers for itself
         verbose_router_logger.debug(

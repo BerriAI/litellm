@@ -16,7 +16,13 @@ from typing_extensions import assert_never
 import litellm
 from litellm.cost.shared.decisions_pricing import QUERY_PRICED_DECISIONS_PROVIDERS
 from litellm.cost.shared.model_resolution import cost_map_key_prices_anything
-from litellm.decisions.google_format import GOOGLE_REQUEST_KEY, GoogleDecisionsCarry, google_carry
+from litellm.decisions.google_format import (
+    GOOGLE_REQUEST_KEY,
+    GoogleClip,
+    GoogleDecisionsCarry,
+    google_body_without,
+    google_carry,
+)
 from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER, normalize_drop_params
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -316,6 +322,20 @@ class _UnsentGoogleFields:
     changed_by_hook: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _UnsupportedParams:
+    names: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _NothingLeftAfterDrop:
+    names: tuple[str, ...]
+    missing: Literal["input to decide on", "questions to answer"]
+
+
+_CLIP_FIELDS: Final[Mapping[GoogleClip, str]] = MappingProxyType({"audio": "audio", "video": "videos"})
+
+
 def _sent_systemone_fields(fields: SystemOneRequestFields) -> Mapping[str, object]:
     media: Final = (
         ("images", fields.images),
@@ -331,13 +351,19 @@ def _sent_systemone_fields(fields: SystemOneRequestFields) -> Mapping[str, objec
 
 
 def _google_body(
-    carried: GoogleDecisionsCarry, kwargs: Mapping[str, object]
-) -> Mapping[str, object] | _UnsentGoogleFields:
-    if not carried.non_http_uris:
+    carried: GoogleDecisionsCarry, kwargs: Mapping[str, object], refused_clips: frozenset[GoogleClip]
+) -> Mapping[str, object] | _UnsentGoogleFields | _UnsupportedParams | _NothingLeftAfterDrop:
+    clip_fields: Final = tuple(_CLIP_FIELDS[clip] for clip in sorted(refused_clips))
+    if not carried.unscreened and not clip_fields:
         return carried.body
-    if _drops_params(kwargs):
-        return carried.body_without_non_http_uris
-    return _UnsentGoogleFields(carried.non_http_uris, changed_by_hook=False)
+    if not _drops_params(kwargs):
+        if carried.unscreened:
+            return _UnsentGoogleFields(carried.unscreened, changed_by_hook=False)
+        return _UnsupportedParams(names=clip_fields)
+    kept: Final = google_body_without(carried, refused_clips)
+    if kept["input"] == []:
+        return _NothingLeftAfterDrop(names=(*carried.unscreened, *clip_fields), missing="input to decide on")
+    return kept
 
 
 def _google_request(
@@ -346,7 +372,9 @@ def _google_request(
     sends_caller_request: bool,
     carried: GoogleDecisionsCarry | None,
     kwargs: Mapping[str, object],
-) -> Mapping[str, object] | _UnsentGoogleFields | None:
+    model: str,
+    custom_llm_provider: str,
+) -> Mapping[str, object] | _UnsentGoogleFields | _UnsupportedParams | _NothingLeftAfterDrop | None:
     if carried is None or not isinstance(sent, SystemOneRequestFields):
         return None
     if (
@@ -354,10 +382,36 @@ def _google_request(
         and sends_caller_request
         and _sent_systemone_fields(sent) == carried.systemone_fields
     ):
-        return _google_body(carried, kwargs)
+        refused_clips: Final = _refused_clips(
+            carried.as_sent_clips, kwargs.get("model_info"), model, custom_llm_provider
+        )
+        return _google_body(carried, kwargs, refused_clips)
     if carried.unsupported and not _drops_params(kwargs):
         return _UnsentGoogleFields(carried.unsupported, changed_by_hook=provider_config.takes_google_requests)
     return None
+
+
+def _unsupported_params_error(refused: _UnsupportedParams, provider: str, model: str) -> litellm.UnsupportedParamsError:
+    return litellm.UnsupportedParamsError(
+        message=(
+            f"{provider} does not support parameters: {list(refused.names)}, for model={model}. "
+            "To drop these, set `litellm.drop_params=True` or for proxy:\n\n"
+            "`litellm_settings:\n drop_params: true`\n"
+        ),
+        model=model,
+        llm_provider=provider,
+    )
+
+
+def _nothing_left_error(refused: _NothingLeftAfterDrop, provider: str, model: str) -> litellm.BadRequestError:
+    return litellm.BadRequestError(
+        message=(
+            f"{provider} does not support parameters: {list(refused.names)}, for model={model}, "
+            f"and dropping them leaves no {refused.missing}"
+        ),
+        model=model,
+        llm_provider=provider,
+    )
 
 
 def _unsent_reason(unsent: _UnsentGoogleFields, provider: str, model: str) -> str:
@@ -644,6 +698,29 @@ def _takes_videos(
     )
 
 
+def _clip_flag(clip: GoogleClip, deployment: _DeploymentCapabilities) -> bool | None:
+    match clip:
+        case "audio":
+            return deployment.supports_audio_input
+        case "video":
+            return deployment.supports_video_input
+        case _:
+            assert_never(clip)
+
+
+def _turns_off(clip: GoogleClip, deployment: _DeploymentCapabilities, model: str, custom_llm_provider: str) -> bool:
+    return deployment.decisions_media_flag(_clip_flag(clip, deployment), model, custom_llm_provider) is False
+
+
+def _refused_clips(
+    clips: frozenset[GoogleClip], model_info: object, model: str, custom_llm_provider: str
+) -> frozenset[GoogleClip]:
+    if not clips:
+        return frozenset()
+    deployment: Final = _DeploymentCapabilities.model_validate(model_info or {})
+    return frozenset(clip for clip in clips if _turns_off(clip, deployment, model, custom_llm_provider))
+
+
 def _takes_pdf(
     provider_config: BaseDecisionsConfig, model: str, custom_llm_provider: str, deployment: _DeploymentCapabilities
 ) -> bool:
@@ -664,6 +741,7 @@ def deployment_refuses_media(
     videos: bool,
     documents: bool = False,
     decision_input: DecisionsIRState | DecisionsIRMessages | None,
+    as_sent_clips: frozenset[GoogleClip] = frozenset(),
 ) -> bool:
     json_input: Final = decision_input is not None and has_json_input(decision_input)
     file_input: Final = decision_input is not None and has_file_input(decision_input)
@@ -691,6 +769,8 @@ def deployment_refuses_media(
         or (documents and not takes_documents)
         or (file_input and not takes_pdf)
         or (json_input and not provider_config.supports_json_input)
+        or bool(as_sent_clips and not provider_config.takes_google_requests)
+        or bool(_refused_clips(as_sent_clips, model_info, canonical_model, custom_llm_provider))
     )
 
 
@@ -751,17 +831,6 @@ def _without_unsupported_breakpoints(
     if provider_config.supports_prompt_cache:
         return ir_request
     return replace(ir_request, input=without_prompt_cache_breakpoints(ir_request.input))
-
-
-@dataclass(frozen=True, slots=True)
-class _UnsupportedParams:
-    names: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _NothingLeftAfterDrop:
-    names: tuple[str, ...]
-    missing: Literal["input to decide on", "questions to answer"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1120,28 +1189,17 @@ def prepare_call(
         caller_ir_request, provider_config=provider_config, headers=headers, support=support, kwargs=kwargs
     )
     if isinstance(ir_request, _UnsupportedParams):
-        raise litellm.UnsupportedParamsError(
-            message=(
-                f"{provider} does not support parameters: {list(ir_request.names)}, for model={model}. "
-                "To drop these, set `litellm.drop_params=True` or for proxy:\n\n"
-                "`litellm_settings:\n drop_params: true`\n"
-            ),
-            model=model,
-            llm_provider=provider,
-        )
+        raise _unsupported_params_error(ir_request, provider, model)
     if isinstance(ir_request, _NothingLeftAfterDrop):
-        raise litellm.BadRequestError(
-            message=(
-                f"{provider} does not support parameters: {list(ir_request.names)}, for model={model}, "
-                f"and dropping them leaves no {ir_request.missing}"
-            ),
-            model=model,
-            llm_provider=provider,
-        )
+        raise _nothing_left_error(ir_request, provider, model)
     carried: Final = google_carry(kwargs.get(GOOGLE_REQUEST_KEY))
     google_request: Final = _google_request(
-        sent_fields, provider_config, ir_request is caller_ir_request, carried, kwargs
+        sent_fields, provider_config, ir_request is caller_ir_request, carried, kwargs, canonical_model, provider
     )
+    if isinstance(google_request, _UnsupportedParams):
+        raise _unsupported_params_error(google_request, provider, model)
+    if isinstance(google_request, _NothingLeftAfterDrop):
+        raise _nothing_left_error(google_request, provider, model)
     if isinstance(google_request, _UnsentGoogleFields):
         raise litellm.UnsupportedParamsError(
             message=(

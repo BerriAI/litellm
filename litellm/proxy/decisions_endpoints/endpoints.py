@@ -634,12 +634,14 @@ async def google_decisions(
     request: Request,
     fastapi_response: Response,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
-) -> Mapping[str, JsonValue]:
+) -> object:
     """
     Judge an `input` against named `questions` the way Google's Decisions API does, so a google-genai client works
     by pointing its `base_url` at the proxy.
 
-    `model` is any decision model in the proxy model list. Gemini models get the request as sent. Decision models of
+    `model` is any decision model in the proxy model list. Gemini models get the request as sent, apart from a block
+    the proxy has to refuse: an image without `mime_type` whose type it cannot read, a `uri` that is not http(s), or
+    audio or video the deployment does not take. Those get a 400 unless `drop_params` drops them. Decision models of
     other providers take this format too, and LiteLLM joins the text blocks in order, puts the media after them, and
     translates the answers back. For those, a `document` block, a block field such as `resolution`, or an audio or
     video block given by `uri` is refused with a 400 unless the request, the deployment or the proxy sets
@@ -661,7 +663,11 @@ async def google_decisions(
         route_type="asystemone",
         data=translated,
     )
-    return google_response(_DECISIONS_RESPONSE_ADAPTER.validate_python(response))
+    try:
+        answered: Final = _DECISIONS_RESPONSE_ADAPTER.validate_python(response)
+    except ValidationError:
+        return response
+    return google_response(answered)
 
 
 @router.post(

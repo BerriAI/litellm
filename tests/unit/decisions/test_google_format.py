@@ -1,3 +1,4 @@
+import base64
 from collections.abc import Mapping
 from typing import Final
 
@@ -23,7 +24,6 @@ _NOUL: Final[Mapping[str, object]] = {"type": "noul", "instructions": "Is it red
     (
         ({"type": "noul", "noul": 0.3}, 0.7),
         ({"type": "choice", "choice": "b", "probabilities": {"a": 0.2, "b": 0.5, "c": 0.3}}, 0.5),
-        ({"type": "choice", "choice": "b", "confidence": 0.55, "probabilities": {"a": 0.4, "b": 0.6}}, 0.55),
         # Google's own confidence for these gemini-decision-2 score answers, observed 2026-12-18
         (
             {
@@ -50,7 +50,7 @@ _NOUL: Final[Mapping[str, object]] = {"type": "noul", "instructions": "Is it red
             0.749506041658879,
         ),
     ),
-    ids=("noul", "choice", "choice_reported", "score_3_levels", "score_5_levels"),
+    ids=("noul", "choice", "score_3_levels", "score_5_levels"),
 )
 def test_a_missing_confidence_is_filled_the_way_google_defines_it(
     answer: Mapping[str, object], confidence: float
@@ -63,6 +63,25 @@ def test_a_missing_confidence_is_filled_the_way_google_defines_it(
 
     assert google["answers"]["q"]["confidence"] == pytest.approx(confidence)
     assert "model" not in google
+
+
+@pytest.mark.parametrize(
+    ("answer", "confidence"),
+    (
+        ({"type": "choice", "choice": "b", "confidence": 0.55, "probabilities": {"a": 0.4, "b": 0.6}}, 0.6),
+        ({"type": "choice", "choice": "b", "confidence": 0.55, "probabilities": {}}, 0.55),
+        ({"type": "noul", "noul": 0.9, "confidence": 0.8}, 0.8),
+    ),
+    ids=("choice_with_its_probability", "choice_without_its_probability", "noul"),
+)
+def test_a_reported_confidence_is_kept_unless_a_choice_lists_its_own_probability(
+    answer: Mapping[str, object], confidence: float
+) -> None:
+    response: Final = DecisionsResponse.model_validate(
+        {"model": "decider", "answers": {"q": answer}, "usage": {"input_tokens": 9, "output_tokens": 1}}
+    )
+
+    assert google_response(response)["answers"]["q"]["confidence"] == confidence
 
 
 @pytest.mark.parametrize(
@@ -233,6 +252,69 @@ def test_a_guardrail_attachment_check_sees_every_google_document_block_it_would_
     )
     assert carried is not None
     assert carried.unsupported == ("document block `uri` that is not an http(s) URL",)
+
+
+_ONE_PIXEL_GIF: Final = (
+    b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00!\xf9\x04\x01\x00\x00\x00\x00"
+    b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+)
+
+
+def _wrapped(text: str, width: int) -> tuple[str, ...]:
+    return tuple(text[start : start + width] for start in range(0, len(text), width))
+
+
+@pytest.mark.parametrize(
+    ("data", "content_type"),
+    (
+        (base64.urlsafe_b64encode(b"\xff\xd8\xff\xe0" + bytes(60)).decode(), "image/jpeg"),
+        (base64.b64encode(b"BM" + (70).to_bytes(4, "little") + bytes(58)).decode(), "image/bmp"),
+        (base64.b64encode(b"II*\x00" + bytes(60)).decode(), "image/tiff"),
+        (base64.b64encode(b"MM\x00*" + bytes(60)).decode(), "image/tiff"),
+        ("\n".join(_wrapped(base64.b64encode(b"\xff\xd8\xff\xe0" + bytes(60)).decode(), 60)), "image/jpeg"),
+        (" " + base64.b64encode(b"\xff\xd8\xff\xe0" + bytes(60)).decode(), "image/jpeg"),
+        (" " * 300 + base64.b64encode(b"\xff\xd8\xff\xe0" + bytes(60)).decode(), "image/jpeg"),
+        (base64.b64encode(_ONE_PIXEL_GIF).decode().rstrip("="), "image/gif"),
+        (base64.b64encode(_ONE_PIXEL_GIF).decode(), "image/gif"),
+    ),
+    ids=(
+        "url_safe_jpeg",
+        "bmp",
+        "little_endian_tiff",
+        "big_endian_tiff",
+        "wrapped_at_60_chars",
+        "leading_space",
+        "long_leading_whitespace",
+        "tiny_gif_without_padding",
+        "tiny_gif_with_padding",
+    ),
+)
+def test_an_untyped_google_image_has_its_type_read_so_a_guardrail_sees_it(data: str, content_type: str) -> None:
+    carried: Final = google_carry({"input": [{"type": "image", "data": data}], "questions": {"red": _NOUL}})
+
+    assert carried is not None
+    assert carried.systemone_fields["images"] == [{"content_type": content_type, "base64": data}]
+    assert carried.unscreened == ()
+
+
+def test_an_untyped_google_image_behind_a_huge_run_of_whitespace_is_refused_without_reading_it_all() -> None:
+    data: Final = " " * 4_000_000 + base64.b64encode(b"\xff\xd8\xff\xe0" + bytes(60)).decode()
+
+    carried: Final = google_carry({"input": [{"type": "image", "data": data}], "questions": {"red": _NOUL}})
+
+    assert carried is not None
+    assert "images" not in carried.systemone_fields
+    assert carried.unscreened == ("image block without `mime_type`",)
+
+
+def test_an_untyped_google_image_that_only_starts_like_a_bmp_is_refused() -> None:
+    data: Final = base64.b64encode(b"BMW owners manual, chapter one").decode()
+
+    carried: Final = google_carry({"input": [{"type": "image", "data": data}], "questions": {"red": _NOUL}})
+
+    assert carried is not None
+    assert "images" not in carried.systemone_fields
+    assert carried.unscreened == ("image block without `mime_type`",)
 
 
 @pytest.mark.parametrize("value", (None, "mug", {"input": "mug"}), ids=("missing", "not_an_object", "no_questions"))

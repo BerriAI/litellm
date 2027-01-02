@@ -1,3 +1,4 @@
+import base64
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -8,6 +9,7 @@ from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 from litellm.constants import GOOGLE_DECISIONS_REQUEST_KWARG
+from litellm.litellm_core_utils.token_counter import get_image_type
 from litellm.types.decisions import (
     BoxAnswer,
     ChoiceAnswer,
@@ -61,7 +63,9 @@ class GoogleNoulQuestion(LiteLLMPydanticObjectBase):
 class GoogleChoiceQuestion(LiteLLMPydanticObjectBase):
     type: Literal["choice"]
     instructions: GoogleDecisionsInstructions | None = None
-    criteria: Annotated[Mapping[str, str], Field(description="Candidate labels mapped to a description of each")]
+    criteria: Annotated[
+        Mapping[str, str | None], Field(description="Candidate labels mapped to an optional description of each")
+    ]
 
     model_config = ConfigDict(extra="allow", frozen=True)
 
@@ -84,8 +88,8 @@ class GoogleDecisionsRequestBody(LiteLLMPydanticObjectBase):
         str | GoogleDecisionsBlock | tuple[GoogleDecisionsBlock, ...],
         Field(
             description=(
-                "Text, or text, image, audio, video and document blocks. Gemini models get the blocks as sent, "
-                "other providers get the text blocks joined in order"
+                "Text, or text, image, audio, video and document blocks. Gemini models get the blocks as sent unless "
+                "the proxy refuses one, other providers get the text blocks joined in order"
             )
         ),
     ]
@@ -121,13 +125,17 @@ class InvalidGoogleDecisionsRequest:
     error: ValidationError | str
 
 
+GoogleClip: TypeAlias = Literal["audio", "video"]
+
+
 @dataclass(frozen=True, slots=True)
 class GoogleDecisionsCarry:
     body: Mapping[str, JsonValue]
     systemone_fields: Mapping[str, JsonValue]
     unsupported: tuple[str, ...]
-    non_http_uris: tuple[str, ...]
-    body_without_non_http_uris: Mapping[str, JsonValue]
+    unscreened: tuple[str, ...]
+    as_sent_clips: frozenset[GoogleClip]
+    blocks: tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...]
 
 
 GOOGLE_REQUEST_KEY: Final = GOOGLE_DECISIONS_REQUEST_KWARG
@@ -138,6 +146,8 @@ _SYSTEMONE_MEDIA_FIELDS: Final = ("images", "audio", "videos", "documents")
 _NOT_FORWARDED_FIELDS: Final = _GOOGLE_FIELDS | {"state", "assets", *_SYSTEMONE_MEDIA_FIELDS, GOOGLE_REQUEST_KEY}
 _STATE_SEPARATOR: Final = "\n\n"
 _HTTP_URL: Final = re.compile(r"(?i)https?://\S+")
+_TYPE_SCAN_CHARS: Final = 4096
+_URL_SAFE_TO_STANDARD_BASE64: Final = str.maketrans("-_", "+/")
 
 
 def _blocks(body: GoogleDecisionsRequestBody) -> tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...]:
@@ -164,6 +174,24 @@ def _instruction_blocks(instructions: GoogleDecisionsInstructions | None) -> tup
             assert_never(instructions)
 
 
+def _mime_type(block: GoogleDecisionsMedia) -> str | None:
+    if block.mime_type is not None or block.type != "image" or block.data is None:
+        return block.mime_type
+    prefix: Final = "".join(block.data[:_TYPE_SCAN_CHARS].lstrip()[:256].split())[:64]
+    try:
+        head: Final = base64.b64decode(prefix[: len(prefix) - len(prefix) % 4].translate(_URL_SAFE_TO_STANDARD_BASE64))
+    except ValueError:
+        return None
+    detected: Final = get_image_type(head) or _bmp_or_tiff(head)
+    return None if detected is None else f"image/{detected}"
+
+
+def _bmp_or_tiff(head: bytes) -> str | None:
+    if head.startswith(b"BM") and head[6:10] == bytes(4):
+        return "bmp"
+    return "tiff" if head.startswith((b"II*\x00", b"MM\x00*")) else None
+
+
 def _untranslatable(block: GoogleDecisionsText | GoogleDecisionsMedia) -> str | None:
     if not isinstance(block, GoogleDecisionsMedia):
         return None
@@ -171,7 +199,7 @@ def _untranslatable(block: GoogleDecisionsText | GoogleDecisionsMedia) -> str | 
         return "document block `uri` that is not an http(s) URL" if _has_non_http_uri(block) else None
     if block.data is None:
         return None if block.type == "image" and block.uri is not None else f"{block.type} block without `data`"
-    return None if block.mime_type is not None else f"{block.type} block without `mime_type`"
+    return None if _mime_type(block) is not None else f"{block.type} block without `mime_type`"
 
 
 def _carried(block: GoogleDecisionsText | GoogleDecisionsMedia) -> bool:
@@ -182,24 +210,49 @@ def _has_non_http_uri(block: GoogleDecisionsText | GoogleDecisionsMedia) -> bool
     return isinstance(block, GoogleDecisionsMedia) and block.uri is not None and not _HTTP_URL.fullmatch(block.uri)
 
 
-def _non_http_uris(blocks: tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...]) -> tuple[str, ...]:
-    return tuple(
-        dict.fromkeys(
-            f"{block.type} block `uri` that is not an http(s) URL" for block in blocks if _has_non_http_uri(block)
-        )
-    )
+def _unscreened(block: GoogleDecisionsText | GoogleDecisionsMedia) -> str | None:
+    if not isinstance(block, GoogleDecisionsMedia):
+        return None
+    if _has_non_http_uri(block):
+        return f"{block.type} block `uri` that is not an http(s) URL"
+    return _untranslatable(block) if block.type == "image" and block.data is not None else None
 
 
-def _input_without_non_http_uris(
-    sent: JsonValue, blocks: tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...]
+def _unscreened_blocks(blocks: tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(reason for reason in map(_unscreened, blocks) if reason is not None))
+
+
+def _as_sent_clip(block: GoogleDecisionsText | GoogleDecisionsMedia) -> GoogleClip | None:
+    if not isinstance(block, GoogleDecisionsMedia) or _carried(block) or _has_non_http_uri(block):
+        return None
+    match block.type:
+        case "audio" | "video":
+            return block.type
+        case "image" | "document":
+            return None
+        case _:
+            assert_never(block.type)
+
+
+def _dropped(block: GoogleDecisionsText | GoogleDecisionsMedia, clips: frozenset[GoogleClip]) -> bool:
+    return _unscreened(block) is not None or _as_sent_clip(block) in clips
+
+
+def _input_without(
+    sent: JsonValue, blocks: tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...], clips: frozenset[GoogleClip]
 ) -> JsonValue:
     if isinstance(sent, list):
-        return [entry for entry, block in zip(sent, blocks, strict=True) if not _has_non_http_uri(block)]
-    return [] if any(map(_has_non_http_uri, blocks)) else sent
+        return [entry for entry, block in zip(sent, blocks, strict=True) if not _dropped(block, clips)]
+    return [] if any(_dropped(block, clips) for block in blocks) else sent
+
+
+def google_body_without(carried: GoogleDecisionsCarry, clips: frozenset[GoogleClip]) -> Mapping[str, JsonValue]:
+    return {**carried.body, "input": _input_without(carried.body["input"], carried.blocks, clips)}
 
 
 def _extra_fields(owner: str, model: LiteLLMPydanticObjectBase) -> tuple[str, ...]:
-    return tuple(f"{owner} field `{name}`" for name in model.model_extra or {})
+    extra: Final = _JSON_OBJECT.validate_python(model.model_extra or {})
+    return tuple(f"{owner} field `{name}`" for name, value in extra.items() if value not in (None, [], {}))
 
 
 def _unsupported(body: GoogleDecisionsRequestBody) -> tuple[str, ...]:
@@ -266,7 +319,7 @@ def _media(block: GoogleDecisionsMedia) -> JsonValue:
     if block.data is None and block.uri is not None:
         return block.uri
     return {
-        key: value for key, value in (("content_type", block.mime_type), ("base64", block.data)) if value is not None
+        key: value for key, value in (("content_type", _mime_type(block)), ("base64", block.data)) if value is not None
     }
 
 
@@ -323,9 +376,15 @@ def google_carry(value: object) -> GoogleDecisionsCarry | None:
         body=google,
         systemone_fields=_systemone_fields(body),
         unsupported=_unsupported(body),
-        non_http_uris=_non_http_uris(blocks),
-        body_without_non_http_uris={**google, "input": _input_without_non_http_uris(google["input"], blocks)},
+        unscreened=_unscreened_blocks(blocks),
+        as_sent_clips=frozenset(clip for clip in map(_as_sent_clip, blocks) if clip is not None),
+        blocks=blocks,
     )
+
+
+def google_as_sent_clips(value: object) -> frozenset[GoogleClip]:
+    carried: Final = google_carry(value)
+    return frozenset() if carried is None else carried.as_sent_clips
 
 
 def unchanged_google_carry(data: Mapping[str, object]) -> GoogleDecisionsCarry | None:
@@ -367,10 +426,16 @@ def _derived_confidence(answer: DecisionAnswer) -> float | None:
             assert_never(answer)
 
 
+def _confidence(answer: DecisionAnswer, reported: JsonValue) -> JsonValue:
+    if isinstance(answer, ChoiceAnswer) and answer.choice in answer.probabilities:
+        return answer.probabilities[answer.choice]
+    return _derived_confidence(answer) if reported is None else reported
+
+
 def _google_answer(answer: DecisionAnswer) -> Mapping[str, JsonValue]:
     dumped: Final = _JSON_OBJECT.validate_python(answer.model_dump(mode="json"))
     reported: Final = dumped.get("confidence")
-    confidence: Final = _derived_confidence(answer) if reported is None else reported
+    confidence: Final = _confidence(answer, reported)
     return {
         **{key: value for key, value in dumped.items() if key != "confidence"},
         **({} if confidence is None else {"confidence": confidence}),
