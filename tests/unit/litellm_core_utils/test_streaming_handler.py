@@ -8361,6 +8361,85 @@ def test_sync_connection_drop_before_a_requested_choice_started_raises(logging_o
     assert _finish_reason_by_choice(received) == {0: "stop"}
 
 
+@pytest.mark.asyncio
+async def test_async_connection_drop_after_every_choice_finished_ends_stream_normally(logging_obj: Logging):
+    received: Final = [
+        chunk
+        async for chunk in _dropped_stream(
+            logging_obj,
+            _TWO_CHOICES_BOTH_FINISHED,
+            httpx.ReadError("connection dropped"),
+        )
+    ]
+
+    assert _content_by_choice(received) == {0: "Hello", 1: "World"}
+    assert _finish_reason_by_choice(received) == {0: "stop", 1: "length"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("upstream_chunks", "unfinished_choice"),
+    [
+        (_TWO_CHOICES_SECOND_UNFINISHED, 1),
+        (_TWO_CHOICES_FIRST_UNFINISHED, 0),
+    ],
+    ids=["second_choice_unfinished", "first_choice_unfinished"],
+)
+async def test_async_connection_drop_before_every_choice_finished_raises(
+    logging_obj: Logging, upstream_chunks: Sequence[ModelResponseStream], unfinished_choice: int
+):
+    stream: Final = _dropped_stream(logging_obj, upstream_chunks, httpx.ReadError("connection dropped"))
+
+    with pytest.raises(MidStreamFallbackError):
+        _ = [chunk async for chunk in stream]
+
+    assert unfinished_choice not in _finish_reason_by_choice(stream.chunks)
+
+
+@pytest.mark.asyncio
+async def test_async_connection_drop_before_a_requested_choice_started_raises(logging_obj: Logging):
+    logging_obj.optional_params = {"n": 2}  # rebind-ok: test configures requested n=2 choices on fixture
+    stream: Final = _dropped_stream(
+        logging_obj,
+        (_reset_test_chunk(content="Hello"), _reset_test_chunk(finish_reason="stop")),
+        httpx.ReadError("connection dropped"),
+    )
+
+    with pytest.raises(MidStreamFallbackError):
+        _ = [chunk async for chunk in stream]
+
+    assert _finish_reason_by_choice(stream.chunks) == {0: "stop"}
+
+
+@pytest.mark.asyncio
+async def test_connection_drop_with_unfinished_first_custom_provider_choice_raises(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "_custom_providers", ["my-custom-llm"])
+    sync_stream: Final = _dropped_stream(
+        logging_obj,
+        _TWO_CHOICES_FIRST_UNFINISHED,
+        httpx.ReadError("connection dropped"),
+        custom_llm_provider="my-custom-llm",
+    )
+
+    with pytest.raises(MidStreamFallbackError):
+        _ = list(sync_stream)
+
+    assert 0 not in _finish_reason_by_choice(sync_stream.chunks)
+
+    async_stream: Final = _dropped_stream(
+        logging_obj,
+        _TWO_CHOICES_FIRST_UNFINISHED,
+        httpx.ReadError("connection dropped"),
+        custom_llm_provider="my-custom-llm",
+    )
+    with pytest.raises(MidStreamFallbackError):
+        _ = [chunk async for chunk in async_stream]
+
+    assert 0 not in _finish_reason_by_choice(async_stream.chunks)
+
+
 def test_openai_custom_tool_call_stream_deltas_survive_conversion(logging_obj: Logging):
     """
     Regression test: OpenAI chat completions custom tool calls stream as
