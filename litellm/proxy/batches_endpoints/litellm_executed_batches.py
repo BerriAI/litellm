@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -13,11 +14,13 @@ from openai.types.batch import Errors
 from openai.types.batch_error import BatchError
 from openai.types.batch_request_counts import BatchRequestCounts
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid as uuid_module
+from litellm.caching.dual_cache import DualCache
 from litellm.constants import (
     EXACT_CACHE_PARTITION_METADATA_KEY,
     INTERNAL_KWARG_PREFIX,
@@ -27,7 +30,7 @@ from litellm.constants import (
     ROUTING_REQUEST_TAGS_METADATA_KEY,
 )
 from litellm.integrations.prometheus import PrometheusLogger
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, without
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
@@ -35,7 +38,12 @@ from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
+from litellm.proxy.common_request_processing import (
+    proxy_exception_from_http_exception,
+    proxy_exception_from_route_error,
+)
 from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
+from litellm.proxy.common_utils.error_body_call_id import JSON_OBJECT
 from litellm.proxy.litellm_pre_call_utils import (
     ROUTER_RESERVED_METADATA_FIELDS,
     LiteLLMProxyRequestSetup,
@@ -52,7 +60,13 @@ from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
-from litellm.types.utils import LITELLM_EXECUTED_BATCH_PROVIDERS, ExtractedFileData, LiteLLMBatch, LlmProviders
+from litellm.types.utils import (
+    LITELLM_EXECUTED_BATCH_PROVIDERS,
+    CallTypesLiteral,
+    ExtractedFileData,
+    LiteLLMBatch,
+    LlmProviders,
+)
 from litellm.utils import aresolve_api_key_secret_reference
 
 if TYPE_CHECKING:
@@ -79,7 +93,7 @@ _FILES_API_PROBE_TIMEOUT_SECONDS: Final = 5.0
 _COMPLETION_WINDOW_SECONDS: Final = 24 * 60 * 60
 _RUNNER_LOST_MESSAGE: Final = "the proxy replica running this batch stopped before it finished; resubmit the batch"
 _EXPIRED_MESSAGE: Final = "This request could not be executed before the completion window expired."
-_ROUTER_METHODS: Final[Mapping[BatchEndpoint, str]] = MappingProxyType(
+_CALL_TYPES: Final[Mapping[BatchEndpoint, CallTypesLiteral]] = MappingProxyType(
     {
         "/v1/chat/completions": "acompletion",
         "/v1/completions": "atext_completion",
@@ -137,11 +151,12 @@ class BatchInputLine(LiteLLMBaseModel):
     body: Mapping[str, object]
 
 
-def _without_proxy_owned_metadata(body: Mapping[str, object]) -> Mapping[str, object]:
+def _without_proxy_owned_fields(body: Mapping[str, object]) -> Mapping[str, object]:
+    caller_fields: Final = without(body, "model_file_id_mapping")
     claimed: Final = as_str_mapping(body.get("litellm_metadata"))
     if claimed is None:
-        return body
-    return {**body, "litellm_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))}
+        return caller_fields
+    return {**caller_fields, "litellm_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))}
 
 
 def _row_metadata_object(slot: str, value: object) -> Mapping[str, object]:
@@ -260,6 +275,14 @@ class ManagedBatchStore(Protocol):
         persist_attribution: bool = False,
         batch_processed: bool = False,
     ) -> None: ...
+
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict[str, object],  # mutable-ok: the managed files hook writes model_file_id_mapping into the request
+        call_type: CallTypesLiteral,
+    ) -> Exception | str | Mapping[str, object] | None: ...
 
 
 class _StorageBackendFactory(Protocol):
@@ -446,6 +469,15 @@ def _error_body(error: Exception) -> _ErrorBody:
     body: Final[_ErrorBody] = {
         "error": {"message": str(error), "type": type(error).__name__, "param": None, "code": None}
     }
+    return body
+
+
+class _SerializedError(Protocol):
+    def to_dict(self) -> object: ...
+
+
+def _proxy_error_body(error: _SerializedError) -> Mapping[str, object]:
+    body: Final[Mapping[str, object]] = {"error": JSON_OBJECT.validate_python(error.to_dict())}
     return body
 
 
@@ -738,26 +770,52 @@ class LiteLLMExecutedBatchRunner:
 
     async def _row_outcome(self, run: _BatchRun, line: BatchInputLine) -> RowOutcome:
         try:
-            body: Final = await self._dispatch(run, line)
+            answer: Final = await self._dispatch(run, line)
         except Exception as e:  # noqa: BLE001  # a provider error becomes the row's error line, never a crashed batch
             return RowOutcome(
                 custom_id=line.custom_id, status_code=_status_code_of(e), body=_error_body(e), succeeded=False
             )
-        return RowOutcome(custom_id=line.custom_id, status_code=200, body=body, succeeded=True)
+        match answer:
+            case ProxyException():
+                return RowOutcome(
+                    custom_id=line.custom_id,
+                    status_code=_status_code_of(answer),
+                    body=_proxy_error_body(answer),
+                    succeeded=False,
+                )
+            case _:
+                return RowOutcome(custom_id=line.custom_id, status_code=200, body=answer, succeeded=True)
 
-    async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
+    async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object] | ProxyException:
         body: Final = without_client_callback_credentials(
             _with_object_provider_metadata(_without_client_pricing(line.body, run.user_api_key_dict), run.endpoint)
         )
         params: Final = MappingProxyType(
             {
-                **_without_proxy_owned_metadata(body),
+                **_without_proxy_owned_fields(body),
                 "model": run.model,
                 **self._proxy_metadata(run, body),
                 "disable_fallbacks": True,
             }
         )
+        refusal: Final = await self._file_access_refusal(run, params)
+        if refusal is not None:
+            return refusal
         return _dump(await self._router_call(run.endpoint)(**params))
+
+    async def _file_access_refusal(self, run: _BatchRun, params: Mapping[str, object]) -> ProxyException | None:
+        try:
+            await self.managed_files.async_pre_call_hook(
+                user_api_key_dict=run.user_api_key_dict,
+                cache=self.proxy_logging_obj.hook_cache,
+                data=copy.deepcopy({**params}),
+                call_type=_CALL_TYPES[run.endpoint],
+            )
+        except StarletteHTTPException as e:
+            return proxy_exception_from_http_exception(e, {})
+        except Exception as e:  # noqa: BLE001  # a check that cannot finish fails only its own line
+            return proxy_exception_from_route_error(e)
+        return None
 
     def _proxy_metadata(self, run: _BatchRun, body: Mapping[str, object]) -> Mapping[str, object]:
         if metadata_variable_name_for_route(run.endpoint) == "metadata":
@@ -783,7 +841,7 @@ class LiteLLMExecutedBatchRunner:
         }
 
     def _router_call(self, endpoint: BatchEndpoint) -> _RouterCall:
-        method: Final[object] = getattr(self.llm_router, _ROUTER_METHODS[endpoint], None)
+        method: Final[object] = getattr(self.llm_router, _CALL_TYPES[endpoint], None)
         if not isinstance(method, _RouterCall):
             raise TypeError(f"the router has no callable for {endpoint}")
         return method
