@@ -100153,7 +100153,8 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "perplexity_orchestrator/perplexity/deepseek-v4.1-flash-1214": {
         "cache_read_input_token_cost": 6e-09,
@@ -100172,7 +100173,8 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "perplexity_orchestrator/perplexity/hydra-1-flash": {
         "cache_read_input_token_cost": 3e-08,
@@ -100191,7 +100193,8 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "perplexity_orchestrator/perplexity/deepseek-v4-pro-0813": {
         "cache_read_input_token_cost": 4.4e-08,

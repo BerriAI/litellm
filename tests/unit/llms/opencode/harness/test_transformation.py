@@ -1171,6 +1171,9 @@ UNLISTED: Final = "a-group-the-model-map-does-not-list"
     ("model", "gateway", "declared"),
     [
         ("claude-haiku-4-5-20251001", None, IMAGE_INPUT),
+        ("perplexity_orchestrator/perplexity/deepseek-v4.1-flash", None, IMAGE_INPUT),
+        ("perplexity_orchestrator/perplexity/deepseek-v4.1-flash-1214", None, IMAGE_INPUT),
+        ("perplexity_orchestrator/perplexity/hydra-1-flash", None, IMAGE_INPUT),
         ("gpt-3.5-turbo", None, {}),
         (UNLISTED, None, IMAGE_INPUT),
         ("ollama/a-model-the-model-map-does-not-list", None, IMAGE_INPUT),
