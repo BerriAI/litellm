@@ -4190,7 +4190,7 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         payload: Final = prepared[3]
         raw_cost: Final[object] = self.model_call_details.get("response_cost")
-        if payload is None or not isinstance(raw_cost, (int, float)):
+        if payload is None:
             return None
         recorded_usage: Final[object] = self.model_call_details.get("combined_usage_object")
         response_usage: Final[object] = getattr(prepared[2], "usage", None)
@@ -4205,6 +4205,10 @@ class Logging(LiteLLMLoggingBaseClass):
             _response_obj_for_usage(prepared[2]),
             combined_usage_object=normalized_usage,
         ).model_copy(deep=True)
+        if not isinstance(raw_cost, (int, float)):
+            if self.model_call_details["_accounting_usage_observed"] is UsageObservation.KNOWN:
+                self.model_call_details["combined_usage_object"] = usage
+            return None
         self.prepared_cost = PreparedCost(
             raw_cost,
             {
@@ -6758,7 +6762,10 @@ class Logging(LiteLLMLoggingBaseClass):
         # here instead of zeroing the spend on an otherwise-failed request.
         if self.finalized_cost is not None:
             self.model_call_details["response_cost"] = self.finalized_cost.amount
-        elif self.model_call_details.get("combined_usage_object") is None:
+        elif (
+            self.model_call_details.get("combined_usage_object") is None
+            or self.model_call_details.get("response_cost") is None
+        ):
             self.model_call_details["response_cost"] = 0
         if estimate_prompt_tokens and self._should_estimate_failed_prompt():
             self.model_call_details[FAILED_PROMPT_TOKEN_ESTIMATE_KEY] = self._prompt_token_estimate()
