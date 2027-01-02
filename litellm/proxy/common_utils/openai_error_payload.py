@@ -312,6 +312,26 @@ def sendable_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutabl
     return {name: value for name, value in stringified if _is_sendable_header(name, value)}
 
 
+def callback_response_headers(
+    returned: Mapping[str, object],
+) -> dict[str, str]:  # mutable-ok: routes merge these into their own headers
+    texts: Final = {_merge_name(name): _header_text(value) for name, value in _string_named(returned).items()}
+    return {
+        name: text
+        for name, text in texts.items()
+        if _HTTP_FIELD_VALUE.fullmatch(name) is not None and _HTTP_FIELD_VALUE.fullmatch(text) is not None
+    }
+
+
+def _header_text(value: object) -> str:
+    return (str.__str__(value) if isinstance(value, str) else str(value)).strip(" \t")
+
+
+def _merge_name(name: str) -> str:
+    lowered: Final = name.lower()
+    return name if lowered == "set-cookie" else lowered
+
+
 def _is_sendable_header(name: str, value: str) -> bool:
     return _HTTP_FIELD_NAME.fullmatch(name) is not None and _HTTP_FIELD_VALUE.fullmatch(value) is not None
 

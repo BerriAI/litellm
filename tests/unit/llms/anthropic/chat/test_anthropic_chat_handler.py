@@ -5078,6 +5078,39 @@ async def test_acompletion_error_exposes_the_anthropic_reply(stream: bool):
     _assert_exposes_anthropic_rejection(caught.value)
 
 
+_LATIN1_REJECTION: Final = '{"type":"error","error":{"type":"invalid_request_error","message":"Café bad"}}'
+
+
+async def _complete_against(transport: httpx.MockTransport, stream: bool, is_async: bool) -> None:
+    call: Final = {
+        "model": "anthropic/claude-sonnet-4-5",
+        "messages": [{"role": "user", "content": "hi"}],
+        "api_key": _ANTHROPIC_WIRE_SECRET,
+        "stream": stream,
+    }
+    if is_async:
+        await litellm.acompletion(**call, client=AsyncHTTPHandler(transport=transport))
+    litellm.completion(**call, client=HTTPHandler(client=httpx.Client(transport=transport)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_an_error_body_reads_by_its_declared_charset_streamed_or_not(stream: bool, is_async: bool):
+    transport: Final = httpx.MockTransport(
+        lambda _request: httpx.Response(
+            400,
+            content=_LATIN1_REJECTION.encode("latin-1"),
+            headers={"content-type": "application/json; charset=iso-8859-1"},
+        )
+    )
+
+    with pytest.raises(litellm.BadRequestError) as caught:
+        await _complete_against(transport, stream=stream, is_async=is_async)
+
+    assert "Café bad" in str(caught.value)
+
+
 def test_make_sync_call_exposes_a_rejection_the_client_returned_without_raising():
     request: Final = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
     client: Final = MagicMock()
@@ -6006,6 +6039,46 @@ async def test_anthropic_chat_raises_the_resends_own_error_once_a_guessed_resend
 
     assert answered[0].choices[0].message.content == "done"
     assert caught.value.status_code == resend_failure().status_code
+    assert [_sent_assistant_block_types(call.request) for call in route.calls] == [
+        ["thinking", "tool_use"],
+        ["tool_use"],
+        ["thinking", "tool_use"],
+        ["tool_use"],
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("resend_failure", [_rate_limited, _server_error], ids=["429", "500"])
+async def test_anthropic_chat_raises_the_resends_own_error_for_a_key_whose_host_answered_a_guessed_resend_to_another_key(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    resend_failure: Callable[[], httpx.Response],
+    gateway_base: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    request: Final = _unsigned_reasoning_request(gateway_base, stream=False)
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[
+                _rejection("Invalid Anthropic Messages API request"),
+                httpx.Response(200, json=_DONE_MESSAGE),
+                _rejection("Invalid Anthropic Messages API request"),
+                resend_failure(),
+            ]
+        )
+        answered: Final = await _replies({**request, "api_key": "<FIRST_API_KEY>"}, is_async=is_async, stream=False)
+        with pytest.raises((litellm.RateLimitError, litellm.InternalServerError)) as caught:
+            _ = await _replies({**request, "api_key": "<SECOND_API_KEY>"}, is_async=is_async, stream=False)
+
+    assert answered[0].choices[0].message.content == "done"
+    assert caught.value.status_code == resend_failure().status_code
+    assert [call.request.headers["x-api-key"] for call in route.calls] == [
+        "<FIRST_API_KEY>",
+        "<FIRST_API_KEY>",
+        "<SECOND_API_KEY>",
+        "<SECOND_API_KEY>",
+    ]
     assert [_sent_assistant_block_types(call.request) for call in route.calls] == [
         ["thinking", "tool_use"],
         ["tool_use"],

@@ -34,7 +34,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm import anthropic_beta_headers_manager
-from litellm._logging import verbose_logger
+from litellm._logging import redact_aws_sigv4_echoes, verbose_logger
 from litellm.caching.caching_handler import LLMCachingHandler
 from litellm.constants import (
     ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS,
@@ -122,6 +122,7 @@ from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropi
 from litellm.llms.base_llm.auth.provider_oauth import provider_oauth_token
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.common_utils import (
+    BedrockModelInfo,
     bedrock_price_region,
     bedrock_runtime_endpoint,
     ensure_bedrock_anthropic_messages_tool_names,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
@@ -130,8 +131,11 @@ from litellm.llms.bedrock.common_utils import (
 )
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
+    credential_header_values,
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # its params dict is untyped
     get_ssl_configuration,
+    mask_echoed_credentials,
+    mask_sensitive_info,
 )
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import (
@@ -143,6 +147,7 @@ from litellm.rust_bridge.execution import AsyncStream
 from litellm.rust_bridge.host import cache, callbacks_legacy_python, http_transport
 from litellm.rust_bridge.messages.entrypoints import MessagesStreamHead
 from litellm.rust_bridge.public_call import NativeCall, known_params, optional_sequence, optional_str
+from litellm.rust_bridge.runtime import without_signing_details
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.integrations.custom_logger import WEBSEARCH_CONVERTED_STREAM_KEY
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
@@ -386,18 +391,12 @@ def _raise_provider_refusal(refusal: AnthropicError, request: Mapping[str, objec
         raise
 
 
-def _shape_bedrock_tools(tools: object, model: str) -> None:
-    """Python's Bedrock invoke transform shapes the caller's own tool dicts in place, so its logs show them shaped."""
+def _shape_bedrock_tools(tools: object) -> None:
+    """Python's Bedrock invoke transform shapes the caller's own tool dicts in place, so its logs show them shaped.
+    It drops the cache_control fields Bedrock refuses only on copies, so those stay on the caller's tools here too."""
     if not isinstance(tools, list):
         return
-    from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
-        AmazonAnthropicClaudeMessagesConfig,
-    )
-
     body: Final[dict[str, object]] = {"tools": tools}  # mutable-ok: the Bedrock transform helpers shape it in place
-    AmazonAnthropicClaudeMessagesConfig()._remove_ttl_from_cache_control(  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the transform's own in-place step
-        anthropic_messages_request=body, model=model
-    )
     normalize_custom_field_on_tools(body)
     normalize_tool_input_schema_types_for_bedrock_invoke(body)
     ensure_bedrock_anthropic_messages_tool_names(body)
@@ -410,7 +409,7 @@ def body_params(
     own tool dicts in place."""
     fields: Final = _with_native_advisor_models(_body_fields(request), request)
     if shapes_invoke_tools:
-        _shape_bedrock_tools(fields.get("tools"), str(request["model"]).removeprefix("bedrock/"))
+        _shape_bedrock_tools(fields.get("tools"))
     if not detectors.cache_control_injection(NativeCall(args=(), kwargs=request, base={})):
         return {**fields, "messages": request["messages"]} if hooked else fields
     messages, system, tools = _prompt_cached(request, asynchronous, hooked)
@@ -1200,10 +1199,13 @@ def _upstream_failure(
         headers: Final = _UPSTREAM_HEADERS.validate_python(getattr(error, "headers", None))
     except ValidationError:
         return None
+    masked: Final = mask_echoed_credentials(
+        redact_aws_sigv4_echoes(mask_sensitive_info(text)), _sent_credentials(request)
+    )
     if not headers:
-        return status, text, headers
-    # Python's `MaskedHTTPStatusError` rebuilds the response from its decoded body without the
-    # wire's content-encoding and content-length, so httpx states a length only for a non-empty body.
+        return status, masked, headers
+    # Python's `MaskedHTTPStatusError` drops the wire's content-encoding and states the decoded body's
+    # length before masking, which httpx states only for a non-empty body.
     rebuilt: Final = httpx.Response(
         status,
         content=text.encode(),
@@ -1211,7 +1213,16 @@ def _upstream_failure(
             (name, value) for name, value in headers if name.lower() not in ("content-encoding", "content-length")
         ],
     )
-    return status, text, tuple(rebuilt.headers.items())
+    return status, masked, tuple(rebuilt.headers.items())
+
+
+def _sent_credentials(request: Mapping[str, object]) -> tuple[str, ...]:
+    api_key: Final = optional_str(request.get("api_key"))
+    return (
+        *(() if api_key is None else (api_key,)),
+        *credential_header_values(as_str_mapping(request.get("headers"))),
+        *credential_header_values(as_str_mapping(request.get("extra_headers"))),
+    )
 
 
 def _provider_error(
@@ -1273,7 +1284,7 @@ def _public_provider_error(
             extra_kwargs=_mapped_kwargs(request, request_provider),
         )
     except Exception as mapped:  # noqa: BLE001  # exception_type raises the mapped public error
-        mapped.__context__ = error
+        mapped.__context__ = without_signing_details(error)
         return mapped
 
 
@@ -1742,10 +1753,12 @@ def _with_call_settings(
 def _bedrock_price_region(request: Mapping[str, object]) -> str | None:
     if _resolved_provider(request) != "bedrock":
         return None
-    api_base: Final = optional_str(request.get("api_base"))
-    return bedrock_price_region(
-        "invoke", _requested_model(request), api_base or bedrock_runtime_endpoint(request), request
+    model: Final = _requested_model(request)
+    route: Final = (
+        "claude_platform" if BedrockModelInfo.named_bedrock_route(model, None) == "claude_platform" else "invoke"
     )
+    api_base: Final = optional_str(request.get("api_base"))
+    return bedrock_price_region(route, model, api_base or bedrock_runtime_endpoint(request), request)
 
 
 def _pricing_identity(request: Mapping[str, object], logger: object) -> PricingIdentity | None:

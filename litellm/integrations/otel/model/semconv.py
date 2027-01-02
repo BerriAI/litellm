@@ -112,6 +112,7 @@ class GenAI:
     RESPONSE_MODEL: Final = "gen_ai.response.model"
     RESPONSE_FINISH_REASONS: Final = "gen_ai.response.finish_reasons"
     RESPONSE_TIME_TO_FIRST_CHUNK: Final = "gen_ai.response.time_to_first_chunk"
+    RESPONSE_CACHED: Final = "gen_ai.response.cached"
     # usage
     USAGE_INPUT_TOKENS: Final = "gen_ai.usage.input_tokens"
     USAGE_OUTPUT_TOKENS: Final = "gen_ai.usage.output_tokens"
@@ -310,6 +311,7 @@ class LiteLLM:
     # The model string litellm actually sent to the provider (the deployment's
     # ``litellm_params.model``), distinct from the user-facing ``gen_ai.request.model``.
     PROVIDER_MODEL: Final = "litellm.provider.model"
+    MODEL_GROUP: Final = "litellm.model_group"
     REQUEST_STREAMING: Final = "litellm.request.streaming"
     REQUEST_ROUTE: Final = "litellm.request.route"
     # Which litellm feature made this LLM call when it is not the caller's own

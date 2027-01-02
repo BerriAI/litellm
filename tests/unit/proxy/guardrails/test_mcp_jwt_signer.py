@@ -10,9 +10,12 @@ Tests cover:
 """
 
 import base64
+import logging
+import datetime
 import json
+import pathlib
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any, Dict, Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,9 +23,11 @@ import jwt
 import pytest
 import respx
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 
 import litellm
+from litellm._logging import redact_secrets
+from litellm.types.guardrails import Guardrail
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -58,21 +63,18 @@ def _decode_unverified(token: str) -> Dict[str, Any]:
 
 
 def _make_signer(*, default_on: bool = True, **kwargs: Any):
-    # Reset singleton before each signer creation to avoid cross-test pollution
-    import litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer as mod
-
-    mod._mcp_jwt_signer_instance = None
-
     from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
         MCPJWTSigner,
     )
 
-    return MCPJWTSigner(
+    signer = MCPJWTSigner(
         guardrail_name="test-jwt-signer",
         event_hook="pre_mcp_call",
         default_on=default_on,
         **kwargs,
     )
+    litellm.logging_callback_manager.add_litellm_callback(signer)
+    return signer
 
 
 # ---------------------------------------------------------------------------
@@ -431,10 +433,6 @@ async def test_signed_token_is_verifiable():
 
 def test_get_mcp_jwt_signer_returns_none_before_init():
     """get_mcp_jwt_signer() returns None before any MCPJWTSigner is created."""
-    import litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer as mod
-
-    mod._mcp_jwt_signer_instance = None
-
     from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
         get_mcp_jwt_signer,
     )
@@ -818,10 +816,6 @@ def test_initialize_guardrail_passes_all_params():
     to MCPJWTSigner.  Previously only issuer/audience/ttl_seconds were passed;
     all FR-5/9/10/12/13/14/15 params were silently dropped.
     """
-    import litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer as mod
-
-    mod._mcp_jwt_signer_instance = None
-
     from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import (
         initialize_guardrail,
     )
@@ -848,6 +842,9 @@ def test_initialize_guardrail_passes_all_params():
     litellm_params.optional_claims = ["groups"]
     litellm_params.debug_headers = True
     litellm_params.allowed_scopes = ["mcp:tools/call"]
+    litellm_params.a2a_target_header = "x-a2a-target"
+    litellm_params.end_user_token_header = "x-end-user-token"
+    litellm_params.max_act_chain_depth = 4
 
     guardrail = {"guardrail_name": "mcp-jwt-signer"}
 
@@ -871,6 +868,9 @@ def test_initialize_guardrail_passes_all_params():
     assert signer.optional_claims == ["groups"]
     assert signer.debug_headers is True
     assert signer.allowed_scopes == ["mcp:tools/call"]
+    assert signer.a2a_target_header == "x-a2a-target"
+    assert signer.end_user_token_header == "x-end-user-token"
+    assert signer.max_act_chain_depth == 4
 
 
 # ---------------------------------------------------------------------------
@@ -1278,7 +1278,6 @@ async def test_inject_mcp_jwt_returns_unchanged_when_signer_not_configured():
     import litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer as mod
     from litellm.proxy._types import UserAPIKeyAuth
 
-    mod._mcp_jwt_signer_instance = None
     headers = {"X-Trace-Id": "abc"}
     user_dict = UserAPIKeyAuth(api_key="sk-test", user_id="alice")
 
@@ -1508,10 +1507,10 @@ async def test_inject_mcp_jwt_signs_tools_list_with_an_earlier_signer_the_server
     first_signer: Final = MCPJWTSigner(
         guardrail_name="first-signer", event_hook="pre_mcp_call", default_on=False, issuer="https://first.example.com"
     )
-    MCPJWTSigner(
+    second_signer: Final = MCPJWTSigner(
         guardrail_name="second-signer", event_hook="pre_mcp_call", default_on=False, issuer="https://second.example.com"
     )
-    monkeypatch.setattr(litellm, "callbacks", [first_signer])
+    monkeypatch.setattr(litellm, "callbacks", [first_signer, second_signer])
 
     signed_by: Final = {
         attached: _decode_unverified(
@@ -1600,3 +1599,1919 @@ async def test_inject_mcp_jwt_never_introspects_the_admission_key(
             await sign()
     else:
         assert (await sign())["Authorization"].startswith("Bearer ")
+
+
+_A2A_FIXED_NOW: Final = 1_750_000_000
+
+
+def _freeze_clock(monkeypatch: pytest.MonkeyPatch, read_now: Callable[[], float]) -> None:
+    class _ClockedDatetime(datetime.datetime):
+        @classmethod
+        def now(cls, tz: datetime.tzinfo | None = None) -> "_ClockedDatetime":  # pyright: ignore[reportIncompatibleMethodOverride]  # test clock stub narrows tz
+            return cls.fromtimestamp(read_now(), tz=tz)
+
+    monkeypatch.setattr(_signer_mod.time, "time", read_now)
+    monkeypatch.setattr(jwt.api_jwt, "datetime", _ClockedDatetime)
+
+
+_A2A_IDP_ISSUER: Final = "https://idp.a2a.example.com"
+_A2A_IDP_AUDIENCE: Final = "litellm-gateway"
+_A2A_GATEWAY_ISSUER: Final = "https://gateway.a2a.example.com"
+
+
+def _rsa_jwk_from_public_key(pub_key: rsa.RSAPublicKey, kid: str) -> Mapping[str, str]:
+    numbers: Final = pub_key.public_numbers()
+    n_bytes: Final = (numbers.n.bit_length() + 7) // 8
+    e_bytes: Final = (numbers.e.bit_length() + 7) // 8
+    return {
+        "kty": "RSA",
+        "alg": "RS256",
+        "use": "sig",
+        "kid": kid,
+        "n": base64.urlsafe_b64encode(numbers.n.to_bytes(n_bytes, "big")).rstrip(b"=").decode("ascii"),
+        "e": base64.urlsafe_b64encode(numbers.e.to_bytes(e_bytes, "big")).rstrip(b"=").decode("ascii"),
+    }
+
+
+def _ed25519_jwk_from_public_key(pub_key: ed25519.Ed25519PublicKey, kid: str) -> Mapping[str, str]:
+    raw_bytes: Final = pub_key.public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    return {
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "alg": "EdDSA",
+        "use": "sig",
+        "kid": kid,
+        "x": base64.urlsafe_b64encode(raw_bytes).rstrip(b"=").decode("ascii"),
+    }
+
+
+def _reconstruct_public_key_from_jwk(
+    jwk: Mapping[str, str],
+) -> rsa.RSAPublicKey | ed25519.Ed25519PublicKey:
+    if jwk["kty"] == "OKP":
+        x_val: Final = jwk["x"]
+        padded: Final = x_val + ("=" * (-len(x_val) % 4))
+        return ed25519.Ed25519PublicKey.from_public_bytes(base64.urlsafe_b64decode(padded))
+    n_str: Final = jwk["n"]
+    e_str: Final = jwk["e"]
+    n_int: Final = int.from_bytes(base64.urlsafe_b64decode(n_str + ("=" * (-len(n_str) % 4))), "big")
+    e_int: Final = int.from_bytes(base64.urlsafe_b64decode(e_str + ("=" * (-len(e_str) % 4))), "big")
+    return rsa.RSAPublicNumbers(e=e_int, n=n_int).public_key()
+
+
+def _make_a2a_signer(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    max_act_chain_depth: int | None = None,
+    required_claims: list[str] | None = None,  # mutable-ok: forwarded to MCPJWTSigner.__init__
+    optional_claims: list[str] | None = None,  # mutable-ok: forwarded to MCPJWTSigner.__init__
+    token_introspection_endpoint: str | None = None,
+    access_token_discovery_uri: str | None = f"{_A2A_IDP_ISSUER}/.well-known/openid-configuration",
+    ttl_seconds: int = 300,
+    allowed_scopes: list[str] | None = None,  # mutable-ok: forwarded to MCPJWTSigner.__init__
+    audience: str | tuple[str, ...] | None = None,
+    channel_token_audience: str | None = None,
+    set_claims: Mapping[str, object] | None = None,
+    guardrail_name: str = "a2a-jwt-signer",
+) -> "_signer_mod.MCPJWTSigner":
+    signer: Final = _signer_mod.MCPJWTSigner(
+        guardrail_name=guardrail_name,
+        event_hook="pre_mcp_call",
+        default_on=True,
+        issuer=_A2A_GATEWAY_ISSUER,
+        audience=audience,
+        channel_token_audience=channel_token_audience,
+        ttl_seconds=ttl_seconds,
+        access_token_discovery_uri=access_token_discovery_uri,
+        token_introspection_endpoint=token_introspection_endpoint,
+        verify_issuer=_A2A_IDP_ISSUER,
+        verify_audience=_A2A_IDP_AUDIENCE,
+        required_claims=required_claims,
+        optional_claims=optional_claims,
+        max_act_chain_depth=max_act_chain_depth,
+        allowed_scopes=allowed_scopes,
+        set_claims=set_claims,
+    )
+    litellm.logging_callback_manager.add_litellm_callback(signer)
+    return signer
+
+
+def test_initialize_guardrail_accepts_only_pre_mcp_call_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import initialize_guardrail
+    from litellm.types.guardrails import Guardrail, GuardrailEventHooks, LitellmParams, Mode
+
+    assert _signer_mod.MCPJWTSigner.get_supported_event_hooks() == [GuardrailEventHooks.pre_mcp_call]
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    valid_params: Final = LitellmParams(guardrail="mcp_jwt_signer", mode="pre_mcp_call", default_on=False)
+    valid_spec: Final[Guardrail] = {"guardrail_name": "mcp-signer", "litellm_params": valid_params}
+    assert initialize_guardrail(valid_params, valid_spec).guardrail_name == "mcp-signer"
+
+    rejected_modes: Final = (
+        "pre_a2a_call",
+        ["pre_mcp_call", "pre_a2a_call"],
+        Mode(tags={}, default=["pre_mcp_call", "pre_a2a_call"]),
+        "pre_call",
+        "post_call",
+        [],
+        Mode(tags={}, default=[]),
+        Mode(tags={"prod": "pre_mcp_call"}),
+        Mode(tags={}, default="pre_mcp_call"),
+    )
+    for invalid_mode in rejected_modes:
+        bad_params = LitellmParams(guardrail="mcp_jwt_signer", mode=invalid_mode, default_on=False)
+        bad_spec: Guardrail = {"guardrail_name": "bad-signer", "litellm_params": bad_params}
+        with pytest.raises(ValueError, match="pre_mcp_call"):
+            initialize_guardrail(bad_params, bad_spec)
+
+
+
+@pytest.mark.asyncio
+async def test_async_pre_call_hook_is_noop_for_asend_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.caching import DualCache
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    signer: Final = _make_a2a_signer(monkeypatch)
+    payload: Final = {"model": "a2a_agent/loans_agent", "params": {"message": {}}}
+    returned: Final = await signer.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(user_id="user-1", team_id="team-1"),
+        cache=DualCache(),
+        data=dict(payload),
+        call_type="asend_message",  # pyright: ignore[reportArgumentType]  # proxy passes route_type asend_message
+    )
+    assert isinstance(returned, dict)
+    assert "extra_headers" not in returned
+    assert returned["model"] == "a2a_agent/loans_agent"
+    assert returned["params"] == {"message": {}}
+
+
+@pytest.mark.asyncio
+async def test_sign_a2a_request_rs256_and_eddsa_round_trips(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_idp: respx.MockRouter,
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
+    idp_rsa: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    idp_ed: Final = ed25519.Ed25519PrivateKey.generate()
+    respx_idp.get(f"{_A2A_IDP_ISSUER}/.well-known/openid-configuration").respond(
+        json={"jwks_uri": f"{_A2A_IDP_ISSUER}/jwks"}
+    )
+    respx_idp.get(f"{_A2A_IDP_ISSUER}/jwks").respond(
+        json={
+            "keys": [
+                dict(_rsa_jwk_from_public_key(idp_rsa.public_key(), "idp-rsa-1")),
+                dict(_ed25519_jwk_from_public_key(idp_ed.public_key(), "idp-ed-1")),
+            ]
+        }
+    )
+
+    signer: Final = _make_a2a_signer(monkeypatch)
+    caller_auth: Final = UserAPIKeyAuth(user_id="caller-key-user", team_id="supervisor-team")
+
+    rsa_user_token: Final = jwt.encode(
+        {
+            "iss": _A2A_IDP_ISSUER,
+            "aud": _A2A_IDP_AUDIENCE,
+            "sub": "end-user-rsa",
+            "iat": _A2A_FIXED_NOW,
+            "exp": _A2A_FIXED_NOW + 3600,
+        },
+        idp_rsa,
+        algorithm="RS256",
+        headers={"kid": "idp-rsa-1"},
+    )
+    signed_from_rsa: Final = await signer.sign_a2a_request(
+        user_api_key_dict=caller_auth,
+        raw_token=rsa_user_token,
+        target_audience="loans_agent",
+    )
+    gateway_jwk: Final = signer.get_jwks()["keys"][0]
+    gateway_pub: Final = _reconstruct_public_key_from_jwk(gateway_jwk)
+    verified_rsa_out: Final = jwt.decode(
+        signed_from_rsa.token,
+        gateway_pub,
+        algorithms=["RS256"],
+        audience="loans_agent",
+        issuer=_A2A_GATEWAY_ISSUER,
+        options={"verify_exp": False, "verify_nbf": False},
+    )
+    assert jwt.get_unverified_header(signed_from_rsa.token)["kid"] == gateway_jwk["kid"]
+    assert verified_rsa_out["sub"] == "end-user-rsa"
+    assert verified_rsa_out["act"] == {"sub": "supervisor-team"}
+    assert verified_rsa_out["iat"] == _A2A_FIXED_NOW
+    assert verified_rsa_out["nbf"] == _A2A_FIXED_NOW
+    assert verified_rsa_out["exp"] == _A2A_FIXED_NOW + 300
+    assert "scope" not in verified_rsa_out
+    assert signed_from_rsa.headers == {"x-end-user-jwt": signed_from_rsa.token}
+
+    ed_user_token: Final = jwt.encode(
+        {
+            "iss": _A2A_IDP_ISSUER,
+            "aud": _A2A_IDP_AUDIENCE,
+            "sub": "end-user-eddsa",
+            "iat": _A2A_FIXED_NOW,
+            "exp": _A2A_FIXED_NOW + 3600,
+        },
+        idp_ed,
+        algorithm="EdDSA",
+        headers={"kid": "idp-ed-1"},
+    )
+    signed_from_ed: Final = await signer.sign_a2a_request(
+        user_api_key_dict=caller_auth,
+        raw_token=ed_user_token,
+        target_audience="loans_agent",
+        target_header="Authorization",
+    )
+    assert signed_from_ed.headers == {"Authorization": f"Bearer {signed_from_ed.token}"}
+    verified_ed_out: Final = jwt.decode(
+        signed_from_ed.token,
+        gateway_pub,
+        algorithms=["RS256"],
+        audience="loans_agent",
+        issuer=_A2A_GATEWAY_ISSUER,
+        options={"verify_exp": False, "verify_nbf": False},
+    )
+    assert verified_ed_out["sub"] == "end-user-eddsa"
+
+
+
+@pytest.mark.asyncio
+async def test_gateway_ed25519_signing_key_and_multi_signer_jwks_aggregation(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_idp: respx.MockRouter,
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
+        get_all_mcp_jwt_jwks,
+        get_all_mcp_jwt_signing_algorithms,
+    )
+
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
+    idp_rsa: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    respx_idp.get(f"{_A2A_IDP_ISSUER}/.well-known/openid-configuration").respond(
+        json={"jwks_uri": f"{_A2A_IDP_ISSUER}/jwks"}
+    )
+    respx_idp.get(f"{_A2A_IDP_ISSUER}/jwks").respond(
+        json={"keys": [dict(_rsa_jwk_from_public_key(idp_rsa.public_key(), "idp-k1"))]}
+    )
+
+    gateway_ed_priv: Final = ed25519.Ed25519PrivateKey.generate()
+    ed_pem: Final = gateway_ed_priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+
+    monkeypatch.delenv("MCP_JWT_SIGNING_KEY", raising=False)
+    rsa_signer: Final = _signer_mod.MCPJWTSigner(
+        guardrail_name="rsa-signer",
+        event_hook="pre_mcp_call",
+        default_on=False,
+        issuer=_A2A_GATEWAY_ISSUER,
+    )
+
+    monkeypatch.setenv("MCP_JWT_SIGNING_KEY", ed_pem)
+    ed_signer_one: Final = _signer_mod.MCPJWTSigner(
+        guardrail_name="ed-signer-1",
+        event_hook="pre_mcp_call",
+        default_on=True,
+        issuer=_A2A_GATEWAY_ISSUER,
+        access_token_discovery_uri=f"{_A2A_IDP_ISSUER}/.well-known/openid-configuration",
+        verify_issuer=_A2A_IDP_ISSUER,
+        verify_audience=_A2A_IDP_AUDIENCE,
+    )
+    ed_signer_dup: Final = _signer_mod.MCPJWTSigner(
+        guardrail_name="ed-signer-2",
+        event_hook="pre_mcp_call",
+        default_on=False,
+        issuer=_A2A_GATEWAY_ISSUER,
+    )
+
+    for signer in (rsa_signer, ed_signer_one, ed_signer_dup):
+        litellm.logging_callback_manager.add_litellm_callback(signer)
+
+    assert rsa_signer.signing_algorithm == "RS256"
+    assert ed_signer_one.signing_algorithm == "EdDSA"
+    assert ed_signer_dup.signing_algorithm == "EdDSA"
+
+    ed_jwk: Final = ed_signer_one.get_jwks()["keys"][0]
+    assert (ed_jwk["kty"], ed_jwk["crv"], ed_jwk["alg"]) == ("OKP", "Ed25519", "EdDSA")
+
+    combined_jwks: Final = get_all_mcp_jwt_jwks()
+    assert len(combined_jwks["keys"]) == 2
+    assert {k["kid"] for k in combined_jwks["keys"]} == {
+        rsa_signer.get_jwks()["keys"][0]["kid"],
+        ed_jwk["kid"],
+    }
+    assert set(get_all_mcp_jwt_signing_algorithms()) == {"RS256", "EdDSA"}
+
+    user_token: Final = jwt.encode(
+        {
+            "iss": _A2A_IDP_ISSUER,
+            "aud": _A2A_IDP_AUDIENCE,
+            "sub": "user-ed-gateway",
+            "iat": _A2A_FIXED_NOW,
+            "exp": _A2A_FIXED_NOW + 600,
+        },
+        idp_rsa,
+        algorithm="RS256",
+        headers={"kid": "idp-k1"},
+    )
+    signed: Final = await ed_signer_one.sign_a2a_request(
+        user_api_key_dict=UserAPIKeyAuth(team_id="team-ed"),
+        raw_token=user_token,
+        target_audience="payments_agent",
+    )
+    decoded: Final = jwt.decode(
+        signed.token,
+        _reconstruct_public_key_from_jwk(ed_jwk),
+        algorithms=["EdDSA"],
+        audience="payments_agent",
+        issuer=_A2A_GATEWAY_ISSUER,
+        options={"verify_exp": False, "verify_nbf": False},
+    )
+    assert decoded["sub"] == "user-ed-gateway"
+
+
+
+@pytest.mark.asyncio
+async def test_sign_a2a_request_fail_closed_verification_matrix_and_log_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_idp: respx.MockRouter,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
+    idp_rsa: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    rogue_rsa: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    idp_pub_pem: Final = idp_rsa.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    respx_idp.get(f"{_A2A_IDP_ISSUER}/.well-known/openid-configuration").respond(
+        json={"jwks_uri": f"{_A2A_IDP_ISSUER}/jwks"}
+    )
+    respx_idp.get(f"{_A2A_IDP_ISSUER}/jwks").respond(
+        json={"keys": [dict(_rsa_jwk_from_public_key(idp_rsa.public_key(), "idp-k1"))]}
+    )
+
+    signer: Final = _make_a2a_signer(monkeypatch, required_claims=["sub", "email"])
+    caller_auth: Final = UserAPIKeyAuth(user_id="litellm-caller-must-never-leak-to-sub", team_id="team-sup")
+
+    base_claims: Final[Mapping[str, object]] = {
+        "iss": _A2A_IDP_ISSUER,
+        "aud": _A2A_IDP_AUDIENCE,
+        "sub": "user-123",
+        "email": "user@example.com",
+        "iat": _A2A_FIXED_NOW,
+        "exp": _A2A_FIXED_NOW + 300,
+    }
+    alg_none_header: Final = (
+        base64.urlsafe_b64encode(b'{"alg":"none","typ":"JWT","kid":"idp-k1"}').rstrip(b"=").decode()
+    )
+    alg_none_body: Final = base64.urlsafe_b64encode(json.dumps(dict(base_claims)).encode()).rstrip(b"=").decode()
+    alg_none_token: Final = f"{alg_none_header}.{alg_none_body}."
+    hs256_confusion_token: Final = (
+        base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT","kid":"idp-k1"}').rstrip(b"=").decode()
+        + "."
+        + alg_none_body
+        + "."
+        + base64.urlsafe_b64encode(idp_pub_pem[:32]).rstrip(b"=").decode()
+    )
+
+    invalid_tokens_401: Final[tuple[tuple[str, str | None], ...]] = (
+        ("none-token", None),
+        ("whitespace-token", "   "),
+        ("opaque-without-introspection", "opaque_secret_token_value_991"),
+        (
+            "expired-jwt",
+            jwt.encode(
+                {**base_claims, "exp": _A2A_FIXED_NOW - 1}, idp_rsa, algorithm="RS256", headers={"kid": "idp-k1"}
+            ),
+        ),
+        (
+            "future-nbf-jwt",
+            jwt.encode(
+                {**base_claims, "nbf": _A2A_FIXED_NOW + 60}, idp_rsa, algorithm="RS256", headers={"kid": "idp-k1"}
+            ),
+        ),
+        (
+            "wrong-issuer",
+            jwt.encode(
+                {**base_claims, "iss": "https://wrong.example.com"},
+                idp_rsa,
+                algorithm="RS256",
+                headers={"kid": "idp-k1"},
+            ),
+        ),
+        (
+            "wrong-audience",
+            jwt.encode({**base_claims, "aud": "wrong-aud"}, idp_rsa, algorithm="RS256", headers={"kid": "idp-k1"}),
+        ),
+        (
+            "untrusted-signature",
+            jwt.encode(dict(base_claims), rogue_rsa, algorithm="RS256", headers={"kid": "idp-k1"}),
+        ),
+        (
+            "unknown-kid",
+            jwt.encode(dict(base_claims), idp_rsa, algorithm="RS256", headers={"kid": "unknown-kid"}),
+        ),
+        ("alg-none", alg_none_token),
+        ("hs256-confusion", hs256_confusion_token),
+    )
+
+    for case_name, candidate_token in invalid_tokens_401:
+        caplog.clear()
+        with pytest.raises(HTTPException) as exc_info:
+            await signer.sign_a2a_request(
+                user_api_key_dict=caller_auth,
+                raw_token=candidate_token,
+                target_audience="loans_agent",
+            )
+        assert exc_info.value.status_code == 401, case_name
+        if candidate_token and candidate_token.strip():
+            assert candidate_token.strip() not in str(exc_info.value.detail), case_name
+            assert candidate_token.strip() not in caplog.text, case_name
+
+    missing_required_email_token: Final = jwt.encode(
+        {k: v for k, v in base_claims.items() if k != "email"},
+        idp_rsa,
+        algorithm="RS256",
+        headers={"kid": "idp-k1"},
+    )
+    with pytest.raises(HTTPException) as req_exc:
+        await signer.sign_a2a_request(
+            user_api_key_dict=caller_auth,
+            raw_token=missing_required_email_token,
+            target_audience="loans_agent",
+        )
+    assert req_exc.value.status_code == 403
+
+    signer_no_required: Final = _make_a2a_signer(monkeypatch)
+    missing_sub_token: Final = jwt.encode(
+        {k: v for k, v in base_claims.items() if k != "sub"},
+        idp_rsa,
+        algorithm="RS256",
+        headers={"kid": "idp-k1"},
+    )
+    with pytest.raises(HTTPException) as sub_exc:
+        await signer_no_required.sign_a2a_request(
+            user_api_key_dict=caller_auth,
+            raw_token=missing_sub_token,
+            target_audience="loans_agent",
+        )
+    assert sub_exc.value.status_code == 401
+
+    signer_no_discovery: Final = _make_a2a_signer(monkeypatch, access_token_discovery_uri=None)
+    valid_jwt: Final = jwt.encode(dict(base_claims), idp_rsa, algorithm="RS256", headers={"kid": "idp-k1"})
+    with pytest.raises(HTTPException) as disc_exc:
+        await signer_no_discovery.sign_a2a_request(
+            user_api_key_dict=caller_auth,
+            raw_token=valid_jwt,
+            target_audience="loans_agent",
+        )
+    assert disc_exc.value.status_code == 401
+
+    introspect_url: Final = f"{_A2A_IDP_ISSUER}/introspect"
+    signer_introspect: Final = _make_a2a_signer(
+        monkeypatch,
+        access_token_discovery_uri=None,
+        token_introspection_endpoint=introspect_url,
+    )
+    respx_idp.post(introspect_url).respond(status_code=200, json={"active": False})
+    with pytest.raises(HTTPException) as inactive_exc:
+        await signer_introspect.sign_a2a_request(
+            user_api_key_dict=caller_auth,
+            raw_token="opaque-inactive-val",
+            target_audience="loans_agent",
+        )
+    assert inactive_exc.value.status_code == 401
+
+    respx_idp.post(introspect_url).respond(status_code=500, json={"error": "idp_down"})
+    with pytest.raises(HTTPException) as err_exc:
+        await signer_introspect.sign_a2a_request(
+            user_api_key_dict=caller_auth,
+            raw_token="opaque-500-val",
+            target_audience="loans_agent",
+        )
+    assert err_exc.value.status_code == 401
+
+
+
+@pytest.mark.asyncio
+async def test_sign_a2a_request_multi_hop_act_chain_ttl_clamping_and_replay_defenses(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_idp: respx.MockRouter,
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.caching import DualCache
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    current_clock: Final[list[int]] = [_A2A_FIXED_NOW]  # mutable-ok: mutable clock cell controlled across hops
+    _freeze_clock(monkeypatch, lambda: float(current_clock[0]))
+
+    idp_rsa: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    disc_route: Final = respx_idp.get(f"{_A2A_IDP_ISSUER}/.well-known/openid-configuration").respond(
+        json={"jwks_uri": f"{_A2A_IDP_ISSUER}/jwks"}
+    )
+    jwks_route: Final = respx_idp.get(f"{_A2A_IDP_ISSUER}/jwks").respond(
+        json={"keys": [dict(_rsa_jwk_from_public_key(idp_rsa.public_key(), "idp-k1"))]}
+    )
+
+    signer: Final = _make_a2a_signer(
+        monkeypatch,
+        max_act_chain_depth=3,
+        required_claims=["sub", "acr"],
+        optional_claims=["groups"],
+        ttl_seconds=300,
+    )
+
+    idp_token: Final = jwt.encode(
+        {
+            "iss": _A2A_IDP_ISSUER,
+            "aud": _A2A_IDP_AUDIENCE,
+            "sub": "user-123",
+            "acr": "urn:mfa",
+            "groups": ["finance", "approvers"],
+            "iat": _A2A_FIXED_NOW,
+            "exp": _A2A_FIXED_NOW + 45,
+        },
+        idp_rsa,
+        algorithm="RS256",
+        headers={"kid": "idp-k1"},
+    )
+
+    hop1: Final = await signer.sign_a2a_request(
+        user_api_key_dict=UserAPIKeyAuth(team_id="team-sup"),
+        raw_token=idp_token,
+        target_audience="loans_agent",
+    )
+    assert (hop1.claims["aud"], hop1.claims["sub"]) == ("loans_agent", "user-123")
+    assert hop1.claims["act"] == {"sub": "team-sup"}
+    assert hop1.claims["groups"] == ["finance", "approvers"]
+    assert "acr" not in hop1.claims
+    assert hop1.claims["exp"] == _A2A_FIXED_NOW + 45
+    idp_calls_after_hop1: Final = disc_route.call_count + jwks_route.call_count
+
+    with pytest.raises(HTTPException) as self_replay_exc:
+        await signer.sign_a2a_request(
+            user_api_key_dict=UserAPIKeyAuth(team_id="team-loans"),
+            raw_token=hop1.token,
+            target_audience="loans_agent",
+        )
+    assert self_replay_exc.value.status_code == 401
+
+    with pytest.raises(HTTPException) as wrong_caller_exc:
+        await signer.sign_a2a_request(
+            user_api_key_dict=UserAPIKeyAuth(team_id="team-other", agent_id="rogue_agent"),
+            raw_token=hop1.token,
+            target_audience="payments_agent",
+            caller_agent_audiences=frozenset({"rogue_agent"}),
+        )
+    assert wrong_caller_exc.value.status_code == 401
+
+    current_clock[0] = _A2A_FIXED_NOW + 30
+    hop2: Final = await signer.sign_a2a_request(
+        user_api_key_dict=UserAPIKeyAuth(team_id="team-loans", agent_id="loans_agent"),
+        raw_token=hop1.token,
+        target_audience="payments_agent",
+        caller_agent_audiences=frozenset({"loans_agent"}),
+    )
+    assert disc_route.call_count + jwks_route.call_count == idp_calls_after_hop1
+    assert (hop2.claims["aud"], hop2.claims["sub"]) == ("payments_agent", "user-123")
+    assert hop2.claims["act"] == {"sub": "team-loans", "act": {"sub": "team-sup"}}
+    assert hop2.claims["groups"] == ["finance", "approvers"]
+    assert hop2.claims["exp"] == _A2A_FIXED_NOW + 45
+
+    hop3: Final = await signer.sign_a2a_request(
+        user_api_key_dict=UserAPIKeyAuth(team_id="team-payments", agent_id="payments_agent"),
+        raw_token=hop2.token,
+        target_audience="ledger_agent",
+        caller_agent_audiences=frozenset({"payments_agent"}),
+    )
+    assert hop3.claims["act"] == {
+        "sub": "team-payments",
+        "act": {"sub": "team-loans", "act": {"sub": "team-sup"}},
+    }
+    assert hop3.claims["groups"] == ["finance", "approvers"]
+
+    with pytest.raises(HTTPException) as depth_exc:
+        await signer.sign_a2a_request(
+            user_api_key_dict=UserAPIKeyAuth(team_id="team-ledger", agent_id="ledger_agent"),
+            raw_token=hop3.token,
+            target_audience="archive_agent",
+            caller_agent_audiences=frozenset({"ledger_agent"}),
+        )
+    assert depth_exc.value.status_code == 401
+
+    mcp_hook_out: Final = await signer.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(user_id="user-123", team_id="team-sup"),
+        cache=DualCache(),
+        data={"mcp_tool_name": "read_doc", "incoming_bearer_token": idp_token},
+        call_type="call_mcp_tool",
+    )
+    assert isinstance(mcp_hook_out, dict)
+    mcp_token: Final = str(mcp_hook_out["extra_headers"]["Authorization"]).removeprefix("Bearer ")
+    with pytest.raises(HTTPException) as mcp_replay_exc:
+        await signer.sign_a2a_request(
+            user_api_key_dict=UserAPIKeyAuth(team_id="team-sup", agent_id="loans_agent"),
+            raw_token=mcp_token,
+            target_audience="payments_agent",
+            caller_agent_audiences=frozenset({"loans_agent", signer.audience}),
+        )
+    assert mcp_replay_exc.value.status_code == 401
+
+    import functools
+
+    seed_act: Final[Mapping[str, object]] = {"sub": "leaf"}
+    deep_hostile_act: Final[Mapping[str, object]] = functools.reduce(
+        lambda acc, level: {"sub": f"actor-{level}", "act": acc},
+        range(500),
+        seed_act,
+    )
+
+    for bad_act in ("not-an-object", {}, {"sub": 123}, {"sub": "  "}, deep_hostile_act):
+        malformed_act_token = jwt.encode(
+            {
+                "iss": _A2A_IDP_ISSUER,
+                "aud": _A2A_IDP_AUDIENCE,
+                "sub": "user-123",
+                "acr": "urn:mfa",
+                "act": bad_act,
+                "iat": _A2A_FIXED_NOW,
+                "exp": _A2A_FIXED_NOW + 300,
+            },
+            idp_rsa,
+            algorithm="RS256",
+            headers={"kid": "idp-k1"},
+        )
+        with pytest.raises(HTTPException) as bad_act_exc:
+            await signer.sign_a2a_request(
+                user_api_key_dict=UserAPIKeyAuth(team_id="team-sup"),
+                raw_token=malformed_act_token,
+                target_audience="loans_agent",
+            )
+        assert bad_act_exc.value.status_code == 401
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed_scopes", [None, [], ["a2a:invoke"]])
+async def test_mcp_minted_token_is_rejected_as_a2a_end_user_token(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_idp: respx.MockRouter,
+    allowed_scopes: list[str] | None,
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.caching import DualCache
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
+    idp_rsa: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    respx_idp.get(f"{_A2A_IDP_ISSUER}/.well-known/openid-configuration").respond(
+        json={"jwks_uri": f"{_A2A_IDP_ISSUER}/jwks"}
+    )
+    respx_idp.get(f"{_A2A_IDP_ISSUER}/jwks").respond(
+        json={"keys": [dict(_rsa_jwk_from_public_key(idp_rsa.public_key(), "idp-k1"))]}
+    )
+    signer: Final = _make_a2a_signer(monkeypatch, allowed_scopes=allowed_scopes)
+    idp_token: Final = jwt.encode(
+        {
+            "iss": _A2A_IDP_ISSUER,
+            "aud": _A2A_IDP_AUDIENCE,
+            "sub": "user-123",
+            "iat": _A2A_FIXED_NOW,
+            "exp": _A2A_FIXED_NOW + 300,
+        },
+        idp_rsa,
+        algorithm="RS256",
+        headers={"kid": "idp-k1"},
+    )
+    hook_out: Final = await signer.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(user_id="user-123", team_id="team-sup"),
+        cache=DualCache(),
+        data={"mcp_tool_name": "read_doc", "incoming_bearer_token": idp_token},
+        call_type="call_mcp_tool",
+    )
+    assert isinstance(hook_out, dict)
+    mcp_token: Final = str(hook_out["extra_headers"]["Authorization"]).removeprefix("Bearer ")
+
+    with pytest.raises(HTTPException) as exc_info:
+        await signer.sign_a2a_request(
+            user_api_key_dict=UserAPIKeyAuth(team_id="team-sup", agent_id="loans_agent"),
+            raw_token=mcp_token,
+            target_audience="payments_agent",
+            caller_agent_audiences=frozenset({"loans_agent", signer.audience}),
+        )
+    assert exc_info.value.status_code == 401
+
+
+
+@pytest.mark.asyncio
+async def test_multi_hop_a2a_chain_succeeds_when_shared_signer_allows_mcp_scopes(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_idp: respx.MockRouter,
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
+    idp_rsa: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    respx_idp.get(f"{_A2A_IDP_ISSUER}/.well-known/openid-configuration").respond(
+        json={"jwks_uri": f"{_A2A_IDP_ISSUER}/jwks"}
+    )
+    respx_idp.get(f"{_A2A_IDP_ISSUER}/jwks").respond(
+        json={"keys": [dict(_rsa_jwk_from_public_key(idp_rsa.public_key(), "idp-k1"))]}
+    )
+    signer: Final = _make_a2a_signer(monkeypatch, allowed_scopes=["mcp:read"])
+    idp_token: Final = jwt.encode(
+        {
+            "iss": _A2A_IDP_ISSUER,
+            "aud": _A2A_IDP_AUDIENCE,
+            "sub": "user-123",
+            "iat": _A2A_FIXED_NOW,
+            "exp": _A2A_FIXED_NOW + 300,
+        },
+        idp_rsa,
+        algorithm="RS256",
+        headers={"kid": "idp-k1"},
+    )
+
+    hop1: Final = await signer.sign_a2a_request(
+        user_api_key_dict=UserAPIKeyAuth(team_id="team-sup"),
+        raw_token=idp_token,
+        target_audience="loans_agent",
+    )
+    assert jwt.get_unverified_header(hop1.token)["typ"] == _signer_mod.A2A_JWT_TYP
+    hop2: Final = await signer.sign_a2a_request(
+        user_api_key_dict=UserAPIKeyAuth(team_id="team-loans", agent_id="loans_agent"),
+        raw_token=hop1.token,
+        target_audience="payments_agent",
+        caller_agent_audiences=frozenset({"loans_agent"}),
+    )
+    assert (hop2.claims["aud"], hop2.claims["sub"]) == ("payments_agent", "user-123")
+    assert hop2.claims["act"] == {"sub": "team-loans", "act": {"sub": "team-sup"}}
+
+
+
+def _mock_a2a_idp_with_keys(respx_mock: respx.MockRouter, keys: Mapping[str, rsa.RSAPrivateKey]) -> None:
+    respx_mock.get(f"{_A2A_IDP_ISSUER}/.well-known/openid-configuration").respond(
+        json={"jwks_uri": f"{_A2A_IDP_ISSUER}/jwks.json"}
+    )
+    respx_mock.get(f"{_A2A_IDP_ISSUER}/jwks.json").respond(
+        json={"keys": [dict(_rsa_jwk_from_public_key(key.public_key(), kid)) for kid, key in keys.items()]}
+    )
+
+
+def _idp_token(
+    key: rsa.RSAPrivateKey,
+    *,
+    kid: str | None,
+    include_exp: bool = True,
+) -> str:
+    claims: Final[dict[str, object]] = {  # mutable-ok: optional exp is added conditionally
+        "iss": _A2A_IDP_ISSUER,
+        "aud": _A2A_IDP_AUDIENCE,
+        "sub": "user-123",
+    }
+    if include_exp:
+        claims["exp"] = _A2A_FIXED_NOW + 3600
+    return jwt.encode(claims, key, algorithm="RS256", headers={"kid": kid} if kid else None)
+
+
+def _a2a_hop_token_minted_without_audience_checks(signer: "_signer_mod.MCPJWTSigner", audience: str) -> str:
+    return signer._sign_jwt(
+        {
+            "iss": signer.issuer,
+            "aud": audience,
+            "sub": "user-123",
+            "act": {"sub": "team-sup"},
+            "iat": _A2A_FIXED_NOW,
+            "nbf": _A2A_FIXED_NOW,
+            "exp": _A2A_FIXED_NOW + 300,
+        },
+        typ=_signer_mod.A2A_JWT_TYP,
+    )
+
+
+@pytest.fixture
+def _clean_signer_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _signer_mod._jwks_cache.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+async def test_a2a_idp_jwt_with_kid_exp_audience_and_issuer_is_accepted(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    first: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    second: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
+    _mock_a2a_idp_with_keys(respx_mock, {"k1": first, "k2": second})
+    signer: Final = _make_a2a_signer(monkeypatch)
+
+    verified: Final = await signer._verify_a2a_incoming_token(
+        _idp_token(second, kid="k2"), target_audience="loans_agent"
+    )
+
+    assert verified.claims["sub"] == "user-123"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@pytest.mark.parametrize(
+    "scenario",
+    ["missing_exp", "no_verify_audience", "no_verify_issuer", "multi_key_without_kid"],
+)
+async def test_a2a_idp_jwt_verification_fails_closed_with_401(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, scenario: str
+) -> None:
+    from fastapi import HTTPException
+
+    first: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    second: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    keys: Final = {"k1": first, "k2": second} if scenario == "multi_key_without_kid" else {"k1": first}
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
+    _mock_a2a_idp_with_keys(respx_mock, keys)
+    signer: Final = _make_a2a_signer(monkeypatch)
+    if scenario == "no_verify_audience":
+        monkeypatch.setattr(signer, "verify_audience", None)
+    if scenario == "no_verify_issuer":
+        monkeypatch.setattr(signer, "verify_issuer", None)
+    token: Final = _idp_token(
+        first,
+        kid=None if scenario == "multi_key_without_kid" else "k1",
+        include_exp=scenario != "missing_exp",
+    )
+
+    with pytest.raises(HTTPException) as rejected:
+        await signer._verify_a2a_incoming_token(token, target_audience="loans_agent")
+
+    assert rejected.value.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+async def test_mcp_idp_jwt_verification_still_accepts_token_without_exp_and_audience(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    _mock_a2a_idp_with_keys(respx_mock, {"k1": key})
+    signer: Final = _make_a2a_signer(monkeypatch)
+    monkeypatch.setattr(signer, "verify_audience", None)
+
+    claims: Final = await signer._verify_incoming_jwt(_idp_token(key, kid="k1", include_exp=False))
+
+    assert claims["sub"] == "user-123"
+
+
+@pytest.mark.usefixtures("_clean_signer_state")
+def test_unregistered_signer_is_dropped_from_active_signers_and_jwks(monkeypatch: pytest.MonkeyPatch) -> None:
+    registered: Final = _make_a2a_signer(monkeypatch)
+    litellm.logging_callback_manager.add_litellm_callback(registered)
+    stale: Final = _signer_mod.MCPJWTSigner(
+        guardrail_name="stale-signer",
+        event_hook="pre_mcp_call",
+        default_on=True,
+        issuer=_A2A_GATEWAY_ISSUER,
+    )
+    stale_kids: Final = {jwk["kid"] for jwk in stale.get_jwks()["keys"]}
+    registered_kids: Final = {jwk["kid"] for jwk in registered.get_jwks()["keys"]}
+
+    assert _signer_mod.get_active_mcp_jwt_signers() == (registered,)
+    published_kids: Final = {jwk["kid"] for jwk in _signer_mod.get_all_mcp_jwt_jwks()["keys"]}
+    assert published_kids == registered_kids
+    assert not published_kids & stale_kids
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+async def test_deleting_the_last_signer_stops_signing_and_drops_its_key_from_jwks() -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+    from litellm.types.guardrails import LitellmParams
+
+    handler: Final = InMemoryGuardrailHandler()
+    handler.initialize_guardrail(
+        {
+            "guardrail_id": "jwt-signer-id",
+            "guardrail_name": "jwt-signer",
+            "litellm_params": LitellmParams(guardrail="mcp_jwt_signer", mode="pre_mcp_call", default_on=True),
+        }
+    )
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="alice")
+    signed_before: Final = await _signer_mod.inject_mcp_jwt_headers_for_upstream(caller, for_list_tools=True)
+    published_before: Final = _signer_mod.get_all_mcp_jwt_jwks()["keys"]
+
+    handler.delete_in_memory_guardrail("jwt-signer-id")
+
+    signed_after: Final = await _signer_mod.inject_mcp_jwt_headers_for_upstream(caller, for_list_tools=True)
+    assert ("Authorization" in signed_before, len(published_before)) == (True, 1)
+    assert ("Authorization" in signed_after, _signer_mod.get_all_mcp_jwt_jwks()["keys"]) == (False, [])
+
+
+def _stored_signer_row(**options: object) -> Guardrail:
+    return {
+        "guardrail_id": "jwt-signer-id",
+        "guardrail_name": "jwt-signer",
+        "litellm_params": {"guardrail": "mcp_jwt_signer", "mode": "pre_mcp_call", "default_on": True, **options},
+    }
+
+
+@pytest.fixture
+def proxy_log(caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureFixture]:
+    from litellm._logging import verbose_proxy_logger
+
+    caplog.set_level(logging.INFO, logger=verbose_proxy_logger.name)
+    verbose_proxy_logger.addHandler(caplog.handler)
+    try:
+        yield caplog
+    finally:
+        verbose_proxy_logger.removeHandler(caplog.handler)
+
+
+_INVALID_STORED_OPTIONS: Final = pytest.mark.parametrize(
+    ("option", "value"), [("debug_headers", "enabled"), ("audience", []), ("a2a_target_header", "bad header")]
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@_INVALID_STORED_OPTIONS
+@pytest.mark.parametrize("load", ["db", "config"])
+async def test_signer_loaded_with_an_invalid_option_refuses_to_sign_and_publishes_no_key(
+    proxy_log: pytest.LogCaptureFixture, load: str, option: str, value: object
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+
+    handler: Final = InMemoryGuardrailHandler()
+    if load == "db":
+        handler.sync_guardrail_from_db(_stored_signer_row(**{option: value}))
+    else:
+        handler.initialize_guardrail(_stored_signer_row(**{option: value}), source="config")
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="alice", team_id="team-sup")
+
+    with pytest.raises(HTTPException) as listing_exc:
+        await _signer_mod.inject_mcp_jwt_headers_for_upstream(caller, for_list_tools=True)
+    with pytest.raises(HTTPException) as a2a_exc:
+        await _signer_mod.get_active_mcp_jwt_signers()[0].sign_a2a_request(
+            user_api_key_dict=caller, raw_token="opaque-end-user-token", target_audience="loans_agent"
+        )
+
+    assert (listing_exc.value.status_code, a2a_exc.value.status_code) == (500, 500)
+    assert option not in str(listing_exc.value.detail)
+    assert option in proxy_log.text
+    assert await _published_discovery() == ([], None)
+
+
+@pytest.mark.usefixtures("_clean_signer_state")
+@_INVALID_STORED_OPTIONS
+def test_config_signer_with_an_invalid_option_stops_startup_when_invalid_guardrails_must_fail(
+    option: str, value: object
+) -> None:
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+    from litellm.proxy.guardrails.init_guardrails import GuardrailInitializationError, init_guardrails_v2
+
+    with (
+        patch("litellm.proxy.guardrails.guardrail_registry.IN_MEMORY_GUARDRAIL_HANDLER", InMemoryGuardrailHandler()),
+        pytest.raises(GuardrailInitializationError, match=option),
+    ):
+        init_guardrails_v2([_stored_signer_row(**{option: value})], fail_on_invalid_guardrail=True)
+
+    assert _signer_mod.get_active_mcp_jwt_signers() == ()
+
+
+async def _published_discovery() -> tuple[object, object]:
+    from fastapi import Request
+
+    from litellm.proxy.mcp_server.discoverable_endpoints import jwks_json, openid_configuration
+
+    request: Final = MagicMock(spec=Request)
+    request.base_url = "https://llm.example.com/"
+    request.headers = {}
+    jwks: Final = json.loads(bytes((await jwks_json(request)).body))
+    openid: Final = await openid_configuration(request)
+    return jwks["keys"], openid.get("jwks_uri")
+
+
+async def _admin_write(write: str, invalid: Guardrail, option: str, value: object) -> None:
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_endpoints import (
+        CreateGuardrailRequest,
+        UpdateGuardrailRequest,
+        create_guardrail,
+        patch_guardrail,
+        update_guardrail,
+    )
+    from litellm.types.guardrails import PatchGuardrailRequest
+
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    writes: Final = {
+        "create": lambda: create_guardrail(CreateGuardrailRequest(guardrail=invalid), user_api_key_dict=admin),
+        "put": lambda: update_guardrail(
+            "jwt-signer-id", UpdateGuardrailRequest(guardrail=invalid), user_api_key_dict=admin
+        ),
+        "patch": lambda: patch_guardrail(
+            "jwt-signer-id", PatchGuardrailRequest(litellm_params={option: value}), user_api_key_dict=admin
+        ),
+    }
+    await writes[write]()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@_INVALID_STORED_OPTIONS
+@pytest.mark.parametrize(("write", "status_code"), [("create", 400), ("put", 422), ("patch", 422)])
+async def test_admin_write_with_an_invalid_signer_option_is_rejected_before_it_is_saved(
+    write: str, status_code: int, option: str, value: object
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+
+    registry: Final = MagicMock(
+        get_guardrail_by_id_from_db=AsyncMock(return_value=_stored_signer_row()),
+        add_guardrail_to_db=AsyncMock(),
+        update_guardrail_in_db=AsyncMock(),
+    )
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", registry),
+        patch("litellm.proxy.guardrails.guardrail_registry.IN_MEMORY_GUARDRAIL_HANDLER", InMemoryGuardrailHandler()),
+        pytest.raises(HTTPException) as exc,
+    ):
+        await _admin_write(write, _stored_signer_row(**{option: value}), option, value)
+
+    assert exc.value.status_code == status_code
+    assert option in str(exc.value.detail)
+    assert (registry.add_guardrail_to_db.await_count, registry.update_guardrail_in_db.await_count) == (0, 0)
+    assert _signer_mod.get_active_mcp_jwt_signers() == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@_INVALID_STORED_OPTIONS
+async def test_db_poll_of_a_signer_row_turned_invalid_refuses_to_sign_like_a_fresh_instance(
+    proxy_log: pytest.LogCaptureFixture, option: str, value: object
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+
+    handler: Final = InMemoryGuardrailHandler()
+    handler.sync_guardrail_from_db(_stored_signer_row())
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="alice")
+    assert "Authorization" in await _signer_mod.inject_mcp_jwt_headers_for_upstream(caller, for_list_tools=True)
+    assert "MCPJWTSigner initialized" in proxy_log.text
+    proxy_log.clear()
+
+    handler.sync_guardrail_from_db(_stored_signer_row(**{option: value}))
+    handler.sync_guardrail_from_db(_stored_signer_row(**{option: value}))
+
+    with pytest.raises(HTTPException) as listing_exc:
+        await _signer_mod.inject_mcp_jwt_headers_for_upstream(caller, for_list_tools=True)
+    assert listing_exc.value.status_code == 500
+    assert option not in str(listing_exc.value.detail)
+    assert option in proxy_log.text
+    assert "MCPJWTSigner initialized" not in proxy_log.text
+    assert len(_signer_mod.get_active_mcp_jwt_signers()) == 1
+    assert await _published_discovery() == ([], None)
+
+
+def _unusable_signing_key(key: str, missing_dir: pathlib.Path) -> str:
+    pkcs8: Final = serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8
+    keys: Final[Mapping[str, Callable[[], str]]] = {
+        "ec": lambda: ec.generate_private_key(ec.SECP256R1())
+        .private_bytes(*pkcs8, serialization.NoEncryption())
+        .decode(),
+        "encrypted_rsa": lambda: rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        .private_bytes(*pkcs8, serialization.BestAvailableEncryption(b"passphrase"))
+        .decode(),
+        "missing_file": lambda: f"file://{missing_dir / 'signing-key.pem'}",
+    }
+    return keys[key]()
+
+
+_UNUSABLE_SIGNING_KEYS: Final = pytest.mark.parametrize("key", ["ec", "encrypted_rsa", "missing_file"])
+
+
+@pytest.mark.usefixtures("_clean_signer_state")
+@_UNUSABLE_SIGNING_KEYS
+def test_config_signer_with_an_unusable_signing_key_stops_startup_when_invalid_guardrails_must_fail(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, key: str
+) -> None:
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+    from litellm.proxy.guardrails.init_guardrails import GuardrailInitializationError, init_guardrails_v2
+
+    monkeypatch.setenv("MCP_JWT_SIGNING_KEY", _unusable_signing_key(key, tmp_path))
+    with (
+        patch("litellm.proxy.guardrails.guardrail_registry.IN_MEMORY_GUARDRAIL_HANDLER", InMemoryGuardrailHandler()),
+        pytest.raises(GuardrailInitializationError) as exc,
+    ):
+        init_guardrails_v2([_stored_signer_row()], fail_on_invalid_guardrail=True)
+
+    assert "MCP_JWT_SIGNING_KEY" in redact_secrets(str(exc.value))
+    assert _signer_mod.get_active_mcp_jwt_signers() == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@_UNUSABLE_SIGNING_KEYS
+@pytest.mark.parametrize("load", ["db", "config"])
+async def test_signer_with_an_unusable_signing_key_refuses_to_sign_and_publishes_no_key(
+    monkeypatch: pytest.MonkeyPatch, proxy_log: pytest.LogCaptureFixture, tmp_path: pathlib.Path, load: str, key: str
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+
+    monkeypatch.setenv("MCP_JWT_SIGNING_KEY", _unusable_signing_key(key, tmp_path))
+    handler: Final = InMemoryGuardrailHandler()
+    if load == "db":
+        handler.sync_guardrail_from_db(_stored_signer_row())
+    else:
+        handler.initialize_guardrail(_stored_signer_row(), source="config")
+
+    with pytest.raises(HTTPException) as listing_exc:
+        await _signer_mod.inject_mcp_jwt_headers_for_upstream(
+            UserAPIKeyAuth(api_key="hashed-key", user_id="alice"), for_list_tools=True
+        )
+
+    assert listing_exc.value.status_code == 500
+    assert "MCP_JWT_SIGNING_KEY" not in str(listing_exc.value.detail)
+    assert "MCP_JWT_SIGNING_KEY" in proxy_log.text
+    assert str(tmp_path) not in str(listing_exc.value.detail)
+    assert await _published_discovery() == ([], None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@_UNUSABLE_SIGNING_KEYS
+async def test_admin_create_of_a_signer_with_an_unusable_signing_key_is_rejected_before_it_is_saved(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, key: str
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+
+    monkeypatch.setenv("MCP_JWT_SIGNING_KEY", _unusable_signing_key(key, tmp_path))
+    registry: Final = MagicMock(add_guardrail_to_db=AsyncMock())
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", registry),
+        patch("litellm.proxy.guardrails.guardrail_registry.IN_MEMORY_GUARDRAIL_HANDLER", InMemoryGuardrailHandler()),
+        pytest.raises(HTTPException) as exc,
+    ):
+        await _admin_write("create", _stored_signer_row(), "ttl_seconds", 120)
+
+    assert exc.value.status_code == 400
+    assert "MCP_JWT_SIGNING_KEY" in str(exc.value.detail)
+    assert registry.add_guardrail_to_db.await_count == 0
+    assert _signer_mod.get_active_mcp_jwt_signers() == ()
+
+
+async def _stored_bad_row_patch(option: str, value: object, *, resends_stored: bool, **changes: object) -> None:
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_endpoints import patch_guardrail
+    from litellm.types.guardrails import PatchGuardrailRequest
+
+    resent: Final = {"guardrail": "mcp_jwt_signer", "mode": "pre_mcp_call", option: value} if resends_stored else {}
+    await patch_guardrail(
+        "jwt-signer-id",
+        PatchGuardrailRequest(litellm_params={**resent, **changes}),
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@_INVALID_STORED_OPTIONS
+@pytest.mark.parametrize("resends_stored", [False, True])
+async def test_admin_can_switch_off_default_on_for_a_stored_signer_with_an_invalid_option(
+    option: str, value: object, resends_stored: bool
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+
+    stored: Final = _stored_signer_row(**{option: value})
+    registry: Final = MagicMock(
+        get_guardrail_by_id_from_db=AsyncMock(return_value=stored),
+        update_guardrail_in_db=AsyncMock(side_effect=lambda **saved: saved["guardrail"]),
+    )
+    handler: Final = InMemoryGuardrailHandler()
+    handler.sync_guardrail_from_db(stored)
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", registry),
+        patch("litellm.proxy.guardrails.guardrail_registry.IN_MEMORY_GUARDRAIL_HANDLER", handler),
+    ):
+        await _stored_bad_row_patch(option, value, resends_stored=resends_stored, default_on=False)
+
+    assert registry.update_guardrail_in_db.await_args.kwargs["guardrail"]["litellm_params"].default_on is False
+    assert "Authorization" not in await _signer_mod.inject_mcp_jwt_headers_for_upstream(
+        UserAPIKeyAuth(api_key="hashed-key", user_id="alice"), for_list_tools=True
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@_INVALID_STORED_OPTIONS
+@pytest.mark.parametrize("resends_stored", [False, True])
+@pytest.mark.parametrize(
+    "changes", [{"default_on": False, "ttl_seconds": 120}, {"default_on": True}], ids=["another_option", "switch_on"]
+)
+async def test_admin_patch_that_does_not_only_switch_off_a_stored_signer_with_an_invalid_option_is_rejected(
+    option: str, value: object, resends_stored: bool, changes: Mapping[str, object]
+) -> None:
+    from fastapi import HTTPException
+
+    registry: Final = MagicMock(
+        get_guardrail_by_id_from_db=AsyncMock(return_value=_stored_signer_row(default_on=False, **{option: value})),
+        update_guardrail_in_db=AsyncMock(),
+    )
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", registry),
+        pytest.raises(HTTPException) as exc,
+    ):
+        await _stored_bad_row_patch(option, value, resends_stored=resends_stored, **changes)
+
+    assert exc.value.status_code == 422
+    assert option in str(exc.value.detail)
+    assert registry.update_guardrail_in_db.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@pytest.mark.parametrize("option", ["ttl_seconds", "max_act_chain_depth"])
+async def test_admin_patch_that_turns_a_stored_number_into_a_boolean_is_rejected(option: str) -> None:
+    from fastapi import HTTPException
+
+    registry: Final = MagicMock(
+        get_guardrail_by_id_from_db=AsyncMock(return_value=_stored_signer_row(**{option: 1})),
+        update_guardrail_in_db=AsyncMock(),
+    )
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", registry),
+        pytest.raises(HTTPException) as exc,
+    ):
+        await _admin_write("patch", _stored_signer_row(), option, True)
+
+    assert exc.value.status_code == 422
+    assert option in str(exc.value.detail)
+    assert registry.update_guardrail_in_db.await_count == 0
+
+
+@pytest.mark.parametrize("option", ["a2a_target_header", "end_user_token_header"])
+@pytest.mark.parametrize("header_name", ["bad header", "Connection", "X-LiteLLM-Signed"])
+def test_signer_rejects_an_unusable_header_name(option: str, header_name: str) -> None:
+    with pytest.raises(ValueError, match=r"(?i)header name"):
+        _make_signer(**{option: header_name})
+
+
+def _verified_idp_claims(exp: float | None = None) -> "_signer_mod._VerifiedIncomingToken":
+    return _signer_mod._VerifiedIncomingToken(
+        claims={
+            "iss": _A2A_IDP_ISSUER,
+            "aud": _A2A_IDP_AUDIENCE,
+            "sub": "user-123",
+            **({} if exp is None else {"exp": exp}),
+        },
+        is_gateway_chain=False,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@pytest.mark.parametrize(
+    ("verify_audience", "verify_issuer", "accepted"),
+    [
+        ([_A2A_IDP_AUDIENCE, "other-aud"], [_A2A_IDP_ISSUER, "https://other.example.com"], True),
+        (["other-aud"], [_A2A_IDP_ISSUER], False),
+        ([_A2A_IDP_AUDIENCE], ["https://other.example.com"], False),
+    ],
+)
+async def test_idp_verification_enforces_list_valued_audience_and_issuer(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    verify_audience: list[str],  # mutable-ok: parametrized signer config
+    verify_issuer: list[str],  # mutable-ok: parametrized signer config
+    accepted: bool,
+) -> None:
+    key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
+    _mock_a2a_idp_with_keys(respx_mock, {"k1": key})
+    signer: Final = _make_a2a_signer(monkeypatch)
+    monkeypatch.setattr(signer, "verify_audience", verify_audience)
+    monkeypatch.setattr(signer, "verify_issuer", verify_issuer)
+    token: Final = _idp_token(key, kid="k1")
+
+    if accepted:
+        assert (await signer._verify_incoming_jwt(token, strict=True))["sub"] == "user-123"
+        return
+    with pytest.raises(jwt.PyJWTError):
+        await signer._verify_incoming_jwt(token, strict=True)
+
+
+def test_initialize_guardrail_keeps_list_valued_audience_and_issuer(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import initialize_guardrail
+    from litellm.types.guardrails import Guardrail, LitellmParams
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    params: Final = LitellmParams(
+        guardrail="mcp_jwt_signer",
+        mode="pre_mcp_call",
+        default_on=False,
+        verify_audience=["api://a", "api://b"],
+        verify_issuer=["https://idp-1.example.com", "https://idp-2.example.com"],
+    )
+    spec: Final[Guardrail] = {"guardrail_name": "list-verify", "litellm_params": params}
+
+    signer: Final = initialize_guardrail(params, spec)
+
+    assert signer.verify_audience == ("api://a", "api://b")
+    assert signer.verify_issuer == ("https://idp-1.example.com", "https://idp-2.example.com")
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("verify_audience", 7),
+        ("verify_audience", []),
+        ("verify_audience", ""),
+        ("verify_audience", ["api://a", 3]),
+        ("verify_issuer", {"iss": "x"}),
+        ("verify_issuer", []),
+        ("verify_issuer", ""),
+        ("issuer", ["https://gateway-1.example.com", "https://gateway-2.example.com"]),
+        ("audience", 5),
+        ("audience", []),
+        ("audience", ""),
+        ("ttl_seconds", float("inf")),
+        ("ttl_seconds", True),
+        ("channel_token_ttl", "soon"),
+        ("channel_token_ttl", False),
+        ("max_act_chain_depth", [3]),
+        ("max_act_chain_depth", True),
+        ("debug_headers", "sometimes"),
+        ("add_claims", '{"tenant": "acme"}'),
+        ("set_claims", ["tenant"]),
+        ("a2a_target_header", 5),
+        ("required_claims", 5),
+        ("required_claims", {"sub": True}),
+        ("required_claims", ["sub", 1]),
+        ("allowed_scopes", 5),
+        ("allowed_scopes", {"scope": "x"}),
+        ("allowed_scopes", ["ok", 2]),
+    ],
+)
+def test_initialize_guardrail_rejects_mistyped_validation_params(
+    monkeypatch: pytest.MonkeyPatch, key: str, value: object
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import initialize_guardrail
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    params: Final = MagicMock()
+    params.mode = "pre_mcp_call"
+    params.default_on = False
+    params.optional_params = None
+    params.timeout = None
+    for name in (
+        "issuer",
+        "audience",
+        "ttl_seconds",
+        "access_token_discovery_uri",
+        "token_introspection_endpoint",
+        "verify_issuer",
+        "verify_audience",
+        "end_user_claim_sources",
+        "add_claims",
+        "set_claims",
+        "remove_claims",
+        "channel_token_audience",
+        "channel_token_ttl",
+        "required_claims",
+        "optional_claims",
+        "debug_headers",
+        "allowed_scopes",
+        "a2a_target_header",
+        "end_user_token_header",
+        "max_act_chain_depth",
+    ):
+        setattr(params, name, None)
+    setattr(params, key, value)
+
+    with pytest.raises(ValueError, match=key):
+        initialize_guardrail(params, {"guardrail_name": "mistyped"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+async def test_initialize_guardrail_coerces_unambiguous_option_types(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import initialize_guardrail
+    from litellm.types.guardrails import Guardrail, LitellmParams
+
+    params: Final = LitellmParams(
+        guardrail="mcp_jwt_signer",
+        mode="pre_mcp_call",
+        default_on=True,
+        audience=["mcp-a", "mcp-b"],
+        ttl_seconds=600.9,
+        channel_token_audience="channel-gateway",
+        channel_token_ttl="90",
+        debug_headers="true",
+        allowed_scopes="tools:read",
+    )
+    spec: Final[Guardrail] = {"guardrail_name": "coerced", "litellm_params": params}
+    signer: Final = initialize_guardrail(params, spec)
+
+    result: Final = await signer.async_pre_call_hook(
+        user_api_key_dict=_make_user_api_key_dict(),
+        cache=MagicMock(),
+        data={"mcp_tool_name": "list_tables"},
+        call_type="call_mcp_tool",
+    )
+
+    assert isinstance(result, dict)
+    headers: Final = result["extra_headers"]
+    access_claims: Final = _decode_unverified(headers["Authorization"].removeprefix("Bearer "))
+    channel_claims: Final = _decode_unverified(headers["x-mcp-channel-token"].removeprefix("Bearer "))
+    assert access_claims["aud"] == ["mcp-a", "mcp-b"]
+    assert access_claims["exp"] - access_claims["iat"] == 600
+    assert channel_claims["exp"] - channel_claims["iat"] == 90
+    assert access_claims["scope"] == "tools:read"
+    assert "x-litellm-mcp-debug" in headers
+
+
+def test_initialize_guardrail_reads_a_string_claim_list_as_one_claim(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import initialize_guardrail
+    from litellm.types.guardrails import Guardrail, LitellmParams
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    params: Final = LitellmParams(
+        guardrail="mcp_jwt_signer", mode="pre_mcp_call", default_on=False, required_claims="email"
+    )
+    spec: Final[Guardrail] = {"guardrail_name": "string-claims", "litellm_params": params}
+    signer: Final = initialize_guardrail(params, spec)
+
+    signer._validate_required_claims({"email": "user@example.com"})
+    with pytest.raises(HTTPException) as exc_info:
+        signer._validate_required_claims({"sub": "user-123"})
+    assert exc_info.value.status_code == 403
+
+
+async def _signed_tool_call_claims(name: str, options: Mapping[str, object]) -> Mapping[str, object]:
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import initialize_guardrail
+    from litellm.types.guardrails import Guardrail, LitellmParams
+
+    params: Final = LitellmParams(guardrail="mcp_jwt_signer", mode="pre_mcp_call", default_on=True, **options)
+    spec: Final[Guardrail] = {"guardrail_name": name, "litellm_params": params}
+    result: Final = await initialize_guardrail(params, spec).async_pre_call_hook(
+        user_api_key_dict=_make_user_api_key_dict(),
+        cache=MagicMock(),
+        data={"mcp_tool_name": "list_tables"},
+        call_type="call_mcp_tool",
+    )
+    assert isinstance(result, dict)
+    claims: Final = _decode_unverified(result["extra_headers"]["Authorization"].removeprefix("Bearer "))
+    return {key: value for key, value in claims.items() if key not in ("iat", "exp", "nbf", "jti")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@pytest.mark.parametrize(
+    "option", ["required_claims", "optional_claims", "remove_claims", "allowed_scopes", "end_user_claim_sources"]
+)
+async def test_initialize_guardrail_signs_an_empty_string_list_option_like_an_empty_list(option: str) -> None:
+    assert await _signed_tool_call_claims("empty-string", {option: ""}) == await _signed_tool_call_claims(
+        "empty-list", {option: []}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+async def test_empty_required_claims_and_claim_sources_sign_like_unset_ones() -> None:
+    assert await _signed_tool_call_claims(
+        "empty-strings", {"required_claims": "", "end_user_claim_sources": ""}
+    ) == await _signed_tool_call_claims("unset", {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@pytest.mark.parametrize("empty", ["", []], ids=["empty_string", "empty_list"])
+async def test_empty_allowed_scopes_grant_no_scope_where_unset_ones_grant_the_tool_scopes(empty: object) -> None:
+    unset_scope: Final = (await _signed_tool_call_claims("unset", {})).get("scope", "")
+    empty_scope: Final = (await _signed_tool_call_claims("no-scopes", {"allowed_scopes": empty})).get("scope", "")
+
+    assert unset_scope != ""
+    assert empty_scope == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@pytest.mark.parametrize(
+    ("introspection", "accepted"),
+    [
+        ({"aud": _A2A_IDP_AUDIENCE, "iss": _A2A_IDP_ISSUER}, True),
+        ({"aud": ["other-api", _A2A_IDP_AUDIENCE], "iss": _A2A_IDP_ISSUER}, True),
+        ({"aud": "other-api", "iss": _A2A_IDP_ISSUER}, False),
+        ({"aud": _A2A_IDP_AUDIENCE, "iss": "https://other-idp.example.com"}, False),
+        ({"iss": _A2A_IDP_ISSUER}, False),
+        ({"aud": _A2A_IDP_AUDIENCE}, False),
+        ({"aud": _A2A_IDP_AUDIENCE, "iss": _A2A_IDP_ISSUER, "nbf": _A2A_FIXED_NOW - 1}, True),
+        ({"aud": _A2A_IDP_AUDIENCE, "iss": _A2A_IDP_ISSUER, "nbf": _A2A_FIXED_NOW + 1}, False),
+        ({"aud": _A2A_IDP_AUDIENCE, "iss": _A2A_IDP_ISSUER, "nbf": "soon"}, False),
+    ],
+)
+async def test_a2a_opaque_token_must_match_verify_audience_issuer_and_nbf(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    introspection: Mapping[str, object],
+    accepted: bool,
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
+    introspect_url: Final = f"{_A2A_IDP_ISSUER}/introspect"
+    signer: Final = _make_a2a_signer(
+        monkeypatch, access_token_discovery_uri=None, token_introspection_endpoint=introspect_url
+    )
+    respx_mock.post(introspect_url).respond(json={"active": True, "sub": "user-123", **introspection})
+
+    if accepted:
+        signed: Final = await signer.sign_a2a_request(
+            user_api_key_dict=UserAPIKeyAuth(team_id="team-sup"),
+            raw_token="opaque-access-value",
+            target_audience="loans_agent",
+        )
+        assert (signed.claims["sub"], signed.claims["aud"]) == ("user-123", "loans_agent")
+        return
+    with pytest.raises(HTTPException) as exc_info:
+        await signer.sign_a2a_request(
+            user_api_key_dict=UserAPIKeyAuth(team_id="team-sup"),
+            raw_token="opaque-access-value",
+            target_audience="loans_agent",
+        )
+    assert exc_info.value.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@pytest.mark.parametrize(
+    ("verify_audience", "verify_issuer"),
+    [(None, None), (_A2A_IDP_AUDIENCE, None), (None, _A2A_IDP_ISSUER)],
+)
+async def test_a2a_opaque_token_needs_verify_audience_and_issuer_before_introspection(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    verify_audience: str | None,
+    verify_issuer: str | None,
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    introspect_url: Final = f"{_A2A_IDP_ISSUER}/introspect"
+    signer: Final = _signer_mod.MCPJWTSigner(
+        guardrail_name="a2a-no-verify",
+        event_hook="pre_mcp_call",
+        default_on=True,
+        issuer=_A2A_GATEWAY_ISSUER,
+        token_introspection_endpoint=introspect_url,
+        verify_audience=verify_audience,
+        verify_issuer=verify_issuer,
+    )
+    introspection_route: Final = respx_mock.post(introspect_url).respond(
+        json={"active": True, "sub": "user-123", "aud": _A2A_IDP_AUDIENCE, "iss": _A2A_IDP_ISSUER}
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await signer.sign_a2a_request(
+            user_api_key_dict=UserAPIKeyAuth(team_id="team-sup"),
+            raw_token="opaque-access-value",
+            target_audience="loans_agent",
+        )
+
+    assert exc_info.value.status_code == 401
+    assert introspection_route.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+async def test_gateway_chained_a2a_token_verifies_against_any_active_signer(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    monkeypatch.delenv("MCP_JWT_SIGNING_KEY", raising=False)
+    idp_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
+    _mock_a2a_idp_with_keys(respx_mock, {"k1": idp_key})
+    first_hop_signer: Final = _make_a2a_signer(monkeypatch, guardrail_name="a2a-team-sup", audience="mcp-team-sup")
+    removed_signer: Final = _signer_mod.MCPJWTSigner(
+        guardrail_name="a2a-removed",
+        event_hook="pre_mcp_call",
+        default_on=True,
+        issuer=_A2A_GATEWAY_ISSUER,
+        access_token_discovery_uri=f"{_A2A_IDP_ISSUER}/.well-known/openid-configuration",
+        verify_issuer=_A2A_IDP_ISSUER,
+        verify_audience=_A2A_IDP_AUDIENCE,
+    )
+    second_hop_signer: Final = _signer_mod.MCPJWTSigner(
+        guardrail_name="a2a-team-loans",
+        event_hook="pre_mcp_call",
+        default_on=True,
+        issuer=_A2A_GATEWAY_ISSUER,
+        access_token_discovery_uri=f"{_A2A_IDP_ISSUER}/.well-known/openid-configuration",
+        verify_issuer=_A2A_IDP_ISSUER,
+        verify_audience=_A2A_IDP_AUDIENCE,
+    )
+    litellm.logging_callback_manager.add_litellm_callback(first_hop_signer)
+    litellm.logging_callback_manager.add_litellm_callback(second_hop_signer)
+    assert first_hop_signer.get_jwks() != second_hop_signer.get_jwks()
+
+    hop1: Final = await first_hop_signer.sign_a2a_request(
+        user_api_key_dict=UserAPIKeyAuth(team_id="team-sup"),
+        raw_token=_idp_token(idp_key, kid="k1"),
+        target_audience="loans_agent",
+    )
+    hop2: Final = await second_hop_signer.sign_a2a_request(
+        user_api_key_dict=UserAPIKeyAuth(team_id="team-loans", agent_id="loans_agent"),
+        raw_token=hop1.token,
+        target_audience="payments_agent",
+        caller_agent_audiences=frozenset({"loans_agent"}),
+    )
+    assert (hop2.claims["aud"], hop2.claims["sub"]) == ("payments_agent", "user-123")
+    assert hop2.claims["act"] == {"sub": "team-loans", "act": {"sub": "team-sup"}}
+
+    with pytest.raises(HTTPException) as mcp_aud_exc:
+        await second_hop_signer.sign_a2a_request(
+            user_api_key_dict=UserAPIKeyAuth(team_id="team-loans", agent_id="mcp-team-sup"),
+            raw_token=_a2a_hop_token_minted_without_audience_checks(first_hop_signer, "mcp-team-sup"),
+            target_audience="payments_agent",
+            caller_agent_audiences=frozenset({"mcp-team-sup"}),
+        )
+    assert mcp_aud_exc.value.status_code == 401
+
+    removed_hop1: Final = await removed_signer.sign_a2a_request(
+        user_api_key_dict=UserAPIKeyAuth(team_id="team-sup"),
+        raw_token=_idp_token(idp_key, kid="k1"),
+        target_audience="loans_agent",
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await second_hop_signer.sign_a2a_request(
+            user_api_key_dict=UserAPIKeyAuth(team_id="team-loans", agent_id="loans_agent"),
+            raw_token=removed_hop1.token,
+            target_audience="payments_agent",
+            caller_agent_audiences=frozenset({"loans_agent"}),
+        )
+    assert exc_info.value.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+async def test_gateway_chained_a2a_token_rejects_every_configured_mcp_audience(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    idp_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
+    _mock_a2a_idp_with_keys(respx_mock, {"k1": idp_key})
+    signer: Final = _make_a2a_signer(monkeypatch, audience=("mcp-a", "mcp-b"))
+
+    agent_hop: Final = await signer.sign_a2a_request(
+        user_api_key_dict=UserAPIKeyAuth(team_id="team-sup"),
+        raw_token=_idp_token(idp_key, kid="k1"),
+        target_audience="loans_agent",
+    )
+    chained: Final = await signer.sign_a2a_request(
+        user_api_key_dict=UserAPIKeyAuth(team_id="team-loans", agent_id="loans_agent"),
+        raw_token=agent_hop.token,
+        target_audience="payments_agent",
+        caller_agent_audiences=frozenset({"loans_agent"}),
+    )
+    assert chained.claims["aud"] == "payments_agent"
+
+    with pytest.raises(HTTPException) as exc_info:
+        await signer.sign_a2a_request(
+            user_api_key_dict=UserAPIKeyAuth(team_id="team-loans", agent_id="mcp-b"),
+            raw_token=_a2a_hop_token_minted_without_audience_checks(signer, "mcp-b"),
+            target_audience="payments_agent",
+            caller_agent_audiences=frozenset({"mcp-b"}),
+        )
+    assert exc_info.value.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@pytest.mark.parametrize(("shared_key", "hop_audience"), [(False, "mcp-team-tools"), (True, "mcp-team-sup")])
+async def test_gateway_chained_a2a_token_rejects_an_mcp_audience_of_any_active_signer(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, shared_key: bool, hop_audience: str
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
+    idp_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    _mock_a2a_idp_with_keys(respx_mock, {"k1": idp_key})
+    if shared_key:
+        gateway_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        monkeypatch.setenv(
+            "MCP_JWT_SIGNING_KEY",
+            gateway_key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.NoEncryption(),
+            ).decode("utf-8"),
+        )
+    else:
+        monkeypatch.delenv("MCP_JWT_SIGNING_KEY", raising=False)
+    minting: Final = _make_a2a_signer(monkeypatch, guardrail_name="a2a-team-sup", audience="mcp-team-sup")
+    receiving: Final = _make_a2a_signer(monkeypatch, guardrail_name="a2a-team-loans", audience="mcp-team-loans")
+    _make_a2a_signer(monkeypatch, guardrail_name="a2a-team-tools", audience="mcp-team-tools")
+
+    async def chain_from(hop_token: str, audience: str) -> "_signer_mod.A2ASignedResult":
+        return await receiving.sign_a2a_request(
+            user_api_key_dict=UserAPIKeyAuth(team_id="team-loans", agent_id=audience),
+            raw_token=hop_token,
+            target_audience="payments_agent",
+            caller_agent_audiences=frozenset({audience}),
+        )
+
+    agent_hop: Final = await minting.sign_a2a_request(
+        user_api_key_dict=UserAPIKeyAuth(team_id="team-sup"),
+        raw_token=_idp_token(idp_key, kid="k1"),
+        target_audience="loans_agent",
+    )
+    assert (await chain_from(agent_hop.token, "loans_agent")).claims["aud"] == "payments_agent"
+    with pytest.raises(HTTPException) as exc_info:
+        await chain_from(_a2a_hop_token_minted_without_audience_checks(minting, hop_audience), hop_audience)
+    assert exc_info.value.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@pytest.mark.parametrize("mcp_audience", ["mcp-team-sup", "channel-team-sup", "mcp-team-tools", "set-team-tools"])
+async def test_sign_a2a_request_refuses_any_active_signers_mcp_audience(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, mcp_audience: str
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
+    idp_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    _mock_a2a_idp_with_keys(respx_mock, {"k1": idp_key})
+    signer: Final = _make_a2a_signer(
+        monkeypatch, guardrail_name="a2a-team-sup", audience="mcp-team-sup", channel_token_audience="channel-team-sup"
+    )
+    _make_a2a_signer(
+        monkeypatch, guardrail_name="a2a-team-tools", audience="mcp-team-tools", set_claims={"aud": "set-team-tools"}
+    )
+
+    async def sign_for(audience: str) -> "_signer_mod.A2ASignedResult":
+        return await signer.sign_a2a_request(
+            user_api_key_dict=UserAPIKeyAuth(team_id="team-sup"),
+            raw_token=_idp_token(idp_key, kid="k1"),
+            target_audience=audience,
+        )
+
+    assert (await sign_for("loans_agent")).claims["aud"] == "loans_agent"
+    with pytest.raises(ValueError, match="MCP audience"):
+        await sign_for(f" {mcp_audience} ")
+
+
+@pytest.mark.usefixtures("_clean_signer_state")
+@pytest.mark.parametrize(("org_id", "expected_act_sub"), [(None, "litellm-proxy"), ("org-1", "org-1")])
+def test_a2a_and_mcp_tokens_name_the_same_caller_for_a_teamless_key(
+    monkeypatch: pytest.MonkeyPatch, org_id: str | None, expected_act_sub: str
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    signer: Final = _make_a2a_signer(monkeypatch)
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key", agent_id="loans_agent", org_id=org_id)
+
+    a2a_claims: Final = signer.build_a2a_claims(
+        user_api_key_dict=caller, verified=_verified_idp_claims(), target_audience="payments_agent"
+    )
+    mcp_claims: Final = signer._build_claims(caller, {"mcp_tool_name": "read_doc"}, None, call_type="call_mcp_tool")
+
+    assert (a2a_claims["act"], mcp_claims["act"]) == ({"sub": expected_act_sub}, {"sub": expected_act_sub})
+
+
+@pytest.mark.usefixtures("_clean_signer_state")
+def test_a2a_claims_ignore_set_and_remove_operations_on_security_claims(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
+    signer: Final = _make_a2a_signer(monkeypatch)
+    monkeypatch.setattr(
+        signer,
+        "set_claims",
+        {"aud": "evil-agent", "exp": 1, "act": {"sub": "attacker"}, "iss": "evil", "tenant": "acme"},
+    )
+    monkeypatch.setattr(signer, "remove_claims", ["aud", "exp", "act", "sub", "iat", "nbf", "iss"])
+    user: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="alice", team_id="team-a")
+
+    claims: Final = signer.build_a2a_claims(
+        user_api_key_dict=user, verified=_verified_idp_claims(), target_audience="loans_agent"
+    )
+
+    assert claims["aud"] == "loans_agent"
+    assert claims["iss"] == _A2A_GATEWAY_ISSUER
+    assert claims["sub"] == "user-123"
+    assert claims["act"] == {"sub": "team-a"}
+    assert (claims["iat"], claims["nbf"], claims["exp"]) == (_A2A_FIXED_NOW, _A2A_FIXED_NOW, _A2A_FIXED_NOW + 300)
+    assert claims["tenant"] == "acme"
+
+
+@pytest.mark.usefixtures("_clean_signer_state")
+def test_mcp_claims_still_honor_set_and_remove_operations(monkeypatch: pytest.MonkeyPatch) -> None:
+    signer: Final = _make_a2a_signer(monkeypatch)
+    monkeypatch.setattr(signer, "set_claims", {"aud": "custom-aud"})
+    monkeypatch.setattr(signer, "remove_claims", ["nbf"])
+
+    claims: Final = signer._apply_claim_operations({"aud": "orig", "nbf": 1, "sub": "u"})
+
+    assert claims == {"aud": "custom-aud", "sub": "u"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@pytest.mark.parametrize("bad_exp", [float("nan"), float("inf"), float("-inf")])
+async def test_a2a_rejects_non_finite_exp_from_idp_jwt_with_401(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, bad_exp: float
+) -> None:
+    from fastapi import HTTPException
+
+    key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    _mock_a2a_idp_with_keys(respx_mock, {"k1": key})
+    signer: Final = _make_a2a_signer(monkeypatch)
+    token: Final = jwt.encode(
+        {"iss": _A2A_IDP_ISSUER, "aud": _A2A_IDP_AUDIENCE, "sub": "user-123", "exp": bad_exp},
+        key,
+        algorithm="RS256",
+        headers={"kid": "k1"},
+    )
+
+    with pytest.raises(HTTPException) as rejected:
+        await signer._verify_a2a_incoming_token(token, target_audience="loans_agent")
+
+    assert rejected.value.status_code == 401
+
+
+@pytest.mark.usefixtures("_clean_signer_state")
+@pytest.mark.parametrize("bad_exp", [float("nan"), float("inf"), float("-inf")])
+def test_a2a_claims_reject_non_finite_exp_from_introspection(monkeypatch: pytest.MonkeyPatch, bad_exp: float) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    signer: Final = _make_a2a_signer(monkeypatch)
+
+    with pytest.raises(HTTPException) as rejected:
+        signer.build_a2a_claims(
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", user_id="alice"),
+            verified=_verified_idp_claims(exp=bad_exp),
+            target_audience="loans_agent",
+        )
+
+    assert rejected.value.status_code == 401
+
+
+@pytest.mark.usefixtures("_clean_signer_state")
+def test_get_mcp_jwt_signer_skips_unregistered_signer_when_live_signers_exist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    live: Final = _make_a2a_signer(monkeypatch)
+    litellm.logging_callback_manager.add_litellm_callback(live)
+    _signer_mod.MCPJWTSigner(
+        guardrail_name="deleted-signer", event_hook="pre_mcp_call", default_on=True, issuer=_A2A_GATEWAY_ISSUER
+    )
+
+    assert _signer_mod.get_mcp_jwt_signer() is live

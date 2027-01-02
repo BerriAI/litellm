@@ -12,7 +12,7 @@ from mcp import ClientSession, MCPError
 from mcp.server.context import ServerRequestContext
 from mcp.server.session import ServerSession
 from mcp.server.subscriptions import ListenHandler
-from mcp.shared.subscriptions import PromptsListChanged, ToolsListChanged
+from mcp.shared.subscriptions import SUBSCRIPTION_ID_META_KEY, PromptsListChanged, ToolsListChanged
 from mcp.types import (
     INVALID_REQUEST,
     REQUEST_TIMEOUT,
@@ -196,6 +196,55 @@ async def test_listener_limits_release_capacity_after_cancellation(second_owner:
     with pytest.raises(HTTPException, match="No authorized MCP subscription targets"):
         await service.listen(ctx, request, authorize, second_owner)
     assert prepare_mock.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_signal", ["SIGTERM", "SIGINT"])
+async def test_subscription_closes_with_its_result_when_the_proxy_gets_an_exit_signal(
+    monkeypatch: pytest.MonkeyPatch, exit_signal: str
+) -> None:
+    import signal
+    from contextlib import asynccontextmanager
+
+    from uvicorn import Config
+    from uvicorn import Server as UvicornServer
+
+    from litellm.proxy.mcp_server import server
+    from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+
+    listening: Final = asyncio.Event()
+
+    async def listen(*_args: object) -> None:
+        listening.set()
+        await asyncio.Event().wait()
+
+    @asynccontextmanager
+    async def authorized(_ctx: ServerRequestContext):
+        yield SimpleNamespace(owner="alice")
+
+    monkeypatch.setattr(server.subscriptions, "listen", listen)
+    monkeypatch.setattr(server, "_subscription_authorization", authorized)
+    uvicorn_server: Final = UvicornServer(Config("unused:app"))
+    original_sigterm: Final = signal.signal(signal.SIGTERM, uvicorn_server.handle_exit)
+    original_sigint: Final = signal.signal(signal.SIGINT, uvicorn_server.handle_exit)
+    GracefulShutdownManager.reset()
+    try:
+        with GracefulShutdownManager.drain_sse_responses_on_exit_signal():
+            subscription: Final = asyncio.create_task(
+                server.listen_subscriptions(
+                    context(Mock(spec=ServerSession)),
+                    SubscriptionsListenRequestParams(notifications=SubscriptionFilter(tools_list_changed=True)),
+                )
+            )
+            await asyncio.wait_for(listening.wait(), timeout=5)
+            signal.raise_signal(getattr(signal, exit_signal))
+            result: Final = await asyncio.wait_for(subscription, timeout=5)
+    finally:
+        signal.signal(signal.SIGTERM, original_sigterm)
+        signal.signal(signal.SIGINT, original_sigint)
+        GracefulShutdownManager.reset()
+
+    assert result.meta == {SUBSCRIPTION_ID_META_KEY: "listener"}
 
 
 @pytest.mark.asyncio

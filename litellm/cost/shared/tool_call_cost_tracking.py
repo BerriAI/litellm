@@ -169,6 +169,7 @@ class StandardBuiltInToolCostTracking:
                 custom_llm_provider=custom_llm_provider,
                 standard_built_in_tools_params=tool_params,
                 deployment_row=deployment_row,
+                calls=StandardBuiltInToolCostTracking._count_file_search_calls(response_object, custom_llm_provider),
             )
             if has_file_search
             else 0.0
@@ -487,6 +488,7 @@ class StandardBuiltInToolCostTracking:
         custom_llm_provider: str | None,
         standard_built_in_tools_params: StandardBuiltInToolsParams,
         deployment_row: ModelInfo | None = None,
+        calls: int = 1,
     ) -> float:
         """Handle file search cost calculation."""
         model_info: Final = deployment_row or StandardBuiltInToolCostTracking._safe_get_model_info(
@@ -504,6 +506,17 @@ class StandardBuiltInToolCostTracking:
             model_info=model_info_dict,
             storage_gb=storage_gb,
             days=days,
+            calls=calls,
+        )
+
+    @staticmethod
+    def _count_file_search_calls(response_object: object, custom_llm_provider: str | None) -> int:
+        if not isinstance(response_object, ResponsesAPIResponse) or custom_llm_provider != LlmProviders.OPENAI.value:
+            return 1
+        return sum(
+            _output_item_type(output_item) == "file_search_call"
+            and _output_item_field(output_item, "status") != "searching"
+            for output_item in _response_output_items(response_object)
         )
 
     @staticmethod
@@ -855,6 +868,7 @@ class StandardBuiltInToolCostTracking:
         model_info: dict | None = None,
         storage_gb: float | None = None,
         days: float | None = None,
+        calls: int = 1,
     ) -> float:
         """ "
         OpenAI: $2.50/1k calls
@@ -870,7 +884,7 @@ class StandardBuiltInToolCostTracking:
             if storage_gb and days:
                 return storage_gb * days * model_info["file_search_cost_per_gb_per_day"]
         elif model_info and "file_search_cost_per_1k_calls" in model_info:
-            return model_info["file_search_cost_per_1k_calls"]
+            return calls * model_info["file_search_cost_per_1k_calls"]
 
         # Azure has storage-based pricing for file search
         if provider == "azure":
@@ -882,7 +896,7 @@ class StandardBuiltInToolCostTracking:
             return 0.0
 
         # Default to OpenAI pricing (per-call based)
-        return OPENAI_FILE_SEARCH_COST_PER_1K_CALLS
+        return calls * OPENAI_FILE_SEARCH_COST_PER_1K_CALLS
 
     @staticmethod
     def get_cost_for_vector_store(

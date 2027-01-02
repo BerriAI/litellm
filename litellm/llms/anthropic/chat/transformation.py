@@ -358,6 +358,45 @@ def admitted_extra_body(
             return MappingProxyType(unguarded)
 
 
+THINKING_MIN_TOP_P: Final = 0.95
+
+
+def without_params_thinking_rejects(request: Mapping[str, object], model: str) -> Mapping[str, object]:
+    thinking: Final = as_str_mapping(request.get("thinking"))
+    thinking_type: Final = None if thinking is None else thinking.get("type")
+    if thinking_type not in ("enabled", "adaptive"):
+        return request
+    top_p: Final = request.get("top_p")
+    tool_choice: Final = as_str_mapping(request.get("tool_choice"))
+    rejected: Final = frozenset(
+        key
+        for key, is_rejected in (
+            ("temperature", request.get("temperature") not in (None, 1)),
+            ("top_p", isinstance(top_p, (int, float)) and top_p < THINKING_MIN_TOP_P),
+            ("top_k", request.get("top_k") is not None),
+            (
+                "tool_choice",
+                thinking_type == "enabled" and tool_choice is not None and tool_choice.get("type") in ("any", "tool"),
+            ),
+        )
+        if is_rejected
+    )
+    if not rejected:
+        return request
+    litellm.verbose_logger.warning(
+        "drop_params dropped %s for model=%s, since Anthropic rejects them while thinking is on "
+        "(a forced tool_choice is downgraded to 'auto')",
+        sorted(rejected),
+        model,
+    )
+    downgraded_tool_choice: Final = (
+        {"tool_choice": {key: value for key, value in (tool_choice or {}).items() if key != "name"} | {"type": "auto"}}
+        if "tool_choice" in rejected
+        else {}
+    )
+    return {key: value for key, value in request.items() if key not in rejected} | downgraded_tool_choice
+
+
 def with_extra_body_fields(params: Mapping[str, object]) -> Mapping[str, object]:
     extra_body: Final = request_extra_body(params.get("extra_body"))
     fields: Final[Mapping[str, object]] = MappingProxyType({}) if isinstance(extra_body, AnthropicError) else extra_body
@@ -3320,7 +3359,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         admitted: Final = admitted_extra_body(extra_body, request_body, drop_params)
         if isinstance(admitted, AnthropicError):
             raise admitted
-        return {**request_body, **admitted}
+        request: Final = {**request_body, **admitted}
+        return dict(without_params_thinking_rejects(request, model)) if drop_params else request
 
     def transform_extra_body(
         self,
@@ -3338,6 +3378,20 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if isinstance(admitted, AnthropicError):
             raise admitted
         return admitted
+
+    def merge_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        request: Mapping[str, object],
+        model: str,
+        litellm_params: Mapping[str, object],
+    ) -> dict[str, object]:  # mutable-ok: the merged body is the dict the HTTP handler signs and sends
+        merged: Final = super().merge_extra_body(
+            extra_body=extra_body, request=request, model=model, litellm_params=litellm_params
+        )
+        if not drops_unsupported_params(litellm_params.get("drop_params")):
+            return merged
+        return dict(without_params_thinking_rejects(merged, model))
 
     def _apply_output_config(
         self,
@@ -3366,6 +3420,13 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             effort_model=capability_model or model,
             drops_unsupported=drop_params and (litellm.drop_params is True or capability_model is not None),
             declared=self._declared_effort_flags(capability_model or model, litellm_params),
+            keeps_accepted_effort=litellm.drop_params is not True
+            and AnthropicModelInfo.is_listed_only_for_other_providers(
+                capability_model or model, self._resolved_provider
+            )
+            and not AnthropicModelInfo.states_effort_support(
+                capability_model or model, self._resolved_provider, litellm_params
+            ),
         )
         if sent is None:
             optional_params.pop("output_config", None)
@@ -3441,13 +3502,21 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         effort_model: str,
         drops_unsupported: bool,
         declared: Mapping[str, bool],
+        keeps_accepted_effort: bool,
     ) -> Mapping[str, object] | None:
-        if drops_unsupported and self._drops_unsupported_output_config(effort_model, output_config, declared):
+        effort: Final = output_config.get("effort")
+        valid_effort: Final = effort if isinstance(effort, str) and effort in _OUTPUT_CONFIG_EFFORTS else None
+        accepted: Final = (effort is None or valid_effort is not None) and (
+            self._declared_effort_gate(effort_model, valid_effort, declared) is None
+        )
+        if (
+            drops_unsupported
+            and not (keeps_accepted_effort and accepted)
+            and self._drops_unsupported_output_config(effort_model, output_config, declared)
+        ):
             litellm.verbose_logger.warning(DROP_UNSUPPORTED_OUTPUT_CONFIG_WARNING, effort_model)
             preserved_format: Final = output_config.get("format")
             return None if preserved_format is None else {"format": preserved_format}
-        effort: Final = output_config.get("effort")
-        valid_effort: Final = effort if isinstance(effort, str) and effort in _OUTPUT_CONFIG_EFFORTS else None
         if effort is not None and valid_effort is None:
             raise litellm.exceptions.BadRequestError(
                 message=(f"Invalid effort value: {effort!r}. Must be one of: 'high', 'medium', 'low', 'xhigh', 'max'"),

@@ -117,6 +117,7 @@ from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.common_utils.hook_cache import HookCache
 from litellm.proxy.common_utils.openai_error_payload import (
     attribute_of,
+    callback_response_headers,
     error_status_code,
     litellm_call_id_headers,
     openai_shaped_proxy_exception,
@@ -251,6 +252,7 @@ from litellm.litellm_core_utils.deployment_pricing import pricing_models
 from litellm.litellm_core_utils.duration_parser import get_budget_window_start
 from litellm.litellm_core_utils.env_utils import get_env_float, get_env_int
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
 from litellm.litellm_core_utils.internal_call_metadata import is_background_response
 from litellm.litellm_core_utils.litellm_logging import (
     BilledRoundsDispatch,
@@ -360,6 +362,7 @@ from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrai
     UnifiedLLMGuardrails,
     resolve_endpoint_translation,
 )
+from litellm.proxy.guardrails.latency_added import GuardrailRun
 from litellm.proxy.hooks import PROXY_HOOKS, get_proxy_hook
 from litellm.proxy.hooks.cache_control_check import (  # noqa: F401, RUF100  # legacy module exports
     PROXY_CacheControlCheck,
@@ -2872,6 +2875,16 @@ class _PostCallGuardrails:
         return self.parallel_view
 
 
+def _merge_as_latest(
+    merged: dict[str, object],  # mutable-ok: the live mapping a hook run's callbacks merge into
+    added: Mapping[str, object],
+) -> None:
+    latest: Final = dict(added)
+    for name in latest:
+        _ = merged.pop(name, None)
+    merged.update(latest)
+
+
 class HookRunFields(LiveFields, Generic[_T]):
     __slots__ = ("_kwargs", "_run", "_slot")
 
@@ -2914,7 +2927,7 @@ class HookRunFields(LiveFields, Generic[_T]):
         current: Final = self._run.response
         if not isinstance(current, dict):
             raise InvalidPatchError(f"{self._slot.value} holds no mapping here, so keys cannot be merged into it")
-        cast("dict[str, object]", current).update(keys)  # cast-ok: merged headers are str-keyed
+        _merge_as_latest(cast("dict[str, object]", current), keys)  # cast-ok: merged headers are str-keyed
 
 
 _NO_KWARGS: Final[Mapping[str, object]] = MappingProxyType({})
@@ -3926,6 +3939,7 @@ class ProxyLogging:
         mutation is discarded and a warning is logged so the misconfiguration
         is visible instead of silently forwarding unredacted content.
         """
+        unified_guardrail.open_token_map_slot(callback, data, call_type, user_api_key_dict)
         scans_raw_request: Final = callback.scan_raw_request
         should_use_raw_snapshot: Final = scans_raw_request and raw_request_snapshot is not None
         input_data: Final = independent_snapshot(raw_request_snapshot) if should_use_raw_snapshot else data
@@ -4942,8 +4956,9 @@ class ProxyLogging:
         error_type: str | None = None
         caught_exc: BaseException | None = None  # rebind-ok: captured across try/except for finally metrics
         completed = False  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
+        beside_a_call: Final = GuardrailRun.beside_a_call(callback) if hook_type == "during_call" else None
         try:
-            result: Final = await coro
+            result: Final = await (coro if beside_a_call is None else beside_a_call.timed(coro))
         except SensitiveDataRouteException as e:
             status = "intervened"
             caught_exc = e  # rebind-ok: captured across try/except for finally metrics
@@ -5508,6 +5523,7 @@ class ProxyLogging:
 
         logging_obj: Final[object] = request_data.get("litellm_logging_obj")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # legacy request data is narrowed to Logging below
         if isinstance(logging_obj, Logging):
+            token_maps_of(logging_obj).drop_after_failure()
             await logging_obj.stream_success_logged()
         if isinstance(logging_obj, Logging) and logging_obj.baseline_cache_context is not None:
             await logging_obj.invalidate_baseline_cache_estimate("failed_request", completed=True)
@@ -6211,15 +6227,16 @@ class ProxyLogging:
     ) -> dict[str, str]:
         """
         Calls async_post_call_response_headers_hook on all CustomLogger callbacks.
-        Merges all returned header dicts (later callbacks override earlier ones).
+        Merges all returned header dicts (later callbacks override earlier ones, whatever case they spell a name in).
 
         Returns:
-            Dict[str, str]: Merged headers from all callbacks.
+            Dict[str, str]: Merged headers from all callbacks, under lowercase names. Set-Cookie keeps its spelling,
+                since a response can carry several. Headers HTTP cannot carry are left out.
         """
-        merged_headers: Final[dict[str, str]] = {}  # mutable-ok: callbacks merge their headers into it
+        merged_headers: Final[dict[str, object]] = {}  # mutable-ok: callbacks merge their headers into it
         caps: Final = ProxyLogging.callback_capabilities()
         if not caps.has_post_call_response_headers and not caps.has_v2:
-            return merged_headers
+            return {}
 
         try:
             litellm_call_info: Final = self._build_litellm_call_info(data=data, response=response)
@@ -6243,11 +6260,11 @@ class ProxyLogging:
             )
         except Exception as e:
             verbose_proxy_logger.exception("Error in post_call_response_headers_hook: %s", str(e))
-        return merged_headers
+        return callback_response_headers(merged_headers)
 
     async def _response_headers_one(
         self,
-        merged_headers: dict[str, str],  # mutable-ok: the merged headers this hook returns
+        merged_headers: dict[str, object],  # mutable-ok: the merged headers this hook returns
         data: dict[str, object],  # mutable-ok: same request-payload shape as post_call_response_headers_hook's
         user_api_key_dict: UserAPIKeyAuth,
         response: object,
@@ -6276,7 +6293,7 @@ class ProxyLogging:
             )
         )
         if result is not None:
-            merged_headers.update(result)
+            _merge_as_latest(merged_headers, result)
 
     @staticmethod
     def filters_listed_models() -> bool:
@@ -11902,11 +11919,7 @@ def join_paths(base_path: str, route: str) -> str:
 
 def get_custom_url(request_base_url: str, route: str | None = None) -> str:
     # Use environment variable value, otherwise use URL from request
-    server_base_url: Final = get_proxy_base_url()
-    if server_base_url is not None:
-        base_url = server_base_url
-    else:
-        base_url = request_base_url
+    base_url: Final = get_proxy_base_url() or request_base_url
 
     # get_request_root_path() returns the prefix the router is actually
     # resolving this request under: the matched SERVER_ROOT_PATHS entry when
@@ -11920,7 +11933,7 @@ def get_custom_url(request_base_url: str, route: str | None = None) -> str:
         get_request_root_path,
     )
 
-    server_root_path: Final = get_request_root_path()
+    server_root_path: Final = get_request_root_path().rstrip("/")
     if route is not None:
         if server_root_path != "":
             # First join base_url with server_root_path, then with route
@@ -11932,11 +11945,42 @@ def get_custom_url(request_base_url: str, route: str | None = None) -> str:
         return join_paths(base_url, server_root_path)
 
 
+def get_browser_redirect_url(request_base_url: str, route: str | None = None) -> str:
+    """Where to send the caller's own browser on this proxy. An empty PROXY_BASE_URL keeps it a path, so the
+    browser stays on the address it used instead of the one the proxy received."""
+    return get_custom_url("" if get_proxy_base_url() == "" else request_base_url, route=route)
+
+
 def get_proxy_base_url() -> str | None:
     """
     Get the proxy base url from the environment variables.
     """
     return os.getenv("PROXY_BASE_URL")
+
+
+def get_gateway_base_url() -> str | None:
+    """The gateway's public URL, which a backend component is given as LITELLM_GATEWAY_URL."""
+    gateway_url: Final = os.getenv("LITELLM_GATEWAY_URL", "").strip().rstrip("/")
+    return gateway_url or None
+
+
+def get_gateway_custom_url(request_base_url: str, route: str | None = None) -> str:
+    """
+    Public URL of a route only the gateway serves, such as /a2a/{agent_id}.
+
+    A backend component that knows its gateway's address links there, since the
+    backend itself answers 404 for the route. Any other proxy links to itself.
+    """
+    gateway_url: Final = get_gateway_base_url()
+    if gateway_url is None:
+        return get_custom_url(request_base_url, route=route)
+
+    from litellm.proxy.middleware.per_request_root_path_middleware import (  # noqa: PLC0415  # lazy: middleware imports utils
+        get_request_root_path,
+    )
+
+    base_url: Final = join_paths(gateway_url, get_request_root_path())
+    return base_url if route is None else join_paths(base_url, route)
 
 
 def get_server_root_path() -> str:

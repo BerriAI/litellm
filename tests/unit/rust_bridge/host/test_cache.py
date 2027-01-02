@@ -6,6 +6,9 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.llms.anthropic.messages.native.agentic_streaming_iterator import AgenticAnthropicStreamingIterator
+from litellm.llms.anthropic.messages.native.streaming_iterator import AnthropicMessagesStreamingResponse
+from litellm.llms.anthropic.messages.utils import anthropic_sse_frame
 from litellm.caching.caching import Cache, SerializedResponse
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES, LLMCachingHandler
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -15,11 +18,13 @@ from litellm.rust_bridge.host.cache import (
     configured_cache,
     lookup,
     store_response,
+    store_stream,
     store_verbatim,
     stream_hit,
+    stream_writer,
     wrap_stream,
 )
-from litellm.types.caching import LiteLLMCacheType
+from litellm.types.caching import CACHED_STREAM_EVENTS_KEY, LiteLLMCacheType
 
 
 def test_configured_cache_preserves_identity_and_observes_runtime_replacement(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -195,3 +200,129 @@ async def test_a_hit_on_an_entry_a_bridged_provider_wrote_serves_the_message_wit
 
     assert await lookup(cache, anthropic_messages, **_REQUEST, litellm_logging_obj=logging_obj) == message
     assert logging_obj.cached_model_prefix == "databricks/"
+
+
+_PROVIDER_FRAMES: Final = tuple(
+    anthropic_sse_frame(event)
+    for event in (
+        {"type": "message_start", "message": {"id": "msg_1", "role": "assistant", "model": "m", "content": []}},
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "toolu_1", "name": "litellm_web_search", "input": {}},
+        },
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{}"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 1}},
+        {"type": "message_stop"},
+    )
+)
+
+
+async def _provider_stream() -> AsyncIterator[bytes]:
+    for frame in _PROVIDER_FRAMES:
+        yield frame
+
+
+class _SearchingHandler:
+    async def _call_agentic_completion_hooks(self, **_: object) -> dict[str, object]:
+        return {
+            "id": "msg_2",
+            "type": "message",
+            "role": "assistant",
+            "model": "m",
+            "content": [{"type": "text", "text": "searched answer"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+
+
+def _stream_over(logging_obj: Logging, hold_back: bool) -> AnthropicMessagesStreamingResponse:
+    return AnthropicMessagesStreamingResponse(
+        completion_stream=AgenticAnthropicStreamingIterator(
+            completion_stream=_provider_stream(),
+            http_handler=_SearchingHandler(),
+            model="m",
+            messages=[],
+            anthropic_messages_provider_config=None,
+            anthropic_messages_optional_request_params={},
+            logging_obj=logging_obj,
+            custom_llm_provider="anthropic",
+            kwargs={},
+            hold_back=hold_back,
+            server_fulfilled_tool_names=frozenset({"litellm_web_search"}) if hold_back else frozenset(),
+        ),
+        hidden_params={},
+        litellm_logging_obj=logging_obj,
+    )
+
+
+async def _cached_events_after_serving(monkeypatch: pytest.MonkeyPatch, hold_back: bool) -> tuple[str, list[str]]:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["anthropic_messages"])
+    monkeypatch.setattr(litellm, "cache", cache)
+    request: Final = {**_REQUEST, "stream": True}
+    logging_obj: Final = _logging()
+    logging_obj.llm_caching_handler = LLMCachingHandler(
+        original_function=anthropic_messages, request_kwargs=dict(request), start_time=datetime.datetime.now()
+    )
+
+    served: Final = stream_writer(logging_obj, _stream_over(logging_obj, hold_back))
+    assert isinstance(served, AnthropicMessagesStreamCacheWriter)
+    sent: Final = b"".join([frame async for frame in served if isinstance(frame, bytes)]).decode()
+    await store_stream(
+        cache,
+        {CACHED_STREAM_EVENTS_KEY: [frame.decode() for frame in _PROVIDER_FRAMES]},
+        **request,
+        litellm_logging_obj=logging_obj,
+    )
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    cached: Final = await cache.async_get_cache(**request)
+    assert isinstance(cached, dict)
+    return sent, list(cached[CACHED_STREAM_EVENTS_KEY])
+
+
+@pytest.mark.asyncio
+async def test_a_stream_holding_back_a_server_tool_call_is_cached_as_the_caller_received_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent, cached = await _cached_events_after_serving(monkeypatch, hold_back=True)
+
+    assert "searched answer" in sent
+    assert "litellm_web_search" not in sent
+    assert "".join(cached) == sent
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_holds_nothing_back_is_cached_as_the_provider_sent_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, cached = await _cached_events_after_serving(monkeypatch, hold_back=False)
+
+    assert cached == [frame.decode() for frame in _PROVIDER_FRAMES]
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_stream_is_cached_after_a_stream_holding_back_a_tool_call_failed_unserved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["anthropic_messages"])
+    monkeypatch.setattr(litellm, "cache", cache)
+    request: Final = {**_REQUEST, "stream": True}
+    logging_obj: Final = _logging()
+    logging_obj.llm_caching_handler = LLMCachingHandler(
+        original_function=anthropic_messages, request_kwargs=dict(request), start_time=datetime.datetime.now()
+    )
+    provider_events: Final = [frame.decode() for frame in _PROVIDER_FRAMES]
+
+    stream_writer(logging_obj, _stream_over(logging_obj, hold_back=True))
+    fallback: Final = stream_writer(logging_obj, _stream_over(logging_obj, hold_back=False))
+    assert isinstance(fallback, AnthropicMessagesStreamCacheWriter)
+    assert [frame async for frame in fallback], "the fallback's stream served nothing"
+    await store_stream(cache, {CACHED_STREAM_EVENTS_KEY: provider_events}, **request, litellm_logging_obj=logging_obj)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    cached: Final = await cache.async_get_cache(**request)
+    assert isinstance(cached, dict), "the fallback's stream was served but never stored"
+    assert list(cached[CACHED_STREAM_EVENTS_KEY]) == provider_events

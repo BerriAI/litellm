@@ -109,7 +109,10 @@ from litellm.litellm_core_utils.routing_common_utils import (
     team_may_use_deployment,
     warn_on_ignored_model_capability_flags,
     warn_on_ignored_nested_model_info,
+    warn_on_non_bool_bedrock_prompt_cache_ttl,
     warn_on_provider_credential_mismatch,
+    warn_on_unflagged_bedrock_prompt_cache_ttl_price,
+    warn_on_unpriced_bedrock_prompt_cache_ttl,
     with_admin_api_key_secret_reference,
     without_model_capability_flags,
 )
@@ -151,17 +154,16 @@ from litellm.types.router import (
 )
 from litellm.types.utils import (
     ABOVE_THRESHOLD_COST_KEY_PATTERN,
-    DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS,
     SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS,
     CustomPricingLiteLLMParams,
     LlmProviders,
-    LlmProvidersSet,
     is_server_derived_pricing_key,
     shared_backend_model_info,
 )
 from litellm.utils import (
     ModelInfoLookupMiss,
     base_fields_replaced_by,
+    catalog_backend_names,
     catalog_with_runtime_registrations,
     declares_foreign_provider,
     deployment_row_registered_alone,
@@ -169,7 +171,6 @@ from litellm.utils import (
     lookup_model_info_for_registration,
     model_cost_registration_batch,
     model_cost_registration_key,
-    potential_model_names_in_lookup_order,
     pricing_with_overrides,
 )
 
@@ -759,45 +760,6 @@ def _backend_cost_map_keys(model: str, custom_llm_provider: str | None) -> tuple
     return (backend_key,)
 
 
-def _catalog_entry_has_token_limit(catalog_entry: Mapping[str, object], field: str) -> bool:
-    return catalog_entry.get(field) is not None or (
-        field == "max_tokens" and catalog_entry.get("max_output_tokens") is not None
-    )
-
-
-def _shared_backend_model_info_for_keys(
-    catalog: Mapping[str, Mapping[str, object]],
-    backend_keys: tuple[str, ...],
-    shared_model_info: Mapping[str, object],
-) -> Mapping[str, object]:
-    """``shared_model_info`` without a deployment's token limit the catalog already sets on one of
-    ``backend_keys`` (``_shared_backend_model_info_for_keys``)."""
-    catalog_token_limit_fields: Final = frozenset(
-        field
-        for field in DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS
-        if any(_catalog_entry_has_token_limit(catalog.get(key) or {}, field) for key in backend_keys)
-    )
-    return {field: value for field, value in shared_model_info.items() if field not in catalog_token_limit_fields}
-
-
-def _catalog_backend_keys(
-    model: str, custom_llm_provider: str | None, backend_keys: tuple[str, ...]
-) -> tuple[str, ...]:
-    """Every name the catalog may list the backend model under. The provider is the declared one:
-    resolving it would reach provider auth (``catalog_backend_keys``)."""
-    model_provider_prefix: Final = model.partition("/")[0]
-    catalog_provider: Final = (
-        custom_llm_provider
-        if custom_llm_provider is not None
-        else model_provider_prefix
-        if model_provider_prefix in LlmProvidersSet
-        else None
-    )
-    if catalog_provider is None:
-        return (*backend_keys, model)
-    return (*backend_keys, *potential_model_names_in_lookup_order(model, catalog_provider))
-
-
 def _forget_earlier_registrations(model_id: str, registered: Mapping[str, object]) -> None:
     """Replace a deployment's row with the one its current registration alone writes, so a price it no longer sets
     is not billed. ``register_model`` only adds to the row it finds.
@@ -861,12 +823,8 @@ def register_deployment_in_model_cost(
         model_cost_registration_key(key) in catalog for key in backend_keys
     ):
         return
-    shared_model_info: Final = _shared_backend_model_info_for_keys(
-        catalog=catalog,
-        backend_keys=_catalog_backend_keys(model, custom_llm_provider, backend_keys),
-        shared_model_info=_without_bedrock_native_output_flag(
-            shared_backend_model_info(registered), model, custom_llm_provider
-        ),
+    shared_model_info: Final = _without_bedrock_native_output_flag(
+        shared_backend_model_info(registered), model, custom_llm_provider
     )
     register_model(
         model_cost={key: keep_registered_mode(key, shared_model_info) for key in backend_keys},
@@ -968,7 +926,7 @@ def withdraw_shared_capabilities(
         )
     )
     catalog: Final = catalog_with_runtime_registrations()
-    catalog_keys: Final = _catalog_backend_keys(*backend, _backend_cost_map_keys(*backend))
+    catalog_keys: Final = catalog_backend_names(*backend)
     restored: Final = {
         field: field in siblings_set_true or _catalog_sets_true(catalog, catalog_keys, field) for field in withdrawn
     }
@@ -1112,7 +1070,11 @@ class HostRegistry(HostModelInfo):
         self._core_model_group_alias: dict[str, str | RouterModelGroupAliasItem] = model_group_alias  # mutable-ok: the live alias map  # fmt: skip
         # The live model_list: router-core's deployments read back, every write a changeset.
         self._core_model_list: Final[HostedModelList] = HostedModelList(
-            self._live_handle, self._hand_changes, self.live_params, self.live_info, lock=self._deployment_index_lock
+            self._live_handle,
+            self._hand_list_changes,
+            self.live_params,
+            self.live_info,
+            lock=self._deployment_index_lock,
         )
         # The litellm_params values a deployment's JSON cannot carry (an Exception or model object as
         # ``mock_response``, a callable ``azure_ad_token_provider``), by deployment id: an attempt is called with them, as Python's list held them.
@@ -1708,6 +1670,9 @@ class HostRegistry(HostModelInfo):
             )
             return None
         warn_on_unpriced_bedrock_application_profile(deployment)
+        warn_on_unpriced_bedrock_prompt_cache_ttl(deployment)
+        warn_on_unflagged_bedrock_prompt_cache_ttl_price(deployment)
+        warn_on_non_bool_bedrock_prompt_cache_ttl(deployment)
         for pattern in deployment.litellm_params.tag_regex or []:
             try:
                 re.compile(pattern)
@@ -1753,6 +1718,9 @@ class HostRegistry(HostModelInfo):
             model_name=deployment.model_name, model_info=deployment.model_info.model_dump()
         )
         warn_on_unpriced_bedrock_application_profile(deployment)
+        warn_on_unpriced_bedrock_prompt_cache_ttl(deployment)
+        warn_on_unflagged_bedrock_prompt_cache_ttl_price(deployment)
+        warn_on_non_bool_bedrock_prompt_cache_ttl(deployment)
         served: Final = with_admin_api_key_secret_reference(without_model_capability_flags(deployment))
         build.pending = served  # rebind-ok: the build's state, which each step advances
         build.stored = served.to_json(exclude_none=True)  # rebind-ok: the build's state, which each step advances
@@ -1985,6 +1953,10 @@ class HostRegistry(HostModelInfo):
     def _live_handle(self) -> "RouterCoreHandle | None":
         return None if self.handle_lookup is None else self.handle_lookup()
 
+    def _hand_list_changes(self, changes: Mapping[str, object]) -> None:
+        self._hand_changes(changes)
+        self._registry_version += 1
+
     def _hand_changes(self, changes: Mapping[str, object]) -> None:
         if self.changes_runner is None:
             raise RuntimeError("the host registry writes deployments through its Rust core")
@@ -2115,7 +2087,6 @@ class HostRegistry(HostModelInfo):
         """``router.model_list = [...]``: the list is swapped as given, without reindexing, and
         router-core takes it whole."""
         self._core_model_list.replace(model_list)
-        self._registry_version += 1
         self._on_change()
 
     def _served_by_other_routers(self) -> tuple[UntypedEntry, ...]:

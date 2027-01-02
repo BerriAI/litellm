@@ -18,6 +18,7 @@ from litellm.proxy.agent_discovery.sources import create
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from tests.integration.management._discovery import AWS, ROWS, isolated_store
 from tests.integration.management._discovery_scans import require_claim, scan
+from tests.unit.proxy.agent_endpoints.discovery_switch import switch_discovery
 
 
 @pytest.fixture
@@ -44,7 +45,7 @@ async def test_read_only_admin_can_only_read_discovery(store: Store):
     assert denied.value.status_code == 403
 
 
-async def test_fresh_install_api_and_role_checks(store: Store) -> None:
+async def test_fresh_install_api_and_role_checks(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
     app: Final = FastAPI()
     app.include_router(router)
 
@@ -65,6 +66,7 @@ async def test_fresh_install_api_and_role_checks(store: Store) -> None:
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test/v1/agents/discovery/") as client:
         absent: Final = await client.get("sources")
         assert (absent.status_code, absent.json()) == (404, {"detail": "Not Found"})
+        switch_discovery(monkeypatch, True)
         app.state.discovery = store
         async with store.slots, store.slots:
             assert await refusal("GET", "inventory?source_id=not-a-uuid") == (400, "invalid_input")

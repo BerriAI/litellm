@@ -7,6 +7,7 @@ import pytest
 import litellm
 from litellm.constants import REDACTED_BY_LITELLM
 from litellm.litellm_core_utils.prompt_templates.tool_call_json_repair import (
+    members_received_whole,
     parse_tool_call_arguments,
     salvage_concatenated_tool_arguments,
     split_concatenated_json_objects,
@@ -169,3 +170,24 @@ def test_parse_tool_call_arguments_repair_warning_redacts_arguments_when_message
     assert result == {"patient": "Jane Doe"}
     assert f"Original ({len(arguments)} chars): {REDACTED_BY_LITELLM}" in caplog.text
     assert "Jane Doe" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ('{"title":"Paris","body":"Paris has', {"title": "Paris"}),
+        ('{"title":"Paris","bo', {"title": "Paris"}),
+        ('{"title":"Paris",', {"title": "Paris"}),
+        ('{"count":1,"total":12', {"count": 1}),
+        ('{ "ok" : true , "done" : fal', {"ok": True}),
+        ('{"filters":{"tags":["a","b"]},"ids":[1,', {"filters": {"tags": ["a", "b"]}}),
+        ('{"first":1,"second":2,"third":"', {"first": 1, "second": 2}),
+        ('{"title":"Paris"}', {"title": "Paris"}),
+        ('{"title', {}),
+        ("{", {}),
+        ("", {}),
+        ('["a","b', {}),
+    ],
+)
+def test_members_received_whole_keeps_only_the_members_that_arrived_before_the_cut_off(arguments, expected):
+    assert members_received_whole(arguments) == expected

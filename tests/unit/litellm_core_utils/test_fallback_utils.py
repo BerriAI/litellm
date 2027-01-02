@@ -1445,6 +1445,67 @@ STREAMED_ANSWER: Final = (
 )
 
 
+def _mock_a_rejecting_gemini_and_a_streaming_fallback(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, object]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _ = respx_mock.post(url__regex=r"https://gemini\.test/.*:streamGenerateContent.*").mock(
+        return_value=httpx.Response(
+            503, json={"error": {"code": 503, "status": "UNAVAILABLE", "message": "overloaded"}}
+        )
+    )
+    _ = respx_mock.post("https://fallback.test/v1/chat/completions").mock(
+        return_value=httpx.Response(200, text=STREAMED_ANSWER, headers={"content-type": "text/event-stream"})
+    )
+    return {
+        "model": "gemini/gemini-2.5-flash",
+        "messages": [{"role": "user", "content": "hello"}],
+        "api_base": "https://gemini.test",
+        "api_key": "<API_KEY>",
+        "stream": True,
+        "fallbacks": [{"model": "openai/second", "api_base": "https://fallback.test/v1", "api_key": "<API_KEY>"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_acompletion_streams_the_fallback_when_the_provider_rejects_a_stream_it_opens_lazily(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request: Final = _mock_a_rejecting_gemini_and_a_streaming_fallback(respx_mock, monkeypatch)
+
+    stream: Final = await python_acompletion(**request)
+
+    assert "".join([chunk.choices[0].delta.content or "" async for chunk in stream]) == "streamed answer"
+    assert [call.request.url.host for call in respx_mock.calls] == ["gemini.test", "fallback.test"]
+
+
+@pytest.mark.asyncio
+async def test_acompletion_streams_the_fallback_when_the_provider_rejects_every_retry_of_a_stream_it_opens_lazily(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request: Final = _mock_a_rejecting_gemini_and_a_streaming_fallback(respx_mock, monkeypatch)
+
+    stream: Final = await python_acompletion(**request, num_retries=1)
+
+    assert "".join([chunk.choices[0].delta.content or "" async for chunk in stream]) == "streamed answer"
+    hosts: Final = [call.request.url.host for call in respx_mock.calls]
+    assert hosts[-1] == "fallback.test"
+    assert set(hosts[:-1]) == {"gemini.test"}
+    assert len(hosts) > 2
+
+
+@pytest.mark.timeout(30, method="thread")
+def test_completion_streams_the_fallback_when_the_provider_rejects_a_stream_it_opens_lazily(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request: Final = _mock_a_rejecting_gemini_and_a_streaming_fallback(respx_mock, monkeypatch)
+
+    stream: Final = python_completion(**request)
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in stream) == "streamed answer"
+    assert [call.request.url.host for call in respx_mock.calls] == ["gemini.test", "fallback.test"]
+
+
 @pytest.mark.timeout(30, method="thread")
 def test_completion_streams_through_the_global_model_fallbacks(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch

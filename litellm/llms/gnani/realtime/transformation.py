@@ -202,6 +202,9 @@ class GnaniRealtimeConfig(BaseRealtimeConfig):
     def _take_usage(self, seconds: float | None) -> RealtimeInputAudioTranscriptionUsage | None:
         return self._backend.take_usage(seconds) if self._backend is not None else None
 
+    def forwards_session_instructions(self) -> bool:
+        return False
+
     def unbilled_usage_on_session_close(self, model: str) -> RealtimeInputAudioTranscriptionUsage | None:
         return self._take_usage(None)
 

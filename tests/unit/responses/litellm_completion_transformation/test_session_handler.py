@@ -3049,6 +3049,76 @@ def _turn_stored_in_full(response_id: str, turn_input: list[dict[str, str]], ans
     }
 
 
+_NOTES_DATA_URL: Final = "data:text/plain;base64," + base64.b64encode(
+    "".join(f"Note {number}: Project Heron ships on Friday.\n" for number in range(200)).encode()
+).decode()
+_PNG_DATA_URL: Final = "data:image/png;base64," + base64.b64encode(bytes(range(256)) * 12).decode()
+
+
+def _bedrock_turn_stored_through_spend_logs(file_part: Mapping[str, object]) -> tuple[str, _StoredSpendLogs]:
+    response_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
+        custom_llm_provider="bedrock", model_id=None, response_id="chatcmpl-notes-turn"
+    )
+    turn_input: Final = [
+        {"role": "user", "content": [{"type": "input_text", "text": "When does Project Heron ship?"}, file_part]}
+    ]
+    with patch(
+        "litellm.proxy.spend_tracking.spend_tracking_utils.should_store_prompts_and_responses_in_spend_logs",
+        return_value=True,
+    ):
+        stored_request: Final = json.loads(
+            _get_proxy_server_request_for_spend_logs_payload(
+                metadata={},
+                litellm_params={"proxy_server_request": {"body": {"model": "bedrock-bridge", "input": turn_input}}},
+            )
+        )
+    return response_id, _StoredSpendLogs(
+        (
+            {
+                "request_id": response_id,
+                "call_type": "aresponses",
+                "session_id": "notes-session",
+                "proxy_server_request": stored_request,
+                "response": _chat_completion_response(response_id, "Friday."),
+            },
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "file_part",
+    [
+        pytest.param({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL}, id="input_file"),
+        pytest.param({"type": "input_image", "image_url": _PNG_DATA_URL}, id="input_image"),
+    ],
+)
+async def test_previous_response_on_bedrock_converse_after_a_file_spend_logs_stored_cut_answers_400(
+    file_part: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id, stored = _bedrock_turn_stored_through_spend_logs(file_part)
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock(
+        assert_all_called=False
+    ) as router:
+        bedrock: Final = router.post(url__regex=r"https://bedrock-runtime\..*").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        with pytest.raises(litellm.BadRequestError, match="MAX_STRING_LENGTH_PROMPT_IN_DB") as refusal:
+            await litellm.aresponses(
+                model="bedrock/converse/us.anthropic.claude-sonnet-5-6",
+                input="Which day was that again?",
+                previous_response_id=response_id,
+                aws_access_key_id="test-access-key-id",
+                aws_secret_access_key="test-secret-access-key",
+                aws_region_name="us-east-1",
+                num_retries=0,
+            )
+
+    assert refusal.value.status_code == 400
+    assert "previous_response_id" in refusal.value.message
+    assert not bedrock.called
+
 _CODE_WORD_TURN: Final = [{"role": "user", "content": "My code word is PLUM-42. Reply with OK only."}]
 
 
@@ -4008,3 +4078,98 @@ def test_a_stored_turn_whose_input_resent_an_older_models_remote_mcp_turn_replay
 
     assistants: Final = [message for message in history if message["role"] == "assistant"]
     assert [message["thinking_blocks"] for message in assistants] == [blocks[-1:]]
+
+
+@pytest.mark.parametrize(
+    ("model", "provider", "replayed_blocks"),
+    [
+        pytest.param("claude-sonnet-5-6", "anthropic", [], id="model_that_binds_thinking_blocks"),
+        pytest.param("claude-sonnet-4-6", "anthropic", [["sig-search"], ["sig-first"]], id="model_that_does_not"),
+        pytest.param(
+            "anthropic.claude-sonnet-5-6",
+            "bedrock",
+            [["sig-search"], ["sig-first"]],
+            id="route_that_never_runs_the_remote_mcp_step",
+        ),
+    ],
+)
+def test_a_stored_turn_that_offered_remote_mcp_replays_no_thinking_once_the_spend_log_cut_a_reasoning_item(
+    model: str, provider: str, replayed_blocks: list[list[str]]
+) -> None:
+    from litellm.proxy.spend_tracking.spend_tracking_utils import _sanitize_request_body_for_spend_logs_payload
+
+    search_blocks: Final = [{"type": "thinking", "thinking": "Search first.", "signature": "sig-search"}]
+    answer_blocks: Final = [
+        {"type": "thinking", "thinking": "Ask the wiki.", "signature": "sig-first"},
+        {"type": "thinking", "thinking": "Compare. " * 300, "signature": "sig-newest-" + "s" * 1500},
+    ]
+    stored_request: Final = _sanitize_request_body_for_spend_logs_payload(
+        {
+            "input": [
+                {"role": "user", "content": "Search, then read the wiki and compare."},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(search_blocks)},
+                {"type": "web_search_call", "id": "srvtoolu_1", "status": "completed", "action": {"type": "search", "query": "litellm"}},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Found it."}]},
+                {"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": json.dumps(answer_blocks)},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Compared."}]},
+                {"role": "user", "content": "What is 17 times 23?"},
+            ],
+            "tools": [_REMOTE_MCP_TOOL],
+        }
+    )
+
+    history: Final = ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
+        spend_log={"model": model, "custom_llm_provider": provider, "response": {}},
+        proxy_server_request_dict=stored_request,
+        chat_completion_message_history=[],
+    )
+
+    assert [
+        [block["signature"] for block in message["thinking_blocks"]]
+        for message in history
+        if message["role"] == "assistant" and message.get("thinking_blocks")
+    ] == replayed_blocks
+
+
+def test_a_stored_turn_keeps_its_hosted_search_result_once_the_spend_log_cut_another_reasoning_item() -> None:
+    from litellm.proxy.spend_tracking.spend_tracking_utils import _sanitize_request_body_for_spend_logs_payload
+    from litellm.responses.litellm_completion_transformation.reasoning_items import (
+        decode_late_hosted_tool_results,
+        decode_thinking_blocks,
+    )
+    from litellm.responses.litellm_completion_transformation.session_handler import (
+        _without_thinking_when_an_item_was_cut,
+    )
+
+    search_result: Final = {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []}
+    stored_request: Final = _sanitize_request_body_for_spend_logs_payload(
+        {
+            "input": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [],
+                    "encrypted_content": json.dumps(
+                        [{"type": "thinking", "thinking": "Search first.", "signature": "sig-search"}, search_result]
+                    ),
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_2",
+                    "summary": [],
+                    "encrypted_content": json.dumps(
+                        [{"type": "thinking", "thinking": "Compare. " * 300, "signature": "s" * 1500}]
+                    ),
+                },
+            ]
+        }
+    )
+
+    kept: Final = [
+        item.get("encrypted_content") for item in _without_thinking_when_an_item_was_cut(stored_request["input"])
+    ]
+
+    assert [(decode_thinking_blocks(content), list(decode_late_hosted_tool_results(content))) for content in kept] == [
+        (None, [search_result]),
+        (None, []),
+    ]

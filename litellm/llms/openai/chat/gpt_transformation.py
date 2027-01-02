@@ -4,7 +4,6 @@ Support for gpt model family
 
 import asyncio
 import json
-import os
 from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from types import MappingProxyType
@@ -52,6 +51,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     drop_non_python_regex_patterns,
     flatten_combinators_and_drop_non_python_regex_patterns,
+    strict_response_format_update,
     tool_with_sanitized_parameters,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
@@ -94,7 +94,12 @@ from litellm.types.utils import (
 )
 from litellm.utils import convert_to_model_response_object, declares_system_first
 
-from ..common_utils import OpenAIError, RelayOnlyBodyOpenAIError, without_cache_control
+from ..common_utils import (
+    OpenAIError,
+    RelayOnlyBodyOpenAIError,
+    openai_api_base_from_secrets,
+    without_cache_control,
+)
 from ..workload_identity import get_workload_identity_bearer_token, resolve_openai_workload_identity_config
 
 if TYPE_CHECKING:
@@ -109,6 +114,7 @@ else:
 
 
 _NO_TOOLS_UPDATE: Final[Mapping[str, object]] = MappingProxyType({})
+_NO_RESPONSE_FORMAT_UPDATE: Final[Mapping[str, object]] = MappingProxyType({})
 
 _ROLES_WHOSE_FILES_ARE_DOWNLOADED: Final = ("user", "tool")
 _PDF_URL_STARTS: Final = ("https://", "http://", "www.")
@@ -126,7 +132,7 @@ def _pdf_data_url(url: str) -> str:
 
 
 def _resolved_openai_api_base(api_base: str | None) -> str | None:
-    return api_base or litellm.api_base or os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")
+    return api_base or litellm.api_base or openai_api_base_from_secrets()
 
 
 def targets_openai_hosted_endpoint(custom_llm_provider: str | None, api_base: str | None) -> bool:
@@ -888,6 +894,20 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         ]
         return MappingProxyType({"tools": sanitized})
 
+    def _strict_response_format_update_for_openai(
+        self,
+        optional_params: Mapping[str, object],
+        custom_llm_provider: str | None,
+        api_base: str | None,
+    ) -> Mapping[str, object]:
+        """
+        Only api.openai.com hosts get the rewrite, since the other providers that share
+        this config, and a custom api_base, may read the schema differently.
+        """
+        if custom_llm_provider != "openai" or not self._targets_openai_hosted_endpoint(custom_llm_provider, api_base):
+            return _NO_RESPONSE_FORMAT_UPDATE
+        return strict_response_format_update(optional_params)
+
     def _prompt_cache_ordered_messages(
         self, messages: list[AllMessageValues], litellm_params: Mapping[str, object]
     ) -> list[AllMessageValues]:
@@ -952,6 +972,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             "messages": transformed_messages,
             **optional_params,
             **self._sanitized_tools_update_for_openai(optional_params, litellm_params),
+            **self._strict_response_format_update_for_openai(request_params, custom_llm_provider, api_base),
         }
 
     def _flattens_content_lists(self) -> bool:

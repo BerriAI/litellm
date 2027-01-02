@@ -1148,6 +1148,31 @@ def test_public_agent_hub_rewrites_upstream_url_to_proxy():
     assert card["url"].endswith("/a2a/agent-123")
 
 
+def test_public_agent_hub_on_a_backend_component_links_to_the_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
+    from litellm.types.agents import AgentResponse
+
+    registry: Final = AgentRegistry()
+    registry.register_agent(
+        AgentResponse(
+            agent_id="agent-123",
+            agent_name="public-agent",
+            agent_card_params={"name": "public-agent", "url": "https://upstream.internal.example.com/a2a"},
+        )
+    )
+    monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+    monkeypatch.setenv("LITELLM_GATEWAY_URL", "https://gateway.example.com/")
+    monkeypatch.setattr("litellm.public_agent_groups", ["agent-123"])
+    monkeypatch.setattr("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry", registry)
+    app: Final = FastAPI()
+    app.include_router(router)
+
+    response: Final = TestClient(app, base_url="https://backend.example.com").get("/public/agent_hub")
+
+    assert response.status_code == 200, response.text
+    assert [card["url"] for card in response.json()] == ["https://gateway.example.com/a2a/agent-123"]
+
+
 def test_public_agent_hub_serializes_http_security_scheme_without_bearer_format():
     """Regression: agents created through the UI carry an auto-generated
     ``securitySchemes.LiteLLMKey`` of ``{"type": "http", "scheme": "bearer"}``

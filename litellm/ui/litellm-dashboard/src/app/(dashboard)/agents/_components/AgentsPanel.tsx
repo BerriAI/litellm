@@ -12,6 +12,7 @@ import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/rol
 import AgentInfoView from "./agent_info";
 import { useUIConfig } from "@/app/(dashboard)/hooks/uiConfig/useUIConfig";
 import { DiscoveredAgents } from "./DiscoveredAgents";
+import BetaBadge from "@/components/BetaBadge";
 import AgentsTable from "./AgentsTable";
 import { toast } from "@/lib/toast";
 import { Agent } from "@/components/agents/types";
@@ -298,7 +299,9 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, isView
         <PageHeaderControls>
           <PageTabsBar>
             <PageTabsTrigger value="registered">{t("agents.discovery.registered")}</PageTabsTrigger>
-            <PageTabsTrigger value="discovered">{t("agents.discovery.title")}</PageTabsTrigger>
+            <PageTabsTrigger value="discovered">
+              <BetaBadge>{t("agents.discovery.title")}</BetaBadge>
+            </PageTabsTrigger>
           </PageTabsBar>
         </PageHeaderControls>
       </PageHeader>

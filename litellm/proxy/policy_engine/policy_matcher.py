@@ -240,6 +240,32 @@ class PolicyMatcher:
         return hooks
 
     @staticmethod
+    def pipeline_steps_any_of(
+        guardrail_names: frozenset[str],
+        context: PolicyMatchContext,
+        policies: Mapping[str, Policy] | None = None,
+    ) -> Callable[[str], bool]:
+        """
+        Predicate telling whether a policy's pipeline runs for the context and has one of these guardrails as
+        a step. A default policy that would put a guardrail the caller enabled directly under its pipeline's
+        verdict steps aside for any override, so the guardrail keeps running on its own.
+        """
+        from litellm.proxy.policy_engine.condition_evaluator import ConditionEvaluator
+
+        resolved: Final = policies if policies is not None else PolicyMatcher._registry_policies()
+
+        def steps_any(policy_name: str) -> bool:
+            policy: Final = resolved.get(policy_name)
+            return (
+                policy is not None
+                and policy.pipeline is not None
+                and any(step.guardrail in guardrail_names for step in policy.pipeline.steps)
+                and (policy.condition is None or ConditionEvaluator.evaluate(policy.condition, context))
+            )
+
+        return steps_any
+
+    @staticmethod
     def _applying_chain_members(
         policy_name: str,
         context: PolicyMatchContext,

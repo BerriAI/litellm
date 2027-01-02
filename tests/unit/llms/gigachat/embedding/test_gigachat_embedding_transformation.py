@@ -8,13 +8,18 @@ and get_error_class.
 """
 
 import json
+from typing import Final
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
+import respx
 from pydantic import ValidationError
 
+import litellm
 from litellm import LlmProviders
+from litellm.llms.gigachat import authenticator
 from litellm.llms.gigachat.embedding.transformation import (
     GigaChatEmbeddingConfig,
     GigaChatEmbeddingError,
@@ -400,3 +405,61 @@ def test_transform_embedding_response_invalid_envelope_field_is_reported_by_name
 
     assert exc_info.value.title == "EmbeddingResponse"
     assert [error["loc"] for error in exc_info.value.errors()] == [("model",)]
+
+
+_GIGACHAT_ENV: Final = (
+    "GIGACHAT_ACCESS_TOKEN",
+    "GIGACHAT_CREDENTIALS",
+    "GIGACHAT_API_KEY",
+    "GIGACHAT_AUTH_URL",
+    "GIGACHAT_SCOPE",
+)
+
+
+def _token_minted_for(request: httpx.Request) -> httpx.Response:
+    credentials: Final = request.headers["authorization"].removeprefix("Basic ")
+    scope: Final = parse_qs(request.content.decode())["scope"][0]
+    return httpx.Response(200, json={"access_token": f"{credentials}|{scope}", "expires_at": 4102444800000})
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize(
+    ("env", "call_params", "expected_bearer"),
+    (
+        ({"GIGACHAT_ACCESS_TOKEN": "env-token"}, {"gigachat_access_token": "caller-token"}, "caller-token"),
+        (
+            {"GIGACHAT_ACCESS_TOKEN": "env-token"},
+            {
+                "api_key": "caller-credentials",
+                "gigachat_auth_url": "https://auth.caller.example/oauth",
+                "gigachat_scope": "GIGACHAT_API_CORP",
+            },
+            "caller-credentials|GIGACHAT_API_CORP",
+        ),
+        ({"GIGACHAT_ACCESS_TOKEN": "env-token"}, {}, "env-token"),
+    ),
+    ids=("own access token", "own credentials, scope, and auth url", "env fallback"),
+)
+def test_embedding_authenticates_with_the_calls_own_gigachat_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    env: dict[str, str],
+    call_params: dict[str, str],
+    expected_bearer: str,
+):
+    for name in _GIGACHAT_ENV:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    authenticator._token_cache.flush_cache()
+    respx_mock.post("https://auth.caller.example/oauth").mock(side_effect=_token_minted_for)
+    embeddings_route: Final = respx_mock.post("https://gigachat.example/api/v1/embeddings").mock(
+        return_value=httpx.Response(
+            200,
+            json={"object": "list", "data": [{"object": "embedding", "embedding": [0.1], "index": 0}], "model": "Embeddings"},
+        )
+    )
+
+    litellm.embedding(model="gigachat/Embeddings", input="hi", api_base="https://gigachat.example/api/v1", **call_params)
+
+    assert embeddings_route.calls.last.request.headers["authorization"] == f"Bearer {expected_bearer}"

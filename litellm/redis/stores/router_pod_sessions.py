@@ -29,8 +29,9 @@ local function clear_wrong_type(key, expected)
     if kind ~= 'none' and kind ~= expected then redis.call('DEL', key) end
 end
 
-local session, retry, id, pin_ttl, lease_ttl, cooled = unpack(ARGV)
-retry, pin_ttl, lease_ttl = tonumber(retry), tonumber(pin_ttl), tonumber(lease_ttl)
+local session, retry, id, pin_ttl, lease_ttl, cooled, failed = unpack(ARGV)
+retry, pin_ttl, lease_ttl, failed = tonumber(retry), tonumber(pin_ttl), tonumber(lease_ttl), tonumber(failed)
+if failed == 0 then failed = nil end
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) + tonumber(clock[2]) / 1000000
 local pods = #KEYS - 1
@@ -58,9 +59,11 @@ for i = 2, #KEYS do
 end
 local selected = 2
 if session == '1' then
-    if retry > 0 and pinned then
-        -- The pin is the pod the last attempt called, cooled or not, so the retry takes the next live pod after it.
-        selected = next_live(pinned + 1)
+    if retry > 0 and pinned and failed and pinned ~= failed and live(pinned) then
+        -- Another call in the session already moved the pin off the pod this call failed on.
+        selected = pinned
+    elseif retry > 0 and pinned then
+        selected = next_live((failed or pinned) + 1)
     elseif retry > 0 and pin then
         selected = next_live(retry + 2)
     elseif pinned and live(pinned) then
@@ -182,7 +185,12 @@ class RouterPodSessionStore:
 
     @staticmethod
     def _args(
-        session: str | None, retry: int, attempt: str, ips: Sequence[str], cooled: frozenset[str]
+        session: str | None,
+        retry: int,
+        attempt: str,
+        ips: Sequence[str],
+        cooled: frozenset[str],
+        failed_ip: str | None,
     ) -> tuple[int | str, ...]:
         live: Final = _live(ips, cooled)
         return (
@@ -192,6 +200,7 @@ class RouterPodSessionStore:
             KUBERNETES_POD_SESSION_TTL_SECONDS,
             KUBERNETES_POD_ATTEMPT_TTL_SECONDS,
             "".join("0" if ip in live else "1" for ip in ips),
+            ips.index(failed_ip) + 2 if failed_ip in ips else 0,
         )
 
     @staticmethod
@@ -217,11 +226,12 @@ class RouterPodSessionStore:
         attempt: str,
         redis: RedisCache | None = None,
         cooled: frozenset[str] = frozenset(),
+        failed_ip: str | None = None,
     ) -> PodReservation | PodReservationFailure:
         keys: Final = self._keys(pool, session, ips)
         if redis is None:
-            return self._reserve_local(keys, ips, session, retry, attempt, cooled)
-        index: Final = _sync_eval(redis, _RESERVE, keys, self._args(session, retry, attempt, ips, cooled))
+            return self._reserve_local(keys, ips, session, retry, attempt, cooled, failed_ip)
+        index: Final = _sync_eval(redis, _RESERVE, keys, self._args(session, retry, attempt, ips, cooled, failed_ip))
         return self._reservation(index, ips, keys, attempt, redis)
 
     async def async_reserve(
@@ -233,15 +243,16 @@ class RouterPodSessionStore:
         attempt: str,
         redis: RedisCache | None = None,
         cooled: frozenset[str] = frozenset(),
+        failed_ip: str | None = None,
     ) -> PodReservation | PodReservationFailure:
         keys: Final = self._keys(pool, session, ips)
         if redis is None:
-            return self._reserve_local(keys, ips, session, retry, attempt, cooled)
+            return self._reserve_local(keys, ips, session, retry, attempt, cooled, failed_ip)
         from redis.exceptions import RedisError
 
         try:
             index: Final = await redis.async_register_script(_RESERVE)(
-                keys, self._args(session, retry, attempt, ips, cooled)
+                keys, self._args(session, retry, attempt, ips, cooled, failed_ip)
             )
         except (RedisError, RedisCircuitBreakerOpenError) as error:
             return PodReservationFailure(type(error).__name__)
@@ -273,7 +284,14 @@ class RouterPodSessionStore:
         return len(leases)
 
     def _select_local(
-        self, pods: Sequence[str], live: frozenset[str], retry: int, pinned: str | None, can_pin: bool, now: float
+        self,
+        pods: Sequence[str],
+        live: frozenset[str],
+        retry: int,
+        pinned: str | None,
+        can_pin: bool,
+        now: float,
+        failed: str | None,
     ) -> str:
         def next_live(start: int) -> str:
             """The first live pod at or after ``start``, walking the pods as a ring."""
@@ -283,8 +301,11 @@ class RouterPodSessionStore:
         if not can_pin:
             return next_live(retry)
         if retry > 0 and pinned is not None:
-            # The pin is the pod the last attempt called, cooled or not, so the retry takes the next live pod after it.
-            return next_live(pods.index(pinned) + 1 if pinned in pods else retry)
+            if failed not in (None, pinned) and pinned in live:
+                # Another call in the session already moved the pin off the pod this call failed on.
+                return pinned
+            last: Final = failed if failed is not None else pinned
+            return next_live(pods.index(last) + 1 if last in pods else retry)
         if pinned in live:
             return pinned
         least_busy: Final = min((pod for pod in pods if pod in live), key=lambda pod: self._count(pod, now))
@@ -298,6 +319,7 @@ class RouterPodSessionStore:
         retry: int,
         attempt: str,
         cooled: frozenset[str],
+        failed_ip: str | None,
     ) -> PodReservation:
         pin_key, *pods = keys
         live_ips: Final = _live(ips, cooled)
@@ -310,7 +332,15 @@ class RouterPodSessionStore:
             selected: Final = (
                 pods[0]
                 if session is None
-                else self._select_local(pods, live, retry, pin if expiry > now else None, can_pin, now)
+                else self._select_local(
+                    pods,
+                    live,
+                    retry,
+                    pin if expiry > now else None,
+                    can_pin,
+                    now,
+                    pods[ips.index(failed_ip)] if failed_ip in ips else None,
+                )
             )
             if can_pin:
                 self._pins[pin_key] = (selected, now + KUBERNETES_POD_SESSION_TTL_SECONDS)

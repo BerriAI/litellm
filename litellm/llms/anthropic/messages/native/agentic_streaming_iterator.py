@@ -346,6 +346,12 @@ class AgenticAnthropicStreamingIterator:
         """Whether a held-back stream received provider output, sent live or still held behind keepalive pings."""
         return self._hold_back and bool(self._collected_bytes)
 
+    @property
+    def holds_back_server_fulfilled_tools(self) -> bool:
+        """Whether the caller is sent something other than the provider's stream: its held tool call replaced by
+        the follow-up answer."""
+        return self._hold_back
+
     def __aiter__(self):
         return self
 
@@ -586,3 +592,55 @@ class AgenticAnthropicStreamingIterator:
             content.append(block)
 
         return response
+
+
+async def prepend_blocks_to_anthropic_stream(
+    stream: AsyncIterator[object],
+    blocks: Sequence[Mapping[str, object]],
+) -> AsyncIterator[object]:
+    from itertools import chain
+
+    from litellm.llms.anthropic.messages.native.fake_stream_iterator import content_block_sse_chunks
+
+    try:
+        if not blocks:
+            async for item in stream:
+                yield item
+            return
+
+        offset: Final = len(blocks)
+        native_frames: Final = tuple(
+            chain.from_iterable(content_block_sse_chunks(block, idx) for idx, block in enumerate(blocks))
+        )
+        injected = False  # rebind-ok: tracks one-time block injection while consuming the stream
+
+        async def _byte_chunks() -> AsyncGenerator[bytes, None]:
+            async for item in stream:
+                if isinstance(item, bytes):
+                    yield item
+                elif isinstance(item, str):
+                    yield item.encode("utf-8")
+
+        async with contextlib.aclosing(sse_frames(_byte_chunks())) as frames:
+            async for frame in frames:
+                event = _frame_event(frame)
+                if not injected:
+                    if event is not None and event.get("type") == "ping":
+                        yield frame
+                        continue
+                    if event is not None and event.get("type") == "message_start":
+                        yield frame
+                        injected = True
+                        for native_frame in native_frames:
+                            yield native_frame
+                        continue
+                    injected = True
+                    for native_frame in native_frames:
+                        yield native_frame
+
+                if event is not None:
+                    yield _block_shifted(frame, event, offset)
+                else:
+                    yield frame
+    finally:
+        await aclose_if_supported(stream)

@@ -92,7 +92,9 @@ def _anthropic_reply(body: Mapping[str, object], call_number: int, searches: boo
     }
 
 
-def _openai_chat_reply(body: Mapping[str, object], call_number: int, searches: bool, answer: str) -> Mapping[str, object]:
+def _openai_chat_reply(
+    body: Mapping[str, object], call_number: int, searches: bool, answer: str
+) -> Mapping[str, object]:
     message: Final = (
         {
             "role": "assistant",
@@ -181,7 +183,9 @@ class RecordingUpstream:
 
 
 @pytest.fixture
-def anthropic_messages_upstream(monkeypatch: pytest.MonkeyPatch, fresh_http_clients: None) -> Iterator[RecordingUpstream]:
+def anthropic_messages_upstream(
+    monkeypatch: pytest.MonkeyPatch, fresh_http_clients: None
+) -> Iterator[RecordingUpstream]:
     yield from _serve_anthropic_messages(monkeypatch, _searching_model_reply(_anthropic_reply))
 
 
@@ -195,6 +199,42 @@ def always_searching_anthropic_messages_upstream(
     )
 
 
+def _anthropic_sse_bytes(payload: Mapping[str, object]) -> bytes:
+    from litellm.llms.anthropic.messages.native.fake_stream_iterator import content_block_sse_chunks
+
+    chunks: list[bytes] = []
+    message_start = {
+        "type": "message_start",
+        "message": {
+            "id": payload.get("id", "msg_test"),
+            "type": "message",
+            "role": payload.get("role", "assistant"),
+            "model": payload.get("model", "claude-sonnet-5-5"),
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": payload.get("usage", {"input_tokens": 10, "output_tokens": 0}),
+        },
+    }
+    chunks.append(f"event: message_start\ndata: {json.dumps(message_start)}\n\n".encode())
+    content = payload.get("content")
+    if isinstance(content, list):
+        for index, block in enumerate(content):
+            if isinstance(block, Mapping):
+                chunks.extend(content_block_sse_chunks(block, index))
+    message_delta = {
+        "type": "message_delta",
+        "delta": {
+            "stop_reason": payload.get("stop_reason", "end_turn"),
+            "stop_sequence": payload.get("stop_sequence"),
+        },
+        "usage": {"output_tokens": (payload.get("usage") or {}).get("output_tokens", 0)},
+    }
+    chunks.append(f"event: message_delta\ndata: {json.dumps(message_delta)}\n\n".encode())
+    chunks.append(f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n".encode())
+    return b"".join(chunks)
+
+
 def _serve_anthropic_messages(
     monkeypatch: pytest.MonkeyPatch, respond: Callable[[bytes], Mapping[str, object]]
 ) -> Iterator[RecordingUpstream]:
@@ -203,10 +243,17 @@ def _serve_anthropic_messages(
     class SearchingModel(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             content: Final = self.rfile.read(int(self.headers["Content-Length"]))
-            received.append(json.loads(content))
-            answer: Final = json.dumps(respond(content)).encode()
+            parsed_body: Final = json.loads(content)
+            received.append(parsed_body)
+            reply_payload: Final = respond(content)
+            if parsed_body.get("stream") is True:
+                answer = _anthropic_sse_bytes(reply_payload)
+                content_type = "text/event-stream"
+            else:
+                answer = json.dumps(reply_payload).encode()
+                content_type = "application/json"
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(answer)))
             self.end_headers()
             self.wfile.write(answer)

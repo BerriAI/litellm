@@ -28,12 +28,15 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
 from litellm.litellm_core_utils.clientside_credential_handler import (
+    FALLBACK_ENTRY_CREDENTIALS_KWARG,
     blank_request_credentials_over_configured,
     configures_credential,
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     is_clientside_credential,
     is_whitespace_only,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     uses_claude_subscription,
+    without_credential_and_endpoint_params,
+    without_fallback_entry_holdings,
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
@@ -574,8 +577,9 @@ def leaves_caller_key_behind(
     deployment_params: Mapping[str, object],
     router_defaults: Mapping[str, object],
 ) -> bool:
-    """Whether an attempt onto ``deployment_params`` must not send the caller's ``api_key``, a key meant for
-    Anthropic, because the deployment has auth of its own on its provider's default endpoint: AWS IAM credentials
+    """Whether an attempt onto ``deployment_params`` must not send the caller's ``api_key``: a SAP service key
+    meant for a SAP group, on a deployment of another provider, or a key meant for Anthropic, because the
+    deployment has auth of its own on its provider's default endpoint: AWS IAM credentials
     for any caller key, or, for a recognizable Anthropic key only, an AWS bearer or an OpenAI key the deployment
     resolves itself. A blank caller key (which already turns off the env bearer), a fallback target that sets its
     own key, an explicit ``Authorization`` header, and a call sent to an endpoint of its own keep today's behavior.
@@ -588,6 +592,9 @@ def leaves_caller_key_behind(
         **deployment_params,
         **{key: value for key, value in router_defaults.items() if value is not None},
     }
+    if _is_sap_service_key(caller_key):
+        sap: Final = LlmProviders.SAP_GENERATIVE_AI_HUB.value
+        return deployment_provider(deployment) != sap and owner_provider() == sap
     if _sets_authorization_header(request, target_params, deployment):
         return False
     anthropic_key: Final = isinstance(caller_key, str) and caller_key.startswith(_ANTHROPIC_API_KEY_PREFIX)
@@ -608,6 +615,24 @@ def leaves_caller_key_behind(
         return False
     auth: Final = _aws_auth(deployment)
     return auth == "sigv4" or (anthropic_key and auth == "bearer")
+
+
+_JSON_STRING: Final[TypeAdapter[str]] = TypeAdapter(str)
+
+
+def _is_sap_service_key(caller_key: object) -> bool:
+    """Whether the caller's key is a credential document, the shape of a SAP AI Core service key: a mapping, a JSON
+    object string or one JSON-encoded again, complete or not, as SAP's own credential reader takes them. Only a SAP
+    deployment reads one; any other provider would get it whole as its bearer. A quoted opaque key is not one."""
+    if not isinstance(caller_key, str):
+        return isinstance(caller_key, Mapping)
+    text: Final = caller_key.lstrip()
+    if not text.startswith('"'):
+        return text.startswith("{")
+    try:
+        return _JSON_STRING.validate_json(text).lstrip().startswith("{")
+    except ValidationError:
+        return False
 
 
 def _resolves_its_own_openai_key(deployment: Mapping[str, object]) -> bool:
@@ -721,6 +746,27 @@ def _without_forwarded_headers(
     }
     rest: Final = without(request, "headers")
     return {**rest, "headers": kept} if kept else rest
+
+
+def _is_team_owned(deployment: Mapping[str, object]) -> bool:
+    model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
+    team_id: Final = model_info.get("team_id")
+    return isinstance(team_id, str) and bool(team_id) and model_info.get("db_model") is True
+
+
+def attempt_target_params(
+    target: Mapping[str, object] | None, deployment: Mapping[str, object]
+) -> Mapping[str, object] | None:
+    if target is None or not _is_team_owned(deployment):
+        return target
+    return without_credential_and_endpoint_params(target)
+
+
+def attempt_base_request(request: Mapping[str, object], deployment: Mapping[str, object]) -> Mapping[str, object]:
+    if FALLBACK_ENTRY_CREDENTIALS_KWARG not in request:
+        return request
+    kept: Final = without_fallback_entry_holdings(request) if _is_team_owned(deployment) else request
+    return without(kept, FALLBACK_ENTRY_CREDENTIALS_KWARG)
 
 
 def attempt_inherited_request(

@@ -35,6 +35,7 @@ from litellm.llms.valkey.common_utils import build_valkey_url, pack_vector
 from litellm.types.semantic_cache import semantic_similarity_override
 
 from ._embedding_router import resolve_embedding_timeout
+from .base_cache import semantic_cache_entry_text
 from .redis_semantic_cache import RedisSemanticCache
 
 _OPAQUE_SEARCH_FIELD: Final = TypeAdapter(object)
@@ -273,7 +274,9 @@ class ValkeySemanticCache(RedisSemanticCache):
             self._ensure_index_sync(len(embedding))
 
             doc_key: Final = self._doc_key(key)
-            self.sync_client.hset(doc_key, mapping=self._doc_mapping(key, prompt, str(value), embedding))
+            self.sync_client.hset(
+                doc_key, mapping=self._doc_mapping(key, prompt, semantic_cache_entry_text(value), embedding)
+            )
             ttl: Final = self._get_ttl(**kwargs)
             if ttl is not None:
                 self.sync_client.expire(doc_key, ttl)
@@ -312,7 +315,9 @@ class ValkeySemanticCache(RedisSemanticCache):
             await self._ensure_index_async(len(embedding))
 
             doc_key: Final = self._doc_key(key)
-            await self.async_client.hset(doc_key, mapping=self._doc_mapping(key, prompt, str(value), embedding))
+            await self.async_client.hset(
+                doc_key, mapping=self._doc_mapping(key, prompt, semantic_cache_entry_text(value), embedding)
+            )
             ttl: Final = self._get_ttl(**kwargs)
             if ttl is not None:
                 await self.async_client.expire(doc_key, ttl)

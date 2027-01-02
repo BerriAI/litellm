@@ -62,7 +62,10 @@ mod _rust {
         auth_route_matches_denied, auth_route_matches_prefix, auth_route_matches_wildcard,
     };
     #[pymodule_export]
-    use crate::billable_route::{billable_route_passthrough_prefixes, classify_billable_route};
+    use crate::billable_route::{
+        billable_route_management_call_prefix, billable_route_passthrough_prefixes,
+        classify_billable_route,
+    };
     #[pymodule_export]
     use crate::budgets::PyBudgets;
     #[pymodule_export]
@@ -190,6 +193,7 @@ mod _rust {
 
     #[pymodule_init]
     fn init(module: &Bound<'_, PyModule>) -> PyResult<()> {
+        module.add("__version__", env!("LITELLM_RUNTIME_VERSION"))?;
         let _ = crate::crypto_provider().install_default();
         litellm_gateway_auth_core::authn::jwt::install_crypto_provider()
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
@@ -347,6 +351,7 @@ mod tests {
                 "reserve_process_for_forking",
                 "unsupported_tls_settings",
                 "Budgets",
+                "billable_route_management_call_prefix",
                 "billable_route_passthrough_prefixes",
                 "billable_service_tier",
                 "classify_billable_route",

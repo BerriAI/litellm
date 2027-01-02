@@ -70,15 +70,19 @@ class VertexAIInteractionsConfig(VertexBase, GoogleAIStudioInteractionsConfig):
             self.safe_get_vertex_ai_project(raw_params),
         )
 
+    def _location(self, litellm_params: GenericLiteLLMParams) -> str:
+        return self.explicit_vertex_ai_location(litellm_params.model_dump()) or VERTEX_INTERACTIONS_DEFAULT_LOCATION
+
+    def get_cost_litellm_params(self, litellm_params: GenericLiteLLMParams) -> Mapping[str, str]:
+        return {"vertex_location": self._location(litellm_params)}
+
     def _target(self, api_base: str | None, litellm_params: GenericLiteLLMParams) -> VertexInteractionsTarget:
         _, project_id = self._mint(litellm_params)
         if not project_id:
             raise ValueError(
                 "Vertex AI project is required. Set vertex_project, litellm.vertex_project, or VERTEXAI_PROJECT"
             )
-        location: Final = validate_vertex_location(
-            self.explicit_vertex_ai_location(litellm_params.model_dump()) or VERTEX_INTERACTIONS_DEFAULT_LOCATION
-        )
+        location: Final = validate_vertex_location(self._location(litellm_params))
         return VertexInteractionsTarget(
             base_url=self.get_api_base(api_base or None, location),
             project_id=project_id,

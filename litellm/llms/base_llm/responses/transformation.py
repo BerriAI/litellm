@@ -1,6 +1,6 @@
 import types
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, cast, get_args
 
 import httpx
@@ -152,6 +152,9 @@ class BaseResponsesAPIConfig(ABC):
 
     def ignores_unsupported_reasoning_fields(self) -> bool:
         return False
+
+    def tools_sent_to_provider(self, tools: Sequence[object]) -> Sequence[object]:
+        return tools
 
     @abstractmethod
     def map_openai_params(

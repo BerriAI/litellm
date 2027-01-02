@@ -411,18 +411,23 @@ def test_only_a_row_that_returns_audio_and_no_images_reads_the_per_image_price_a
     assert cost == pytest.approx(11 * 0.001 + 20 * 0.002 + expected_extra)
 
 
-def test_a_deployment_row_override_bills_its_own_flat_song_price():
+@pytest.mark.parametrize(
+    ("provider", "is_deployment_row"), [("gemini", False), ("vertex_ai", False), ("vertex_ai", True)]
+)
+def test_a_deployment_row_override_bills_its_own_flat_song_price(provider, is_deployment_row):
+    row = {
+        "input_cost_per_token": 0,
+        "output_cost_per_token": 0,
+        "output_cost_per_image": 0.25,
+        "supported_output_modalities": ["audio"],
+    }
     prompt_cost, song_cost = litellm.cost_per_token(
         model="lyria-not-in-the-cost-map",
-        custom_llm_provider="gemini",
+        custom_llm_provider=provider,
         usage_object=Usage(prompt_tokens=11, completion_tokens=0, total_tokens=11),
         response=_song_response("lyria-not-in-the-cost-map", completion_tokens=0),
-        requested_model_info_override={
-            "input_cost_per_token": 0,
-            "output_cost_per_token": 0,
-            "output_cost_per_image": 0.25,
-            "supported_output_modalities": ["audio"],
-        },
+        requested_model_info_override=row,
+        deployment_row=row if is_deployment_row else None,
     )
 
     assert (prompt_cost, song_cost) == (0.0, 0.25)
@@ -457,3 +462,46 @@ def test_an_interaction_costs_the_rows_flat_price_for_each_song_it_returns(monke
     cost = completion_cost(completion_response=interaction, model=model, custom_llm_provider="gemini")
 
     assert cost == pytest.approx(songs * litellm.model_cost[model]["output_cost_per_image"]), model
+
+
+def _vertex_interactions_rows_priced_per_song() -> list[str]:
+    return [
+        model
+        for model, row in litellm.get_model_cost_map(url="").items()
+        if row.get("litellm_provider") == "vertex_ai"
+        and "/v1beta/interactions" in (row.get("supported_endpoints") or ())
+        and "audio" in (row.get("supported_output_modalities") or ())
+        and row.get("output_cost_per_image")
+    ]
+
+
+_SONG_BLOCK = {"type": "audio", "mime_type": "audio/mpeg", "data": "c29uZw=="}
+_LYRICS_BLOCK = {"type": "text", "text": "lyrics"}
+
+
+@pytest.mark.parametrize("model", _vertex_interactions_rows_priced_per_song())
+@pytest.mark.parametrize(
+    "body,songs",
+    [
+        ({"outputs": [_LYRICS_BLOCK, _SONG_BLOCK]}, 1),
+        ({"outputs": [_LYRICS_BLOCK, _SONG_BLOCK, _SONG_BLOCK]}, 2),
+        ({"outputs": [_LYRICS_BLOCK]}, 0),
+        ({"steps": [{"type": "model_output", "content": [_LYRICS_BLOCK, _SONG_BLOCK]}]}, 1),
+        (
+            {
+                "steps": [{"type": "model_output", "content": [_SONG_BLOCK]}],
+                "usage": {"total_input_tokens": 11, "total_output_tokens": 533, "total_tokens": 544},
+            },
+            1,
+        ),
+        ({}, 0),
+    ],
+)
+def test_a_vertex_interaction_costs_the_rows_flat_price_for_each_song_it_returns(monkeypatch, model, body, songs):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    interaction = InteractionsAPIResponse(model=model.removeprefix("vertex_ai/"), status="completed", **body)
+
+    cost = completion_cost(completion_response=interaction, model=model, custom_llm_provider="vertex_ai")
+
+    assert cost == pytest.approx(songs * litellm.model_cost[model]["output_cost_per_image"]), (model, body)

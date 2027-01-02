@@ -111,8 +111,10 @@ interface KeyTableColumnsDeps {
   applyUserBudgetToTeamKeys: boolean;
 }
 
-const budgetResetAt = (key: KeyResponse): string | null =>
-  key.budget_reset_at ?? (key.max_budget == null ? nextBudgetWindowReset(key) : null);
+const budgetResetAt = (key: KeyResponse): string | null => {
+  const ownReset = key.budget_reset_at ?? null;
+  return key.max_budget == null ? nextBudgetWindowReset(key) ?? ownReset : ownReset;
+};
 
 export const getKeyTableColumns = (
   { allTeams, organizations, teamMemberBudgets, applyUserBudgetToTeamKeys }: KeyTableColumnsDeps,

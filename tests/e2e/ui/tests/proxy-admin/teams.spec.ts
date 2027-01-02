@@ -37,13 +37,20 @@ test.describe("Proxy Admin - Teams", () => {
   test("Resizing the team Key ID column reveals the full ID", async ({ page }) => {
     await page.goto(`/ui/teams/?team=${E2E_TEAM_CRUD_ID}`);
     await dismissFeedbackPopup(page);
+    const memberBudgets = Promise.all([
+      page.waitForResponse(/\/team\/info\?.*key_limit=/),
+      page.waitForResponse(/\/teams\/[^/]+\/members\?/),
+    ]);
     await page.getByRole("tab", { name: "Virtual Keys" }).click();
+    await memberBudgets;
 
     const id = "e2e-key-internal-user";
     const button = page.getByRole("button", { name: id, exact: true });
     const clipped = () => button.evaluate((element) => element.scrollWidth > element.clientWidth);
     await expect.poll(clipped).toBe(true);
-    expect(await button.evaluate((element) => element.clientWidth <= element.closest("td")!.clientWidth)).toBe(true);
+    const fitsItsCell = () =>
+      button.evaluate((element) => element.clientWidth <= (element.closest("td")?.clientWidth ?? -1));
+    await expect.poll(fitsItsCell).toBe(true);
 
     const handle = page.getByTestId("column-resizer-token");
     const resizeBy = async (distance: number) => {

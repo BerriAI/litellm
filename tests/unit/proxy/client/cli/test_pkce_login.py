@@ -129,9 +129,13 @@ def _get(url):
         return error.code, error.read().decode()
 
 
-def _fresh(token_data, save, http, reload=None, **options):
+def _store_accepts_writes() -> None:
+    return None
+
+
+def _fresh(token_data, save, http, reload=None, probe_store=_store_accepts_writes, **options):
     reader = reload if reload is not None else lambda: token_data
-    return fresh_api_key(token_data, save, http, reload=reader, **options)
+    return fresh_api_key(token_data, save, http, reload=reader, probe_store=probe_store, **options)
 
 
 def _challenge_for(verifier: str) -> str:

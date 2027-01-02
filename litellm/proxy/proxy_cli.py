@@ -1,6 +1,5 @@
 # ruff: noqa: T201
 import functools
-import importlib.metadata
 import itertools
 import json
 import logging.config
@@ -26,6 +25,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 import litellm
 from litellm._logging import StartupOutputSettings, print_startup_message, print_startup_warning, terminal_text
 from litellm._logging_facilities import LoggingSettings, configure_logging_facilities, server_logs_debug
+from litellm._version import version as litellm_version
 from litellm.constants import (
     DEFAULT_MAX_REQUEST_HEADER_SIZE,
     DEFAULT_NUM_WORKERS_LITELLM_PROXY,
@@ -419,8 +419,7 @@ def _gunicorn_settings() -> _GunicornSettings:
 class ProxyInitializationHelpers:
     @staticmethod
     def echo_litellm_version():
-        pkg_version: Final = importlib.metadata.version("litellm")
-        click.echo(f"\nLiteLLM: Current Version = {pkg_version}\n")
+        click.echo(f"\nLiteLLM: Current Version = {litellm_version}\n")
 
     _echo_litellm_version = echo_litellm_version
 
@@ -1734,10 +1733,14 @@ def run_server(
                 os.environ.pop(ignored_env_var, None)
             try:
                 discovery: Final = discover_local_providers(os.environ)
-                config = str(write_ephemeral_local_config(discovery))  # rebind-ok: --local generates ephemeral config
+                config = str(  # rebind-ok: --local generates ephemeral config
+                    write_ephemeral_local_config(discovery, cli_model=model, cli_api_base=api_base)
+                )
             except LocalModeError as err:
                 raise click.ClickException(str(err)) from None
-            click.echo(format_local_banner(discovery, host=host, port=port, api_key=local_banner_api_key))
+            click.echo(
+                format_local_banner(discovery, host=host, port=port, api_key=local_banner_api_key, cli_model=model)
+            )
 
     from pydantic import ValidationError
 

@@ -15,14 +15,14 @@ use litellm_redis_store::{
     Number, RequestRedis,
     rate_limits::{
         AcquireReply, Applied, AtomicCounter, AtomicReply, Counter, Entry, Gauge, GuardedIncrement,
-        GuardedReply, Increment, Kind, Local, RateLimits, Scope, WindowCount,
+        GuardedReply, Increment, Kind, Local, RateLimits, Scope, Settled, WindowCount,
     },
     router_cooldowns::RouterCooldowns,
 };
 use litellm_redis_testing::{RedisDeployment, TcpProxy, Topology};
 use litellm_tracing::{Level, Logger, Metadata, Record, Sink};
 use rstest::rstest;
-use support::{COOLDOWN_POLICY, connect, connect_observed, remote, within};
+use support::{COOLDOWN_POLICY, connect, connect_observed, connect_port, remote, within};
 use tokio::runtime::Handle;
 
 const SLOT_TTL: Duration = Duration::from_secs(3600);
@@ -86,7 +86,7 @@ const SCRIPTS: [(&str, &str); 8] = [
     ),
     (
         "window_guarded_token_increment",
-        "bc4372cfc57eea9d481c8ab5e20c82b01e8c0bd2",
+        "3a9b162fb0a333b5d77b76f67fa0477cdb0733c3",
     ),
     (
         "parallel_acquire",
@@ -99,7 +99,7 @@ const SCRIPTS: [(&str, &str); 8] = [
     ("parallel_count", "9ae6ae0ca54e4c1930356965275e1d442b2f25ba"),
     (
         "token_increment",
-        "90b63b55e8a1435055887c35e4225fd1d1a5b1d5",
+        "970f0cfed58c42d9b1c9e7c139839ed78bb0a930",
     ),
 ];
 
@@ -831,6 +831,318 @@ async fn a_cross_slot_token_script_on_the_post_call_batch_falls_back_to_plain_in
         )))
         .unwrap();
     assert_eq!(local, Some(Local::Number(Number::Int(25))));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    UnansweredAfterRunning,
+    ClosedAfterRunning,
+    NeverArrived,
+    RetryUnansweredToo,
+}
+
+struct FaultyRedis {
+    deployment: RedisDeployment,
+    proxy: TcpProxy,
+    limits: Arc<RateLimits>,
+}
+
+impl FaultyRedis {
+    async fn start() -> Self {
+        let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+        let RedisDeployment::Standalone(server) = &deployment else {
+            unreachable!("started standalone");
+        };
+        let proxy = TcpProxy::start(server.port()).await.unwrap();
+        let limits = Arc::new(RateLimits::new(
+            Some(remote(connect_port(proxy.port()))),
+            None,
+        ));
+        Self {
+            deployment,
+            proxy,
+            limits,
+        }
+    }
+
+    // A cold script cache answers the first EVALSHA with NOSCRIPT, and a lost NOSCRIPT leaves the
+    // script unrun, so both scripts run once before the fault, as in a proxy already serving
+    async fn inject_once_the_scripts_are_cached(&self, fault: Fault) {
+        let warm = counter(&scope("api_key", "warm"), Kind::Tokens);
+        let ttl = Some(Duration::from_secs(60));
+        self.limits
+            .token_increment(
+                RedisSend::Now,
+                &[Increment {
+                    counter: warm.clone(),
+                    amount: Number::Int(1),
+                    ttl,
+                }],
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        self.limits
+            .guarded_increment(
+                RedisSend::Now,
+                &GuardedIncrement {
+                    counter: warm,
+                    expected_window_start: "0".to_owned(),
+                    amount: Number::Int(1),
+                    ttl,
+                },
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        match fault {
+            Fault::UnansweredAfterRunning => self.proxy.drop_replies_on_open_connections(),
+            Fault::ClosedAfterRunning => self.proxy.close_open_connections_after_their_next_reply(),
+            Fault::NeverArrived => self.proxy.blackhole_open_connections(),
+            Fault::RetryUnansweredToo => self.proxy.drop_every_reply(),
+        }
+    }
+}
+
+#[rstest]
+#[case::redis_ran_it_and_the_reply_was_lost(Fault::UnansweredAfterRunning, None)]
+#[case::redis_ran_it_and_the_connection_closed(Fault::ClosedAfterRunning, None)]
+#[case::the_send_never_reached_redis(Fault::NeverArrived, None)]
+#[case::the_retry_got_no_reply_either(
+    Fault::RetryUnansweredToo,
+    Some(Local::Number(Number::Int(25)))
+)]
+#[tokio::test]
+async fn a_post_call_token_script_that_times_out_is_counted_once(
+    #[case] fault: Fault,
+    #[case] in_memory: Option<Local>,
+) {
+    let redis = FaultyRedis::start().await;
+    let raw = connect(&redis.deployment);
+    let request = RequestRedis::new(Handle::current(), Duration::from_secs(60));
+    let increment = Increment {
+        counter: counter(&scope("api_key", "slow"), Kind::Tokens),
+        amount: Number::Int(25),
+        ttl: Some(Duration::from_secs(60)),
+    };
+    redis.inject_once_the_scripts_are_cached(fault).await;
+
+    assert!(
+        redis
+            .limits
+            .token_increment_post_call(&request, vec![increment.clone()])
+    );
+    request.flush_post().await;
+
+    assert_eq!(
+        raw_text(&raw, "{api_key:slow}:tokens").await,
+        Some("25".to_owned())
+    );
+    assert_eq!(
+        redis
+            .limits
+            .get_local(&Entry::Counter(increment.counter))
+            .unwrap(),
+        in_memory
+    );
+}
+
+#[rstest]
+#[case::redis_ran_it_and_the_reply_was_lost(Fault::UnansweredAfterRunning, None)]
+#[case::redis_ran_it_and_the_connection_closed(Fault::ClosedAfterRunning, None)]
+#[case::the_send_never_reached_redis(Fault::NeverArrived, None)]
+#[case::the_retry_got_no_reply_either(
+    Fault::RetryUnansweredToo,
+    Some(Local::Number(Number::Int(50)))
+)]
+#[tokio::test]
+async fn a_post_call_guarded_adjustment_that_times_out_is_counted_once(
+    #[case] fault: Fault,
+    #[case] in_memory: Option<Local>,
+) {
+    let redis = FaultyRedis::start().await;
+    let raw = connect(&redis.deployment);
+    let request = RequestRedis::new(Handle::current(), Duration::from_secs(60));
+    let key = scope("team", "slow");
+    let tokens = counter(&key, Kind::Tokens);
+    let AtomicReply::Applied(applied) = redis
+        .limits
+        .check_and_increment(RedisSend::Now, &[atomic(&key, Kind::Tokens, 1000, 300)])
+        .unwrap()
+        .await
+        .unwrap()
+    else {
+        panic!("the reservation was refused");
+    };
+    redis.inject_once_the_scripts_are_cached(fault).await;
+
+    assert!(redis.limits.guarded_increment_post_call(
+        &request,
+        GuardedIncrement {
+            counter: tokens.clone(),
+            expected_window_start: applied[0].window_start.to_string(),
+            amount: Number::Int(50),
+            ttl: Some(Duration::from_secs(60)),
+        },
+        "RateLimitCounter(team)".to_owned(),
+    ));
+    request.flush_post().await;
+
+    assert_eq!(
+        raw_text(&raw, "{team:slow}:tokens").await,
+        Some("350".to_owned())
+    );
+    assert_eq!(
+        redis.limits.get_local(&Entry::Counter(tokens)).unwrap(),
+        in_memory
+    );
+}
+
+fn client_with_timeouts(
+    deployment: &RedisDeployment,
+    response: Duration,
+    connect: Duration,
+) -> RedisClient {
+    let RedisDeployment::Standalone(server) = deployment else {
+        unreachable!("started standalone");
+    };
+    RedisClient::new(RedisConfig {
+        target: Target::Standalone(Standalone {
+            host: "127.0.0.1".to_owned(),
+            port: server.port(),
+            tls: None,
+            db: 0,
+        }),
+        credentials: Credentials::NONE,
+        namespace: Namespace::default(),
+        timeouts: Timeouts::new(response, Some(connect)),
+        breaker: None,
+        events: None,
+        health_check: None,
+        keepalive: true,
+    })
+    .unwrap()
+}
+
+async fn settlement_keys(raw: &RedisClient) -> Vec<String> {
+    raw.send(commands::eval(
+        &Script::new("return redis.call('KEYS', ARGV[1])"),
+        &[],
+        vec!["*:settled:*".to_owned()],
+    ))
+    .await
+    .unwrap()
+}
+
+#[rstest]
+#[case::default_timeouts(Duration::from_secs(5), Duration::from_secs(5))]
+#[case::a_socket_timeout_past_a_minute(Duration::from_secs(61), Duration::from_secs(5))]
+#[tokio::test]
+async fn a_settlement_that_may_be_sent_again_outlives_its_retry(
+    #[case] response_timeout: Duration,
+    #[case] connect_timeout: Duration,
+) {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let raw = connect(&deployment);
+    let limits = RateLimits::new(
+        Some(remote(client_with_timeouts(
+            &deployment,
+            response_timeout,
+            connect_timeout,
+        ))),
+        None,
+    );
+
+    let settled = limits
+        .token_increment_now(&[Increment {
+            counter: counter(&scope("api_key", "k"), Kind::Tokens),
+            amount: Number::Int(25),
+            ttl: Some(Duration::from_secs(60)),
+        }])
+        .await;
+
+    assert!(matches!(settled, Some(Settled::Applied)), "{settled:?}");
+    let keys = settlement_keys(&raw).await;
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    let latest_retry = response_timeout * 2 + connect_timeout;
+    let lives = ttl_of(&raw, &keys[0]).await;
+    assert!(lives >= latest_retry, "{lives:?} < {latest_retry:?}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_send_that_never_goes_out_again_writes_no_settlement_key() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let raw = connect(&deployment);
+    let limits = store(&deployment);
+    let tokens = counter(&scope("team", "t1"), Kind::Tokens);
+
+    limits
+        .token_increment(
+            RedisSend::Now,
+            &[Increment {
+                counter: tokens.clone(),
+                amount: Number::Int(25),
+                ttl: Some(Duration::from_secs(60)),
+            }],
+        )
+        .unwrap()
+        .await
+        .unwrap();
+    limits
+        .guarded_increment(
+            RedisSend::Now,
+            &GuardedIncrement {
+                counter: tokens,
+                expected_window_start: "0".to_owned(),
+                amount: Number::Int(-5),
+                ttl: Some(Duration::ZERO),
+            },
+        )
+        .unwrap()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        raw_text(&raw, "{team:t1}:tokens").await,
+        Some("25".to_owned())
+    );
+    assert_eq!(settlement_keys(&raw).await, Vec::<String>::new());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_post_call_token_script_sent_again_logs_the_timeout_it_recovered_from() {
+    let redis = FaultyRedis::start().await;
+    // While a single dispatcher is registered, tracing-core asks only the calling thread's dispatcher about a new
+    // callsite, so a parallel test reaching this log line first would turn it off for this logger. A second
+    // registered dispatcher makes it ask every live one
+    let _second_dispatcher = Logger::new(FailureLines::default());
+    let lines = FailureLines::default();
+    let request = Logger::new(lines.clone())
+        .scope(|| RequestRedis::new(Handle::current(), Duration::from_secs(60)));
+    redis
+        .inject_once_the_scripts_are_cached(Fault::UnansweredAfterRunning)
+        .await;
+
+    assert!(redis.limits.token_increment_post_call(
+        &request,
+        vec![Increment {
+            counter: counter(&scope("api_key", "slow"), Kind::Tokens),
+            amount: Number::Int(25),
+            ttl: Some(Duration::from_secs(60)),
+        }],
+    ));
+    request.flush_post().await;
+
+    let logged = std::mem::take(&mut *lines.0.lock().unwrap());
+    assert_eq!(
+        logged
+            .iter()
+            .map(|line| (line.level, line.target, line.failure.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(Level::WARN, "litellm_redis_store::rate_limits", "timeout")]
+    );
 }
 
 #[rstest]

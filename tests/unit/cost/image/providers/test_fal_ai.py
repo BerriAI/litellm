@@ -318,6 +318,49 @@ def test_passthrough_lowercase_resolution_picks_uppercase_keyed_tier(model, reso
     )
 
 
+@pytest.mark.parametrize("model", ["blackforestlabs/flux-3/text-to-image", "blackforestlabs/flux-3/edit-image"])
+@pytest.mark.parametrize("resolution", ["1k", "1.5k", "2k", "4k"])
+def test_flux_3_row_prices_the_lowercase_resolution_older_releases_look_up_verbatim(model: str, resolution: str) -> None:
+    entry: Final = litellm.model_cost[f"fal_ai/{model}"]
+    expected: Final = entry[f"output_cost_per_image_{resolution.upper()}"]
+    assert expected > 0
+    assert entry.get(f"output_cost_per_image_{resolution}") == expected, (
+        f"older releases read output_cost_per_image_{resolution} without uppercasing it"
+    )
+    assert fal_ai_passthrough_cost(model, {"resolution": resolution}) == expected
+    assert cost_calculator(
+        model=f"fal_ai/{model}", image_response=_image_response(), optional_params={"resolution": resolution}
+    ) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("registered_size", "resolution", "expected"),
+    [
+        ("2K", "2k", 0.2),
+        ("2K", "2K", 0.2),
+        ("2k", "2k", 0.2),
+    ],
+)
+def test_a_registered_size_price_wins_over_the_rows_other_spelling_of_that_size(
+    registered_size: str, resolution: str, expected: float
+) -> None:
+    model: Final = "blackforestlabs/flux-3/text-to-image"
+    litellm.register_model(
+        {f"fal_ai/{model}": {f"output_cost_per_image_{registered_size}": 0.2}}, persist_across_reloads=False
+    )
+    assert fal_ai_passthrough_cost(model, {"resolution": resolution}) == expected
+    assert cost_calculator(
+        model=f"fal_ai/{model}", image_response=_image_response(), optional_params={"resolution": resolution}
+    ) == pytest.approx(expected)
+
+
+def test_a_registered_lowercase_size_price_leaves_the_capital_request_on_the_rows_price() -> None:
+    model: Final = "blackforestlabs/flux-3/text-to-image"
+    row_price: Final = litellm.model_cost[f"fal_ai/{model}"]["output_cost_per_image_2K"]
+    litellm.register_model({f"fal_ai/{model}": {"output_cost_per_image_2k": 0.2}}, persist_across_reloads=False)
+    assert fal_ai_passthrough_cost(model, {"resolution": "2K"}) == row_price != 0.2
+
+
 def test_passthrough_trellis_2_without_resolution_falls_back_to_default_rate():
     assert (
         fal_ai_passthrough_cost("fal-ai/trellis-2", {"image_url": "https://a"})

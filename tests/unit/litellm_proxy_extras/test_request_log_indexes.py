@@ -40,7 +40,7 @@ def _prisma_indexes_of(schema: str, model: str) -> frozenset[str]:
 
 
 class TestTheIndexList:
-    def test_every_migration_job_index_is_declared_in_the_prisma_schema_under_the_same_name(self):
+    def test_every_plain_migration_job_index_is_declared_in_the_prisma_schema_under_the_same_name(self):
         schema: Final = SCHEMA.read_text()
         for index in REQUEST_LOG_INDEXES:
             if index.predicate is not None:

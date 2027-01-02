@@ -1,5 +1,6 @@
 import base64
 import builtins
+import json
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -373,8 +374,11 @@ class _ToolCallFragment(TypedDict, total=False):
     provider_specific_fields: ReadOnly[dict[str, object] | None]
 
 
+_ToolCallDeltaItem: TypeAlias = _ToolCallFragment | ChatCompletionDeltaToolCall | ChatCompletionDeltaCustomToolCall
+
+
 class _ToolCallDelta(TypedDict, total=False):
-    tool_calls: ReadOnly[Sequence[_ToolCallFragment | ChatCompletionDeltaToolCall | ChatCompletionDeltaCustomToolCall]]
+    tool_calls: ReadOnly[Sequence[_ToolCallDeltaItem]]
 
 
 class _ToolCallChoice(TypedDict, total=False):
@@ -382,7 +386,7 @@ class _ToolCallChoice(TypedDict, total=False):
     delta: ReadOnly[_ToolCallDelta]
 
 
-_ToolCallKey: TypeAlias = tuple[int, int]
+_ToolCallKey: TypeAlias = tuple[int, int, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -790,9 +794,19 @@ class ChunkProcessor:
         return response
 
     @staticmethod
-    def _iter_tool_call_fragments(
+    def iter_keyed_tool_calls(
         tool_call_chunks: Sequence["_ToolCallChunk"],
-    ) -> Iterator[tuple[_ToolCallKey, str, str]]:
+    ) -> Iterator[tuple[_ToolCallKey, _ToolCallDeltaItem]]:
+        """Pair each tool call delta with the call it belongs to.
+
+        An upstream that leaves `index` out, as Gemini's OpenAI-compatible endpoint does, sends every parallel call
+        on index 0. A function delta with a name, a new id, and arguments that open a JSON object starts another call
+        on that index only once the arguments so far are a complete JSON object, since anything else is the same
+        call being announced again.
+        """
+        pending_arguments: Final[dict[tuple[int, int], list[str]]] = {}  # mutable-ok: filled while walking the deltas
+        last_ids: Final[dict[tuple[int, int], object]] = {}  # mutable-ok: filled while walking the deltas
+        call_counts: Final[dict[tuple[int, int], int]] = {}  # mutable-ok: filled while walking the deltas
         for chunk in tool_call_chunks:
             for choice in chunk["choices"]:
                 delta = choice.get("delta")
@@ -802,25 +816,54 @@ class ChunkProcessor:
                 for tool_call in delta.get("tool_calls") or ():
                     if not tool_call:
                         continue
-                    if isinstance(tool_call, dict):
-                        key = (choice_index, tool_call.get("index", 0))
-                        function = tool_call.get("function")
-                        if isinstance(function, dict):
-                            if fragment_arguments := function.get("arguments"):
-                                yield key, "arguments", fragment_arguments
-                        elif function_arguments := getattr(function, "arguments", None):
-                            yield key, "arguments", function_arguments
-                        custom = tool_call.get("custom")
-                        if isinstance(custom, dict) and (custom_input := custom.get("input")):
-                            yield key, "custom_input", custom_input
-                    else:
-                        key = (choice_index, getattr(tool_call, "index", 0))
-                        function = getattr(tool_call, "function", None)
-                        if object_arguments := getattr(function, "arguments", None):
-                            yield key, "arguments", object_arguments
-                        custom = getattr(tool_call, "custom", None)
-                        if object_custom_input := getattr(custom, "input", None):
-                            yield key, "custom_input", object_custom_input
+                    if _field_of(tool_call, "function") is None and _field_of(tool_call, "custom") is None:
+                        continue
+                    slot = (
+                        choice_index,
+                        tool_call.get("index", 0) if isinstance(tool_call, dict) else getattr(tool_call, "index", 0),
+                    )
+                    delta_id = _field_of(tool_call, "id")
+                    delta_arguments = _field_of(_field_of(tool_call, "function"), "arguments")
+                    if delta_id:
+                        announces_a_call = (
+                            isinstance(delta_arguments, str)
+                            and delta_arguments.lstrip().startswith("{")
+                            and any(name_kind == "name" for name_kind, _ in _iter_name_pieces(tool_call))
+                        )
+                        if (
+                            announces_a_call
+                            and last_ids.get(slot) not in (None, delta_id)
+                            and _is_json_object("".join(pending_arguments.get(slot, ())))
+                        ):
+                            call_counts[slot] = call_counts.get(slot, 0) + 1
+                            pending_arguments.pop(slot, None)
+                        last_ids[slot] = delta_id
+                    if isinstance(delta_arguments, str):
+                        pending_arguments.setdefault(slot, []).append(delta_arguments)
+                    yield (*slot, call_counts.get(slot, 0)), tool_call
+
+    @staticmethod
+    def _iter_tool_call_fragments(
+        keyed_tool_calls: Iterable[tuple[_ToolCallKey, _ToolCallDeltaItem]],
+    ) -> Iterator[tuple[_ToolCallKey, str, str]]:
+        for key, tool_call in keyed_tool_calls:
+            if isinstance(tool_call, dict):
+                function = tool_call.get("function")
+                if isinstance(function, dict):
+                    if fragment_arguments := function.get("arguments"):
+                        yield key, "arguments", fragment_arguments
+                elif function_arguments := getattr(function, "arguments", None):
+                    yield key, "arguments", function_arguments
+                custom = tool_call.get("custom")
+                if isinstance(custom, dict) and (custom_input := custom.get("input")):
+                    yield key, "custom_input", custom_input
+            else:
+                function = getattr(tool_call, "function", None)
+                if object_arguments := getattr(function, "arguments", None):
+                    yield key, "arguments", object_arguments
+                custom = getattr(tool_call, "custom", None)
+                if object_custom_input := getattr(custom, "input", None):
+                    yield key, "custom_input", object_custom_input
 
     @staticmethod
     def _join_fragments_by_key_and_field(
@@ -843,95 +886,69 @@ class ChunkProcessor:
         tool_call_map: Final[dict[_ToolCallKey, _ToolCallAccumulator]] = {}
         name_pieces: Final[_NamePieces] = {}
 
-        for chunk in tool_call_chunks:
-            choices = chunk["choices"]
-            for choice in choices:
-                delta = choice.get("delta", {})
-                tool_calls = delta.get("tool_calls") or ()
-                choice_index = choice.get("index", 0)
+        keyed_tool_calls: Final = tuple(self.iter_keyed_tool_calls(tool_call_chunks))
+        for index, tool_call in keyed_tool_calls:
+            if index not in tool_call_map:
+                tool_call_map[index] = _ToolCallAccumulator()
 
-                for tool_call in tool_calls:
-                    # Handle both dict and object formats
-                    if not tool_call:
-                        continue
+            delta_names = tuple(_iter_name_pieces(tool_call))
+            if (
+                delta_names
+                and (delta_id := _field_of(tool_call, "id"))
+                and tool_call_map[index].id not in (None, delta_id)
+            ):
+                name_pieces.pop((index, "name"), None)
+                name_pieces.pop((index, "custom_name"), None)
+                tool_call_map[index] = replace(tool_call_map[index], type=None, caller=None)
+            for name_kind, piece in delta_names:
+                name_pieces.setdefault((index, name_kind), []).append(piece)
 
-                    # Check if tool_call has function (either as attribute or dict key)
-                    has_function = False
-                    has_custom = False
-                    if isinstance(tool_call, dict):
-                        has_function = "function" in tool_call and tool_call["function"] is not None
-                        has_custom = "custom" in tool_call and tool_call["custom"] is not None
-                    else:
-                        has_function = getattr(tool_call, "function", None) is not None
-                        has_custom = getattr(tool_call, "custom", None) is not None
+            if isinstance(tool_call, dict):
+                if fragment_id := tool_call.get("id"):
+                    tool_call_map[index] = replace(tool_call_map[index], id=fragment_id)
+                if fragment_type := tool_call.get("type"):
+                    tool_call_map[index] = replace(tool_call_map[index], type=fragment_type)
+            else:
+                if hasattr(tool_call, "id") and tool_call.id:
+                    tool_call_map[index] = replace(tool_call_map[index], id=tool_call.id)
+                if hasattr(tool_call, "type") and tool_call.type:
+                    tool_call_map[index] = replace(tool_call_map[index], type=tool_call.type)
 
-                    if not has_function and not has_custom:
-                        continue
+            if (fragment_caller := _code_execution_caller(_field_of(tool_call, "caller"))) is not None:
+                tool_call_map[index] = replace(tool_call_map[index], caller=fragment_caller)
 
-                    # Get index (handle both dict and object)
-                    if isinstance(tool_call, dict):
-                        index = (choice_index, tool_call.get("index", 0))
-                    else:
-                        index = (choice_index, getattr(tool_call, "index", 0))
+            # Preserve provider_specific_fields from streaming chunks
+            provider_fields: object = None
+            if isinstance(tool_call, dict):
+                provider_fields = tool_call.get("provider_specific_fields")
+                if not provider_fields and isinstance(fragment_function := tool_call.get("function"), dict):
+                    provider_fields = fragment_function.get("provider_specific_fields")
+            else:
+                object_provider_fields: object = getattr(tool_call, "provider_specific_fields", None)
+                if object_provider_fields:
+                    provider_fields = object_provider_fields
+                else:
+                    function_provider_fields: object = getattr(
+                        getattr(tool_call, "function", None),
+                        "provider_specific_fields",
+                        None,
+                    )
+                    if function_provider_fields:
+                        provider_fields = function_provider_fields
 
-                    if index not in tool_call_map:
-                        tool_call_map[index] = _ToolCallAccumulator()
-
-                    delta_id = _field_of(tool_call, "id")
-                    delta_names = tuple(_iter_name_pieces(tool_call))
-                    if delta_names and delta_id and tool_call_map[index].id not in (None, delta_id):
-                        name_pieces.pop((index, "name"), None)
-                        name_pieces.pop((index, "custom_name"), None)
-                        tool_call_map[index] = replace(tool_call_map[index], type=None, caller=None)
-                    for name_kind, piece in delta_names:
-                        name_pieces.setdefault((index, name_kind), []).append(piece)
-
-                    if isinstance(tool_call, dict):
-                        if fragment_id := tool_call.get("id"):
-                            tool_call_map[index] = replace(tool_call_map[index], id=fragment_id)
-                        if fragment_type := tool_call.get("type"):
-                            tool_call_map[index] = replace(tool_call_map[index], type=fragment_type)
-                    else:
-                        if hasattr(tool_call, "id") and tool_call.id:
-                            tool_call_map[index] = replace(tool_call_map[index], id=tool_call.id)
-                        if hasattr(tool_call, "type") and tool_call.type:
-                            tool_call_map[index] = replace(tool_call_map[index], type=tool_call.type)
-
-                    if (fragment_caller := _code_execution_caller(_field_of(tool_call, "caller"))) is not None:
-                        tool_call_map[index] = replace(tool_call_map[index], caller=fragment_caller)
-
-                    # Preserve provider_specific_fields from streaming chunks
-                    provider_fields: object = None
-                    if isinstance(tool_call, dict):
-                        provider_fields = tool_call.get("provider_specific_fields")
-                        if not provider_fields and isinstance(fragment_function := tool_call.get("function"), dict):
-                            provider_fields = fragment_function.get("provider_specific_fields")
-                    else:
-                        object_provider_fields: object = getattr(tool_call, "provider_specific_fields", None)
-                        if object_provider_fields:
-                            provider_fields = object_provider_fields
-                        else:
-                            function_provider_fields: object = getattr(
-                                getattr(tool_call, "function", None),
-                                "provider_specific_fields",
-                                None,
-                            )
-                            if function_provider_fields:
-                                provider_fields = function_provider_fields
-
-                    if provider_fields:
-                        # Merge provider_specific_fields if multiple chunks have them
-                        tool_call_map[index] = replace(
-                            tool_call_map[index],
-                            provider_specific_fields=(
-                                {**(tool_call_map[index].provider_specific_fields or {}), **provider_fields}
-                                if isinstance(provider_fields, dict)
-                                else dict(tool_call_map[index].provider_specific_fields or {})
-                            ),
-                        )
+            if provider_fields:
+                # Merge provider_specific_fields if multiple chunks have them
+                tool_call_map[index] = replace(
+                    tool_call_map[index],
+                    provider_specific_fields=(
+                        {**(tool_call_map[index].provider_specific_fields or {}), **provider_fields}
+                        if isinstance(provider_fields, dict)
+                        else dict(tool_call_map[index].provider_specific_fields or {})
+                    ),
+                )
 
         joined_fragments: Final = self._join_fragments_by_key_and_field(
-            self._iter_tool_call_fragments(tool_call_chunks)
+            self._iter_tool_call_fragments(keyed_tool_calls)
         )
 
         # Convert the map to a list of tool calls
@@ -1811,6 +1828,13 @@ def stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_ob
         or logging_obj.is_usage_explicitly_free(response)
     ):
         stamp_litellm_bill_on_usage(response, usage, float(computed_cost))
+
+
+def _is_json_object(text: str) -> bool:
+    try:
+        return isinstance(json.loads(text), dict)
+    except (ValueError, RecursionError):
+        return False
 
 
 def _field_of(value: object, name: str) -> object:

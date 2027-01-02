@@ -9,10 +9,12 @@ import inspect
 import json
 import os
 import ssl
+import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, TypeVar
 from urllib.parse import urlsplit
@@ -50,7 +52,7 @@ from litellm.llms.custom_httpx.http_handler import (
     normalize_keepalive_timeout,
 )
 from litellm.llms.openai_like.common_utils import accepts_openai_key
-from litellm.secret_managers.main import get_secret_str
+from litellm.secret_managers.main import get_secret_str, secret_manager_would_be_consulted
 from litellm.types.llms.openai import CreateBatchRequest, CreateFileRequest
 
 
@@ -773,6 +775,144 @@ class OpenAICredentials(NamedTuple):
     api_base: str
     api_key: str | None
     organization: str | None
+
+
+OPENAI_API_BASE_SECRET_NAMES: Final = ("OPENAI_BASE_URL", "OPENAI_API_BASE")
+_SECRET_MANAGER_REFRESH_SECONDS: Final = 10
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _SecretSource:
+    manager: object
+    env_values: tuple[str | None, ...]
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, _SecretSource) and other.manager is self.manager and other.env_values == self.env_values
+        )
+
+    def __hash__(self) -> int:
+        return hash((id(self.manager), self.env_values))
+
+
+@dataclass(frozen=True, slots=True)
+class _StoredOpenAIApiBase:
+    source: _SecretSource
+    value: str | None
+    read_at: float
+
+
+def _event_loop_running() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+def _openai_api_base_from_env() -> str | None:
+    return next((value for value in map(os.environ.get, OPENAI_API_BASE_SECRET_NAMES) if value), None)
+
+
+def _start_daemon_thread(target: Callable[[], None]) -> None:
+    threading.Thread(target=target, name="openai-api-base-secret-refresh", daemon=True).start()
+
+
+class SecretManagerOpenAIApiBase:
+    """
+    The OPENAI_BASE_URL, else OPENAI_API_BASE, a secret manager answers. Several host checks run per request and a
+    manager read can block, so the event loop never waits on one: a value older than ten seconds is still served
+    while a background thread reads it again, and before the first answer, or after the manager or either
+    environment variable changes, the checks get what the environment says until the background read lands.
+    """
+
+    def __init__(
+        self,
+        clock: Callable[[], float] = time.monotonic,
+        start_refresh: Callable[[Callable[[], None]], None] = _start_daemon_thread,
+        event_loop_running: Callable[[], bool] = _event_loop_running,
+    ) -> None:
+        self._clock: Final = clock
+        self._start_refresh: Final = start_refresh
+        self._event_loop_running: Final = event_loop_running
+        self._refreshing: Final = threading.Lock()
+        self._stored: _StoredOpenAIApiBase | None = None
+
+    def read(self) -> str | None:
+        source: Final = _SecretSource(
+            litellm.secret_manager_client, tuple(map(os.environ.get, OPENAI_API_BASE_SECRET_NAMES))
+        )
+        stored: Final = self._stored
+        if (stored is None or stored.source != source) and not self._event_loop_running():
+            return self._store(source)
+        if stored is None or stored.source != source:
+            self._refresh_in_background(source)
+            return _openai_api_base_from_env()
+        if self._clock() - stored.read_at >= _SECRET_MANAGER_REFRESH_SECONDS:
+            self._refresh_in_background(source)
+        return stored.value
+
+    def refresh_in_background(self) -> None:
+        self._refresh_in_background(
+            _SecretSource(litellm.secret_manager_client, tuple(map(os.environ.get, OPENAI_API_BASE_SECRET_NAMES)))
+        )
+
+    def _store(self, source: _SecretSource) -> str | None:
+        value: Final = _first_openai_api_base_secret()
+        self._stored = _StoredOpenAIApiBase(source, value, self._clock())
+        return value
+
+    def _refresh_in_background(self, source: _SecretSource) -> None:
+        if not self._refreshing.acquire(blocking=False):
+            return
+
+        def refresh() -> None:
+            try:
+                self._store(source)
+            finally:
+                self._refreshing.release()
+
+        self._start_refresh(refresh)
+
+
+_SECRET_MANAGER_OPENAI_API_BASE: Final = SecretManagerOpenAIApiBase()
+
+
+def openai_api_base_from_secrets() -> str | None:
+    """The OPENAI_BASE_URL, else OPENAI_API_BASE, that requests read, through the secret manager when it is asked."""
+    if not any(map(secret_manager_would_be_consulted, OPENAI_API_BASE_SECRET_NAMES)):
+        return _first_openai_api_base_secret()
+    return _SECRET_MANAGER_OPENAI_API_BASE.read()
+
+
+def start_reading_openai_api_base_from_secrets(
+    deployments: Iterable[object], stored_base: SecretManagerOpenAIApiBase = _SECRET_MANAGER_OPENAI_API_BASE
+) -> None:
+    """Start the secret-manager read of OPENAI_BASE_URL in the background when a deployment will read it, so its
+    first request finds it stored and a proxy with no such deployment asks the manager nothing at startup."""
+    if not any(map(secret_manager_would_be_consulted, OPENAI_API_BASE_SECRET_NAMES)):
+        return
+    if any(map(_reads_openai_api_base_from_secrets, deployments)):
+        stored_base.refresh_in_background()
+
+
+def _reads_openai_api_base_from_secrets(deployment: object) -> bool:
+    params: Final = as_str_mapping((as_str_mapping(deployment) or {}).get("litellm_params")) or {}
+    model: Final = params.get("model")
+    has_own_base: Final = bool(params.get("api_base") or params.get("base_url") or litellm.api_base)
+    if has_own_base or not isinstance(model, str):
+        return False
+    provider_hint: Final = params.get("custom_llm_provider")
+    if isinstance(provider_hint, str) and provider_hint:
+        return provider_hint == "openai"
+    prefix, separator, _ = model.partition("/")
+    if separator:
+        return prefix == "openai"
+    return model in litellm.open_ai_chat_completion_models or model in litellm.open_ai_embedding_models
+
+
+def _first_openai_api_base_secret() -> str | None:
+    return next((value for value in map(get_secret_str, OPENAI_API_BASE_SECRET_NAMES) if value), None)
 
 
 def resolve_openai_compatible_api_base(api_base: str | None) -> str:

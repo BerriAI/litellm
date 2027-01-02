@@ -5685,6 +5685,85 @@ async def test_logging_only_scans_exactly_what_pre_call_and_post_call_scan_and_n
     ]
 
 
+@pytest.mark.parametrize("trailing_role", ["system", "developer", "assistant"])
+@pytest.mark.asyncio
+async def test_logging_only_scans_the_latest_user_turn_and_what_follows_it_when_another_role_ends_the_prompt(
+    trailing_role: str,
+):
+    observing: Final = _logging_only_guardrail([_flagged_armor_response(), _clean_armor_response()])
+
+    out_kwargs, _ = await observing.async_logging_hook(
+        kwargs={
+            **_logged_kwargs(),
+            "messages": [
+                *_EARLIER_TURNS,
+                {"role": "user", "content": "latest question"},
+                {"role": "user", "content": [{"type": "text", "text": "one more thing"}]},
+                {"role": trailing_role, "content": "trailing text"},
+            ],
+        },
+        result=_chat_response("fine"),
+        call_type="acompletion",
+    )
+
+    assert cast(_FakeArmorHandler, observing.async_handler).calls[0] == {
+        "userPromptData": {"text": "latest question\none more thing\ntrailing text"}
+    }
+    assert [entry["guardrail_status"] for entry in _metadata_entries(out_kwargs)] == ["guardrail_flagged", "success"]
+
+
+@pytest.mark.asyncio
+async def test_logging_only_scans_every_message_when_a_prompt_that_ends_with_another_role_has_no_user_turn():
+    observing: Final = _logging_only_guardrail([_flagged_armor_response(), _clean_armor_response()])
+
+    await observing.async_logging_hook(
+        kwargs={
+            **_logged_kwargs(),
+            "messages": [
+                {"role": "system", "content": "system rules"},
+                {"role": "assistant", "content": "prefilled answer"},
+            ],
+        },
+        result=_chat_response("fine"),
+        call_type="acompletion",
+    )
+
+    assert cast(_FakeArmorHandler, observing.async_handler).calls[0] == {
+        "userPromptData": {"text": "system rules\nprefilled answer"}
+    }
+
+
+@pytest.mark.asyncio
+async def test_logging_only_scans_the_user_turn_before_a_tool_result_the_guardrail_skips():
+    observing: Final = _logging_only_guardrail([_flagged_armor_response(), _clean_armor_response()])
+    setattr(observing, "skip_tool_message_in_guardrail", True)  # noqa: B010  # the guardrail registry sets it the same way
+
+    out_kwargs, _ = await observing.async_logging_hook(
+        kwargs={
+            **_logged_kwargs(),
+            "messages": [
+                *_EARLIER_TURNS,
+                {"role": "user", "content": "look up the order"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "call_0", "type": "function", "function": {"name": "find_order", "arguments": "{}"}}
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_0", "content": "tool result"},
+            ],
+        },
+        result=_chat_response("fine"),
+        call_type="acompletion",
+    )
+
+    assert cast(_FakeArmorHandler, observing.async_handler).calls[0] == {
+        "userPromptData": {"text": "look up the order"}
+    }
+    assert [entry["guardrail_status"] for entry in _metadata_entries(out_kwargs)] == ["guardrail_flagged", "success"]
+
+
 @pytest.mark.asyncio
 async def test_logging_only_scans_responses_api_tool_calls_like_post_call():
     def tool_call_response() -> ResponsesAPIResponse:

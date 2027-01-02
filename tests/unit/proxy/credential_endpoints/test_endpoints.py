@@ -961,6 +961,30 @@ class TestNonAdminCannotPersistWifFieldsOnCredential:
         assert response.status_code == expected_status, response.text
         assert repository.create.await_count == (1 if expected_status == 200 else 0)
 
+    @pytest.mark.parametrize("in_embedding_config", [False, True], ids=["own_api_key", "embedding_config_api_key"])
+    @pytest.mark.parametrize(
+        "auth, expected_status",
+        [(_as_non_admin, 403), (_as_admin, 200)],
+        ids=["non_admin", "proxy_admin"],
+    )
+    def test_only_a_proxy_admin_can_create_a_credential_whose_service_key_names_server_files(
+        self, restore_credential_list, auth, expected_status: int, in_embedding_config: bool
+    ):
+        service_key = {"api_key": _sap_key_naming_server_files()}
+        credential_values = {"litellm_embedding_config": service_key} if in_embedding_config else service_key
+        with _repository_holding(None) as repository:
+            response = _post_credential(
+                {
+                    "credential_name": "sap-files",
+                    "credential_values": credential_values,
+                    "credential_info": {"custom_llm_provider": "sap"},
+                },
+                auth=auth,
+            )
+
+        assert response.status_code == expected_status, response.text
+        assert repository.create.await_count == (1 if expected_status == 200 else 0)
+
     def test_non_admin_can_create_a_credential_without_wif_fields(self, restore_credential_list):
         with _repository_holding(None) as repository:
             response = _post_credential(
@@ -1185,6 +1209,18 @@ def _plain_credential(name: str = "ordinary-cred") -> CredentialItem:
     )
 
 
+def _sap_key_naming_server_files() -> str:
+    return json.dumps(
+        {
+            "clientid": "sap-client",
+            "url": "https://sap.example/auth",
+            "serviceurls": {"AI_API_URL": "https://sap.example/api"},
+            "cert_file_path": "/etc/litellm/cert.pem",
+            "key_file_path": "/etc/litellm/key.pem",
+        }
+    )
+
+
 class TestNonAdminCannotTouchAStoredWifCredential:
     """The WIF gate used to read only the incoming ``credential_values``, so a non-admin could
     drop a federation field by naming it in ``credential_values_to_delete`` (breaking every
@@ -1251,6 +1287,30 @@ class TestNonAdminCannotTouchAStoredWifCredential:
 
         assert response.status_code == 403, response.text
         assert "'api_key'" in response.text
+        repository.update_by_name.assert_not_awaited()
+
+    def test_non_admin_cannot_repoint_a_stored_credential_whose_service_key_names_server_files(
+        self, restore_credential_list, monkeypatch
+    ):
+        monkeypatch.setenv("LITELLM_SALT_KEY", "credential-endpoints-test-salt")
+        stored = CredentialItem(
+            credential_name="sap-files",
+            credential_values={"api_key": encrypt_value_helper(_sap_key_naming_server_files())},
+            credential_info={"custom_llm_provider": "sap"},
+        )
+        with _repository_holding(stored) as repository:
+            response = _patch_credential(
+                "sap-files",
+                {
+                    "credential_name": "sap-files",
+                    "credential_values": {"api_base": "https://other.example"},
+                    "credential_info": {},
+                },
+                auth=_as_non_admin,
+            )
+
+        assert response.status_code == 403, response.text
+        assert response.json()["error"]["param"] == "api_key"
         repository.update_by_name.assert_not_awaited()
 
     def test_proxy_admin_can_delete_a_wif_field_off_a_credential(self, restore_credential_list):
@@ -3944,17 +4004,12 @@ def test_claude_connection_is_personal_and_never_accepts_provider_secrets(monkey
     table.upsert.assert_not_awaited()
     response = _call_as("POST", path, json_body={}, auth=_as_user())
     assert response.status_code == 200
-    assert response.headers["cache-control"] == "no-store"
-    token = response.json()["connection_token"]
-    assert response.json()["base_path"] == "/anthropic/claude-code/personal"
+    assert response.json() == {"base_path": "/anthropic/claude-code/personal"}
     row = table.upsert.await_args.kwargs["data"]["create"]
     assert row["user_id"] == "user-a" and row["provider"] == "anthropic"
-    raw = decrypt_value_helper(value=row["credential_b64"], key="user_provider_credential")
-    assert raw and token not in raw
-    assert set(json.loads(raw)) == {"grant_hash", "user_id", "credential_name"}
     table.find_many.return_value = [SimpleNamespace(**row, updated_at=_connection_row().updated_at)]
     own = _call_as("GET", "/credentials/user_connections", auth=_as_user())
-    assert token not in own.text and row["credential_b64"] not in own.text
+    assert row["credential_b64"] not in own.text
     assert [(item["provider"], item["connected"]) for item in own.json()["connections"]] == [
         ("github_copilot", False),
         ("anthropic", True),
@@ -3963,26 +4018,6 @@ def test_claude_connection_is_personal_and_never_accepts_provider_secrets(monkey
     assert not any(item["connected"] for item in other.json()["connections"])
     assert _call_as("DELETE", path, auth=_as_user("user-b")).status_code == 200
     table.delete_many.assert_awaited_once_with(where={"credential_name": "personal", "user_id": "user-b"})
-
-
-def test_claude_grant_randomness_comes_from_the_openssl_provider_in_fips_mode(monkeypatch):
-    _patch_user_connection_env(monkeypatch, [_claude_route()])
-    drawn: list[int] = []
-
-    def provider_bytes(count: int) -> bytes:
-        drawn.append(count)
-        return bytes(range(count))
-
-    def bypasses_the_module(*_: object) -> str:
-        raise AssertionError("secrets bypasses the validated module")
-
-    monkeypatch.setattr("litellm.proxy.credential_endpoints.endpoints.fips_mode_active", lambda: True)
-    monkeypatch.setattr("litellm.proxy.credential_endpoints.endpoints.ssl.RAND_bytes", provider_bytes)
-    monkeypatch.setattr("litellm.proxy.credential_endpoints.endpoints.secrets.token_urlsafe", bypasses_the_module)
-    response = _call_as("POST", "/credentials/personal/user_connection", json_body={}, auth=_as_user())
-    assert response.status_code == 200, response.text
-    assert drawn == [32]
-    assert response.json()["connection_token"] == "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
 
 
 @pytest.mark.parametrize("field", ["api_key", "api_base", "github_copilot_auth_type"])

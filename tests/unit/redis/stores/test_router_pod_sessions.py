@@ -25,8 +25,9 @@ def _reserve(
     *,
     pool: str = "pool",
     cooled: frozenset[str] = frozenset(),
+    failed_ip: str | None = None,
 ) -> PodReservation:
-    result: Final = store.reserve(pool, session, pods, retry, attempt, cooled=cooled)
+    result: Final = store.reserve(pool, session, pods, retry, attempt, cooled=cooled, failed_ip=failed_ip)
     assert isinstance(result, PodReservation), result
     return result
 
@@ -43,6 +44,15 @@ def test_pod_pins_slide_and_follow_each_retry_to_the_next_pod() -> None:
     assert _reserve(store, "session", pods, 1, "first retry").ip == "c"
     assert _reserve(store, "session", pods, 2, "second retry").ip == "a"
     assert _reserve(store, "session", pods, 0, "next").ip == "a"
+
+
+def test_overlapping_calls_that_failed_on_the_pinned_pod_all_retry_on_the_pod_the_first_retry_moved_to() -> None:
+    store: Final = RouterPodSessionStore(_Clock())
+    pods: Final = ("a", "b")
+    first_attempts: Final = tuple(_reserve(store, "session", pods, 0, f"first-{call}").ip for call in range(3))
+    retries: Final = tuple(_reserve(store, "session", pods, 1, f"retry-{call}", failed_ip="a").ip for call in range(3))
+    assert (first_attempts, retries) == (("a", "a", "a"), ("b", "b", "b"))
+    assert _reserve(store, "session", pods, 2, "second retry", failed_ip="b").ip == "a"
 
 
 def test_a_retry_after_the_pinned_pod_left_the_candidates_lands_on_the_new_pin() -> None:

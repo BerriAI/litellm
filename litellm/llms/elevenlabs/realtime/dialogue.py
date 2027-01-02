@@ -390,6 +390,9 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
     def ends_sessions_with_normal_close(self) -> bool:
         return True
 
+    def forwards_session_instructions(self) -> bool:
+        return False
+
     def _user_text_frames(self, event: Mapping[str, JsonValue]) -> tuple[str, ...]:
         item: Final = realtime_guarded_item(event)
         if item is None and _is_empty_user_text(event.get("item")):

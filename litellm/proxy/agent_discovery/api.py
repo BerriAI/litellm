@@ -9,16 +9,17 @@ import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict
-from starlette.routing import Match
 from starlette.types import Scope
+from typing_extensions import override
 
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.switched_route import SwitchedRoute
 
 from .contracts import DiscoverySource
 from .database import Store
+from .flag import resource_discovery_enabled
 from .health import DiscoverySourceHealth, DiscoveryStatus, health
 from .inventory import DiscoveryInventory, inventory
 from .records import Conflict, DiscoverySwitch, Unavailable, Unconfigured
@@ -54,14 +55,15 @@ def _running_store(scope: Scope) -> Store | None:
     return store if isinstance(store, Store) else None
 
 
-class DiscoveryRoute(APIRoute):
+class DiscoveryRoute(SwitchedRoute):
     """A route that does not exist while discovery is off, and that answers every refusal with a code."""
 
-    def matches(self, scope: Scope) -> tuple[Match, Scope]:
-        match, child = super().matches(scope)
-        if match is not Match.NONE and _running_store(scope) is None:
-            return Match.NONE, {}
-        return match, child
+    listed = True
+
+    @property
+    @override
+    def switched_off(self) -> bool:
+        return not resource_discovery_enabled()
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[object, object, Response]]:
         handler: Final = super().get_route_handler()
@@ -91,6 +93,7 @@ class DiscoveryRoute(APIRoute):
 
 router: Final = APIRouter(
     prefix="/v1/agents/discovery",
+    tags=["[beta] Cloud Agent Discovery"],
     route_class=DiscoveryRoute,
     responses={
         400: {"description": "Invalid discovery input"},
@@ -131,38 +134,38 @@ class DiscoverySyncQueued(BaseModel):
 
 @router.get("/sources")
 async def sources(store: Database) -> DiscoveryStatus:
-    """List the sources, scan results and provider waits."""
+    """In beta. List the sources, scan results and provider waits."""
     async with store.transaction(read=True) as tx:
         return health(tx)
 
 
 @router.post("/sources", status_code=201)
 async def add_source(store: Database, source: DiscoverySource) -> DiscoverySourceHealth:
-    """Schedule the first inventory scan for a cloud scope and deployment identity."""
+    """In beta. Schedule the first inventory scan for a cloud scope and deployment identity."""
     return await create(store, source)
 
 
 @router.patch("/sources/{source_id}")
 async def update_source(store: Database, source_id: UUID, patch: DiscoverySourceEdit) -> DiscoverySourceHealth:
-    """Edit or retire a source at the expected revision, preserving its last inventory."""
+    """In beta. Edit or retire a source at the expected revision, preserving its last inventory."""
     return await edit(store, source_id, patch)
 
 
 @router.post("/sources/{source_id}/sync", status_code=202)
 async def queue(store: Database, source_id: UUID, command: DiscoveryCommand | None = None) -> DiscoverySyncQueued:
-    """Queue one scan and return its earliest eligible time. Repeated requests coalesce."""
+    """In beta. Queue one scan and return its earliest eligible time. Repeated requests coalesce."""
     return DiscoverySyncQueued(eligible=await sync(store, source_id))
 
 
 @router.post("/stop")
 async def halt(store: Database, auth: Auth, command: DiscoveryCommand | None = None) -> DiscoverySwitch:
-    """Stop scanning on all replicas."""
+    """In beta. Stop scanning on all replicas."""
     return await stop(store, True, auth.user_id or "proxy_admin")
 
 
 @router.post("/resume")
 async def resume(store: Database, auth: Auth, command: DiscoveryCommand | None = None) -> DiscoverySwitch:
-    """Resume scheduling eligible sources while respecting outstanding provider waits."""
+    """In beta. Resume scheduling eligible sources while respecting outstanding provider waits."""
     return await stop(store, False, auth.user_id or "proxy_admin")
 
 
@@ -173,7 +176,7 @@ async def read_inventory(
     state: Literal["listed", "missing"] = "listed",
     cursor: str | None = Query(default=None, min_length=1, max_length=8192),
 ) -> DiscoveryInventory:
-    """Read up to 100 agents and their registration matches from a consistent inventory snapshot."""
+    """In beta. Read up to 100 agents and their registration matches from a consistent inventory snapshot."""
     from litellm.proxy.proxy_server import llm_router
 
     # Before the transaction, which holds one of the few database slots.

@@ -77,7 +77,8 @@ jobs:
           done
           uv pip install --python .venv-core-highest coverage==7.14.0
           .venv-core-highest/bin/python -I -m coverage run --rcfile=/dev/null --append --branch --include="*/tests/base_sdk_tests/check_base_sdk_install.py" tests/base_sdk_tests/check_base_sdk_install.py --profile core
-          uv pip install --python .venv-core-highest boto3 tokenizers huggingface-hub
+          uv pip install --python .venv-core-highest --no-sources -r pyproject.toml dist/core/litellm_runtime-*.whl
+          uv pip check --python .venv-core-highest
           (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/.venv-core-highest/bin/python" -I "$GITHUB_WORKSPACE/tests/base_sdk_tests/check_base_sdk_install.py" --profile dependencies)
           (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/.venv-core-highest/bin/python" -I "$GITHUB_WORKSPACE/tests/base_sdk_tests/check_sdk_http.py")
           uv run --no-project --with coverage==7.14.0 python -m coverage xml --rcfile=/dev/null -o coverage-core.xml
@@ -89,11 +90,11 @@ jobs:
           cp dist/core/*.whl "$wheels/"
           version=$(uv version --short)
           rc="${version}rc1"
-          for archive in dist/core/*.tar.gz; do
-            tar -xzf "$archive" -C "$wheels"
-            source="$wheels/$(basename "$archive" .tar.gz)"
-            sed -i.bak -e "s/^version = \"$version\"/version = \"$rc\"/" \
-              -e "s/litellm-runtime==$version\"/litellm-runtime==$rc\"/" "$source/pyproject.toml"
+          sed -i -e "s/^version = \"$version\"/version = \"$rc\"/" \
+            -e "s/litellm-runtime==$version\"/litellm-runtime==$rc\"/" \
+            pyproject.toml litellm/packaging/litellm-core/pyproject.toml
+          sed -i "s/^version = \"$version\"/version = \"${version}-rc.1\"/" litellm/packaging/litellm-runtime/pyproject.toml
+          for source in . litellm/packaging/litellm-{core,runtime}; do
             uv build --wheel "$source" --out-dir "$wheels"
           done
           for sdk in litellm litellm-core; do
@@ -102,7 +103,16 @@ jobs:
             uv pip install --python "$env" dist/core/"${sdk//-/_}"-*.whl dist/core/litellm_runtime-*.whl
             uv pip install --python "$env" --no-index --find-links "$wheels" "$sdk==$rc"
             uv pip check --python "$env"
-            "$env/bin/python" -I -c 'from litellm.rust_bridge import _rust; from litellm_runtime import _rust as runtime; assert _rust is runtime'
+            "$env/bin/python" -I - "$rc" <<'PY'
+          import sys
+          from litellm._release import version
+          from litellm.rust_bridge import _rust
+          from litellm_runtime import _rust as runtime
+
+          assert _rust is runtime
+          assert version == runtime.__version__ == sys.argv[1]
+          PY
+            "$env/bin/python" -I "$GITHUB_WORKSPACE/tests/base_sdk_tests/check_runtime_mismatch.py" "$rc" "$GITHUB_WORKSPACE/dist/core"
           done
       - name: Upload core packaging coverage
         uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5

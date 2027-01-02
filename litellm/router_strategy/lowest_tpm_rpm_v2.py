@@ -29,7 +29,6 @@ from litellm.litellm_core_utils.token_counter import deployment_input_tokens, de
 from litellm.llms.gemini.empty_image_response import (
     billed_deployment_tokens,
     is_answer_without_an_image,
-    tokens_of_image_answers_billed_on_failure,
 )
 from litellm.redis.stores.router_usage import (
     ROUTER_USAGE_TARGET,
@@ -37,7 +36,10 @@ from litellm.redis.stores.router_usage import (
     RouterUsage,
     UsageCounter,
 )
-from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import deployment_tpm_tokens
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
+    deployment_tpm_tokens,
+    failed_attempt_tokens_left_off_this_deployment,
+)
 from litellm.router_utils.router_callbacks.track_deployment_metrics import get_counted_usage_tokens
 from litellm.types.router import RouterErrors
 from litellm.types.utils import LiteLLMPydanticObjectBase, StandardLoggingPayload
@@ -352,7 +354,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
 
             total_tokens: Final = standard_logging_object.get("total_tokens")
             own_tokens: Final = deployment_tpm_tokens(
-                kwargs, response_obj, max(0, total_tokens - tokens_of_image_answers_billed_on_failure(kwargs))
+                kwargs, response_obj, max(0, total_tokens - failed_attempt_tokens_left_off_this_deployment(kwargs))
             )
 
             # ------------
@@ -395,7 +397,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             if model_group is None or not isinstance(model_id, (str, int)):
                 return
             own_tokens: Final = deployment_tpm_tokens(
-                kwargs, response_obj, max(0, total_tokens - tokens_of_image_answers_billed_on_failure(kwargs))
+                kwargs, response_obj, max(0, total_tokens - failed_attempt_tokens_left_off_this_deployment(kwargs))
             )
             counted_tokens: Final = get_counted_usage_tokens(
                 _SUCCESS_KWARGS_ADAPTER.validate_python(kwargs).get("litellm_params") or {},

@@ -54,8 +54,8 @@ import openai
 from openai import AsyncStream, Stream
 from openai.types.audio import TranscriptionStreamEvent
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from typing_extensions import ReadOnly, assert_never, overload
 from typing_extensions import TypedDict as ExtraItemsTypedDict
-from typing_extensions import assert_never, overload
 
 import litellm
 
@@ -89,6 +89,12 @@ from litellm.constants import (
 )
 from litellm.exceptions import AuthenticationError, LiteLLMUnknownProvider
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
+    LITELLM_AGENT_PREFIX as _LITELLM_AGENT_PREFIX,
+)
+from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
+    routes_behind_the_agent_prefix as _routes_behind_the_agent_prefix,
+)
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     drops_unsupported_allowed_tools_tool_choice,
     parse_allowed_tools_tool_choice,
@@ -130,6 +136,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
 from litellm.litellm_core_utils.get_provider_specific_headers import (
     ProviderSpecificHeaderUtils,
 )
+from litellm.litellm_core_utils.guardrail_token_map import refuse_hidden_tool_calls
 from litellm.litellm_core_utils.health_check_utils import (
     OPTIONAL_STR,
     _filter_model_params,
@@ -156,6 +163,10 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     messages_have_pdf_file_part,
     messages_have_user_turn,
     messages_without_pdf_file_parts,
+)
+from litellm.litellm_core_utils.prompt_templates.tool_call_json_repair import (
+    members_received_whole,
+    parse_tool_call_arguments,
 )
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
 from litellm.litellm_core_utils.reasoning_effort_capability import (
@@ -198,6 +209,7 @@ from litellm.llms.bedrock.common_utils import (
     is_bedrock_service_tier_rejection,
     requests_native_output,
     without_bedrock_route_prefix,
+    without_param_bedrock_responses_rejected,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, http2_enabled
 from litellm.llms.openai.chat.gpt_reasoning_transformation import (
@@ -226,6 +238,7 @@ from litellm.types.completion import (
     CompletionDispatchContext,
     _CompletionDispatchResult,
 )
+from litellm.types.integrations.custom_logger import provider_stream_params
 from litellm.types.litellm_params import (
     PROMPT_MANAGEMENT_APPLIED,
     ControlOptions,
@@ -281,6 +294,7 @@ from litellm.utils import (
     pre_process_non_default_params,
     read_config_args,
     should_run_mock_completion,
+    supported_chat_params,
     supports_httpx_timeout,
     supports_pdf_input,
     validate_and_fix_openai_messages,
@@ -294,7 +308,7 @@ from litellm.utils import (
 )
 
 from ._logging import WarningLogger, verbose_logger
-from .batch_completion.main import acompletion_from_deployments, deployments_for
+from .batch_completion.main import acompletion_from_deployments, deployments_for, served_slots
 from .caching.caching import disable_cache, enable_cache, update_cache
 from .litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
@@ -932,7 +946,14 @@ async def acompletion(
         and not prompt_management_applied(caller_kwargs)
         and litellm_logging_obj.should_run_prompt_management_hooks(
             prompt_id=prompt_id,
-            non_default_params=kwargs,
+            non_default_params=(
+                {**kwargs, "model": model}
+                if model_list is None
+                and _routes_behind_the_agent_prefix(
+                    model, caller_kwargs.get("custom_llm_provider"), caller_kwargs.get("use_litellm_proxy")
+                )
+                else kwargs
+            ),
             tools=tools,
         )
         else None
@@ -1055,7 +1076,7 @@ async def acompletion(
     if model_list is not None and fallbacks is None:
         batch_request: Final = cast("Mapping[str, object]", completion_kwargs)  # cast-ok: messages is an untyped list
         return await acompletion_from_deployments(
-            deployments=deployments_for(model_list, model),
+            deployments=deployments_for(model_list, model, caller_kwargs.get("custom_llm_provider")),
             request={**without(batch_request, "model_list", "acompletion"), **prompt_overrides},
             nested_kwargs={**without(request_kwargs, *prompt_overrides, "acompletion"), **prompt_management_marker},
         )
@@ -1098,9 +1119,10 @@ async def acompletion(
     try:
         # Use a partial function to pass your keyword arguments
         kwargs.pop("acompletion", None)
+        provider_stream: Final = provider_stream_params(request_kwargs)
         func: Final = partial(
             completion,
-            **{**completion_kwargs, **prompt_overrides},
+            **{**completion_kwargs, **prompt_overrides, **provider_stream},
             **{**without(request_kwargs, *prompt_overrides), **prompt_management_marker},
         )
 
@@ -1114,13 +1136,18 @@ async def acompletion(
                 response = _model_response_from_cached_dict(init_response)
             response = init_response
         elif asyncio.iscoroutine(init_response):
-            response = await _resolved_or_resent_on_converse(
-                init_response,
-                model,
-                lambda: loop.run_in_executor(None, partial(ctx.run, partial(func, _skip_responses_api_bridge=True))),
+            response = await _read_to_end_when(
+                bool(provider_stream),
+                await _resolved_or_resent_on_converse(
+                    init_response,
+                    model,
+                    lambda: loop.run_in_executor(
+                        None, partial(ctx.run, partial(func, _skip_responses_api_bridge=True))
+                    ),
+                ),
             )
         else:
-            response = init_response
+            response = await _read_to_end_when(bool(provider_stream), init_response)
 
         if (
             custom_llm_provider == "text-completion-openai"
@@ -1183,6 +1210,14 @@ async def acompletion(
             completion_kwargs={**completion_kwargs, **prompt_overrides},
             extra_kwargs=kwargs,
         )
+
+
+async def _read_to_end_when(
+    streamed_for_the_timeout: bool, response: ModelResponse | CustomStreamWrapper
+) -> ModelResponse | CustomStreamWrapper:
+    if streamed_for_the_timeout and isinstance(response, CustomStreamWrapper):
+        return await response.read_to_end()
+    return response
 
 
 async def _resolved_or_resent_on_converse(
@@ -1853,6 +1888,29 @@ def _provider_config_items(config: Mapping[str, object]) -> Iterable[tuple[str, 
     return config.items()
 
 
+_TOKEN_LIMIT_ARGS: Final = frozenset(("max_tokens", "max_completion_tokens"))
+
+
+def _unset_config_defaults(config: Mapping[str, object], request_args: Mapping[str, object]) -> Mapping[str, object]:
+    caller_limits_tokens: Final = any(request_args.get(name) is not None for name in _TOKEN_LIMIT_ARGS)
+    return {
+        name: value
+        for name, value in config.items()
+        if name in request_args
+        and request_args[name] is None
+        and not (caller_limits_tokens and name in _TOKEN_LIMIT_ARGS)
+    }
+
+
+def _config_defaults_to_fill(config: Mapping[str, object], params: Mapping[str, object]) -> Mapping[str, object]:
+    limited: Final = not _TOKEN_LIMIT_ARGS.isdisjoint(params)
+    return {
+        name: value
+        for name, value in config.items()
+        if name not in params and not (limited and name in _TOKEN_LIMIT_ARGS)
+    }
+
+
 def _completion_arguments(values: Mapping[str, object]) -> Mapping[str, object]:
     return {name: value for name, value in values.items() if name in _COMPLETION_PARAMETERS}
 
@@ -1968,15 +2026,9 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
     if max_retries is not None:
         optional_params["max_retries"] = max_retries
 
-    if litellm.AzureOpenAIO1Config().is_o_series_model(model=_azure_detection_model):
-        ## LOAD CONFIG - if set
-        config = litellm.AzureOpenAIO1Config.get_config()
-        for k, v in _provider_config_items(config):
-            if (
-                k not in optional_params
-            ):  # completion(top_k=3) > azure_config(top_k=3) <- allows for dynamic variables to be passed in
-                optional_params[k] = v
+    optional_params.update(_config_defaults_to_fill(ctx.raw_config_defaults, optional_params))
 
+    if litellm.AzureOpenAIO1Config().is_o_series_model(model=_azure_detection_model):
         response = azure_o1_chat_completions.completion(
             model=model,
             messages=messages,
@@ -1998,14 +2050,6 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
             custom_llm_provider=custom_llm_provider,
         )
     else:
-        ## LOAD CONFIG - if set
-        config = litellm.AzureOpenAIConfig.get_config()
-        for k, v in _provider_config_items(config):
-            if (
-                k not in optional_params
-            ):  # completion(top_k=3) > azure_config(top_k=3) <- allows for dynamic variables to be passed in
-                optional_params[k] = v
-
         ## COMPLETION CALL
         response = azure_chat_completions.completion(
             model=model,
@@ -2807,13 +2851,7 @@ def _complete_custom_openai(
         if openai_metadata is not None:
             optional_params["metadata"] = openai_metadata
 
-    ## LOAD CONFIG - if set
-    config: Final = litellm.OpenAIConfig.get_config()
-    for k, v in _provider_config_items(config):
-        if (
-            k not in optional_params
-        ):  # completion(top_k=3) > openai_config(top_k=3) <- allows for dynamic variables to be passed in
-            optional_params[k] = v
+    optional_params.update(_config_defaults_to_fill(ctx.raw_config_defaults, optional_params))
 
     ## COMPLETION CALL
     try:
@@ -4547,6 +4585,9 @@ _CONVERSE_FIELD_BY_CHAT_PARAM: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 
+_CHAT_TOOL_CHOICE_BY_CONVERSE_MODE: Final[Mapping[str, str]] = MappingProxyType({"auto": "auto", "any": "required"})
+
+
 def _bridge_params_with_chat_names_for_converse_fields(
     mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     chat_params: Mapping[str, object],
@@ -4631,10 +4672,21 @@ def _responses_bridge_optional_params(
         and bool(chat_name)
         and "tool_choice" not in drop_policy(routing_kwargs).additional_drop_params
     )
+    chat_response_format: Final = chat_params.get("response_format")
+    carries_no_schema_tool: Final = (
+        chat_response_format is None or (as_str_mapping(chat_response_format) or {}).get("type") == "text"
+    )
+    bedrock_choice_mode: Final = (
+        next((chat for converse, chat in _CHAT_TOOL_CHOICE_BY_CONVERSE_MODE.items() if converse in mapped_choice), None)
+        if custom_llm_provider == "bedrock" and carries_no_schema_tool
+        else None
+    )
     optional_params: Final = _bridge_params_without_unretrievable_background_run(
         _bridge_params_without_dropped_reasoning_fields(
             {**bridge_params, "tool_choice": {"type": "function", "function": {"name": chat_name}}}
             if keeps_named_bedrock_choice
+            else {**bridge_params, "tool_choice": bedrock_choice_mode}
+            if bedrock_choice_mode is not None
             else bridge_params,
             routing_kwargs,
         ),
@@ -4874,6 +4926,72 @@ def _completion_route(model: str, custom_llm_provider: str | None, text_completi
     )
 
 
+def _chat_config_defaults(chat_handler: _CompletionRoute | None, azure_detection_model: str) -> Mapping[str, object]:
+    if chat_handler is _complete_custom_openai:
+        return litellm.OpenAIConfig.get_config()
+    if chat_handler is not _complete_azure:
+        return MappingProxyType({})
+    if litellm.AzureOpenAIO1Config().is_o_series_model(model=azure_detection_model):
+        return litellm.AzureOpenAIO1Config.get_config()
+    return litellm.AzureOpenAIConfig.get_config()
+
+
+@dataclass(frozen=True, slots=True)
+class _CallParams:
+    mapping_args: Mapping[str, object]
+    raw_config_defaults: Mapping[str, object]
+
+
+def _with_config_defaults(
+    chat_handler: _CompletionRoute | None,
+    requested_args: Mapping[str, object],
+    *,
+    azure_detection_model: str,
+    model: str,
+    custom_llm_provider: str,
+    base_model: str | None,
+    api_base: str | None,
+    allowed_openai_params: object,
+) -> _CallParams:
+    config: Final = _chat_config_defaults(chat_handler, azure_detection_model)
+    unset: Final = _unset_config_defaults(config, requested_args)
+    unset_limits: Final = frozenset(unset.keys() & _TOKEN_LIMIT_ARGS)
+    mapped: Final[frozenset[str]] = (
+        frozenset()
+        if not unset_limits
+        else unset_limits.intersection(
+            supported_chat_params(
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                base_model=base_model,
+                request_params=requested_args,
+                allowed_openai_params=allowed_openai_params,
+                additional_drop_params=None,
+                model_info=None,
+                api_base=api_base,
+            )
+        )
+    )
+    # OpenAI refuses `max_tokens` on GPT-5 and later, and the OpenAI-compatible mapping renames
+    # `max_completion_tokens` to it, so that config default skips the mapping and is sent as it was set
+    keeps_completion_limit_name: Final = (
+        custom_llm_provider == "custom_openai" and litellm.OpenAIGPT5Config.is_openai_gpt_5_model(model=model)
+    )
+    return _CallParams(
+        mapping_args=MappingProxyType(
+            {
+                **requested_args,
+                **{
+                    name: value
+                    for name, value in unset.items()
+                    if name in mapped and not (keeps_completion_limit_name and name == "max_completion_tokens")
+                },
+            }
+        ),
+        raw_config_defaults=MappingProxyType(dict(config)),
+    )
+
+
 def _bridges_bedrock_to_responses(
     custom_llm_provider: str,
     model: str,
@@ -4896,6 +5014,65 @@ def _bridges_bedrock_to_responses(
 class _ResponsesBridgeParams:
     optional_params: Mapping[str, object]
     litellm_params: Mapping[str, object]
+    bridges_bedrock: bool
+
+
+def _is_cut_off(tool_call: object) -> bool:
+    if not isinstance(tool_call, ChatCompletionMessageToolCall):
+        return False
+    try:
+        parse_tool_call_arguments(tool_call.function.arguments, tool_name=tool_call.function.name)
+    except ValueError:
+        return True
+    return False
+
+
+def _with_whole_arguments_of_cut_off_tool_calls(answer: _DispatchedAnswer) -> _DispatchedAnswer:
+    """Converse answered a tool call the output token limit cut off with the arguments that arrived whole, while
+    bedrock-runtime's Responses API returns the cut-off JSON, which the /v1/messages adapter cannot parse."""
+    if not isinstance(answer, ModelResponse) or not any(
+        choice.finish_reason == "length" and any(map(_is_cut_off, choice.message.tool_calls or ()))
+        for choice in answer.choices
+    ):
+        return answer
+    repaired: Final = answer.model_copy(deep=True)
+    for choice in repaired.choices:
+        for tool_call in choice.message.tool_calls or ():
+            if (
+                choice.finish_reason == "length"
+                and isinstance(tool_call, ChatCompletionMessageToolCall)
+                and _is_cut_off(tool_call)
+            ):
+                tool_call.function.arguments = json.dumps(members_received_whole(tool_call.function.arguments))
+    return repaired
+
+
+async def _resent_without_param_bedrock_responses_rejected(
+    pending: Awaitable[_DispatchedAnswer],
+    bridge: Callable[[Mapping[str, object]], Awaitable[_DispatchedAnswer] | _DispatchedAnswer],
+    optional_params: Mapping[str, object],
+    model: str,
+    drop_params: bool,
+) -> _DispatchedAnswer:
+    def without_rejected_param(error: Exception) -> Mapping[str, object] | None:
+        return without_param_bedrock_responses_rejected(error, optional_params, drop_params=drop_params)
+
+    try:
+        with resent_on(lambda error: without_rejected_param(error) is not None):
+            return _with_whole_arguments_of_cut_off_tool_calls(await pending)
+    except Exception as error:
+        narrowed: Final = without_rejected_param(error)
+        if narrowed is None:
+            raise
+        verbose_logger.warning(
+            "Bedrock's Responses API rejected %s for %s. Retrying without it.",
+            "service_tier" if narrowed.keys() != optional_params.keys() else "the strict tool schemas",
+            model,
+        )
+    resent: Final = bridge(narrowed)
+    if not isinstance(resent, Awaitable):
+        return resent
+    return await _resent_without_param_bedrock_responses_rejected(resent, bridge, narrowed, model, drop_params)
 
 
 def _responses_bridge_request_params(
@@ -4956,6 +5133,7 @@ def _responses_bridge_request_params(
             drop_params=drop_params,
         ),
         litellm_params=bridge_litellm_params,
+        bridges_bedrock=bridges_bedrock,
     )
 
 
@@ -5109,6 +5287,9 @@ def completion(
     control_options: Final = _resolve_control_options(kwargs, model)
     replays_stream: Final = stream is True and control_options.fake_stream is True
     dispatch_stream: Final = False if replays_stream else stream
+    refuse_hidden_tool_calls(
+        kwargs.get("litellm_logging_obj"), tools=tools, functions=functions, function_call=function_call
+    )
     skip_mcp_handler: Final = kwargs.pop("_skip_mcp_handler", False)
     if not skip_mcp_handler and tools and may_name_litellm_mcp_gateway(tools):  # pyright: ignore[reportUnknownArgumentType]  # untyped tools list
         from litellm.responses.mcp.chat_completions_handler import (
@@ -5279,10 +5460,13 @@ def completion(
     )
     from litellm.types.llms.openai import AllMessageValues
 
+    agent_routed: Final = model_list is None and _routes_behind_the_agent_prefix(
+        model, custom_llm_provider, kwargs.get("use_litellm_proxy")
+    )
     AnthropicCacheControlHook.maybe_seed_default_injection_points(
         non_default_params=non_default_params,
         messages=messages,
-        model=model,
+        model=model.removeprefix(_LITELLM_AGENT_PREFIX) if agent_routed else model,
         custom_llm_provider=cast(str | None, kwargs.get("custom_llm_provider")),  # cast-ok: untyped kwargs
         tools=tools,
         enable_prompt_caching=cast(bool | None, kwargs.get("enable_prompt_caching")),  # cast-ok: untyped kwargs
@@ -5292,20 +5476,23 @@ def completion(
     )
 
     prompt_applied_elsewhere: Final = prompt_management_applied(routing_kwargs) or fallbacks is not None
-    if (
-        isinstance(litellm_logging_obj, LiteLLMLoggingObj)
-        and not prompt_applied_elsewhere
-        and litellm_logging_obj.should_run_prompt_management_hooks(
-            prompt_id=prompt_id, non_default_params=non_default_params
+    prompt_logging: Final = (
+        litellm_logging_obj
+        if isinstance(litellm_logging_obj, LiteLLMLoggingObj) and not prompt_applied_elsewhere
+        else None
+    )
+    agent_route: Final = (
+        prompt_logging.get_chat_completion_prompt(
+            model=model, messages=messages, non_default_params=non_default_params, prompt_variables=None
         )
-    ):
-        (
-            model,
-            messages,
-            optional_params,
-        ) = litellm_logging_obj.get_chat_completion_prompt(
-            model=model,
-            messages=messages,
+        if prompt_logging is not None and agent_routed
+        else None
+    )
+    prompt_model: Final = model if agent_route is None else agent_route[0]
+    prompt_managed: Final = (
+        prompt_logging.get_chat_completion_prompt(
+            model=prompt_model,
+            messages=messages if agent_route is None else agent_route[1],
             non_default_params=non_default_params,
             prompt_id=prompt_id,
             prompt_variables=prompt_variables,
@@ -5314,6 +5501,15 @@ def completion(
             request_kwargs=kwargs,
             template_applied=prompt_template_applied(routing_kwargs),
         )
+        if prompt_logging is not None
+        and prompt_logging.should_run_prompt_management_hooks(
+            prompt_id=prompt_id,
+            non_default_params={**non_default_params, "model": prompt_model} if agent_routed else non_default_params,
+        )
+        else agent_route
+    )
+    if prompt_managed is not None:
+        model, messages, optional_params = prompt_managed
 
     ### LITELLM SYSTEM PROMPT ###
     if litellm_system_prompt:
@@ -5345,7 +5541,8 @@ def completion(
             )
         if model_list is not None:
             return litellm.batch_completion_models(  # pyright: ignore[reportReturnType, reportUnknownVariableType]  # batch path returns a list of responses, outside completion()'s single-response return type
-                deployments=deployments_for(model_list, model), **args
+                deployment_slots=served_slots(model_list, model, routing_kwargs.get("custom_llm_provider")),
+                **args,
             )
         if litellm.model_alias_map and model in litellm.model_alias_map:
             model = litellm.model_alias_map[
@@ -5630,7 +5827,7 @@ def completion(
         )
         bedrock_responses_bridge_allowed: Final = all(
             (
-                acompletion is True,
+                acompletion is True or bridges_to_responses_api,
                 not skip_responses_api_bridge,
                 custom_llm_provider != "bedrock" or bedrock_responses_bridge_carries_every_content_part(messages),
             )
@@ -5641,8 +5838,20 @@ def completion(
             accepts_summary=provider_config is not None
             and provider_config.accepts_reasoning_summary_in_reasoning_effort,
         )
-
-        mapping_args: Final = MappingProxyType({**optional_param_args, "reasoning_effort": provider_reasoning_effort})
+        # Use base_model (the true underlying model) for Azure model-type
+        # detection when the deployment name differs from the model name.
+        _azure_detection_model: Final = base_model or model
+        chat_route: Final = _completion_route(model, custom_llm_provider, kwargs.get("text_completion") is True)
+        call_params: Final = _with_config_defaults(
+            chat_route,
+            {**optional_param_args, "reasoning_effort": provider_reasoning_effort},
+            azure_detection_model=_azure_detection_model,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            base_model=deployment_base_model,
+            api_base=api_base,
+            allowed_openai_params=allowed_openai_params,
+        )
         mapping_special_params: Final = MappingProxyType(dict(provider_params))
 
         def optional_params_for_model_info(
@@ -5652,7 +5861,11 @@ def completion(
             profile_model: str | None = None,
         ) -> dict[str, object]:
             return get_optional_params(
-                **(mapping_args if profile_model is None else {**mapping_args, "base_model": profile_model}),  # pyright: ignore[reportArgumentType]  # request params are spread from an untyped mapping
+                **(
+                    call_params.mapping_args
+                    if profile_model is None
+                    else {**call_params.mapping_args, "base_model": profile_model}
+                ),  # pyright: ignore[reportArgumentType]  # request params are spread from an untyped mapping
                 model_info=deployment_info,
                 _litellm_reasoning_drop_logger=reasoning_drop_logger,
                 api_base=api_base,
@@ -5945,10 +6158,6 @@ def completion(
             )
         )
 
-        # Use base_model (the true underlying model) for Azure model-type
-        # detection when the deployment name differs from the model name.
-        _azure_detection_model: Final = base_model or model
-
         replay_as_stream: Final = (
             partial(_replayed_stream, logging_obj=logging, stream_options=stream_options) if replays_stream else None
         )
@@ -5979,27 +6188,45 @@ def completion(
                     responses_bridge_params.optional_params
                 )
             )
-            bridged: Final = cast(  # cast-ok: the bridge answers with a response, a stream, or a coroutine of either
-                "Awaitable[_DispatchedAnswer] | _DispatchedAnswer",
-                responses_api_bridge.completion(
-                    model=model,
-                    messages=messages,
-                    headers=headers,
-                    model_response=model_response,
-                    api_key=api_key,
-                    api_base=api_base,
-                    acompletion=acompletion,
-                    logging_obj=logging,
-                    optional_params=responses_bridge_params.optional_params,
-                    litellm_params=responses_bridge_params.litellm_params,
-                    timeout=timeout,
-                    client=client,  # pass AsyncOpenAI, OpenAI client
-                    custom_llm_provider=custom_llm_provider,
-                    encoding=_get_encoding(),
-                    stream=dispatch_stream,
-                    cache=kwargs.get("cache"),
-                    _headroom_request_context=kwargs.get("_headroom_request_context"),
-                ),
+            bridge_litellm_params: Final = responses_bridge_params.litellm_params
+
+            def bridge(
+                bridge_optional_params: Mapping[str, object],
+            ) -> Awaitable[_DispatchedAnswer] | _DispatchedAnswer:
+                return cast(  # cast-ok: the bridge answers with a response, a stream, or a coroutine of either
+                    "Awaitable[_DispatchedAnswer] | _DispatchedAnswer",
+                    responses_api_bridge.completion(
+                        model=model,
+                        messages=messages,
+                        headers=headers,
+                        model_response=model_response,
+                        api_key=api_key,
+                        api_base=api_base,
+                        acompletion=acompletion,
+                        logging_obj=logging,
+                        optional_params=bridge_optional_params,
+                        litellm_params=bridge_litellm_params,
+                        timeout=timeout,
+                        client=client,  # pass AsyncOpenAI, OpenAI client
+                        custom_llm_provider=custom_llm_provider,
+                        encoding=_get_encoding(),
+                        stream=dispatch_stream,
+                        cache=kwargs.get("cache"),
+                        _headroom_request_context=kwargs.get("_headroom_request_context"),
+                    ),
+                )
+
+            first_attempt: Final = bridge(responses_bridge_params.optional_params)
+            bridged: Final = (
+                _resent_without_param_bedrock_responses_rejected(
+                    first_attempt,
+                    bridge,
+                    responses_bridge_params.optional_params,
+                    model,
+                    drops_unsupported_params(bridge_litellm_params.get("drop_params")),
+                )
+                if responses_bridge_params.bridges_bedrock and isinstance(first_attempt, Awaitable)
+                else first_attempt
             )
             return _replayed_as_stream(  # pyright: ignore[reportReturnType]  # bridge returns a coroutine on the acompletion path; awaited by the async caller
                 bridged, replay_as_stream
@@ -6050,6 +6277,7 @@ def completion(
             optional_params_for_model_info=optional_params_for_model_info,
             organization=organization,
             provider_config=provider_config,
+            raw_config_defaults=call_params.raw_config_defaults,
             request_params=request_params,
             shared_session=shared_session,
             stream=dispatch_stream,
@@ -6064,7 +6292,7 @@ def completion(
             _complete_anthropic
             if custom_llm_provider == "anthropic"
             and _dispatch_ctx.litellm_params.get("anthropic_auth_type") == "claude_subscription"
-            else _completion_route(model, custom_llm_provider, kwargs.get("text_completion") is True)
+            else chat_route
         )
         if route is None:
             raise LiteLLMUnknownProvider(model=model, custom_llm_provider=custom_llm_provider)
@@ -7447,7 +7675,12 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
-                litellm_params={"ssl_verify": kwargs.get("ssl_verify", None)},
+                litellm_params={
+                    "ssl_verify": kwargs.get("ssl_verify", None),
+                    "gigachat_access_token": kwargs.get("gigachat_access_token"),
+                    "gigachat_scope": kwargs.get("gigachat_scope"),
+                    "gigachat_auth_url": kwargs.get("gigachat_auth_url"),
+                },
             )
         elif custom_llm_provider == "perplexity":
             response = base_llm_http_handler.embedding(
@@ -7924,10 +8157,11 @@ def moderation(
         litellm_params=kwargs,
     )
 
+    timeout: Final = _moderation_timeout(_MODERATION_TIMEOUT_PARAMS.validate_python(kwargs))
     if model is not None:
-        response = openai_client.moderations.create(input=input, model=model)
+        response = openai_client.moderations.create(input=input, model=model, timeout=timeout)
     else:
-        response = openai_client.moderations.create(input=input)
+        response = openai_client.moderations.create(input=input, timeout=timeout)
 
     response_dict: Final[dict] = response.model_dump()
     return litellm.utils.LiteLLMResponseObjectHandler.convert_to_moderation_response(
@@ -7966,6 +8200,20 @@ def _moderation_api_key(key_provider: str | None, api_key: str | None, dynamic_a
     if accepts_openai_key(key_provider):
         return api_key or litellm.api_key or _openai_key_fallback(key_provider)
     return api_key or litellm.api_key or dynamic_api_key or _openai_key_fallback(key_provider)
+
+
+class _ModerationTimeoutParams(ExtraItemsTypedDict, total=False):
+    timeout: ReadOnly[object]
+    request_timeout: ReadOnly[object]
+
+
+_MODERATION_TIMEOUT_PARAMS: Final = TypeAdapter(_ModerationTimeoutParams)
+
+
+def _moderation_timeout(params: _ModerationTimeoutParams) -> float | httpx.Timeout | openai.NotGiven:
+    configured: Final = (params.get("timeout"), params.get("request_timeout"), get_configured_request_timeout())
+    timeout: Final = next((value for value in configured if value is not None), None)
+    return openai.NOT_GIVEN if timeout is None else CompletionTimeout.as_limit(timeout)
 
 
 @client
@@ -8033,10 +8281,11 @@ async def amoderation(
             },
         )
 
+    timeout: Final = _moderation_timeout(_MODERATION_TIMEOUT_PARAMS.validate_python(kwargs))
     if model is not None:
-        response = await _openai_client.moderations.create(input=input, model=model)
+        response = await _openai_client.moderations.create(input=input, model=model, timeout=timeout)
     else:
-        response = await _openai_client.moderations.create(input=input)
+        response = await _openai_client.moderations.create(input=input, timeout=timeout)
     response_dict: Final[dict] = response.model_dump()
     return litellm.utils.LiteLLMResponseObjectHandler.convert_to_moderation_response(
         response_object=response_dict,
@@ -9217,6 +9466,7 @@ async def ahealth_check(
             "rerank": "arerank",
             "realtime": "arealtime",
             "responses": "aresponses",
+            "interactions": "acreate_interaction",
             "anthropic_messages": "anthropic_messages",
             "ocr": "aocr",
             "decisions": "asystemone",
@@ -9354,6 +9604,7 @@ async def acount_tokens(
         TokenCountResponse with total_tokens and metadata
     """
     from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+    from litellm.llms.xai.common_utils import xai_served_model
     from litellm.types.utils import TokenCountResponse
 
     # Determine provider from model string
@@ -9383,11 +9634,15 @@ async def acount_tokens(
         }
     }
 
+    served_as: Final = (
+        xai_served_model(resolved_model) if custom_llm_provider == LlmProviders.XAI.value else resolved_model
+    )
+    count_model: Final = model if served_as == resolved_model else f"{LlmProviders.XAI.value}/{served_as}"
     token_counter_instance: Final = _provider_token_counter(model, custom_llm_provider)
     added_framing: Final = (
         0
         if token_counter_instance is None or token_counter_instance.includes_framing
-        else _cost_map_hidden_chat_prompt_tokens(model, tools)
+        else _cost_map_hidden_chat_prompt_tokens(count_model, tools)
     )
     try:
         if (
@@ -9415,7 +9670,7 @@ async def acount_tokens(
     if system and fallback_messages:
         fallback_messages = [{"role": "system", "content": system}] + fallback_messages
     local_count: Final = await asyncify(litellm.token_counter)(
-        model=model,
+        model=count_model,
         messages=fallback_messages,
         tools=tools,
     )

@@ -461,3 +461,35 @@ def test_an_api_key_credential_keeps_the_deployment_api_key(monkeypatch: pytest.
     )
     request: Final = {"api_key": API_KEY, "litellm_credential_name": "metered"}
     assert subscription_with_api_key(request, f"anthropic/{MODEL}") is None
+
+
+@pytest.mark.asyncio
+async def test_a_file_upload_keeps_the_deployment_api_key(
+    subscription: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    uploaded: Final = {
+        "id": "file_test",
+        "type": "file",
+        "filename": "note.txt",
+        "mime_type": "text/plain",
+        "size_bytes": 5,
+        "created_at": "2026-01-01T00:00:00Z",
+        "downloadable": False,
+    }
+    upstream: Final = respx_mock.post("https://api.anthropic.com/v1/files").mock(
+        side_effect=lambda request: httpx.Response(
+            404 if "authorization" in request.headers else 200,
+            json={"type": "error", "error": {"type": "not_found_error", "message": "Not found"}}
+            if "authorization" in request.headers
+            else uploaded,
+        )
+    )
+    file: Final = await litellm.acreate_file(
+        file=("note.txt", b"hello", "text/plain"),
+        purpose="user_data",
+        custom_llm_provider="anthropic",
+        api_key=API_KEY,
+        litellm_credential_name=subscription,
+    )
+    assert (file.id, used_credentials(upstream)) == ("file_test", ["api_key"])

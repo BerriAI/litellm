@@ -1,7 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { v4 as uuidv4 } from "uuid";
 import { describe, expect, it, vi } from "vitest";
 
 import { claudeCodeConnectCall, userConnectionDeleteCall, userConnectionsListCall } from "@/components/networking";
@@ -73,7 +72,7 @@ describe("UserConnectionsPanel", () => {
   });
 });
 
-it("issues a gateway token once and keeps Claude sign-in in the client", async () => {
+it("turns gateway access on with no token to copy and off again on Disconnect", async () => {
   const user = userEvent.setup();
   const route = {
     credential_name: "personal",
@@ -84,56 +83,22 @@ it("issues a gateway token once and keeps Claude sign-in in the client", async (
     connected_at: null,
   };
   vi.mocked(userConnectionsListCall)
-    .mockResolvedValueOnce({ connections: [route] })
-    .mockResolvedValue({ connections: [{ ...route, connected: true }] });
-  const token = uuidv4();
-  vi.mocked(claudeCodeConnectCall).mockResolvedValue({
-    connection_token: token,
-    base_path: "/anthropic/claude-code/personal",
-  });
-  renderPanel();
-  await user.click(await screen.findByRole("button", { name: "Connect" }));
-  expect(await screen.findByText("Gateway access enabled")).toBeInTheDocument();
-  expect(screen.getByLabelText("x-litellm-claude-connection-token")).toHaveValue(token);
-  expect(screen.getByText(/claude auth login/)).toBeInTheDocument();
-  await user.click(screen.getByRole("button", { name: "Done" }));
-  expect(screen.queryByLabelText("x-litellm-claude-connection-token")).not.toBeInTheDocument();
-});
-
-it("keeps the one-time token on screen when another connection is disconnected", async () => {
-  const user = userEvent.setup();
-  const copilot = {
-    credential_name: "copilot",
-    provider: "github_copilot",
-    auth_type: null,
-    connected: true,
-    github_login: "octocat",
-    connected_at: null,
-  };
-  const personal = {
-    credential_name: "personal",
-    provider: "anthropic",
-    auth_type: "claude_subscription_per_user",
-    connected: false,
-    github_login: null,
-    connected_at: null,
-  };
-  vi.mocked(userConnectionsListCall)
     .mockReset()
-    .mockResolvedValueOnce({ connections: [copilot, personal] })
-    .mockResolvedValue({ connections: [copilot, { ...personal, connected: true }] });
-  const token = uuidv4();
-  vi.mocked(claudeCodeConnectCall).mockResolvedValue({
-    connection_token: token,
-    base_path: "/anthropic/claude-code/personal",
-  });
+    .mockResolvedValueOnce({ connections: [route] })
+    .mockResolvedValueOnce({ connections: [{ ...route, connected: true }] })
+    .mockResolvedValue({ connections: [route] });
+  vi.mocked(claudeCodeConnectCall).mockResolvedValue({ base_path: "/anthropic/claude-code/personal" });
   vi.mocked(userConnectionDeleteCall).mockResolvedValue(undefined as never);
   renderPanel();
   await user.click(await screen.findByRole("button", { name: "Connect" }));
-  expect(await screen.findByLabelText("x-litellm-claude-connection-token")).toHaveValue(token);
-  await user.click(screen.getAllByRole("button", { name: "Disconnect" })[0]);
-  await vi.waitFor(() => expect(userConnectionDeleteCall).toHaveBeenCalledWith("token", "copilot"));
-  expect(screen.getByLabelText("x-litellm-claude-connection-token")).toHaveValue(token);
+  expect(await screen.findByText("Gateway access enabled")).toBeInTheDocument();
+  expect(screen.queryByLabelText(/x-litellm-claude-connection-token/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/x-litellm-claude-connection-token/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/claude auth login/)).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Done" })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Disconnect" }));
+  expect(await screen.findByText("Not connected")).toBeInTheDocument();
+  expect(userConnectionDeleteCall).toHaveBeenCalledWith("token", "personal");
 });
 
 it("shows the gateway's reason when Connect is refused", async () => {

@@ -6,6 +6,7 @@ from typing import Final, Generic, NoReturn, TypeAlias, TypeVar
 
 from typing_extensions import assert_never
 
+from litellm._logging import redact_aws_sigv4_echoes
 from litellm.exceptions import APIError
 from litellm.rust_bridge import _rust
 from litellm.rust_bridge.bindings import NativeBinding
@@ -15,6 +16,7 @@ from litellm.rust_bridge.response_metadata import mark_rust_response
 
 NativeT = TypeVar("NativeT")
 ResultT = TypeVar("ResultT")
+ErrorT = TypeVar("ErrorT", bound=BaseException)
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,7 +161,7 @@ def attempt(
     except _rust.RustBridgeDeclined as error:
         return RustDeclined(reason=_decline_reason(error))
     except _rust.RustUpstreamError as error:
-        _raise_upstream(error, context)
+        raise _upstream_failure(error, context) from without_signing_details(error)
     return RustHandled(adapt(value))
 
 
@@ -176,8 +178,16 @@ async def aattempt(
     except _rust.RustBridgeDeclined as error:
         return RustDeclined(reason=_decline_reason(error))
     except _rust.RustUpstreamError as error:
-        _raise_upstream(error, context)
+        raise _upstream_failure(error, context) from without_signing_details(error)
     return RustHandled(adapt(value))
+
+
+def without_signing_details(error: ErrorT) -> ErrorT:
+    args: Final[tuple[object, ...]] = error.args
+    error.args = tuple(  # rebind-ok: a chained native error keeps its status and headers, not AWS's signing echo
+        redact_aws_sigv4_echoes(arg) if isinstance(arg, str) else arg for arg in args
+    )
+    return error
 
 
 def _decline_reason(error: BaseException) -> str:
@@ -200,15 +210,15 @@ def _required_reason(result: RustDeclined | RustUnavailable) -> str:
             return f"declined the request: {reason}"
 
 
-def _raise_upstream(error: BaseException, context: BridgeErrorContext) -> NoReturn:
+def _upstream_failure(error: BaseException, context: BridgeErrorContext) -> APIError:
     args: Final[tuple[object, ...]] = error.args
     status_value: Final = args[0] if args else 0
     message_value: Final = args[1] if len(args) > 1 else str(error)
     status: Final = status_value if isinstance(status_value, int) else 0
     message: Final = message_value if isinstance(message_value, str) else str(message_value)
-    raise APIError(
+    return APIError(
         status_code=status or 500,
-        message=f"litellm rust {context.route}: {message}",
+        message=f"litellm rust {context.route}: {redact_aws_sigv4_echoes(message)}",
         llm_provider=context.provider,
         model=context.model,
-    ) from error
+    )

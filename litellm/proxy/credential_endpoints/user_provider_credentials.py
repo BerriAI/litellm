@@ -71,12 +71,11 @@ def _cache_key(user_id: str, credential_name: str) -> str:
 
 
 class ClaudeCodeConnection(BaseModel):
-    """The gateway grants access to a route. Claude Code retains the subscription itself."""
+    """One user's access to a route is on. Rows from before connection tokens were dropped still carry a grant_hash."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="ignore", frozen=True)
     user_id: str
     credential_name: str
-    grant_hash: str = Field(repr=False, min_length=64, max_length=64)
 
 
 def decode_claude_connection(stored: str, user_id: str, credential_name: str) -> ClaudeCodeConnection | None:
@@ -86,16 +85,16 @@ def decode_claude_connection(stored: str, user_id: str, credential_name: str) ->
     if decrypted is None:
         return None
     try:
-        grant: Final = ClaudeCodeConnection.model_validate_json(decrypted)
+        connection: Final = ClaudeCodeConnection.model_validate_json(decrypted)
     except ValidationError:
         return None
-    return grant if grant.user_id == user_id and grant.credential_name == credential_name else None
+    return connection if connection.user_id == user_id and connection.credential_name == credential_name else None
 
 
 async def get_claude_connection(
     prisma_client: "PrismaClient", user_id: str, credential_name: str
 ) -> ClaudeCodeConnection | None:
-    # Always read the writer. Disconnect and rotation must take effect across workers immediately.
+    # Always read the writer. Disconnect must take effect across workers immediately.
     row: Final = await _table(prisma_client).find_unique(
         where={"user_id_credential_name": {"user_id": user_id, "credential_name": credential_name}}
     )

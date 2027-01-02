@@ -110,7 +110,10 @@ def test_gigachat_image_upload_and_chat_reach_single_slash_urls(
     image: Final = base64.b64encode(_PNG_HEADER + marker.encode()).decode()
     with owned.gateway.scenario() as scenario:
         model: Final = scenario.model(
-            model="gigachat/GigaChat-Pro", api_base=f"{shared_wire.url}/gc/v1{trailing}", api_key=KEY
+            model="gigachat/GigaChat-Pro",
+            api_base=f"{shared_wire.url}/gc/v1{trailing}",
+            api_key=KEY,
+            gigachat_access_token=KEY,
         )
         completion: Final = _openai(owned.gateway).chat.completions.create(
             model=model,
@@ -139,7 +142,10 @@ def test_gigachat_embedding_reaches_one_single_slash_url(owned: OwnedProxy, shar
     marker: Final = new_marker()
     with owned.gateway.scenario() as scenario:
         model: Final = scenario.model(
-            model="gigachat/Embeddings", api_base=f"{shared_wire.url}/gc/v1{trailing}", api_key=KEY
+            model="gigachat/Embeddings",
+            api_base=f"{shared_wire.url}/gc/v1{trailing}",
+            api_key=KEY,
+            gigachat_access_token=KEY,
         )
         response: Final = owned.gateway.request("POST", "/v1/embeddings", {"model": model, "input": marker})
         assert first_item(body_of(response)["data"])["embedding"] == list(VECTOR)

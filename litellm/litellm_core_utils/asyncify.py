@@ -141,11 +141,9 @@ def run_async_function(async_function: Callable[..., Awaitable[T_Retval]], *args
         """Run the coroutine in a new event loop within this thread."""
         new_loop: Final = asyncio.new_event_loop()
         try:
-            asyncio.set_event_loop(new_loop)
             return new_loop.run_until_complete(async_function(*args, **kwargs))
         finally:
             new_loop.close()
-            asyncio.set_event_loop(None)
 
     try:
         # First, try to get the current event loop

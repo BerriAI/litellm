@@ -1430,6 +1430,26 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return any(key in bundled or key in loaded for key in keys)
 
     @staticmethod
+    def is_listed_only_for_other_providers(model: str, custom_llm_provider: str) -> bool:
+        from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+        from litellm.utils import get_bundled_model_cost_map
+
+        bare: Final = AnthropicModelInfo._model_map_lookup_candidates(model)
+        keys: Final = (*bare, *(AnthropicModelInfo._host_model_map_key(cand, custom_llm_provider) for cand in bare))
+        rows: Final = (
+            catalog[key]
+            for key, catalog in product(keys, (get_bundled_model_cost_map(), GetModelCostMap.loaded_model_cost_map()))
+            if key in catalog and "alias_of" not in catalog[key]
+        )
+        listed: Final = tuple(row.get("litellm_provider") for row in rows)
+        return bool(listed) and not any(
+            not isinstance(provider, str)
+            or provider in ("anthropic", custom_llm_provider)
+            or provider.startswith((f"{custom_llm_provider}_", f"{custom_llm_provider}-"))
+            for provider in listed
+        )
+
+    @staticmethod
     def states_effort_support(model: str, custom_llm_provider: str, litellm_params: object) -> bool:
         from litellm.utils import deployment_model_info
 

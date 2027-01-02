@@ -13,6 +13,7 @@ import json
 import re
 import traceback
 from collections.abc import AsyncIterator
+from itertools import pairwise
 from typing import ClassVar, Final
 
 import httpx
@@ -81,6 +82,7 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
     """Batching logger that writes logs to an AWS SQS queue, optionally encrypting the payload."""
 
     preserve_events_added_during_flush = True
+    _sqs_took_none_of_last_batch = False
     _web_identity_session_policy: ClassVar[WebIdentitySessionPolicy] = SQS_LOGGING_SESSION_POLICY
 
     def __init__(
@@ -298,8 +300,10 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
     async def _send_and_yield_undelivered(
         self, batch: tuple[StandardLoggingPayload, ...]
     ) -> AsyncIterator[StandardLoggingPayload]:
-        for start in range(0, len(batch), self.batch_size):
-            group = batch[start : start + self.batch_size]
+        probe: Final = 1 if self._sqs_took_none_of_last_batch else 0
+        edges: Final = [*range(0, probe), *range(probe, len(batch), self.batch_size), len(batch)]
+        for start, end in pairwise(edges):
+            group = batch[start:end]
             outcomes = await asyncio.gather(*map(self._send_message_or_raise, group), return_exceptions=True)
             failures = [(payload, error) for payload, error in zip(group, outcomes, strict=True) if error]
             for _, error in failures:
@@ -307,8 +311,9 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
             to_send_again = [payload for payload, error in failures if _is_retryable(error)]
             for payload in to_send_again:
                 yield payload
-            if len(to_send_again) == len(group):
-                for payload in batch[start + len(group) :]:
+            self._sqs_took_none_of_last_batch = len(to_send_again) == len(group)
+            if self._sqs_took_none_of_last_batch:
+                for payload in batch[end:]:
                     yield payload
                 return
 

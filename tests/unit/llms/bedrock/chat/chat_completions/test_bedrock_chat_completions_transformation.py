@@ -3326,3 +3326,206 @@ async def test_bridged_turn_that_ends_with_reasoning_and_no_answer_returns_an_em
     assert [block["type"] for block in response["content"] if block["type"] != "text"] == [
         "redacted_thinking" for _ in output
     ]
+
+
+STRICT_WEATHER_TOOL: Final = {"type": "function", "function": {**GET_WEATHER_TOOL["function"], "strict": True}}
+
+
+def _responses_client_rejecting(rejects, error):
+    """A bedrock-runtime Responses API that answers 400 with ``error`` while ``rejects`` holds for the request body."""
+    requests: Final[list[httpx.Request]] = []
+
+    async def handle(request):
+        requests.append(request)
+        if rejects(json.loads(request.content)):
+            return httpx.Response(400, json={"error": {"type": "invalid_request_error", "param": None, **error}})
+        return httpx.Response(200, json={**RESPONSES_TOOL_CALL_JSON, "model": "global.openai.gpt-6-sol"})
+
+    return requests, AsyncHTTPHandler(transport=httpx.MockTransport(handle))
+
+
+def _bridged_weather_call(client, **params):
+    return litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        reasoning_effort="low",
+        client=client,
+        **{"tools": [GET_WEATHER_TOOL], **params},
+    )
+
+
+def _unsupported_tier(tier):
+    return {"message": f"'{tier}' is not supported for 'service_tier' on this model", "code": "validation_error"}
+
+
+_INVALID_STRICT_SCHEMA: Final = {
+    "message": "Invalid schema for function 'get_weather': 'additionalProperties' is required to be supplied",
+    "code": "invalid_function_parameters",
+}
+
+
+@pytest.mark.parametrize("tier", ["flex", "priority"])
+async def test_bridged_tools_with_reasoning_drop_a_service_tier_the_model_lacks(local_cost_map, fake_aws_env, tier):
+    requests, client = _responses_client_rejecting(lambda body: "service_tier" in body, _unsupported_tier(tier))
+
+    response = await _bridged_weather_call(client, service_tier=tier, drop_params=True)
+
+    assert response.choices[0].message.tool_calls[0].function.arguments == '{"city": "Paris"}'
+    assert [request.url.path for request in requests] == ["/openai/v1/responses", "/openai/v1/responses"]
+    first, second = (json.loads(request.content) for request in requests)
+    assert first["service_tier"] == tier
+    assert second == {key: value for key, value in first.items() if key != "service_tier"}
+
+
+async def test_bridged_tools_with_reasoning_keep_a_rejected_service_tier_without_drop_params(
+    local_cost_map, fake_aws_env
+):
+    requests, client = _responses_client_rejecting(lambda body: "service_tier" in body, _unsupported_tier("flex"))
+
+    with pytest.raises(litellm.BadRequestError, match="'flex' is not supported"):
+        await _bridged_weather_call(client, service_tier="flex")
+
+    assert len(requests) == 1
+
+
+async def test_bridged_tools_with_reasoning_drop_strict_from_a_schema_strict_mode_refuses(local_cost_map, fake_aws_env):
+    requests, client = _responses_client_rejecting(
+        lambda body: any(tool.get("strict") for tool in body["tools"]), _INVALID_STRICT_SCHEMA
+    )
+
+    response = await _bridged_weather_call(client, tools=[STRICT_WEATHER_TOOL])
+
+    assert response.choices[0].message.tool_calls[0].function.arguments == '{"city": "Paris"}'
+    first, second = (json.loads(request.content) for request in requests)
+    assert [tool["strict"] for tool in first["tools"]] == [True]
+    assert [(tool["name"], tool["parameters"], bool(tool.get("strict"))) for tool in second["tools"]] == [
+        ("get_weather", GET_WEATHER_TOOL["function"]["parameters"], False)
+    ]
+    assert {**second, "tools": None} == {**first, "tools": None}
+
+
+async def test_bridged_tools_with_reasoning_drop_both_a_service_tier_and_strict_when_each_is_refused(
+    local_cost_map, fake_aws_env
+):
+    def error_for(body):
+        return _unsupported_tier("flex") if "service_tier" in body else _INVALID_STRICT_SCHEMA
+
+    requests: Final[list[httpx.Request]] = []
+
+    async def handle(request):
+        requests.append(request)
+        body = json.loads(request.content)
+        if "service_tier" in body or any(tool.get("strict") for tool in body["tools"]):
+            return httpx.Response(400, json={"error": {"type": "invalid_request_error", **error_for(body)}})
+        return httpx.Response(200, json={**RESPONSES_TOOL_CALL_JSON, "model": "global.openai.gpt-6-sol"})
+
+    response = await _bridged_weather_call(
+        AsyncHTTPHandler(transport=httpx.MockTransport(handle)),
+        tools=[STRICT_WEATHER_TOOL],
+        service_tier="flex",
+        drop_params=True,
+    )
+
+    assert response.choices[0].message.tool_calls[0].function.arguments == '{"city": "Paris"}'
+    assert len(requests) == 3
+
+
+@pytest.mark.parametrize(
+    ("tools", "error"),
+    [
+        ([STRICT_WEATHER_TOOL], {"message": "Unsupported parameter: 'reasoning.effort'", "code": "unsupported_value"}),
+        ([GET_WEATHER_TOOL], _INVALID_STRICT_SCHEMA),
+    ],
+    ids=["another_rejection_of_a_strict_tool", "schema_rejected_without_strict"],
+)
+async def test_bridged_tools_with_reasoning_surface_a_rejection_no_dropped_param_would_cure(
+    local_cost_map, fake_aws_env, tools, error
+):
+    requests, client = _responses_client_rejecting(lambda body: True, error)
+
+    with pytest.raises(litellm.BadRequestError, match=error["code"]):
+        await _bridged_weather_call(client, tools=tools, drop_params=True)
+
+    assert len(requests) == 1
+
+
+_CUT_OFF_REPORT_CALL: Final = {
+    "type": "function_call",
+    "id": "fc_0",
+    "call_id": "call_0",
+    "name": "get_weather",
+    "arguments": '{"city":"Paris","unit":"cel',
+    "status": "incomplete",
+}
+
+
+async def test_bridged_messages_turn_cut_off_by_the_token_limit_keeps_the_arguments_that_arrived_whole(
+    local_cost_map, fake_aws_env
+):
+    requests, client = _async_recording_client(
+        json={
+            **RESPONSES_TOOL_CALL_JSON,
+            "model": "us.openai.gpt-5.6-sol",
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [_CUT_OFF_REPORT_CALL],
+        }
+    )
+
+    response = await litellm.anthropic.messages.acreate(
+        model="bedrock/us.openai.gpt-5.6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        max_tokens=40,
+        tools=[_MESSAGES_WEATHER_TOOL],
+        thinking={"type": "enabled", "budget_tokens": 2000},
+        client=client,
+    )
+
+    assert len(requests) == 1
+    assert response["stop_reason"] == "max_tokens"
+    assert [(block["name"], block["input"]) for block in response["content"] if block["type"] == "tool_use"] == [
+        ("get_weather", {"city": "Paris"})
+    ]
+
+
+@pytest.mark.parametrize("params", [{"service_tier": "flex", "drop_params": True}, {"tools": [STRICT_WEATHER_TOOL]}])
+def test_sync_tools_with_reasoning_stay_on_converse_where_no_param_is_rejected(local_cost_map, fake_aws_env, params):
+    requests, client = _recording_client(json=CONVERSE_JSON)
+
+    response = litellm.completion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        reasoning_effort="low",
+        client=client,
+        **{"tools": [GET_WEATHER_TOOL], **params},
+    )
+
+    assert response.choices[0].message.content == "ok"
+    assert [request.url.path for request in requests] == ["/model/global.openai.gpt-6-sol/converse"]
+
+
+async def test_bridged_chat_turn_cut_off_by_the_token_limit_keeps_cost_and_the_arguments_that_arrived_whole(
+    local_cost_map, fake_aws_env
+):
+    _, client = _async_recording_client(
+        json={
+            **RESPONSES_TOOL_CALL_JSON,
+            "model": "global.openai.gpt-6-sol",
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [_CUT_OFF_REPORT_CALL],
+        }
+    )
+
+    response = await litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        reasoning_effort="low",
+        tools=[GET_WEATHER_TOOL],
+        max_tokens=40,
+        client=client,
+    )
+
+    assert response.choices[0].finish_reason == "length"
+    assert response.choices[0].message.tool_calls[0].function.arguments == '{"city": "Paris"}'
+    assert response._hidden_params["response_cost"] > 0

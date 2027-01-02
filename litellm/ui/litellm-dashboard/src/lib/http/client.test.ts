@@ -19,6 +19,47 @@ const rawErrorResponse = (status: number, text: string): Response =>
   ({ ok: false, status, text: async () => text }) as unknown as Response;
 
 describe("createApiClient", () => {
+  it("encodes a space in user_id as %20 for /user/info and /v2/user/info", async () => {
+    const fetchImpl = vi.fn(async () => okResponse({ user_id: "John Doe" }));
+    const client = createApiClient({ getBaseUrl: () => "https://proxy.example", fetchImpl });
+
+    await client.get("/v2/user/info", { accessToken: "sk", query: { user_id: "John Doe" } });
+    await client.get("/user/info", { accessToken: "sk", query: { user_id: "John Doe" } });
+
+    const urls = fetchImpl.mock.calls.map(([url]) => String(url));
+    expect(urls).toEqual([
+      "https://proxy.example/v2/user/info?user_id=John%20Doe",
+      "https://proxy.example/user/info?user_id=John%20Doe",
+    ]);
+  });
+
+  it("leaves a user_id without special characters unchanged", async () => {
+    const fetchImpl = vi.fn(async () => okResponse({ user_id: "user-1" }));
+    const client = createApiClient({ getBaseUrl: () => "https://proxy.example", fetchImpl });
+
+    await client.get("/v2/user/info", { accessToken: "sk", query: { user_id: "user-1" } });
+
+    expect(fetchImpl.mock.calls[0][0]).toBe("https://proxy.example/v2/user/info?user_id=user-1");
+  });
+
+  it("keeps a literal plus in user_id distinct from a space", async () => {
+    const fetchImpl = vi.fn(async () => okResponse({ user_id: "alice+ops@example.com" }));
+    const client = createApiClient({ getBaseUrl: () => "https://proxy.example", fetchImpl });
+
+    await client.get("/v2/user/info", { accessToken: "sk", query: { user_id: "alice+ops@example.com" } });
+
+    expect(fetchImpl.mock.calls[0][0]).toBe("https://proxy.example/v2/user/info?user_id=alice%2Bops%40example.com");
+  });
+
+  it("still form-encodes spaces in query keys other than user_id", async () => {
+    const fetchImpl = vi.fn(async () => okResponse({}));
+    const client = createApiClient({ getBaseUrl: () => "https://proxy.example", fetchImpl });
+
+    await client.get("/team/list", { query: { team_alias: "Test Team", user_id: "John Doe" } });
+
+    expect(fetchImpl.mock.calls[0][0]).toBe("https://proxy.example/team/list?team_alias=Test+Team&user_id=John%20Doe");
+  });
+
   it("builds the URL from base + path + query and sets the auth + JSON headers", async () => {
     const fetchImpl = vi.fn(async () => okResponse({ ok: true }));
     const client = createApiClient({

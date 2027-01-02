@@ -1151,6 +1151,10 @@ class TenantFanOutSpanProcessor(SpanProcessor):
             return (context.trace_id, self._span_roots.get(parent_span, parent.span_id))
         return (context.trace_id, parent.span_id)
 
+    def captures_content(self, destination: "OtelDestination") -> bool:
+        """Whether ``destination`` receives span content: its own setting, else its backend's default."""
+        return destination.captures_content(self._default_capture_for(destination))
+
     def _default_capture_for(self, destination: "OtelDestination") -> str:
         backend: Final = destination.callback_name
         return (
@@ -2161,6 +2165,21 @@ def _attached_fan_out(provider: trace.TracerProvider | None) -> TenantFanOutSpan
         ),
         None,
     )
+
+
+def any_destination_captures_content(
+    destinations: Iterable["OtelDestination"],
+    provider: trace.TracerProvider | None = None,
+) -> bool:
+    """Whether a destination among ``destinations`` receives span content, counting one
+    that leaves the setting unset and inherits the operator's default for its backend."""
+    anchored: Final = tuple(destinations)
+    if not anchored:
+        return False
+    fan_out: Final = _attached_fan_out(provider)
+    if fan_out is None:
+        return any(captures_span_content(destination.capture_message_content) for destination in anchored)
+    return any(fan_out.captures_content(destination) for destination in anchored)
 
 
 def sampled_out_destinations(

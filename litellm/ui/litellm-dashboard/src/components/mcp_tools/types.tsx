@@ -371,16 +371,6 @@ export interface MCPTool {
   onToolSelect?: (tool: MCPTool) => void;
 }
 
-// Define the response structure for the listMCPTools endpoint - now a flat array
-export type ListMCPToolsResponse = MCPTool[];
-
-// Define the argument structure for calling an MCP tool
-export interface CallMCPToolArgs {
-  name: string;
-  arguments: Record<string, any> | null;
-  server_name?: string; // Now using server_name from mcp_info
-}
-
 // Define the possible content types in the response
 export interface MCPTextContent {
   type: "text";

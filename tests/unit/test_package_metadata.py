@@ -3,6 +3,7 @@ from importlib import import_module
 from modulefinder import ModuleFinder
 from pathlib import Path
 from typing import Final
+from unittest.mock import patch
 
 import pytest
 from packaging.requirements import Requirement
@@ -84,14 +85,22 @@ def test_runtime_repair_excludes_incompatible_local_build(tmp_path: Path, monkey
     from litellm._version import version
 
     local: Final = f"{Version(version).public}+local.1"
-    dist: Final = tmp_path / f"litellm_runtime-{local}.dist-info"
+    runtime: Final = tmp_path / "litellm_runtime"
+    runtime.mkdir()
+    (runtime / "__init__.py").touch()
+    (runtime / "_rust.py").write_text(f"__version__ = {local!r}\n")
+    dist: Final = tmp_path / f"litellm_runtime-{version}.dist-info"
     dist.mkdir()
-    (dist / "METADATA").write_text(f"Metadata-Version: 2.4\nName: litellm-runtime\nVersion: {local}\n")
+    (dist / "METADATA").write_text(f"Metadata-Version: 2.4\nName: litellm-runtime\nVersion: {version}\n")
     monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.delitem(sys.modules, "litellm.rust_bridge", raising=False)
-    with pytest.raises(ImportError, match="Incompatible litellm-runtime") as error:
-        import_module("litellm.rust_bridge")
-    repair: Final = Requirement(str(error.value).split("pip install ", 1)[1].split("'", 1)[0])
+    with patch.dict(sys.modules):
+        for module in ("litellm_runtime", "litellm_runtime._rust", "litellm.rust_bridge", "litellm.rust_bridge._rust"):
+            sys.modules.pop(module, None)
+        with pytest.raises(ImportError, match="Incompatible litellm-runtime") as error:
+            import_module("litellm.rust_bridge")
+        assert "litellm.rust_bridge._rust" not in sys.modules
+    assert local in str(error.value)
+    repair: Final = Requirement(str(error.value).split("pip install --force-reinstall ", 1)[1].split("'", 1)[0])
     assert repair.name == "litellm-runtime"
     assert version in repair.specifier
     assert local not in repair.specifier

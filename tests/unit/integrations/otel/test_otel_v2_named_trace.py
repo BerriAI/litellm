@@ -3,9 +3,13 @@ V2, while every other exporter keeps each request's own trace. Langfuse alone al
 marked as a plain span."""
 
 import asyncio
+import contextvars
+import gzip
 import json
 import logging
 import time
+import zlib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
@@ -19,7 +23,7 @@ fastapi: Final = pytest.importorskip("fastapi")
 pytest.importorskip("opentelemetry.instrumentation.fastapi")
 
 from fastapi.testclient import TestClient  # noqa: E402  # optional dependencies are skipped first
-from opentelemetry import trace  # noqa: E402
+from opentelemetry import baggage, trace  # noqa: E402
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor  # noqa: E402
 from opentelemetry.instrumentation.propagators import set_global_response_propagator  # noqa: E402
 from opentelemetry.sdk.trace import TracerProvider  # noqa: E402
@@ -41,6 +45,7 @@ from litellm.integrations.otel.model.semconv import GenAI, LiteLLM  # noqa: E402
 from litellm.integrations.otel.mount import instrument_fastapi_app  # noqa: E402
 from litellm.integrations.otel.plumbing import named_trace  # noqa: E402
 from litellm.integrations.otel.plumbing.context import (  # noqa: E402
+    inbound_user_id,
     reset_request_destinations,
     resolve_request_span_context,
     set_request_destinations,
@@ -69,10 +74,12 @@ def _isolate():
     from litellm.integrations.otel.plumbing import context as _otel_context
 
     _otel_context._request_root_span.set(None)
+    named_trace._untraced_ignored_caller.set(None)
     is_otel_v2_enabled.cache_clear()
     named_trace._warn_once.cache_clear()
     yield
     _otel_context._request_root_span.set(None)
+    named_trace._untraced_ignored_caller.set(None)
     set_global_response_propagator(None)
     is_otel_v2_enabled.cache_clear()
 
@@ -123,6 +130,22 @@ async def _spend_session(request: fastapi.Request):
         "litellm_trace_id": data.get("litellm_trace_id"),
         "server_trace": f"{trace.get_current_span().get_span_context().trace_id:032x}",
     }
+
+
+async def _spend_session_of_a_request_span(request: fastapi.Request):
+    """As ``_spend_session``, with the request's parent span another span in its server span's trace, as the request
+    span a logger that is not OTel V2 starts is."""
+    data: Final = await request.json()
+    server: Final = trace.get_current_span().get_span_context()
+    request_span: Final = trace.NonRecordingSpan(trace.SpanContext(server.trace_id, 0x00F067AA0BA902B8, False))
+    add_otel_trace_id_to_request(data, "metadata", request_span)
+    return {"litellm_trace_id": data.get("litellm_trace_id"), "server_trace": f"{server.trace_id:032x}"}
+
+
+async def _spend_session_without_a_parent_span(request: fastapi.Request):
+    data: Final = await request.json()
+    add_otel_trace_id_to_request(data, "metadata", None)
+    return {"litellm_trace_id": data.get("litellm_trace_id")}
 
 
 def _instrumented(monkeypatch, route=None, paths=PATHS, root_path="", **instrument_kwargs):
@@ -298,7 +321,9 @@ def test_langfuse_gets_an_applications_own_request_span_on_litellms_provider_as_
             LITELLM_TRACER_NAME, {GenAI.OPERATION_NAME: "execute_tool", GenAI.REQUEST_MODEL: "m"}, id="tool-call"
         ),
         pytest.param(
-            LITELLM_TRACER_NAME, {GenAI.OPERATION_NAME: "chat", LANGFUSE_OBSERVATION_TYPE: "generation"}, id="model-call"
+            LITELLM_TRACER_NAME,
+            {GenAI.OPERATION_NAME: "chat", LANGFUSE_OBSERVATION_TYPE: "generation"},
+            id="model-call",
         ),
         pytest.param(
             LITELLM_TRACER_NAME,
@@ -456,6 +481,179 @@ def test_traceparent_wins_over_a_named_trace(proxy):
     assert OTHER_HEX not in _trace_ids(exporter, "detached")
 
 
+@pytest.mark.parametrize(
+    "setting, ignored",
+    [("true", True), ("True", True), (" TRUE ", True), ("false", False), ("1", False), ("yes", False), ("", False)],
+)
+def test_a_callers_traceparent_parents_the_request_unless_the_proxy_ignores_context_propagation(
+    monkeypatch: pytest.MonkeyPatch, setting: str, ignored: bool
+) -> None:
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
+    proxy: Final = _instrumented(monkeypatch)
+
+    proxy.client.post(PATHS[0], json={"model": "m"}, headers={"traceparent": f"00-{OTHER_HEX}-00f067aa0ba902b7-01"})
+
+    (server,) = [span for span in proxy.otel.get_finished_spans() if span.kind is SpanKind.SERVER]
+    assert (server.parent is None) is ignored
+    assert (_trace_ids(proxy.otel) != [OTHER_HEX]) is ignored
+    assert _trace_ids(proxy.otel, "llm") == _trace_ids(proxy.otel)
+
+
+@pytest.mark.parametrize("setting", ["true", "false"])
+def test_a_callers_baggage_reaches_the_request_whether_or_not_the_proxy_ignores_context_propagation(
+    monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
+
+    async def baggage_route(request: fastapi.Request):
+        return {"user": inbound_user_id(), "baggage": dict(baggage.get_all(resolve_request_span_context()))}
+
+    proxy: Final = _instrumented(monkeypatch, route=baggage_route)
+
+    response: Final = proxy.client.post(
+        PATHS[0],
+        json={"model": "m"},
+        headers={
+            "traceparent": f"00-{OTHER_HEX}-00f067aa0ba902b7-01",
+            "baggage": "litellm.team.id=team-from-caller,user.id=user-from-caller",
+        },
+    )
+
+    (server,) = [span for span in proxy.otel.get_finished_spans() if span.kind is SpanKind.SERVER]
+    assert (server.attributes or {}).get(LiteLLM.TEAM_ID) == "team-from-caller", server.attributes
+    assert response.json() == {
+        "user": "user-from-caller",
+        "baggage": {"litellm.team.id": "team-from-caller", "user.id": "user-from-caller"},
+    }
+
+
+@pytest.mark.parametrize(
+    "kind, detached", [(SpanKind.SERVER, True), (SpanKind.INTERNAL, False), (SpanKind.CLIENT, False)]
+)
+def test_a_proxy_ignoring_context_propagation_starts_only_its_server_spans_in_a_new_trace(
+    monkeypatch: pytest.MonkeyPatch, kind: SpanKind, detached: bool
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    is_otel_v2_enabled.cache_clear()
+    caller: Final = trace.set_span_in_context(
+        trace.NonRecordingSpan(
+            trace.SpanContext(int(OTHER_HEX, 16), 0x00F067AA0BA902B7, is_remote=True, trace_flags=trace.TraceFlags(1))
+        )
+    )
+    tracer: Final = named_trace.ArrivalTimedTracerProvider(TracerProvider()).get_tracer("arrival-timed")
+
+    span: Final = tracer.start_span("span", context=caller, kind=kind)
+
+    assert (span.parent is None) is detached, span.parent
+    assert (f"{span.get_span_context().trace_id:032x}" == OTHER_HEX) is not detached
+
+
+@pytest.mark.parametrize("start", ["start_span", "start_as_current_span"])
+def test_a_proxy_ignoring_context_propagation_keeps_each_untraced_requests_own_callers_trace(
+    monkeypatch: pytest.MonkeyPatch, start: str
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    is_otel_v2_enabled.cache_clear()
+    tracer: Final = named_trace.ArrivalTimedTracerProvider(trace.NoOpTracerProvider()).get_tracer("arrival-timed")
+
+    def request(caller_hex: str) -> tuple[bool, int | None]:
+        caller: Final = trace.set_span_in_context(
+            trace.NonRecordingSpan(
+                trace.SpanContext(
+                    int(caller_hex, 16), 0x00F067AA0BA902B7, is_remote=True, trace_flags=trace.TraceFlags(1)
+                )
+            )
+        )
+        if start == "start_span":
+            span = tracer.start_span("span", context=caller, kind=SpanKind.SERVER)
+        else:
+            with tracer.start_as_current_span("span", context=caller, kind=SpanKind.SERVER) as span:
+                pass
+        return span.get_span_context().is_valid, named_trace.ignored_caller_trace_id(span)
+
+    seen: Final = [contextvars.copy_context().run(request, caller_hex) for caller_hex in (OTHER_HEX, UUID_HEX)]
+
+    assert seen == [(False, int(OTHER_HEX, 16)), (False, int(UUID_HEX, 16))]
+    assert named_trace.ignored_caller_trace_id(trace.INVALID_SPAN) is None
+    assert named_trace.ignored_caller_trace_id(None) is None
+
+
+@pytest.mark.parametrize(
+    "tracestate, named",
+    [
+        pytest.param({}, OTHER_HEX, id="first-hop"),
+        pytest.param({"litellm-caller": UUID_HEX}, UUID_HEX, id="called-back"),
+        pytest.param({"vendor": "caller"}, OTHER_HEX, id="another-vendors-tracestate"),
+        pytest.param({"litellm-caller": "0" * 32}, OTHER_HEX, id="all-zero"),
+        pytest.param({"litellm-caller": "not-a-trace-id"}, OTHER_HEX, id="malformed"),
+    ],
+)
+def test_a_proxy_ignoring_context_propagation_tells_its_upstream_which_callers_trace_the_request_follows(
+    monkeypatch: pytest.MonkeyPatch, tracestate: Mapping[str, str], named: str
+) -> None:
+    from litellm.integrations.otel.plumbing.context import inject_trace_context
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    is_otel_v2_enabled.cache_clear()
+    caller: Final = trace.set_span_in_context(
+        trace.NonRecordingSpan(
+            trace.SpanContext(
+                int(OTHER_HEX, 16),
+                0x00F067AA0BA902B7,
+                is_remote=True,
+                trace_flags=trace.TraceFlags(1),
+                trace_state=trace.TraceState(list(tracestate.items())),
+            )
+        )
+    )
+    tracer: Final = named_trace.ArrivalTimedTracerProvider(TracerProvider()).get_tracer("arrival-timed")
+
+    with tracer.start_as_current_span("server", context=caller, kind=SpanKind.SERVER) as server:
+        sent: Final = inject_trace_context({"tracestate": "vendor=caller"}, parent_span=server)
+
+    assert named_trace.ignored_caller_trace_id(server) == int(named, 16)
+    assert sent["traceparent"].split("-")[1] == f"{server.get_span_context().trace_id:032x}"
+    assert sent["tracestate"] == f"litellm-caller={named}"
+
+
+@pytest.mark.parametrize("setting, recorded", [("true", True), ("false", False)])
+def test_a_proxy_ignoring_context_propagation_records_a_request_whose_caller_did_not_sample_it(
+    monkeypatch: pytest.MonkeyPatch, setting: str, recorded: bool
+) -> None:
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
+    proxy: Final = _instrumented(monkeypatch)
+
+    response: Final = proxy.client.post(
+        PATHS[0], json={"model": "m"}, headers={"traceparent": f"00-{OTHER_HEX}-00f067aa0ba902b7-00"}
+    )
+
+    servers: Final = _trace_ids(proxy.otel)
+    assert (len(servers) == 1) is recorded, servers
+    assert OTHER_HEX not in servers
+    assert ("traceresponse" in response.headers) is recorded
+    assert _trace_ids(proxy.otel, "llm") == servers
+
+
+def test_a_proxy_ignoring_context_propagation_names_the_trace_of_a_request_that_sends_a_traceparent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    proxy: Final = _instrumented(monkeypatch)
+
+    proxy.client.post(
+        PATHS[1],
+        json={"litellm_metadata": {"trace_id": UUID}},
+        headers={"traceparent": f"00-{OTHER_HEX}-00f067aa0ba902b7-01"},
+    )
+
+    assert _trace_ids(proxy.langfuse) == [UUID_HEX]
+    assert _trace_ids(proxy.langfuse, "llm") == [UUID_HEX]
+    assert OTHER_HEX not in _trace_ids(proxy.otel)
+
+
 def test_work_the_request_detaches_keeps_its_own_trace(proxy):
     client, exporter = proxy.client, proxy.langfuse
 
@@ -542,9 +740,7 @@ def test_a_request_counts_the_time_spent_reading_its_body_but_not_the_time_it_wa
             clock.shift(UPLOAD)
             yield payload[10:]
 
-        response: Final = rig.client.post(
-            PATHS[1], content=slow_upload(), headers={"content-type": "application/json"}
-        )
+        response: Final = rig.client.post(PATHS[1], content=slow_upload(), headers={"content-type": "application/json"})
 
     (server,) = [span for span in rig.langfuse.get_finished_spans() if span.kind is SpanKind.SERVER]
     received_at: Final = datetime.fromisoformat(response.headers["x-received-at"])
@@ -570,6 +766,114 @@ def test_a_requests_spend_session_is_its_own_server_trace_whatever_trace_it_name
 
     assert [r["litellm_trace_id"] for r in responses] == [r["server_trace"] for r in responses]
     assert len({r["server_trace"] for r in responses}) == 2
+
+
+@pytest.mark.parametrize("setting", ["true", "false"])
+@pytest.mark.parametrize(
+    "request_kwargs",
+    [
+        pytest.param(
+            {"json": {"litellm_trace_id": None}, "headers": {"traceparent": f"00-{OTHER_HEX}-00f067aa0ba902b7-01"}},
+            id="body-null",
+        ),
+        pytest.param(
+            {"json": {}, "headers": {"traceparent": f"01-{OTHER_HEX}-00f067aa0ba902b7-01-ab"}}, id="higher-version"
+        ),
+    ],
+)
+def test_a_requests_spend_session_follows_the_callers_trace_when_the_proxy_ignores_context_propagation(
+    monkeypatch: pytest.MonkeyPatch, setting: str, request_kwargs: Mapping[str, object]
+) -> None:
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
+    client: Final = _instrumented(monkeypatch, route=_spend_session).client
+
+    response: Final = client.post(PATHS[0], **request_kwargs).json()
+
+    assert response["litellm_trace_id"] == OTHER_HEX
+    assert (response["server_trace"] != OTHER_HEX) is (setting == "true")
+
+
+@pytest.mark.parametrize(
+    "traceparent", [f"00-{OTHER_HEX}-00f067aa0ba902b7-01", f"01-{OTHER_HEX}-00f067aa0ba902b7-01-ab"]
+)
+def test_a_requests_spend_session_follows_the_callers_trace_from_another_span_in_its_server_trace(
+    monkeypatch: pytest.MonkeyPatch, traceparent: str
+) -> None:
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    client: Final = _instrumented(monkeypatch, route=_spend_session_of_a_request_span).client
+
+    response: Final = client.post(PATHS[0], json={}, headers={"traceparent": traceparent}).json()
+
+    assert response["litellm_trace_id"] == OTHER_HEX
+    assert response["server_trace"] != OTHER_HEX
+
+
+@pytest.mark.parametrize("route", [_spend_session, _spend_session_without_a_parent_span])
+@pytest.mark.parametrize("version", ["00-{}-00f067aa0ba902b7-01", "01-{}-00f067aa0ba902b7-01-ab"])
+def test_each_requests_spend_session_follows_its_own_callers_trace_when_tracing_is_disabled(
+    monkeypatch: pytest.MonkeyPatch, route: object, version: str
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    is_otel_v2_enabled.cache_clear()
+    app: Final = fastapi.FastAPI()
+    app.add_api_route(PATHS[0], route, methods=["POST"])
+    instrument_fastapi_app(app, tracer_provider=trace.NoOpTracerProvider())
+    client: Final = TestClient(app)
+
+    responses: Final = [
+        client.post(PATHS[0], json={}, headers={"traceparent": version.format(caller_hex)} if caller_hex else {}).json()
+        for caller_hex in (OTHER_HEX, None, UUID_HEX)
+    ]
+
+    assert [r["litellm_trace_id"] for r in responses] == [OTHER_HEX, None, UUID_HEX]
+
+
+@pytest.mark.parametrize(
+    "sent, max_decompressed_body_size_mb, status, decodes",
+    [
+        pytest.param(gzip.compress(json.dumps({"metadata": {"trace_id": UUID}}).encode()), 1.0, 200, 1, id="reused"),
+        pytest.param(gzip.compress(b'{"input": "' + b"x" * 4096 + b'"}'), 0.001, 413, 2, id="over-the-proxy-limit"),
+        pytest.param(gzip.compress(b'{"input": "x"}') + b"junk", 1.0, 400, 2, id="data-after-the-end"),
+    ],
+)
+def test_a_gzip_body_read_for_its_trace_name_is_decoded_once_and_keeps_every_decoding_limit(
+    monkeypatch: pytest.MonkeyPatch, sent: bytes, max_decompressed_body_size_mb: float, status: int, decodes: int
+) -> None:
+    from litellm.proxy.middleware.request_body_decompression_middleware import RequestBodyDecompressionMiddleware
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    is_otel_v2_enabled.cache_clear()
+    decompressors: Final = []
+    real_decompressobj: Final = zlib.decompressobj
+    monkeypatch.setattr(
+        zlib, "decompressobj", lambda **kwargs: decompressors.append(kwargs) or real_decompressobj(**kwargs)
+    )
+    logger, _ = _logger()
+
+    async def echo(request: fastapi.Request):
+        return fastapi.Response(content=await request.body())
+
+    app: Final = fastapi.FastAPI()
+    app.add_api_route(PATHS[0], echo, methods=["POST"])
+    app.add_middleware(RequestBodyDecompressionMiddleware, max_decompressed_body_size_mb=max_decompressed_body_size_mb)
+    instrument_fastapi_app(app, tracer_provider=logger._tracer_provider)
+
+    response: Final = TestClient(app).post(
+        PATHS[0],
+        content=sent,
+        headers={
+            "content-type": "application/json",
+            "content-encoding": "gzip",
+            "traceparent": f"00-{OTHER_HEX}-00f067aa0ba902b7-01",
+        },
+    )
+
+    assert response.status_code == status
+    assert len(decompressors) == decodes
+    if status == 200:
+        assert response.content == gzip.decompress(sent)
 
 
 @pytest.mark.parametrize(
@@ -1086,6 +1390,93 @@ async def test_a_body_the_app_has_read_gives_its_budget_back_while_the_request_r
 
 
 @pytest.mark.asyncio
+async def test_a_gzip_body_kept_for_the_app_stays_in_the_budget_until_the_app_reads_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import gzip
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    body: Final = _named_body()
+    sent: Final = {"type": "http.request", "body": gzip.compress(body), "more_body": False}
+    budget: Final = named_trace.LookaheadBudget()
+
+    async with named_trace.read_named_trace({**GZIP_JSON_POST}, _sends(sent), budget) as (named, replay):
+        assert named == NAMED
+        assert budget.held_bytes == len(sent["body"]) + len(body)
+        assert await replay() == sent
+        assert budget.held_bytes == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ignoring, short", [("false", 0), ("true", 1)], ids=["flag_off", "no_room_left"])
+async def test_a_gzip_body_is_not_kept_for_the_app_with_the_flag_off_or_without_room_for_it(
+    monkeypatch: pytest.MonkeyPatch, ignoring: str, short: int
+):
+    import gzip
+
+    from litellm import constants
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", ignoring)
+    body: Final = _named_body()
+    sent: Final = {"type": "http.request", "body": gzip.compress(body), "more_body": False}
+    limit: Final = min(10 * len(body), len(sent["body"]) * constants.MAX_REQUEST_BODY_DECOMPRESSION_RATIO)
+    keeps: Final = len(sent["body"]) + limit + len(body)
+    budget: Final = named_trace.LookaheadBudget(max_bytes=keeps - short) if short else named_trace.LookaheadBudget()
+    scope: Final = {**GZIP_JSON_POST}
+
+    async with named_trace.read_named_trace(scope, _sends(sent), budget, 10 * len(body)) as (named, replay):
+        assert named == NAMED
+        assert budget.held_bytes == len(sent["body"])
+        assert "state" not in scope
+        assert await replay() == sent
+
+
+@pytest.mark.asyncio
+async def test_a_gzip_body_kept_for_the_app_gives_its_room_to_a_later_request(monkeypatch: pytest.MonkeyPatch):
+    import gzip
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    body: Final = _named_body()
+    sent: Final = {"type": "http.request", "body": gzip.compress(body), "more_body": False}
+    budget: Final = named_trace.LookaheadBudget()
+    scope: Final = {**GZIP_JSON_POST}
+
+    async with named_trace.read_named_trace(scope, _sends(sent), budget) as (named, replay):
+        assert named == NAMED
+        assert "litellm_request_body_decoded_ahead" in scope["state"]
+        assert budget.try_hold(budget.max_bytes - len(sent["body"]))
+        assert budget.held_bytes == budget.max_bytes
+        assert "litellm_request_body_decoded_ahead" not in scope["state"]
+        assert await replay() == sent
+        assert budget.held_bytes == budget.max_bytes - len(sent["body"])
+
+
+@pytest.mark.asyncio
+async def test_a_gzip_body_kept_for_the_app_stays_when_giving_it_back_would_not_make_room(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import gzip
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    body: Final = _named_body()
+    sent: Final = {"type": "http.request", "body": gzip.compress(body), "more_body": False}
+    budget: Final = named_trace.LookaheadBudget()
+    scope: Final = {**GZIP_JSON_POST}
+
+    async with named_trace.read_named_trace(scope, _sends(sent), budget) as (named, replay):
+        assert named == NAMED
+        held: Final = budget.held_bytes
+        assert not budget.try_hold(budget.max_bytes - len(sent["body"]) + 1)
+        assert budget.held_bytes == held
+        assert "litellm_request_body_decoded_ahead" in scope["state"]
+        assert await replay() == sent
+
+
+@pytest.mark.asyncio
 async def test_a_compressed_body_names_no_trace_when_the_budget_cannot_cover_its_decoding():
     import gzip
 
@@ -1248,3 +1639,36 @@ def test_a_call_sent_to_a_request_level_langfuse_account_joins_the_trace_its_req
     assert (llm.parent, f"{llm.context.trace_id:032x}") == (None, UUID_HEX)
     assert [span.name for span in operator.get_finished_spans()] == ["request"]
     assert request_span.get_span_context() in [link.context for link in llm.links]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ignoring", ["true", "false"])
+async def test_an_mcp_call_forwarding_the_callers_tracestate_drops_it_only_when_the_proxy_ignores_context_propagation(
+    monkeypatch: pytest.MonkeyPatch, ignoring: str
+):
+    import httpx2
+
+    from litellm.mcp_client.client import _MCPHTTPClient
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", ignoring)
+    caller_traceparent: Final = f"00-{OTHER_HEX}-00f067aa0ba902b7-01"
+    sent: Final[list[httpx2.Request]] = []
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        return httpx2.Response(200)
+
+    tracer: Final = TracerProvider().get_tracer("mcp")
+    with tracer.start_as_current_span("proxy") as span:
+        async with _MCPHTTPClient(transport=httpx2.MockTransport(answer)) as client:
+            await client.post(
+                "http://mcp.test/mcp", headers={"traceparent": caller_traceparent, "tracestate": "vendor=caller"}
+            )
+
+    (request,) = sent
+    trace_id: Final = request.headers["traceparent"].split("-")[1]
+    if ignoring == "true":
+        assert (trace_id, request.headers.get("tracestate")) == (format(span.get_span_context().trace_id, "032x"), None)
+    else:
+        assert (trace_id, request.headers.get("tracestate")) == (OTHER_HEX, "vendor=caller")

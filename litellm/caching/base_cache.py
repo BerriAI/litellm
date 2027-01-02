@@ -8,6 +8,7 @@ Has 4 methods:
     - async_get_cache
 """
 
+import json
 import time
 from abc import ABC, abstractmethod
 from typing import Final
@@ -27,6 +28,15 @@ def response_cache_entry_is_fresh(entry: object, max_age: float | None = None) -
     if isinstance(stored_ttl, int) and age >= stored_ttl:
         return False
     return not (max_age is not None and age > max_age)
+
+
+def semantic_cache_entry_text(value: object) -> str:
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value)
+    except (TypeError, ValueError):
+        return str(value)
 
 
 class BaseCache(ABC):

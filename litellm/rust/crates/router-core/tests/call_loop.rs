@@ -4204,6 +4204,36 @@ fn a_request_content_policy_list_can_take_over_a_stream(config: RouterConfig) {
 }
 
 #[rstest]
+#[case::for_the_group(json!({"content_policy_fallbacks": [{"primary": ["backup"]}]}), false, true)]
+#[case::for_another_group(json!({"content_policy_fallbacks": [{"other": ["backup"]}]}), false, false)]
+#[case::the_defaults(json!({"default_fallbacks": ["backup"]}), false, true)]
+#[case::only_a_general_list(json!({"fallbacks": [{"primary": ["backup"]}]}), false, false)]
+#[case::fallbacks_disabled(json!({"content_policy_fallbacks": [{"primary": ["backup"]}]}), true, false)]
+#[case::no_fallback_hops_left(
+    json!({"content_policy_fallbacks": [{"primary": ["backup"]}], "max_fallbacks": 0}),
+    false,
+    false
+)]
+fn a_filtered_stream_falls_back_only_where_a_filtered_response_would(
+    config: RouterConfig,
+    #[case] settings: serde_json::Value,
+    #[case] disable_fallbacks: bool,
+    #[case] expected: bool,
+) {
+    let router = router(config, settings, Arc::new(ScriptedHost::default()));
+    let request = RouterRequest {
+        disable_fallbacks,
+        ..request()
+    };
+    assert_eq!(
+        router
+            .stream_policy(&request, &stream_origin(), None)
+            .content_filter_fallback,
+        expected
+    );
+}
+
+#[rstest]
 #[case::for_the_group(json!({"context_window_fallbacks": [{"primary": ["backup"]}]}), false, true, false)]
 #[case::for_another_group(json!({"context_window_fallbacks": [{"other": ["backup"]}]}), false, false, false)]
 #[case::fallbacks_disabled(json!({"context_window_fallbacks": [{"primary": ["backup"]}]}), true, false, false)]

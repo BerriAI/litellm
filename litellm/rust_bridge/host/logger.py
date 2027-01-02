@@ -10,6 +10,7 @@ from litellm._logging import (
     RUST_FIELDS_RECORD_ATTR,
     CorrelationContextFilter,
     DiagnosticProcessingFilter,
+    current_correlation_ids,
     session_id_var,
     set_session_id,
     set_trace_id,
@@ -38,7 +39,7 @@ def _python_logger(name: str) -> logging.Logger:
 
 def context(loggers: Sequence[str]) -> tuple[tuple[str, str], tuple[int, ...]]:
     """The request ids of the calling thread, and the lowest level each named logger takes."""
-    return (session_id_var.get(), trace_id_var.get()), tuple(_floor(_python_logger(name)) for name in loggers)
+    return current_correlation_ids(), tuple(_floor(_python_logger(name)) for name in loggers)
 
 
 def _redis_timeout_line(level: int, message: str) -> tuple[int, str]:

@@ -3,9 +3,9 @@ import userEvent from "@testing-library/user-event";
 import { renderWithProviders, screen } from "../../../../../../tests/test-utils";
 import { CreateProjectModal } from "./CreateProjectModal";
 
-const mockMutate = vi.fn();
+const mockMutateAsync = vi.fn();
 vi.mock("@/app/(dashboard)/hooks/projects/useCreateProject", () => ({
-  useCreateProject: () => ({ mutate: mockMutate, isPending: false }),
+  useCreateProject: () => ({ mutateAsync: mockMutateAsync, isPending: false }),
 }));
 
 // Mock the form to keep tests focused on modal behavior

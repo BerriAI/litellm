@@ -5,9 +5,13 @@ import { useTranslation } from "react-i18next";
 import { Save } from "lucide-react";
 
 import { toast } from "@/lib/toast";
+import { applyServerErrors } from "@/lib/forms/applyServerErrors";
+import { useFormSubmitLock } from "@/lib/forms/useFormSubmitLock";
 import { useZodForm } from "@/lib/forms/useZodForm";
-import { Button } from "@/components/ui/button";
-import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
+import type { components } from "@/lib/http/schema";
+import { FormDialog } from "@/components/shared/form/FormDialog";
+import { FormErrorAlert } from "@/components/shared/form/FormErrorAlert";
+import { FormFooter } from "@/components/shared/form/FormFooter";
 import { ProjectResponse } from "@/app/(dashboard)/hooks/projects/useProjects";
 import { useUpdateProject, ProjectUpdateParams } from "@/app/(dashboard)/hooks/projects/useUpdateProject";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
@@ -15,7 +19,6 @@ import { isProxyAdminRole } from "@/utils/roles";
 import { ProjectBaseForm } from "./ProjectBaseForm";
 import { projectFormSchema, type ProjectFormValues, type ProjectSubmitValues } from "./projectFormSchema";
 import { buildProjectUpdateParams, withStoredBatchEnqueuedTokenLimit } from "./projectFormUtils";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
 interface EditProjectModalProps {
   isOpen: boolean;
@@ -23,6 +26,8 @@ interface EditProjectModalProps {
   onClose: () => void;
   onSuccess?: () => void;
 }
+
+type ProjectMetadata = NonNullable<components["schemas"]["UpdateProjectRequest"]["metadata"]>;
 
 const INTERNAL_METADATA_KEYS = new Set([
   "model_rpm_limit",
@@ -33,8 +38,25 @@ const INTERNAL_METADATA_KEYS = new Set([
   "guardrails",
 ]);
 
+const PROJECT_SERVER_FIELD_MAP: Record<string, keyof ProjectFormValues> = {
+  project_alias: "project_alias",
+  team_id: "team_id",
+  description: "description",
+  models: "models",
+  max_budget: "max_budget",
+  blocked: "isBlocked",
+  guardrails: "guardrails",
+};
+
+const ADVANCED_PROJECT_FIELDS: readonly (keyof ProjectFormValues)[] = [
+  "isBlocked",
+  "guardrails",
+  "modelLimits",
+  "metadata",
+];
+
 export const toFormValues = (project: ProjectResponse): ProjectFormValues => {
-  const metadataObj = (project.metadata ?? {}) as Record<string, unknown>;
+  const metadataObj: ProjectMetadata = project.metadata ?? {};
   const rpmLimits = (metadataObj.model_rpm_limit ?? {}) as Record<string, number>;
   const tpmLimits = (metadataObj.model_tpm_limit ?? {}) as Record<string, number>;
   const itpmLimits = (metadataObj.model_itpm_limit ?? {}) as Record<string, number>;
@@ -76,9 +98,12 @@ export const toFormValues = (project: ProjectResponse): ProjectFormValues => {
   };
 };
 
-function EditProjectForm({ project, onClose, onSuccess }: Omit<EditProjectModalProps, "isOpen">) {
+function EditProjectDialogContent({ isOpen, project, onClose, onSuccess }: EditProjectModalProps) {
   const { t } = useTranslation();
-  const form = useZodForm(projectFormSchema, { defaultValues: toFormValues(project) });
+  const form = useZodForm(projectFormSchema, {
+    defaultValues: toFormValues(project),
+    mode: "onTouched",
+  });
   const updateMutation = useUpdateProject();
   const { userRole } = useAuthorized();
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -89,60 +114,91 @@ function EditProjectForm({ project, onClose, onSuccess }: Omit<EditProjectModalP
     if (open) setAdvancedEverOpened(true);
   };
 
-  const handleSubmit = form.handleSubmit((values) => {
-    const submitted: ProjectSubmitValues = advancedEverOpened
-      ? values
-      : { ...values, guardrails: undefined, modelLimits: undefined, metadata: undefined };
+  const resetForm = () => {
+    form.reset(toFormValues(project));
+    setAdvancedOpen(false);
+    setAdvancedEverOpened(false);
+  };
 
-    const built = buildProjectUpdateParams(submitted, project.litellm_budget_table?.max_budget);
-    const storedBatchLimitKept =
-      built.metadata !== undefined && !isProxyAdminRole(userRole ?? "")
-        ? { metadata: withStoredBatchEnqueuedTokenLimit(built.metadata, project.metadata) }
-        : {};
-    const params: ProjectUpdateParams = { ...built, ...storedBatchLimitKept, team_id: submitted.team_id };
+  const openAdvancedIfErrored = (fields: readonly (keyof ProjectFormValues)[]) => {
+    if (fields.some((name) => ADVANCED_PROJECT_FIELDS.includes(name))) {
+      handleAdvancedOpenChange(true);
+    }
+  };
 
-    updateMutation.mutate(
-      { projectId: project.project_id, params },
-      {
-        onSuccess: () => {
-          toast.success(t("projects.editModal.toast.updated"));
-          onSuccess?.();
-          onClose();
-        },
-        onError: (error) => {
-          toast.error(error.message || t("projects.editModal.toast.failed"));
-        },
-      },
-    );
-  });
+  const { isSubmitting, onSubmit } = useFormSubmitLock(
+    form,
+    async (values) => {
+      form.clearErrors("root.serverError");
+      const submitted: ProjectSubmitValues = advancedEverOpened
+        ? values
+        : { ...values, guardrails: undefined, modelLimits: undefined, metadata: undefined };
+
+      const built = buildProjectUpdateParams(submitted, project.litellm_budget_table?.max_budget);
+      const storedBatchLimitKept =
+        built.metadata !== undefined && !isProxyAdminRole(userRole ?? "")
+          ? { metadata: withStoredBatchEnqueuedTokenLimit(built.metadata, project.metadata) }
+          : {};
+      const params: ProjectUpdateParams = { ...built, ...storedBatchLimitKept, team_id: submitted.team_id };
+
+      try {
+        await updateMutation.mutateAsync({ projectId: project.project_id, params });
+        toast.success(t("projects.editModal.toast.updated"));
+        onSuccess?.();
+        resetForm();
+        onClose();
+      } catch (error) {
+        const result = applyServerErrors(error, form, {
+          fallbackMessage: t("projects.editModal.toast.failed"),
+          fieldMap: PROJECT_SERVER_FIELD_MAP,
+        });
+        openAdvancedIfErrored(result.mappedFields as (keyof ProjectFormValues)[]);
+      }
+    },
+    (errors) => {
+      if (ADVANCED_PROJECT_FIELDS.some((name) => Boolean(errors[name]))) {
+        handleAdvancedOpenChange(true);
+      }
+    },
+  );
+
+  const handleCancel = () => {
+    if (isSubmitting) return;
+    resetForm();
+    onClose();
+  };
 
   return (
-    <form onSubmit={(event) => event.preventDefault()}>
-      <ProjectBaseForm form={form} advancedOpen={advancedOpen} onAdvancedOpenChange={handleAdvancedOpenChange} />
+    <FormDialog
+      open={isOpen}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      onReset={resetForm}
+      isSubmitting={isSubmitting}
+      title={t("projects.editModal.title")}
+      titleClassName="text-lg"
+      contentClassName="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-[720px]"
+    >
+      <form onSubmit={onSubmit} noValidate>
+        <ProjectBaseForm form={form} advancedOpen={advancedOpen} onAdvancedOpenChange={handleAdvancedOpenChange} />
 
-      <div className="mt-6 flex justify-end gap-2 border-t border-border pt-4">
-        <Button type="button" variant="outline" onClick={onClose}>
-          {t("projects.editModal.cancel")}
-        </Button>
-        <Button type="button" onClick={() => void handleSubmit()} disabled={updateMutation.isPending}>
-          {updateMutation.isPending ? <UiLoadingSpinner /> : <Save />}
-          {t("projects.editModal.submit")}
-        </Button>
-      </div>
-    </form>
+        <FormErrorAlert message={form.formState.errors.root?.serverError?.message} className="mt-4" />
+
+        <FormFooter
+          isSubmitting={isSubmitting}
+          cancelLabel={t("projects.editModal.cancel")}
+          onCancel={handleCancel}
+          submitLabel={t("projects.editModal.submit")}
+          submitIcon={<Save />}
+          bordered
+        />
+      </form>
+    </FormDialog>
   );
 }
 
-export function EditProjectModal({ isOpen, project, onClose, onSuccess }: EditProjectModalProps) {
-  const { t } = useTranslation();
-  return (
-    <Dialog open={isOpen} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-[720px]">
-        <DialogHeader>
-          <DialogTitle className="text-lg">{t("projects.editModal.title")}</DialogTitle>
-        </DialogHeader>
-        <EditProjectForm key={project.project_id} project={project} onClose={onClose} onSuccess={onSuccess} />
-      </DialogContent>
-    </Dialog>
-  );
+export function EditProjectModal(props: EditProjectModalProps) {
+  if (!props.isOpen) return null;
+  return <EditProjectDialogContent key={props.project.project_id} {...props} />;
 }

@@ -104,6 +104,8 @@ def stage_standalone_distribution(source: Path, destination: Path, *, package: s
         else template.replace(IN_TREE_RUST_PATH, "litellm/rust/")
     )
     (destination / "pyproject.toml").write_text(metadata)
+    if package == "litellm-core":
+        (destination / "litellm/_release.py").write_text(f"version = {version!r}\n")
     for name in PROXY_SOURCES if package == "litellm-proxy" else ():
         (destination / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source / name, destination / name)

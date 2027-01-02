@@ -171,8 +171,7 @@ def _registered_deployment_ids(candidate: Gateway, model_name: str) -> frozenset
 
 def _drain_mgets(commands: SimpleQueue[str]) -> tuple[tuple[str, tuple[str, ...]], ...]:
     captured: Final = tuple(commands.get_nowait() for _ in range(commands.qsize()))
-    parsed: Final = tuple((line, tuple(shlex.split(line))) for line in captured)
-    return tuple((line, arguments) for line, arguments in parsed if arguments and arguments[0] == "MGET")
+    return tuple((line, tuple(shlex.split(line))) for line in captured if line.startswith("MGET "))
 
 
 @pytest.mark.parametrize(

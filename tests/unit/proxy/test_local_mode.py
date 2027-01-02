@@ -161,6 +161,53 @@ def test_build_local_config_raises_when_nothing_discovered() -> None:
         build_local_config(empty)
 
 
+@pytest.mark.parametrize(
+    ("env", "cli_api_base", "expected_params"),
+    [
+        pytest.param({}, None, {"model": "hosted_vllm/my-model"}, id="no-provider-discovered"),
+        pytest.param(
+            {"MISTRAL_API_KEY": "placeholder"},
+            "http://127.0.0.1:8000/v1",
+            {"model": "hosted_vllm/my-model", "api_base": "http://127.0.0.1:8000/v1"},
+            id="other-provider-discovered",
+        ),
+    ],
+)
+def test_build_local_config_serves_the_model_flag_when_discovery_does_not(
+    env: dict[str, str], cli_api_base: str | None, expected_params: dict[str, str]
+) -> None:
+    discovery = LocalDiscoveryResult(
+        providers=discover_env_providers(env), ollama_models=(), ollama_api_base=DEFAULT_OLLAMA_API_BASE
+    )
+    discovered_config = build_local_config(discovery) if env else {"model_list": []}
+
+    config = build_local_config(discovery, cli_model="hosted_vllm/my-model", cli_api_base=cli_api_base)
+
+    assert config["model_list"] == [
+        *discovered_config["model_list"],
+        {"model_name": "hosted_vllm/my-model", "litellm_params": expected_params},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("cli_model", "env", "ollama_models"),
+    [
+        pytest.param("openai/gpt-4o", {"OPENAI_API_KEY": "placeholder"}, (), id="provider-wildcard"),
+        pytest.param("ollama/llama3.2:latest", {}, ("llama3.2:latest",), id="pulled-ollama-model"),
+    ],
+)
+def test_build_local_config_keeps_the_discovered_route_for_the_model_flag(
+    cli_model: str, env: dict[str, str], ollama_models: tuple[str, ...]
+) -> None:
+    discovery = LocalDiscoveryResult(
+        providers=discover_env_providers(env), ollama_models=ollama_models, ollama_api_base=DEFAULT_OLLAMA_API_BASE
+    )
+
+    assert build_local_config(discovery, cli_model=cli_model, cli_api_base="http://127.0.0.1:8000/v1") == (
+        build_local_config(discovery)
+    )
+
+
 def test_build_local_config_uses_env_var_references_and_no_priors() -> None:
     providers = discover_env_providers(
         {
@@ -342,4 +389,37 @@ def test_unmatched_local_mode_model_matches_prefix_patterns_like_router(
             patterns=patterns,
         )
         == "anthropic/claude-sonnet-4-6"
+    )
+
+
+@pytest.mark.parametrize(
+    ("requested_model", "expected"),
+    [
+        ("claude-opus-5", None),
+        ("claude-haiku-4-5", None),
+        ("gpt-4o-mini", None),
+        ("mistral-small-latest", "mistral-small-latest"),
+        ("not-a-real-model-xyz", "not-a-real-model-xyz"),
+    ],
+)
+def test_unmatched_local_mode_model_tries_provider_prefixed_name_like_router(
+    monkeypatch: pytest.MonkeyPatch,
+    requested_model: str,
+    expected: str | None,
+) -> None:
+    from litellm.proxy.route_llm_request import _unmatched_local_mode_model
+    from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
+
+    monkeypatch.setenv("LITELLM_LOCAL_MODE", "true")
+    pattern_router = PatternMatchRouter()
+    for wildcard in ("anthropic/*", "openai/*"):
+        pattern_router.add_pattern(wildcard, {"model_name": wildcard, "litellm_params": {"model": wildcard}})
+
+    assert (
+        _unmatched_local_mode_model(
+            requested_model=requested_model,
+            default_deployment=None,
+            patterns=pattern_router.patterns,
+        )
+        == expected
     )

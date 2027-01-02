@@ -51,6 +51,7 @@ from ..openai.common_utils import (
     model_dump_provider_response,
     upstream_error_response,
 )
+from .chat.gpt_transformation import azure_strict_response_format_update
 from .common_utils import (
     AzureOpenAIError,
     BaseAzureLLM,
@@ -218,6 +219,13 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                 )
 
                 data: dict[str, object] = {"model": None, "messages": messages, **optional_params}
+                data.update(
+                    azure_strict_response_format_update(
+                        model,
+                        data,
+                        litellm_params,  # pyright: ignore[reportUnknownArgumentType]  # this handler takes litellm_params untyped
+                    )
+                )
             elif litellm.AzureOpenAIGPT5Config.is_model_gpt_5_model(model=litellm_params.get("base_model") or model):
                 data = litellm.AzureOpenAIGPT5Config().transform_request(
                     model=model,
@@ -306,7 +314,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                     raise AzureOpenAIError(status_code=422, message="max retries must be an int")
                 # init AzureOpenAI Client
                 azure_client: Final = self.get_azure_openai_client(
-                    api_version=self.chat_client_api_version(api_base, api_version),
+                    api_version=self.client_api_version(api_base, api_version),
                     api_base=api_base,
                     api_key=api_key,
                     model=model,
@@ -385,7 +393,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         try:
             # setting Azure client
             azure_client: Final = self.get_azure_openai_client(
-                api_version=self.chat_client_api_version(api_base, api_version),
+                api_version=self.client_api_version(api_base, api_version),
                 api_base=api_base,
                 api_key=api_key,
                 model=model,
@@ -508,7 +516,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             azure_client_params["azure_ad_token_provider"] = azure_ad_token_provider
 
         azure_client: Final = self.get_azure_openai_client(
-            api_version=self.chat_client_api_version(api_base, api_version),
+            api_version=self.client_api_version(api_base, api_version),
             api_base=api_base,
             api_key=api_key,
             model=model,
@@ -567,7 +575,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
     ):
         try:
             azure_client: Final = self.get_azure_openai_client(
-                api_version=self.chat_client_api_version(api_base, api_version),
+                api_version=self.client_api_version(api_base, api_version),
                 api_base=api_base,
                 api_key=api_key,
                 model=model,

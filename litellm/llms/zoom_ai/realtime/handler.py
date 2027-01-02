@@ -1,7 +1,8 @@
 """Zoom AI Voice Agent on the `/v1/realtime` endpoint. This requires websockets and runs only on the LiteLLM Proxy."""
 
 import asyncio
-from collections.abc import Mapping, Sequence
+import functools
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, ClassVar, Final
 
 from litellm.constants import REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES, ZOOM_AI_VOICE_AGENT_URL
@@ -12,7 +13,12 @@ from litellm.types.realtime import RealtimeQueryParams
 
 from ...openai.realtime.handler import OpenAIRealtime
 from ..common_utils import zoom_ai_tracking_id
-from .transformation import ZOOM_AI_VOICE_AGENT_SUBPROTOCOL, ZoomAIThinkProvider, ZoomAIVoiceAgentBackend
+from .transformation import (
+    ZOOM_AI_VOICE_AGENT_SUBPROTOCOL,
+    ZoomAIThinkProvider,
+    ZoomAIVoiceAgentBackend,
+    zoom_refuses_session,
+)
 
 _TEXT_ONLY_SESSION_UPDATE: Final = '{"type": "session.update", "session": {"output_modalities": ["text"]}}'
 
@@ -48,6 +54,15 @@ class ZoomAIRealtime(OpenAIRealtime):
 
     def _wrap_backend(self, backend: "ClientConnection", *, drop_params: bool) -> RealtimeBackend:
         return ZoomAIVoiceAgentBackend(backend, think_provider=self._think_provider, drop_params=drop_params)
+
+    def _forwards_response_instructions(self, *, drop_params: bool) -> bool:
+        return not drop_params
+
+    def _forwards_prompt_variables(self) -> bool:
+        return False
+
+    def _session_update_refusal(self, *, drop_params: bool) -> Callable[[Mapping[str, object]], bool]:
+        return functools.partial(zoom_refuses_session, drop_params=drop_params)
 
     async def health_check(
         self, api_base: str | None, api_key: str | None, *, session_reply_wait_seconds: float

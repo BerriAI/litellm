@@ -15,6 +15,7 @@ requests itself imports.
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
@@ -348,22 +349,37 @@ def request_with_retry[T: RetryableResponse](
 
 
 PROVIDER_RATE_LIMIT_MARKER: Final = "litellm.RateLimitError"
+# Azure AI Foundry's own quota code, relayed inside an Anthropic error envelope on /v1/messages/count_tokens.
+AZURE_FOUNDRY_RATE_LIMIT_MARKER: Final = "RateLimitReached"
 PROVIDER_RATE_LIMIT_ATTEMPTS: Final = 4
 PROVIDER_RATE_LIMIT_BACKOFF_SECONDS: Final = 5.0
+_STATED_WAIT: Final = re.compile(r"wait (\d+) seconds")
+
+
+def _wait_the_provider_states(body: str) -> float | None:
+    """Seconds from "Please wait 51 seconds before retrying", plus one so the provider's window has closed."""
+    stated: Final = _STATED_WAIT.search(body)
+    return None if stated is None else float(stated.group(1)) + 1.0
 
 
 def tolerate_provider_rate_limit[R: BaseModel](
     issue: Callable[[], Result[R]],
     *,
+    marker: str = PROVIDER_RATE_LIMIT_MARKER,
     attempts: int = PROVIDER_RATE_LIMIT_ATTEMPTS,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Result[R]:
-    """Retry a call up to `attempts` times while the proxy relays the provider's own 429;
-    any other outcome, the proxy's own 429 included, comes back at once."""
+    """Retry a call up to `attempts` times while the proxy relays the provider's own 429, which is a 429 whose
+    body holds `marker`; any other outcome, the proxy's own 429 included, comes back at once. The wait is the
+    one the provider states in the body when it states one."""
     for attempt in range(1, attempts):
         match issue():
-            case RateLimitedError(body=body, retry_after_seconds=retry_after) if PROVIDER_RATE_LIMIT_MARKER in body:
-                delay = retry_after or PROVIDER_RATE_LIMIT_BACKOFF_SECONDS * (1 << (attempt - 1))
+            case RateLimitedError(body=body, retry_after_seconds=retry_after) if marker in body:
+                delay = (
+                    retry_after
+                    or _wait_the_provider_states(body)
+                    or PROVIDER_RATE_LIMIT_BACKOFF_SECONDS * (1 << (attempt - 1))
+                )
                 print(
                     f"e2e-http: provider rate limit relayed by the proxy; retry {attempt}/{attempts - 1} in {delay}s",
                     flush=True,

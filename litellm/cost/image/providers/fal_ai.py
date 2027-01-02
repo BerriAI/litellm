@@ -186,11 +186,18 @@ def _resolution_key(resolution: object) -> str | None:
     return str(resolution)
 
 
-def _resolution_cost_per_image(entry: Mapping[str, object] | None, resolution: object) -> float | None:
+def _resolution_cost_per_image(
+    entry: Mapping[str, object] | None, resolution: object, registered: frozenset[str] = frozenset()
+) -> float | None:
+    """
+    The price of one image at ``resolution``, read from the size name as the caller spelled it and then from
+    its capital spelling. A row can carry both spellings, so a spelling the operator registered is read first.
+    """
     resolution_key: Final = _resolution_key(resolution)
     if entry is None or resolution_key is None:
         return None
-    costs: Final = (entry.get(f"output_cost_per_image_{key}") for key in (resolution_key, resolution_key.upper()))
+    names: Final = tuple(f"output_cost_per_image_{key}" for key in (resolution_key, resolution_key.upper()))
+    costs: Final = (entry.get(name) for name in sorted(names, key=lambda name: name not in registered))
     return next((float(cost) for cost in costs if isinstance(cost, (int, float))), None)
 
 
@@ -229,8 +236,10 @@ def _requested_image_count(request_body: Mapping[str, object]) -> int:
     return num_images if type(num_images) is int and num_images > 0 else 1
 
 
-def _passthrough_cost_per_image(entry: Mapping[str, object], request_body: Mapping[str, object]) -> float | None:
-    resolution_cost: Final = _resolution_cost_per_image(entry, request_body.get("resolution"))
+def _passthrough_cost_per_image(
+    entry: Mapping[str, object], request_body: Mapping[str, object], registered: frozenset[str]
+) -> float | None:
+    resolution_cost: Final = _resolution_cost_per_image(entry, request_body.get("resolution"), registered)
     if resolution_cost is not None:
         return resolution_cost
     cost: Final = entry.get("output_cost_per_image")
@@ -290,7 +299,8 @@ def fal_ai_passthrough_cost(model: str, request_body: Mapping[str, object]) -> f
     cost_per_video: Final = entry.get("output_cost_per_video")
     if isinstance(cost_per_video, (int, float)):
         return float(cost_per_video)
-    cost_per_image: Final = _passthrough_cost_per_image(entry, request_body)
+    registered: Final = _registered_fields(_raw_entry(f"{litellm.LlmProviders.FAL_AI.value}/{model}"))
+    cost_per_image: Final = _passthrough_cost_per_image(entry, request_body, registered)
     if cost_per_image is None:
         return None
     return cost_per_image * _requested_image_count(request_body)
@@ -323,7 +333,8 @@ def cost_calculator(
     if billable_units_cost is not None:
         return billable_units_cost
     params: Final[Mapping[str, object]] = optional_params or MappingProxyType({})
-    resolution_cost_per_image: Final = _resolution_cost_per_image(entry, params.get("resolution"))
+    registered: Final = _registered_fields(_raw_entry(f"{litellm.LlmProviders.FAL_AI.value}/{normalized_model}"))
+    resolution_cost_per_image: Final = _resolution_cost_per_image(entry, params.get("resolution"), registered)
     if resolution_cost_per_image is not None:
         return resolution_cost_per_image * len(images)
     keyed_costs: Final = tuple(

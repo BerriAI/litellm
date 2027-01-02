@@ -23,7 +23,7 @@ from prisma.errors import ClientNotConnectedError, HTTPClientClosedError, Prisma
 
 import litellm
 import litellm.proxy.health_endpoints._health_endpoints as _health_endpoints_module
-from litellm.litellm_core_utils.health_check_helpers import TEST_IMAGE_BASE64
+from litellm.litellm_core_utils.health_check_helpers import INTERACTIONS_HEALTH_CHECK_PROMPT, TEST_IMAGE_BASE64
 from litellm.models.credentials import CredentialItem
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -4072,6 +4072,23 @@ async def test_health_endpoint_keeps_an_unrestricted_non_admin_key_to_its_own_te
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "allowed"), [("bedrock-nova", True), ("bedrock-nova_team-b_9f2c", False)])
+async def test_health_scope_lets_a_teamless_key_owners_access_group_reach_only_deployments_no_team_owns(
+    model: str, allowed: bool
+):
+    from litellm.proxy.health_endpoints._health_endpoints import _key_may_call_model
+
+    may_call: Final = await _key_may_call_model(
+        model,
+        UserAPIKeyAuth(api_key="hashed-test-key", models=[], user_id="health-scope-owner"),
+        LiteLLM_UserTable(user_id="health-scope-owner", models=["bedrock-group"]),
+        _router_for(_TEAM_MODEL_LIST),
+    )
+
+    assert may_call is allowed
+
+
+@pytest.mark.asyncio
 async def test_health_endpoint_lets_a_proxy_admin_probe_every_teams_deployment():
     probed = await _live_probed_model_ids(
         _TEAM_MODEL_LIST,
@@ -5295,6 +5312,41 @@ def test_health_test_connection_keeps_error_and_raw_request_through_the_allowlis
     assert not {"api_key", "timeout", "exception"} & set(body["result"])
 
 
+def test_health_test_connection_probes_through_interactions_when_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    app: Final = FastAPI()
+    app.include_router(_health_endpoints_module.router)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    with (
+        patch(  # test-quality-ok: the endpoint reads the proxy-global DB client and 500s when it is None; it has no injection seam
+            "litellm.proxy.proxy_server.prisma_client", MagicMock()
+        ),
+        respx.mock(assert_all_called=True) as respx_mock,
+    ):
+        interactions: Final = respx_mock.post(
+            "https://generativelanguage.googleapis.com/v1beta/interactions"
+        ).respond(
+            json={
+                "id": "int_health",
+                "object": "interaction",
+                "model": "gemini-omni-next",
+                "status": "completed",
+                "outputs": [],
+                "usage": {"total_input_tokens": 2, "total_output_tokens": 3},
+            }
+        )
+        response: Final = TestClient(app).post(
+            "/health/test_connection",
+            json={"mode": "interactions", "litellm_params": {"model": "gemini/gemini-omni-next", "api_key": "test-key"}},
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "success", response.text
+    assert json.loads(interactions.calls[0].request.content)["input"] == INTERACTIONS_HEALTH_CHECK_PROMPT
+
+
 def test_health_test_connection_uses_request_headers_as_secret_fields_and_hides_them() -> None:
     app: Final = FastAPI()
     app.include_router(_health_endpoints_module.router)
@@ -5628,6 +5680,21 @@ class TestConfigBaseForHealthCheck:
         )
 
         assert base["api_key"] == "sk-configured"
+
+    @pytest.mark.parametrize("blank", [None, ""])
+    @pytest.mark.parametrize("field", ["aws_profile_name", "aws_role_name", "aws_bedrock_runtime_endpoint"])
+    def test_a_blank_request_aws_field_inherits_the_configured_aws_keys(self, field, blank):
+        config: Final = {
+            "model": "bedrock/us.anthropic.claude-haiku-5-5",
+            "aws_access_key_id": "configured-key",
+            "aws_secret_access_key": "configured-secret",
+            field: "configured-value",
+        }
+        base: Final = self._base(
+            config, {"model": "bedrock/us.anthropic.claude-haiku-5-5", field: blank}, selected_by_id=False
+        )
+
+        assert (base["aws_access_key_id"], base["aws_secret_access_key"]) == ("configured-key", "configured-secret")
 
     def test_request_api_key_inherits_saved_endpoint_when_selected_by_id(self):
         config: Final = {**self.CONFIG, "api_version": "test-version"}

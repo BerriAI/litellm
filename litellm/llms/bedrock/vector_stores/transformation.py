@@ -1,5 +1,6 @@
 import re
-from collections.abc import Mapping
+import time
+from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
 from itertools import chain, product
 from types import MappingProxyType
@@ -12,9 +13,15 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.core_helpers import decoded_json_object, drops_unsupported_params, keyword_arguments
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    decoded_json_object,
+    drops_unsupported_params,
+    keyword_arguments,
+)
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
-from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig
+from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig, SearchAgain
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.types.integrations.rag.bedrock_knowledgebase import (
@@ -24,6 +31,7 @@ from litellm.types.integrations.rag.bedrock_knowledgebase import (
     BedrockKBResponse,
     BedrockKBRetrievalConfiguration,
     BedrockKBRetrievalQuery,
+    BedrockKBRetrievalResult,
     BedrockKBUserContext,
 )
 from litellm.types.router import GenericLiteLLMParams
@@ -169,6 +177,143 @@ class _KBResponseFields(TypedDict, total=False, extra_items=object):
     pass
 
 
+_MODALITY_KEY: Final = "x-amz-bedrock-kb-source-file-modality"
+
+
+def _kb_response(response: httpx.Response) -> BedrockKBResponse:
+    return BedrockKBResponse(
+        **_KBResponseFields(**keyword_arguments(_DECODED_JSON.validate_python(response.json()), BedrockKBResponse))
+    )
+
+
+def _sent_body(response: httpx.Response) -> Mapping[str, object] | None:
+    try:
+        return decoded_json_object(_DECODED_JSON.validate_json(response.request.content))
+    except (RuntimeError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def _whole_count(value: object) -> int | None:
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
+
+
+def _modality(hit: BedrockKBRetrievalResult) -> object:
+    return (hit.get("metadata") or {}).get(_MODALITY_KEY)
+
+
+def _is_text_hit(hit: BedrockKBRetrievalResult) -> bool:
+    return _result_content(hit.get("content"), hit.get("metadata") or {}, False) is not None
+
+
+def _dropped_modalities(hits: tuple[BedrockKBRetrievalResult, ...]) -> frozenset[str] | None:
+    kept: Final = frozenset(_modality(hit) for hit in hits if _is_text_hit(hit))
+    dropped: Final = frozenset(_modality(hit) for hit in hits if not _is_text_hit(hit))
+    named_dropped: Final = frozenset(modality for modality in dropped if isinstance(modality, str))
+    if not dropped or named_dropped != dropped or "TEXT" in named_dropped:
+        return None
+    if not all(isinstance(modality, str) for modality in kept) or kept & named_dropped:
+        return None
+    return named_dropped
+
+
+_FILLED_STORES: Final[dict[str, frozenset[str]]] = {}  # mutable-ok: per-process memory of dropped modalities
+_PROBES: Final[dict[str, tuple[float, frozenset[str]]]] = {}  # mutable-ok: this process's last follow-up per store
+_PROBE_AGAIN_AFTER_SECONDS: Final = 10
+
+
+def _store(url: str | httpx.URL) -> str:
+    return str(httpx.URL(url))
+
+
+def _may_follow_up(store: str, dropped: frozenset[str]) -> bool:
+    if dropped <= _FILLED_STORES.get(store, frozenset()):
+        return False
+    probe: Final = _PROBES.get(store)
+    return probe is None or time.monotonic() - probe[0] > _PROBE_AGAIN_AFTER_SECONDS
+
+
+def _learn(store: str, probe: tuple[float, frozenset[str]]) -> None:
+    _FILLED_STORES[store] = _FILLED_STORES.get(store, frozenset()) | probe[1]
+    if _PROBES.get(store) is probe:
+        _PROBES.pop(store, None)
+
+
+def _members(aws_filter: object, operator: str) -> Sequence[object] | None:
+    mapping: Final = as_str_mapping(aws_filter)
+    return None if mapping is None else as_object_list(mapping.get(operator))
+
+
+def _is_logical(aws_filter: object) -> bool:
+    return _members(aws_filter, "andAll") is not None or _members(aws_filter, "orAll") is not None
+
+
+def _excluding(disjunct: object, exclusion: Mapping[str, object]) -> Mapping[str, object] | None:
+    conjuncts: Final = _members(disjunct, "andAll")
+    if conjuncts is not None:
+        return None if any(_is_logical(member) for member in conjuncts) else {"andAll": [*conjuncts, exclusion]}
+    return None if _is_logical(disjunct) else {"andAll": [disjunct, exclusion]}
+
+
+def _logical_members(aws_filter: object) -> Sequence[object] | None:
+    conjuncts: Final = _members(aws_filter, "andAll")
+    return conjuncts if conjuncts is not None else _members(aws_filter, "orAll")
+
+
+def _is_flat_group(members: Sequence[object] | None) -> bool:
+    return members is not None and len(members) >= 2 and not any(_is_logical(member) for member in members)
+
+
+def _bedrock_accepts(aws_filter: object) -> bool:
+    members: Final = _logical_members(aws_filter)
+    if members is None:
+        return True
+    nested: Final = tuple(_logical_members(member) for member in members)
+    return len(members) >= 2 and all(group is None or _is_flat_group(group) for group in nested)
+
+
+def _flattened(disjuncts: Sequence[object]) -> Iterator[object]:
+    for disjunct in disjuncts:
+        yield from _members(disjunct, "orAll") or (disjunct,)
+
+
+_BEDROCK_FILTER_CONDITION_LIMIT: Final = 100
+
+
+def _conditions(aws_filter: object) -> int:
+    members: Final = _logical_members(aws_filter)
+    if members is None:
+        return 1
+    return sum(len(_logical_members(member) or (member,)) for member in members)
+
+
+def _without_modalities(sent_filter: object, modalities: frozenset[str]) -> Mapping[str, object] | None:
+    excluding: Final = _excluding_modalities(sent_filter, modalities)
+    if excluding is None or _conditions(excluding) > _BEDROCK_FILTER_CONDITION_LIMIT:
+        return None
+    return excluding
+
+
+def _excluding_modalities(sent_filter: object, modalities: frozenset[str]) -> Mapping[str, object] | None:
+    # bounded-ok: a Bedrock metadata filter, not SQL, listing at most the three non-text modalities
+    exclusion: Final[Mapping[str, object]] = {"notIn": {"key": _MODALITY_KEY, "value": sorted(modalities)}}
+    if sent_filter is None:
+        return exclusion
+    if not _bedrock_accepts(sent_filter):
+        return None
+    conjuncts: Final = _members(sent_filter, "andAll")
+    if conjuncts is not None:
+        return {"andAll": list(conjuncts) if exclusion in conjuncts else [*conjuncts, exclusion]}
+    disjuncts: Final = _members(sent_filter, "orAll")
+    if disjuncts is None or not any(_is_logical(member) for member in disjuncts):
+        return {"andAll": [sent_filter, exclusion]}
+    distributed: Final = tuple(_excluding(member, exclusion) for member in _flattened(disjuncts))
+    return None if None in distributed else {"orAll": list(distributed)}
+
+
 _BEDROCK_IMAGE_FORMATS: Final[Mapping[VectorStoreSearchImageMediaType, BedrockKBImageFormat]] = MappingProxyType(
     {"image/jpeg": "jpeg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}
 )
@@ -183,6 +328,16 @@ _RETRIEVAL_QUERY_UNSUPPORTED: Final = (
 
 class _QueryImageParams(TypedDict, total=False):
     query_image: ReadOnly[VectorStoreSearchQueryImage | None]
+
+
+def _first_call_filter(url: str, params: _QueryImageParams, retrieval_config: object) -> Mapping[str, object] | None:
+    modalities: Final = _FILLED_STORES.get(_store(url))
+    search: Final = _vector_search_configuration(retrieval_config)
+    if modalities is None or "rerankingConfiguration" in search:
+        return None
+    if "query_image" in params and params["query_image"] is not None:
+        return None
+    return _without_modalities(search.get("filter"), modalities)
 
 
 def _retrieval_query(query: str, params: _QueryImageParams) -> BedrockKBRetrievalQuery:
@@ -474,6 +629,11 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
             _item_assignment_target(_setdefault_target(retrieval_config).setdefault("vectorSearchConfiguration", {}))[
                 "filter"
             ] = filters
+        first_call_filter: Final = _first_call_filter(url, vector_store_search_optional_params, retrieval_config)
+        if first_call_filter is not None:
+            _item_assignment_target(_setdefault_target(retrieval_config).setdefault("vectorSearchConfiguration", {}))[
+                "filter"
+            ] = dict(first_call_filter)
         if retrieval_config:
             request_body["retrievalConfiguration"] = cast(BedrockKBRetrievalConfiguration, retrieval_config)
         user_context: Final = self._user_context(caller_sources)
@@ -541,11 +701,7 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
         self, response: httpx.Response, litellm_logging_obj: LiteLLMLoggingObj
     ) -> VectorStoreSearchResponse:
         try:
-            response_data: Final = BedrockKBResponse(
-                **_KBResponseFields(
-                    **keyword_arguments(_DECODED_JSON.validate_python(response.json()), BedrockKBResponse)
-                )
-            )
+            response_data: Final = _kb_response(response)
             include_images: Final = litellm_logging_obj.model_call_details.get("query_image") is not None
             results: Final[list[VectorStoreSearchResult]] = []
             for item in response_data.get("retrievalResults", []) or []:
@@ -577,6 +733,39 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
                 status_code=response.status_code,
                 headers=response.headers,
             )
+
+    def search_again(
+        self,
+        response: httpx.Response,
+        page: VectorStoreSearchResponse,
+        sent: VectorStoreSearchOptionalRequestParams,
+    ) -> SearchAgain | None:
+        sent_body: Final = _sent_body(response)
+        if sent_body is None or decoded_json_object(sent_body.get("retrievalQuery", {})).get("type") == "IMAGE":
+            return None
+        sent_search: Final = _vector_search_configuration(sent_body.get("retrievalConfiguration", {}))
+        sent_count: Final = sent_search.get("numberOfResults")
+        requested: Final = _whole_count(sent_count)
+        if "rerankingConfiguration" in sent_search or (sent_count is not None and requested is None):
+            return None
+        hits: Final = tuple(_kb_response(response).get("retrievalResults") or ())
+        wanted: Final = len(hits) if requested is None else requested
+        if len(page.get("data") or []) >= wanted or len(hits) < wanted:
+            return None
+        dropped: Final = _dropped_modalities(hits)
+        if dropped is None:
+            return None
+        follow_up_filter: Final = _without_modalities(sent_search.get("filter"), dropped)
+        store: Final = _store(response.request.url)
+        if follow_up_filter is None or not _may_follow_up(store, dropped):
+            return None
+        probe: Final = (time.monotonic(), dropped)
+        _PROBES[store] = probe
+        return SearchAgain(
+            params={**sent, "max_num_results": wanted, "filters": dict(follow_up_filter)},
+            keep=wanted,
+            answered=lambda: _learn(store, probe),
+        )
 
     # Vector store creation is not yet implemented
     def transform_create_vector_store_request(

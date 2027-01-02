@@ -253,6 +253,82 @@ def test_wrong_typed_conversation_is_a_400_naming_the_field(
     one_outbound(gateway, identity)
 
 
+_EMBEDDING: Final[dict[str, JsonValue]] = {
+    "object": "list",
+    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+    "model": "text-embedding-3-small",
+    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+}
+
+
+@pytest.mark.parametrize(
+    ("path", "deployment_model", "upstream", "malformed", "valid"),
+    (
+        pytest.param(
+            "/v1/chat/completions",
+            "openai/gpt-4o-mini",
+            CHAT,
+            {"messages": USER_MESSAGES, "additional_drop_params": 7},
+            {"messages": USER_MESSAGES, "additional_drop_params": ["temperature"]},
+            id="chat_number",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            "openai/gpt-4o-mini",
+            CHAT,
+            {"messages": USER_MESSAGES, "additional_drop_params": ["temperature", 5], "stream": True},
+            {"messages": USER_MESSAGES, "additional_drop_params": []},
+            id="chat_list_with_a_number_streaming",
+        ),
+        pytest.param(
+            "/v1/embeddings",
+            "openai/text-embedding-3-small",
+            _EMBEDDING,
+            {"input": "Hello", "additional_drop_params": 7},
+            {"input": "Hello", "additional_drop_params": ["dimensions"]},
+            id="embeddings_number",
+        ),
+        pytest.param(
+            "/v1/responses",
+            "openai/gpt-4o-mini",
+            RESPONSE,
+            {"input": "Hello", "additional_drop_params": "temperature"},
+            {"input": "Hello", "additional_drop_params": ["temperature"]},
+            id="responses_string",
+        ),
+        pytest.param(
+            "/v1/messages",
+            "hosted_vllm/Qwen/Qwen3-0.6B",
+            CHAT,
+            {"messages": USER_MESSAGES, "max_tokens": 16, "additional_drop_params": 7},
+            {"messages": USER_MESSAGES, "max_tokens": 16, "additional_drop_params": ["temperature"]},
+            id="messages_number_chat_bridge",
+        ),
+    ),
+)
+def test_malformed_additional_drop_params_is_a_400_naming_the_field(
+    gateway: Gateway,
+    scenario: Scenario,
+    path: str,
+    deployment_model: str,
+    upstream: dict[str, JsonValue],
+    malformed: dict[str, JsonValue],
+    valid: dict[str, JsonValue],
+) -> None:
+    identity, handle = register(scenario, "malformed-drop-params", json_response(upstream))
+    model: Final = scenario.model(model=deployment_model, api_base=handle.api_base(), api_key=identity)
+
+    error: Final = invalid_request(post(gateway, path, {"model": model, **malformed}))
+
+    assert error.get("param") == (None if path == "/v1/messages" else "additional_drop_params"), error
+    assert "additional_drop_params" in str(error.get("message")), error
+    assert_no_provider_call(gateway, identity)
+
+    accepted: Final = post(gateway, path, {"model": model, **valid})
+    assert accepted.status_code == 200, accepted.text
+    one_outbound(gateway, identity)
+
+
 def test_single_input_item_object_still_reaches_a_bridged_provider(gateway: Gateway, scenario: Scenario) -> None:
     identity, handle = register(scenario, "single-input-item", json_response(MESSAGE))
     model: Final = scenario.model(model="anthropic/claude-haiku-4-5", api_base=handle.api_base(), api_key=identity)

@@ -1823,6 +1823,25 @@ def test_config_legacy_compat_env_toggle(monkeypatch):
     assert OpenTelemetryV2Config.from_env().legacy_compat is False
 
 
+@pytest.mark.parametrize(
+    ("env", "settings", "expected"),
+    [
+        (None, {}, False),
+        ("true", {}, True),
+        (None, {"provider_model_as_request_model": True}, True),
+        ("true", {"provider_model_as_request_model": False}, False),
+    ],
+    ids=["default", "env", "yaml", "yaml-wins"],
+)
+def test_config_provider_model_as_request_model_sources(
+    monkeypatch: pytest.MonkeyPatch, env: str | None, settings: dict[str, bool], expected: bool
+) -> None:
+    monkeypatch.delenv("LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL", raising=False)
+    if env is not None:
+        monkeypatch.setenv("LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL", env)
+    assert OpenTelemetryV2Config.model_validate(settings).provider_model_as_request_model is expected
+
+
 # --- baggage allowlist (the antipattern boundary) --------------------------- #
 
 

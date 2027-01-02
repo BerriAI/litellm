@@ -5889,7 +5889,7 @@ class TestCaptureMessageContent:
         attributes: Final = mapped(_MODEL_CALL_WITH_CONTENT)
         destination: Final = OtelDestination(
             endpoint="http://team.local/api/public/otel",
-            headers=MappingProxyType({"Authorization": "Basic dA=="}),
+            headers=MappingProxyType({"Authorization": "Basic op"}),
             callback_name="langfuse_otel",
             capture_message_content=setting,
         )
@@ -5919,7 +5919,7 @@ class TestCaptureMessageContent:
         provider: Final = build_tracer_provider(config, use_simple_processor=True, tenant_overrides=True)
         team: Final = OtelDestination(
             endpoint="http://team.local/api/public/otel",
-            headers=MappingProxyType({"Authorization": "Basic dA=="}),
+            headers=MappingProxyType({"Authorization": "Basic op"}),
             callback_name="langfuse_otel",
             capture_message_content="span_only",
         )
@@ -6146,7 +6146,7 @@ class TestCaptureMessageContent:
         attach_tenant_fan_out(provider, *((newrelic, langfuse) if first == "newrelic" else (langfuse, newrelic)))
         destination: Final = OtelDestination(
             endpoint="http://team.local/api/public/otel",
-            headers=MappingProxyType({"Authorization": "Basic dA=="}),
+            headers=MappingProxyType({"Authorization": "Basic op"}),
             callback_name="langfuse_otel",
         )
 
@@ -6166,7 +6166,7 @@ class TestCaptureMessageContent:
         attach_tenant_fan_out(provider, operator)
         destination: Final = OtelDestination(
             endpoint="http://team.local/api/public/otel",
-            headers=MappingProxyType({"Authorization": "Basic dA=="}),
+            headers=MappingProxyType({"Authorization": "Basic op"}),
             callback_name="langfuse_otel",
         )
 
@@ -6194,7 +6194,7 @@ class TestCaptureMessageContent:
         attach_tenant_fan_out(provider, newrelic)
         destination: Final = OtelDestination(
             endpoint="http://team.local/api/public/otel",
-            headers=MappingProxyType({"Authorization": "Basic dA=="}),
+            headers=MappingProxyType({"Authorization": "Basic op"}),
             callback_name="langfuse_otel",
         )
 
@@ -6978,3 +6978,45 @@ class TestSamplingDecidedAtRequestStart:
                 return before, logger._capture_span_content(span), logger._capture_span_content()
 
         assert in_fresh_context(run) == (True, False, True)
+
+    @pytest.mark.parametrize(
+        ("langfuse_setting", "operator_default", "captured"),
+        [
+            (None, "span_only", True),
+            (None, "no_content", False),
+            ("no_content", "span_only", False),
+            ("span_only", "no_content", True),
+        ],
+    )
+    def test_a_sampled_out_destination_leaves_content_for_one_inheriting_the_operators_default(
+        self, monkeypatch: pytest.MonkeyPatch, langfuse_setting: str | None, operator_default: str, captured: bool
+    ):
+        monkeypatch.setattr(otel_logger, "_published_v2_provider", None)
+        logger: Final = OpenTelemetryV2(
+            config=OpenTelemetryV2Config(
+                capture_message_content="no_content",
+                exporters=[ExporterSpec(kind="in_memory", owner=ExporterOwner.ARIZE_AX)],
+            ),
+            callback_name="arize",
+        )
+        attach_tenant_fan_out(
+            logger.tracer_provider,
+            logger.config,
+            OpenTelemetryV2Config(exporter="in_memory", capture_message_content=operator_default),
+        )
+        arize: Final = arize_destination(**self.HALF).model_copy(update={"capture_message_content": "span_only"})
+        langfuse: Final = OtelDestination(
+            endpoint="http://team.local/api/public/otel",
+            headers=MappingProxyType({"Authorization": "Basic op"}),
+            callback_name="langfuse_otel",
+            capture_message_content=langfuse_setting,
+        )
+
+        def run():
+            set_request_destinations((arize, langfuse))
+            provider: Final = TracerProvider(id_generator=_FixedTraceId(DROPPED_AT_HALF))
+            with get_tracer(provider, "litellm").start_as_current_span("chat gpt-4") as span:
+                set_request_sampled_out(DROPPED_AT_HALF, (arize,))
+                return logger._capture_span_content(span)
+
+        assert in_fresh_context(run) is captured, "the destination still exporting decides the shared span's content"

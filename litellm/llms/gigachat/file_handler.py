@@ -7,9 +7,11 @@ GigaChat requires files to be uploaded first, then referenced by file_id.
 
 import base64
 import hashlib
+import json
 import re
 import uuid
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final
 
 from pydantic import TypeAdapter
@@ -27,11 +29,23 @@ from .authenticator import get_access_token
 # Simple in-memory cache for file IDs
 _file_cache: Final[dict[str, object]] = {}
 _DECODED_JSON: Final = TypeAdapter(object)
+_NO_LITELLM_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
 def _get_url_hash(url: str) -> str:
     """Generate hash for URL to use as cache key."""
     return hashlib.sha256(url.encode()).hexdigest()
+
+
+def _file_cache_key(
+    image_url: str,
+    credentials: str | None,
+    api_base: str | None,
+    litellm_params: Mapping[str, object] | None,
+) -> str:
+    access_token: Final = (litellm_params or _NO_LITELLM_PARAMS).get("gigachat_access_token")
+    uploader: Final = (get_api_base(api_base), credentials, access_token if isinstance(access_token, str) else None)
+    return f"{_get_url_hash(image_url)}:{hashlib.sha256(json.dumps(uploader).encode()).hexdigest()}"
 
 
 def _parse_data_url(data_url: str) -> tuple[bytes, str, str] | None:
@@ -90,12 +104,12 @@ def upload_file_sync(
     Returns:
         file_id string or None if upload failed
     """
-    url_hash: Final = _get_url_hash(image_url)
+    cache_key: Final = _file_cache_key(image_url, credentials, api_base, litellm_params)
 
     # Check cache
-    if url_hash in _file_cache:
-        verbose_logger.debug("Image found in cache: %s...", url_hash[:16])
-        return _file_cache[url_hash]
+    if cache_key in _file_cache:
+        verbose_logger.debug("Image found in cache: %s...", cache_key[:16])
+        return _file_cache[cache_key]
 
     try:
         # Get image data
@@ -128,7 +142,7 @@ def upload_file_sync(
 
         file_id: Final = decoded_json_object(result).get("id")
         if file_id:
-            _file_cache[url_hash] = file_id
+            _file_cache[cache_key] = file_id
             verbose_logger.debug("File uploaded successfully, file_id: %s", file_id)
 
         return file_id

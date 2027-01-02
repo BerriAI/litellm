@@ -162,6 +162,7 @@ import ResetMemberBudgetsDialog from "./ResetMemberBudgetsDialog";
 import { customBudgetMemberUserIds, shouldPromptMemberBudgetReset } from "./memberBudgetReset";
 import { useMemberBudgetReset } from "./useMemberBudgetReset";
 import { fetchClient } from "@/lib/http/api";
+import { extractProxyErrorMessage } from "@/lib/http/client";
 import { teamSaveRequest } from "./teamSavePatch";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import { BudgetPeriodTooltip } from "@/components/shared/BudgetPeriodTooltip";
@@ -1073,7 +1074,12 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
     if (request.kind === "update") {
       await teamUpdateCall(token, updateData);
     } else {
-      await fetchClient.PATCH("/team/{team_id}", { params: { path: { team_id: teamId } }, body: request.body });
+      try {
+        await fetchClient.PATCH("/team/{team_id}", { params: { path: { team_id: teamId } }, body: request.body });
+      } catch (error) {
+        toast.fromError(t("networking.teamUpdateFailed", { error: extractProxyErrorMessage(error) }));
+        throw error;
+      }
     }
     void queryClient.invalidateQueries({ queryKey: organizationKeys.all });
     void invalidateTeamQueries(queryClient);

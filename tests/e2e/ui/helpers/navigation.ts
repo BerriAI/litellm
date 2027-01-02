@@ -2,13 +2,15 @@ import { Page } from "../fixtures/pages";
 import { Page as PlaywrightPage, expect } from "@playwright/test";
 import { UI_BASE_URL } from "../constants";
 
+export const sidebar = (page: PlaywrightPage) => page.locator('[data-slot="sidebar-container"]');
+
 export const sidebarLink = (page: PlaywrightPage, name: string | RegExp) =>
-  page.getByRole("complementary").getByRole("link", { name, exact: true });
+  sidebar(page).getByRole("link", { name, exact: true });
 
 export async function clickSidebarLink(page: PlaywrightPage, name: string | RegExp, groupName?: string): Promise<void> {
   const link = sidebarLink(page, name);
   if (groupName && !(await link.isVisible())) {
-    const group = page.getByRole("complementary").getByRole("button", { name: groupName, exact: true });
+    const group = sidebar(page).getByRole("button", { name: groupName, exact: true });
     await expect(group).toBeVisible();
     if ((await group.getAttribute("aria-expanded")) === "false") {
       await group.click();
@@ -37,7 +39,7 @@ export async function navigateToPage(page: PlaywrightPage, pageEnum: Page): Prom
   // assert against the default page.
   for (let attempt = 0; attempt < 3; attempt++) {
     await page.goto(`/ui?page=${pageEnum}`);
-    await expect(page.getByRole("complementary")).toBeVisible();
+    await expect(sidebar(page)).toBeVisible();
     const url = new URL(page.url());
     const onLegacyRoot = url.pathname.replace(/\/+$/, "").endsWith("/ui");
     if (!onLegacyRoot || url.searchParams.get("page") === pageEnum) {

@@ -1,4 +1,5 @@
 import json
+from collections.abc import Iterator, Mapping
 from typing import Final
 
 from pydantic import TypeAdapter
@@ -133,6 +134,46 @@ def parse_tool_call_arguments(
         error_message: Final = " ".join(error_parts) + f". Error: {original_error}. Arguments: {arguments}"
 
         raise ValueError(error_message) from original_error
+
+
+def _after_whitespace(text: str, index: int) -> int:
+    return len(text) - len(text[index:].lstrip())
+
+
+_DECODED_AT: Final = TypeAdapter(tuple[object, int])
+
+
+def _members_received_whole(text: str) -> Iterator[tuple[str, object]]:
+    decoder: Final = json.JSONDecoder()
+    index = 1  # rebind-ok: cursor walks the object's members
+    while True:
+        try:
+            key, after_key = _DECODED_AT.validate_python(decoder.raw_decode(text, _after_whitespace(text, index)))
+            colon = _after_whitespace(text, after_key)
+            if not isinstance(key, str) or text[colon : colon + 1] != ":":
+                return
+            value, after_value = _DECODED_AT.validate_python(
+                decoder.raw_decode(text, _after_whitespace(text, colon + 1))
+            )
+        except json.JSONDecodeError:
+            return
+        separator = _after_whitespace(text, after_value)
+        if text[separator : separator + 1] not in (",", "}"):
+            return
+        yield key, value
+        if text[separator] == "}":
+            return
+        index = separator + 1
+
+
+def members_received_whole(arguments: str) -> Mapping[str, object]:
+    """The members of a JSON object cut off mid-way that arrived whole, in order.
+
+    A member counts only once the comma or brace after its value arrived, so a number or literal the cut-off
+    may have shortened is left out along with everything after it.
+    """
+    text: Final = arguments.strip()
+    return dict(_members_received_whole(text)) if text.startswith("{") else {}
 
 
 def parse_tool_call_arguments_object(

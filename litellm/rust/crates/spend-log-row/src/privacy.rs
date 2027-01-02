@@ -45,6 +45,33 @@ impl SpendLogRowBuilder {
         self.tokens.redact(&stripped, REDACTED).unwrap_or(stripped)
     }
 
+    /// `_logprobs_spell_a_token(logprobs)`: a token split over logprob entries is only seen once
+    /// their text is joined.
+    fn logprobs_spell_a_token(&self, logprobs: &Value) -> bool {
+        match logprobs {
+            Value::Dict(fields) => ["content", "refusal", "tokens"]
+                .iter()
+                .filter_map(|name| lookup(fields, name))
+                .any(|tokens| self.tokens_spell_a_token(tokens)),
+            tokens => self.tokens_spell_a_token(tokens),
+        }
+    }
+
+    fn tokens_spell_a_token(&self, tokens: &Value) -> bool {
+        let Value::List(items) = tokens else {
+            return false;
+        };
+        let spelled = items
+            .iter()
+            .filter_map(|item| match item {
+                Value::Dict(entry) => lookup(entry, "token").and_then(as_str),
+                other => as_str(other),
+            })
+            .collect::<String>()
+            .replace('\0', "");
+        self.without_tokens(&spelled) != spelled
+    }
+
     pub(crate) fn truncated_for_db(&self, value: &str) -> String {
         truncate_for_db(value, self.config.max_string_length_prompt_in_db)
     }
@@ -80,7 +107,8 @@ impl SpendLogRowBuilder {
 
     /// `_sanitize_request_body_for_spend_logs_payload(body, mask_credentials=...,
     /// keep_compaction_blocks=...)`: drops `secret_fields`, masks credential-named string values
-    /// outside tool payloads, redacts tokens and truncates every string.
+    /// outside tool payloads, redacts tokens, drops logprobs whose tokens join into one and
+    /// truncates every string.
     pub(crate) fn sanitize_body(
         &self,
         body: &[(Value, Value)],
@@ -98,6 +126,8 @@ impl SpendLogRowBuilder {
             let stored =
                 if mask_credentials && matches!(value, Value::Str(_)) && is_sensitive_key(name) {
                     text(REDACTED)
+                } else if name == "logprobs" && self.logprobs_spell_a_token(value) {
+                    Value::None
                 } else if let Some(bounded) = compaction
                     .then(|| self.bounded_compaction_summary(body, name, value))
                     .flatten()
@@ -512,6 +542,14 @@ mod tests {
         }
     }
 
+    fn json_value(document: &str) -> Value {
+        litellm_python_compat::json::loads(document).expect("valid JSON")
+    }
+
+    fn logprobs_body(logprobs: Value) -> Vec<(Value, Value)> {
+        vec![(Value::Str("logprobs".to_owned()), logprobs)]
+    }
+
     fn entry_with(value: Value) -> Vec<(Value, Value)> {
         PROMPT_CARRYING_GUARDRAIL_FIELDS
             .iter()
@@ -571,6 +609,47 @@ mod tests {
                 case(&record)
             );
         }
+    }
+
+    #[rstest]
+    #[case::chat_content(
+        r#"{"content":[{"token":"key gh"},{"token":"p_"},{"token":"BODY"}],"refusal":null}"#
+    )]
+    #[case::chat_refusal(
+        r#"{"content":null,"refusal":[{"token":"gh"},{"token":"p_"},{"token":"BODY"}]}"#
+    )]
+    #[case::text_completion(r#"{"tokens":["gh","p_","BODY"],"token_logprobs":[-0.1,-0.1,-0.1]}"#)]
+    #[case::responses(r#"[{"token":"gh"},{"token":"p_"},{"token":"BODY"}]"#)]
+    fn logprobs_that_spell_a_token_are_stored_as_null_only_when_tokens_are_redacted(
+        #[case] logprobs: &str,
+        #[values(true, false)] redact_tokens: bool,
+    ) {
+        let logprobs = json_value(&logprobs.replace("BODY", &"A1b2C3d4E5".repeat(4)));
+        let builder = SpendLogRowBuilder::new(
+            RowConfig {
+                redact_tokens,
+                ..RowConfig::default()
+            },
+            token_redactor(),
+        );
+        let stored = builder.sanitize_body(&logprobs_body(logprobs.clone()), true, false);
+        let expected = if redact_tokens { Value::None } else { logprobs };
+        assert_eq!(stored, Value::Dict(logprobs_body(expected)));
+    }
+
+    #[rstest]
+    fn logprobs_that_spell_no_token_are_kept_when_tokens_are_redacted() {
+        let body = logprobs_body(json_value(
+            r#"{"content":[{"token":"gh","logprob":-0.1},{"token":"p_short","logprob":-0.2}]}"#,
+        ));
+        let builder = SpendLogRowBuilder::new(
+            RowConfig {
+                redact_tokens: true,
+                ..RowConfig::default()
+            },
+            token_redactor(),
+        );
+        assert_eq!(builder.sanitize_body(&body, true, false), Value::Dict(body));
     }
 
     #[rstest]

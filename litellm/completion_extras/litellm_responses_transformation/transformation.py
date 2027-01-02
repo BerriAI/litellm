@@ -266,7 +266,12 @@ def _effort_with_requested_summary(nested_effort: object, top_level_effort: obje
             return nested_effort
 
 
-_LIFTED_EXTRA_BODY_PARAMS: Final = frozenset({*ResponsesAPIOptionalRequestParams.__annotations__, "reasoning_effort"})
+_CHAT_PARAMS_RENAMED_BY_THE_BRIDGE: Final = frozenset(
+    {"max_completion_tokens", "max_tokens", "reasoning_effort", "verbosity"}
+)
+_LIFTED_EXTRA_BODY_PARAMS: Final = _CHAT_PARAMS_RENAMED_BY_THE_BRIDGE.union(
+    ResponsesAPIOptionalRequestParams.__annotations__
+)
 _RESERVED_EXTRA_BODY_PARAMS: Final = frozenset({"conversation", "input", "model"})
 _AZURE_PROVIDERS: Final = frozenset({"azure", "azure_ai"})
 _AZURE_AUTH_EXTRA_BODY_PARAMS: Final = AZURE_ENTRA_LITELLM_PARAM_KEYS | frozenset({"azure_ad_token_provider"})
@@ -281,6 +286,16 @@ def _extra_body_params_to_lift(optional_params: Mapping[str, object]) -> Mapping
         for key, value in extra_body.items()
         if key in _LIFTED_EXTRA_BODY_PARAMS
     }
+
+
+def _text_fields(key: str, value: object) -> Mapping[str, object] | None:
+    match key:
+        case "verbosity":
+            return MappingProxyType({"verbosity": value})
+        case "text":
+            return as_str_mapping(value)
+        case _:
+            return None
 
 
 def _null_reasoning_replaces_persistent_effort(optional_params: Mapping[str, object]) -> bool:
@@ -1799,11 +1814,10 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 text_format = self._transform_response_format_to_text_format(value)
                 if text_format:
                     responses_api_request["text"] = self._merge_text(responses_api_request, text_format)
-            elif key == "verbosity":
-                responses_api_request["text"] = self._merge_text(
-                    responses_api_request,
-                    MappingProxyType({"verbosity": value}),  # pyright: ignore[reportUnknownArgumentType]  # untyped value
-                )
+            elif (
+                text_fields := _text_fields(key, value)  # pyright: ignore[reportUnknownArgumentType]  # untyped value
+            ) is not None:
+                responses_api_request["text"] = self._merge_text(responses_api_request, text_fields)
             elif key == "tool_choice":
                 responses_api_request["tool_choice"] = self._normalize_tool_choice_for_responses_api(value)
             elif key == "stream_options":

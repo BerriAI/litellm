@@ -409,6 +409,40 @@ async def test_flush_stops_sending_a_backlog_once_sqs_takes_none_of_a_batch(
 
 
 @pytest.mark.asyncio
+async def test_flush_resends_one_event_per_flush_while_sqs_stays_down(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr("botocore.auth.get_current_datetime", _fixed_signing_time)
+    monkeypatch.setattr("litellm.aws_sqs_callback_params", {})
+    queue_url: Final = "https://sqs.us-east-1.amazonaws.com/123456789012/test-queue"
+    logger: Final = SQSLogger(
+        sqs_queue_url=queue_url,
+        sqs_region_name="us-east-1",
+        sqs_aws_access_key_id="unit-access-key",
+        sqs_aws_secret_access_key="unit-secret-key",
+        sqs_batch_size=3,
+    )
+    backlog: Final = [_logged_request(f"request {number}") for number in range(5)]
+    logger.log_queue = list(backlog)
+    route: Final = respx_mock.post(queue_url).mock(return_value=httpx.Response(503))
+
+    await logger.flush_queue()
+    sends_in_first_flush: Final = route.call_count
+    await logger.flush_queue()
+    await logger.flush_queue()
+
+    assert sends_in_first_flush == 3
+    assert route.call_count == 5, "each flush after the first failed one should resend 1 event, not the whole batch"
+    assert logger.log_queue == backlog
+
+    route.mock(return_value=httpx.Response(200))
+    await logger.flush_queue()
+
+    assert route.call_count == 10, "once SQS takes the single event, the same flush should send the rest"
+    assert logger.log_queue == []
+
+
+@pytest.mark.asyncio
 async def test_flush_gives_up_on_a_send_sqs_never_answers_and_keeps_its_event(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:

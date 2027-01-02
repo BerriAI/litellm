@@ -653,3 +653,45 @@ def test_a_route_priced_messages_call_is_logged_as_main_prices_it_and_never_repr
     assert logger.model_call_details["response_cost"] == expected_cost
     assert logger.cost_breakdown == priced_by_python.cost_breakdown
     assert logger.billed_token_rates == priced_by_python.billed_token_rates
+
+
+_BEDROCK_BASE_MODEL: Final = "anthropic.claude-haiku-4-5-20251001-v1:0"
+_BEDROCK_PROFILE_MODEL: Final = f"us.{_BEDROCK_BASE_MODEL}"
+
+
+def _bedrock_messages_cost(model: str, *attempt_model_ids: str | None) -> float:
+    now: Final = datetime.datetime(2026, 1, 1)
+    request: Final = {
+        "model": f"bedrock/{model}",
+        "messages": [{"role": "user", "content": "hello"}],
+        "custom_llm_provider": "bedrock",
+    }
+    prepared: Final = setup("anthropic_messages", (), request, now, asynchronous=True)
+    for model_id in attempt_model_ids:
+        attempt = {**prepared.kwargs, **({} if model_id is None else {"model_id": model_id})}
+        legacy.update_logging(prepared.logger, attempt, model, {"max_tokens": 8}, {}, "bedrock")
+    cost: Final = prepared.logger.response_cost_calculator(
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": [{"type": "text", "text": "hi"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1000, "output_tokens": 1000},
+        }
+    )
+    assert cost is not None
+    return cost
+
+
+def test_messages_call_through_a_model_id_inference_profile_is_priced_as_that_profile() -> None:
+    profile_arn: Final = f"arn:aws:bedrock:us-east-1:000000000000:inference-profile/{_BEDROCK_PROFILE_MODEL}"
+    base_cost: Final = _bedrock_messages_cost(_BEDROCK_BASE_MODEL, None)
+    profile_cost: Final = _bedrock_messages_cost(_BEDROCK_PROFILE_MODEL, None)
+    assert profile_cost != base_cost, "the cost map must price the profile apart from its base model for this test"
+
+    assert _bedrock_messages_cost(_BEDROCK_BASE_MODEL, profile_arn) == profile_cost
+    assert _bedrock_messages_cost(_BEDROCK_BASE_MODEL, profile_arn, None) == base_cost, (
+        "a retry or fallback onto a deployment without model_id must not keep the failed attempt's profile"
+    )

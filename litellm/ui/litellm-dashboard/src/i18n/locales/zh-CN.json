@@ -7771,7 +7771,8 @@
       "title": "编辑访问组",
       "cancel": "取消",
       "save": "保存更改",
-      "success": "访问组更新成功"
+      "success": "访问组更新成功",
+      "failed": "更新访问组失败"
     }
   },
   "skillSelector": {
@@ -11800,7 +11801,7 @@
         "choiceOptionCount": "选择条件必须包含 1 到 {{max}} 个选项。",
         "noulNeedsInstructionsOrCriteria": "是/否问题需要提供指令或条件。",
         "modelNonEmpty": "模型必须为非空字符串。",
-        "questionCount": "问题必须包含 1 到 128 个条目。",
+        "questionCount": "问题必须至少包含 1 个条目。",
         "instructionsMissing": "缺少必需属性 'instructions'。",
         "instructionsType": "指令必须为字符串。",
         "choiceDescriptionType": "选项描述必须为字符串。",
@@ -12605,6 +12606,9 @@
         },
         "realmlabs": {
           "description": "RealmGuard 按您的 Realm Labs 策略检查每条提示词和回复，并拦截或脱敏不允许的内容。"
+        },
+        "trendai": {
+          "description": "TrendAI Vision One AI Guard。扫描每一条提示词和响应的消息文本中的提示词攻击、有害内容和敏感数据，并按照您的 Vision One 策略进行脱敏或拦截。"
         }
       },
       "subcategories": {
@@ -16712,9 +16716,6 @@
     "tagFilteringEnabled": "标签筛选：已启用",
     "fallbacks": "回退模型："
   },
-  "labeledField": {
-    "copy": "复制{{label}}"
-  },
   "guardrailSelector": {
     "premiumOnly": "设置护栏是高级版功能。",
     "placeholder": "选择护栏"
@@ -19334,13 +19335,21 @@
         "jsonObject": "JSON 对象"
       },
       "classifierPrompt": "分类器提示词",
-      "classifierPromptPlaceholder": "使用 Switchyard 内置提示词"
+      "classifierPromptPlaceholder": "使用 Switchyard 内置提示词",
+      "validation": {
+        "thresholdRange": "请输入 0 到 1 之间的数字。",
+        "positiveInteger": "请输入大于 0 的整数。",
+        "toolSemanticsJson": "请输入将 observe、mutate、plan 或 new 映射到工具名称数组的 JSON 对象。"
+      }
     },
     "switchyardRouterForm": {
       "nameRequired": "请输入路由名称",
       "selfSelection": "路由不能选择自身",
       "invalidStoredConfig": "已保存的 Switchyard 配置无效。请修正后再保存。",
       "saveFailed": "无法保存 Switchyard 路由",
+      "toasts": {
+        "saved": "Switchyard 路由器已更新"
+      },
       "modelFields": {
         "description": "根据对话中的工具调用历史，在高能力模型与高效模型之间进行路由。",
         "modelsLoadFailed": "无法加载可用模型。"
@@ -19351,6 +19360,7 @@
     },
     "addModelModes": {
       "chat": "对话 - /chat/completions",
+      "interactions": "交互 - /v1beta/interactions",
       "completion": "文本补全 - /completions",
       "embedding": "向量嵌入 - /embeddings",
       "audioSpeech": "语音合成 - /audio/speech",
@@ -21192,8 +21202,11 @@
   "addPassThrough": {
     "validation": {
       "pathRequired": "路径为必填项",
+      "pathMustStartWithSlash": "路径必须以 '/' 开头，例如 /bria。",
       "targetRequired": "目标 URL 为必填项",
-      "invalidUrl": "请输入有效的 URL。"
+      "invalidUrl": "请输入包含协议的有效 URL，例如 https://api.example.com",
+      "timeoutInvalid": "请输入大于 0 的秒数，例如 60。",
+      "costInvalid": "请输入非负数字，例如 0.002。"
     },
     "toasts": {
       "created": "透传端点已创建",

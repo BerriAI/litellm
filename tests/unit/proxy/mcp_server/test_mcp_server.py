@@ -460,7 +460,10 @@ async def test_sse_mcp_handler_mock():
     """Test the SSE MCP handler functionality"""
     from litellm.proxy._types import UserAPIKeyAuth
 
+    read_error, written = RuntimeError("read"), MagicMock()
     read_stream, write_stream = MagicMock(), MagicMock()
+    read_stream.receive = AsyncMock(return_value=read_error)
+    write_stream.send = AsyncMock()
 
     @asynccontextmanager
     async def connect_sse(scope, receive, send):
@@ -523,7 +526,10 @@ async def test_sse_mcp_handler_mock():
         # Call the handler
         await handle_sse_mcp(mock_scope, mock_receive, mock_send)
 
-        assert serve.await_args.args[1:3] == (read_stream, write_stream)
+        served_read_stream, served_write_stream = serve.await_args.args[1:3]
+        assert await served_read_stream.receive() is read_error
+        await served_write_stream.send(written)
+        write_stream.send.assert_awaited_once_with(written)
         assert mock_sse.connect_sse.call_args.args[0]["path"] == "/mcp/sse"
 
 

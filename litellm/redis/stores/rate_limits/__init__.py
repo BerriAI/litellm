@@ -184,8 +184,9 @@ class RateLimitStore:
 
     @with_service_target(RATE_LIMITS_TARGET)
     def token_increment_post_call(self, increments: Sequence[CounterIncrement]) -> bool:
-        """``TOKEN_INCREMENT_SCRIPT`` on the request's post-call batch, falling back to ``increment_many`` when
-        the script fails; False outside a request scope or without Redis."""
+        """``TOKEN_INCREMENT_SCRIPT`` on the request's post-call batch, sent once more when Redis may have run it
+        without answering, falling back to ``increment_many`` when Redis did not run it; False outside a request
+        scope or without Redis."""
         request: Final = post_call_request() if self.has_redis else None
         if request is None:
             return False

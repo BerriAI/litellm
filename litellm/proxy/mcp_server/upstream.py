@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 from collections.abc import Mapping
@@ -53,7 +54,7 @@ from litellm.types.mcp import (
     has_header,
     without_header,
 )
-from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.mcp_server.mcp_server_manager import MCPServer, token_check_error
 
 
 def take_forwarded_authorization(
@@ -108,7 +109,10 @@ def to_server_spec_fail_closed(server: MCPServer) -> ServerSpec | None:
 _OBJECTS: Final = TypeAdapter(list[object])
 _CLAIMS: Final = TypeAdapter(Mapping[str, object])
 _STATIC_AUTHORIZATION_REPLACES_TOKEN: Final = "its static Authorization header replaces the caller's token"
-_SCOPES_REQUIRE_ACCEPTED_AUDIENCES: Final = "scope checks require at least one accepted_audiences entry"
+_OWN_ISSUERS_UNCHECKED: Final = "could not check the token against this server's accepted issuers"
+# Outlasts the JWT host's tries at a dead discovery URL and at a dead key URL together (about 16 s each). A shorter
+# deadline cancels them, so the outage is never remembered and expired cached keys are never used.
+_OWN_ISSUERS_DEADLINE_SECONDS: Final = 40.0
 _STDIO_ENV_NON_AUTH_HEADER: Final = (
     "its stdio env expands a non-Authorization request header, which cannot be checked as a forwarded token"
 )
@@ -185,16 +189,38 @@ async def _check_stdio_forwarded_tokens(
         await check_forwarded_token(server, credential)
 
 
+async def _verify_with_own_issuers(
+    server: MCPServer, token: str
+) -> Mapping[str, object] | proxy_jwt.AssertionRejection:
+    """Every failure to read the keys is one 503, so the caller learns nothing about the issuer's endpoints."""
+    issuers: Final = tuple((entry.issuer, entry.jwks_url) for entry in server.accepted_issuers)
+    try:
+        return await asyncio.wait_for(
+            proxy_jwt.verify_assertion(proxy_settings(), token, server.accepted_audiences, ("exp",), issuers),
+            timeout=_OWN_ISSUERS_DEADLINE_SECONDS,
+        )
+    except Exception as exc:  # the JWT host raises bare Exception for a 404 or unreadable keys
+        verbose_proxy_logger.warning(
+            "MCP server %s %s: %r",
+            server.server_id,
+            _OWN_ISSUERS_UNCHECKED,
+            exc.message if isinstance(exc, ProxyException) else exc,
+        )
+        raise HTTPException(status_code=503, detail=_OWN_ISSUERS_UNCHECKED) from exc
+
+
 async def _verified_claims(
     server: MCPServer, credential: str | None
 ) -> Mapping[str, object] | proxy_jwt.AssertionRejection:
     if has_header(server.static_headers, DEFAULT_CREDENTIAL_HEADER):
         return proxy_jwt.AssertionRejection(reason=_STATIC_AUTHORIZATION_REPLACES_TOKEN)
-    if not server.accepted_audiences:
-        return proxy_jwt.AssertionRejection(reason=_SCOPES_REQUIRE_ACCEPTED_AUDIENCES)
+    if error := token_check_error(server):
+        return proxy_jwt.AssertionRejection(reason=error)
     scheme, _, token = (credential or "").partition(" ")
     if scheme.lower() != "bearer" or not token:
         return proxy_jwt.AssertionRejection(reason="no bearer token")
+    if server.accepted_issuers:
+        return await _verify_with_own_issuers(server, token)
     try:
         return await proxy_jwt.verify_assertion(proxy_settings(), token, server.accepted_audiences, ("exp",))
     except ProxyException as exc:
@@ -208,7 +234,9 @@ def checks_forwarded_token(server: MCPServer) -> bool:
 
 
 def _sets_claim_checks(server: MCPServer) -> bool:
-    return bool(server.accepted_audiences or server.accepted_scopes or server.required_scopes)
+    return bool(
+        server.accepted_audiences or server.accepted_issuers or server.accepted_scopes or server.required_scopes
+    )
 
 
 def _missing_scopes(server: MCPServer, granted: frozenset[str]) -> tuple[str, ...]:
@@ -283,11 +311,11 @@ def warn_if_claims_unenforced(server: MCPServer) -> None:
             server.name,
             _STATIC_AUTHORIZATION_REPLACES_TOKEN,
         )
-    elif not server.accepted_audiences:
+    elif error := token_check_error(server):
         verbose_proxy_logger.warning(
             "MCP server %s refuses every call: %s",
             server.name,
-            _SCOPES_REQUIRE_ACCEPTED_AUDIENCES,
+            error,
         )
     elif _stdio_has_non_auth_header_env(server):
         verbose_proxy_logger.warning(

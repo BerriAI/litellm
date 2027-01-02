@@ -24,6 +24,7 @@ from litellm.exceptions import LiteLLMUnknownProvider
 from litellm.images.streaming import AsyncImageStream, ImageStream
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of, optional_str
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     callable_of,
     drops_unsupported_params,
     require_attributes,
@@ -1018,6 +1019,24 @@ def _custom_handler_edit_params(
     return {key: value for key, value in {**kwargs, **requested}.items() if key not in dropped}
 
 
+_ROUTER_OWNED_METADATA_KEYS: Final = ("model_group", "model_group_alias", "deployment", "api_base")
+
+
+def _custom_edit_logging_kwargs(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    """Fold the router's ``litellm_metadata`` into the proxy's ``metadata`` for a custom handler edit.
+
+    Spend tracking reads ``litellm_metadata`` when both buckets are logged and carries over only the
+    ``user_api_key`` keys, which drops the caller IP, user agent and customer budget held in ``metadata``.
+    The router's own fields win, so a caller's ``metadata`` cannot relabel the deployment that served the edit.
+    """
+    metadata: Final = as_str_mapping(kwargs.get("metadata"))
+    litellm_metadata: Final = as_str_mapping(kwargs.get("litellm_metadata"))
+    if metadata is None or litellm_metadata is None:
+        return kwargs
+    routed: Final = {key: litellm_metadata[key] for key in _ROUTER_OWNED_METADATA_KEYS if key in litellm_metadata}
+    return {"metadata": {**litellm_metadata, **metadata, **routed}}
+
+
 @client
 def image_edit(
     image: FileTypes | list[FileTypes] | None = None,
@@ -1113,7 +1132,7 @@ def image_edit(
                 {"markup": markup, "mask": mask, **openai_edit_params},
             )
             litellm_logging_obj.update_from_kwargs(
-                kwargs=kwargs,
+                kwargs=_custom_edit_logging_kwargs(kwargs),
                 model=model,
                 user=user,
                 optional_params={

@@ -156,6 +156,7 @@ class AttachmentRegistry:
         context: PolicyMatchContext,
         policy_applies: Callable[[str], bool] | None = None,
         policy_hooks: Callable[[str], frozenset[str]] | None = None,
+        yields_to_any_override: Callable[[str], bool] | None = None,
     ) -> list[PolicyAttachmentMatch]:
         """
         Get list of policy names and match reasons for the given context.
@@ -163,7 +164,8 @@ class AttachmentRegistry:
         Returns a list of dicts with 'policy_name' and 'matched_via' keys.
         The 'matched_via' describes which dimension caused the match.
         Attachments whose policy fails `policy_applies` are dropped before defaults are considered.
-        A default attachment is dropped only when a matching non-default attachment runs on one of its hooks.
+        A default attachment is dropped when a matching non-default attachment runs on one of its hooks,
+        or when any non-default attachment matches and `yields_to_any_override` holds for its policy.
         """
         from litellm.proxy.policy_engine.policy_matcher import PolicyMatcher
 
@@ -174,6 +176,7 @@ class AttachmentRegistry:
             if PolicyMatcher.scope_matches(scope=attachment.to_policy_scope(), context=context)
             and (policy_applies is None or policy_applies(attachment.policy))
         )
+        overridden: Final = any(not attachment.default for attachment in in_scope)
         claimed_hooks: Final = frozenset[str]().union(
             *(hooks_of(attachment.policy) for attachment in in_scope if not attachment.default)
         )
@@ -181,7 +184,13 @@ class AttachmentRegistry:
             (
                 attachment
                 for attachment in in_scope
-                if not attachment.default or hooks_of(attachment.policy).isdisjoint(claimed_hooks)
+                if not attachment.default
+                or (
+                    hooks_of(attachment.policy).isdisjoint(claimed_hooks)
+                    and not (
+                        overridden and yields_to_any_override is not None and yields_to_any_override(attachment.policy)
+                    )
+                )
             ),
             key=_attachment_sort_key,
         )

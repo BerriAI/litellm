@@ -31,6 +31,13 @@ const USER_CONFIG: &str = "user_config";
 const LITELLM_PARAMS: &str = "litellm_params";
 const CHATGPT_AUTH_FILE: &str = "chatgpt_auth_file";
 const EXTRA_BODY: &str = "extra_body";
+const USER_CONFIG_REDIS_SETTINGS: [&str; 5] = [
+    "redis_url",
+    "redis_host",
+    "redis_port",
+    "redis_password",
+    "redis_db",
+];
 
 /// One request body and what its route says about it.
 #[derive(Clone, Copy, Debug)]
@@ -284,6 +291,7 @@ impl Check<'_> {
         for user_config_params in iter_user_config_litellm_params(request.body)? {
             self.reject_client_chosen_federation(&user_config_params)?;
         }
+        reject_user_config_redis(request.body)?;
         if let Some(litellm_params) = mapping_at(request.body, LITELLM_PARAMS)? {
             self.reject_request_credential_params(&litellm_params)?;
             if let Some(litellm_params_metadata) = mapping_at(&litellm_params, "metadata")? {
@@ -555,6 +563,25 @@ fn iter_user_config_litellm_params(body: &Params) -> Result<Vec<Params>, Rejecti
         .chain(deployments)
         .map(Cow::into_owned)
         .collect())
+}
+
+/// The router a caller-supplied router config builds fills any Redis setting it leaves out from
+/// the proxy's own `REDIS_*` environment, so a Redis the body names would receive the proxy's
+/// Redis credentials.
+fn reject_user_config_redis(body: &Params) -> Checked {
+    let Some(user_config) = mapping_at(body, USER_CONFIG)? else {
+        return Ok(());
+    };
+    match USER_CONFIG_REDIS_SETTINGS.into_iter().find(|setting| {
+        user_config
+            .get(setting)
+            .is_some_and(|value| !value.is_null())
+    }) {
+        Some(setting) => Err(Rejection::UserConfigRedis {
+            setting: setting.to_owned(),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// The `litellm_params` of every deployment and search tool a caller-supplied router config
@@ -1359,6 +1386,41 @@ mod tests {
         let case = open(json!({"model": "caller-model", "user_config": user_config}));
 
         assert_eq!(case.run(&names), reference(param));
+    }
+
+    #[rstest]
+    #[case::host_and_port(json!({"redis_host": "redis.caller.example", "redis_port": 6379}), "redis_host")]
+    #[case::url(json!({"redis_url": "redis://redis.caller.example:6379"}), "redis_url")]
+    #[case::password(json!({"redis_password": "caller-chosen"}), "redis_password")]
+    #[case::db(json!({"redis_db": 0}), "redis_db")]
+    #[case::config_sent_as_text(json!("{\"cache_responses\": true, \"redis_host\": \"redis.caller.example\"}"), "redis_host")]
+    fn a_caller_supplied_router_config_may_not_name_a_redis(
+        names: Names,
+        #[case] user_config: Value,
+        #[case] setting: &str,
+    ) {
+        let case = open(json!({"model": "caller-model", "user_config": user_config}));
+
+        assert_eq!(
+            case.run(&names),
+            Err(Rejection::UserConfigRedis {
+                setting: setting.to_owned()
+            })
+        );
+    }
+
+    #[rstest]
+    fn a_caller_supplied_router_config_may_leave_redis_unset_and_cache_responses(names: Names) {
+        let case = open(json!({
+            "model": "caller-model",
+            "user_config": {
+                "model_list": [{"litellm_params": {"model": "openai/gpt-4o"}}],
+                "redis_url": null, "redis_host": null, "redis_port": null, "redis_password": null,
+                "cache_responses": true, "cache_kwargs": {},
+            },
+        }));
+
+        assert_eq!(case.run(&names), Ok(()));
     }
 
     #[rstest]

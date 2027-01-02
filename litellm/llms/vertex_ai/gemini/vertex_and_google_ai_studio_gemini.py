@@ -60,7 +60,7 @@ from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMExcepti
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
-    decode_streamed_error_body,
+    decode_error_body,
     get_async_httpx_client,
     get_httpx_client,
 )
@@ -2003,6 +2003,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         model: str,
         allow_integer_enums: bool = True,
         pin_consts: bool = True,
+        copy_branch_names: bool = True,
     ):
         new_value = deepcopy(value)
         # remove 'strict' from json schema (not supported by Gemini)
@@ -2039,10 +2040,13 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 # - Standard JSON Schema format (lowercase types)
                 # - Supports additionalProperties
                 # - No propertyOrdering needed
-                json_schema: Final[Mapping[str, object]] = schema
+                json_schema: Final = cast(Mapping[str, JsonValue], schema)  # cast-ok: response_format is JSON
+                pins: Final = pin_consts and has_const(cast(JsonValue, schema))  # cast-ok: response schemas are JSON
                 optional_params["response_json_schema"] = with_pins_that_fit(
-                    partial(build_json_schema, json_schema),
-                    pin_consts and has_const(cast(JsonValue, schema)),  # cast-ok: response schemas are JSON
+                    lambda pinned: build_json_schema(
+                        json_schema, pinned, copy_branch_names=copy_branch_names and (pinned or not pins)
+                    ),
+                    pins,
                 )
             else:
                 # Use responseSchema (default, backwards compatible)
@@ -2482,7 +2486,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         if not has_const(cast(JsonValue, schema_parts)):  # cast-ok: tools and response formats are JSON request data
             return True
         response_params: Final[dict[str, object]] = {}  # mutable-ok: the transformation writes the schema into it
-        self.apply_response_schema_transformation(response_format, response_params, model, allow_integer_enums)
+        self.apply_response_schema_transformation(
+            response_format, response_params, model, allow_integer_enums, copy_branch_names=False
+        )
         tools: Final = [
             with_enums_that_fit(
                 self._tools_builder(
@@ -2511,6 +2517,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         *,
         allowed_openai_params: Sequence[str] = (),
         allow_unsupported_n: bool = False,
+        copy_branch_names: bool = True,
     ) -> dict:
         request_params: Final = tool_params_without_hosted_mcp(
             non_default_params,
@@ -2596,6 +2603,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     model=model,
                     allow_integer_enums=allow_integer_enums,
                     pin_consts=pins_fit,
+                    copy_branch_names=copy_branch_names,
                 )
             elif param == "frequency_penalty":
                 if self._supports_penalty_parameters(model):
@@ -4218,6 +4226,17 @@ def _log_generate_request(
     )
 
 
+def _rejected_stream_error(rejection: httpx.HTTPStatusError) -> VertexAIError:
+    return VertexAIError(
+        status_code=rejection.response.status_code,
+        message=VertexGeminiConfig().translate_exception_str(
+            decode_error_body(rejection.response.content, rejection.response)
+        ),
+        headers=rejection.response.headers,
+        response=rejection.response,
+    )
+
+
 async def make_call(
     client: AsyncHTTPHandler | None,  # module-level client
     gemini_client: AsyncHTTPHandler | None,  # if passed by user
@@ -4250,13 +4269,9 @@ async def make_call(
         )
         response.raise_for_status()
     except httpx.HTTPStatusError as e:
-        exception_string: Final = decode_streamed_error_body(await e.response.aread())
+        await e.response.aread()
         known_cached_contents.forget_rejected(request_body.get("cachedContent"), e.response.status_code)
-        raise VertexAIError(
-            status_code=e.response.status_code,
-            message=VertexGeminiConfig().translate_exception_str(exception_string),
-            headers=e.response.headers,
-        )
+        raise _rejected_stream_error(e)
     if response.status_code != 200 and response.status_code != 201:
         raise VertexAIError(
             status_code=response.status_code,
@@ -4327,7 +4342,7 @@ def make_sync_call(
         )
     except httpx.HTTPStatusError as e:
         known_cached_contents.forget_rejected(request_body.get("cachedContent"), e.response.status_code)
-        raise
+        raise _rejected_stream_error(e)
 
     if response.status_code != 200 and response.status_code != 201:
         raise VertexAIError(
@@ -4523,7 +4538,7 @@ class VertexLLM(VertexBase):
             completion_stream=None,
             make_call=open_with_fresh_cache,
             model=model,
-            custom_llm_provider="vertex_ai_beta",
+            custom_llm_provider="gemini" if custom_llm_provider == "gemini" else "vertex_ai_beta",
             logging_obj=logging_obj,
         )
         return streaming_response
@@ -4845,7 +4860,7 @@ class VertexLLM(VertexBase):
                 completion_stream=None,
                 make_call=open_with_fresh_cache,
                 model=model,
-                custom_llm_provider="vertex_ai_beta",
+                custom_llm_provider="gemini" if custom_llm_provider == "gemini" else "vertex_ai_beta",
                 logging_obj=logging_obj,
             )
 

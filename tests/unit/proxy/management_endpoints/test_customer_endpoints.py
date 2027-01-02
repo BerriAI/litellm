@@ -1444,6 +1444,38 @@ def _published_keys(mock_publish) -> list[str]:
     return [call.kwargs["cache_key"] for call in mock_publish.call_args_list]
 
 
+def _validation_key(user_id: str) -> str:
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    return AuthObject.end_user_validation(user_id).key
+
+
+@pytest.mark.asyncio
+async def test_customer_new_forgets_that_the_id_was_unknown(mock_prisma_client, mock_user_api_key_auth, monkeypatch):
+    """
+    With validate_end_user_id_in_db on, an id sent before it was registered is remembered as unknown for a
+    minute. Registering it must drop that answer, or its next requests still carry no end user, so the new
+    row's model list is skipped on a fallback and its spend is billed to nobody.
+    """
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    cache = UserApiKeyCache()
+    await cache.async_set_cache(key=AuthObject.end_user_validation("c1"), value="invalid")
+    await cache.async_set_cache(key=AuthObject.end_user_validation("other"), value="invalid")
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
+    monkeypatch.setattr("litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation", AsyncMock())
+    mock_prisma_client.db.litellm_endusertable.create = AsyncMock(return_value=_row(_FULL_DB_ROW))
+
+    response = await asyncio.to_thread(
+        client.post, "/customer/new", json={"user_id": "c1"}, headers={"Authorization": "Bearer k"}
+    )
+
+    assert response.status_code == 200, response.text
+    assert await cache.async_get_cache(key=AuthObject.end_user_validation("c1")) is None
+    assert await cache.async_get_cache(key=AuthObject.end_user_validation("other")) == "invalid"
+
+
 def test_customer_new_invalidates_end_user_and_registry_caches(mock_prisma_client, mock_user_api_key_auth):
     """
     A customer created on one worker must be visible to every worker's auth path immediately.
@@ -1462,8 +1494,16 @@ def test_customer_new_invalidates_end_user_and_registry_caches(mock_prisma_clien
         )
 
     assert response.status_code == 200, response.text
-    assert recording_cache.deleted == ["end_user_id:c1", "end_user_restricted_registry"]
-    assert _published_keys(mock_publish) == ["end_user_id:c1", "end_user_restricted_registry"]
+    assert recording_cache.deleted == [
+        "end_user_id:c1",
+        _validation_key("c1"),
+        "end_user_restricted_registry",
+    ]
+    assert _published_keys(mock_publish) == [
+        "end_user_id:c1",
+        _validation_key("c1"),
+        "end_user_restricted_registry",
+    ]
 
 
 def test_customer_update_invalidates_end_user_and_registry_caches(mock_prisma_client, mock_user_api_key_auth):
@@ -1481,8 +1521,16 @@ def test_customer_update_invalidates_end_user_and_registry_caches(mock_prisma_cl
         )
 
     assert response.status_code == 200, response.text
-    assert recording_cache.deleted == ["end_user_id:c1", "end_user_restricted_registry"]
-    assert _published_keys(mock_publish) == ["end_user_id:c1", "end_user_restricted_registry"]
+    assert recording_cache.deleted == [
+        "end_user_id:c1",
+        _validation_key("c1"),
+        "end_user_restricted_registry",
+    ]
+    assert _published_keys(mock_publish) == [
+        "end_user_id:c1",
+        _validation_key("c1"),
+        "end_user_restricted_registry",
+    ]
 
 
 def test_customer_block_invalidates_end_user_and_registry_caches(mock_prisma_client, mock_user_api_key_auth):
@@ -1502,11 +1550,15 @@ def test_customer_block_invalidates_end_user_and_registry_caches(mock_prisma_cli
     assert recording_cache.deleted == [
         "end_user_id:c1",
         "end_user_id:c2",
+        _validation_key("c1"),
+        _validation_key("c2"),
         "end_user_restricted_registry",
     ]
     assert _published_keys(mock_publish) == [
         "end_user_id:c1",
         "end_user_id:c2",
+        _validation_key("c1"),
+        _validation_key("c2"),
         "end_user_restricted_registry",
     ]
 
@@ -1555,11 +1607,15 @@ def test_customer_delete_invalidates_end_user_and_registry_caches(mock_prisma_cl
     assert recording_cache.deleted == [
         "end_user_id:c1",
         "end_user_id:c2",
+        _validation_key("c1"),
+        _validation_key("c2"),
         "end_user_restricted_registry",
     ]
     assert _published_keys(mock_publish) == [
         "end_user_id:c1",
         "end_user_id:c2",
+        _validation_key("c1"),
+        _validation_key("c2"),
         "end_user_restricted_registry",
     ]
 

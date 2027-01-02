@@ -1,4 +1,4 @@
-"""Personal Claude Code grants. Only the official client owns and refreshes the provider login."""
+"""Personal Claude Code connections. Only the official client owns and refreshes the provider login."""
 
 import hmac
 import re
@@ -27,7 +27,6 @@ _OWNER_ROLES: Final = frozenset(
 _INFO: Final = TypeAdapter(dict[str, object])
 _NAMES: Final = TypeAdapter(tuple[str, ...])
 _NAME: Final = re.compile(r"[a-zA-Z0-9_-]{1,128}")
-_GRANT: Final = "x-litellm-claude-connection-token"
 _ALLOWED: Final = frozenset(
     {
         "authorization",
@@ -81,13 +80,11 @@ async def _verify_owner(request: Request, auth: UserAPIKeyAuth, name: str) -> No
     user_id: Final = claude_owner(auth)
     require_claude_marker(name)
     keys: Final = request.headers.getlist("x-litellm-api-key")
-    grants: Final = request.headers.getlist(_GRANT)
     if len(keys) != 1 or not hmac.compare_digest(hash_token(keys[0].removeprefix("Bearer ")), auth.api_key or ""):
         raise HTTPException(401, "Supply your own LiteLLM virtual key separately from Claude Code authentication.")
     if prisma_client is None:
         raise HTTPException(503, "Connection storage is unavailable.")
-    grant: Final = await get_claude_connection(prisma_client, user_id, name)
-    if grant is None or len(grants) != 1 or not hmac.compare_digest(grant.grant_hash, hash_token(grants[0])):
+    if await get_claude_connection(prisma_client, user_id, name) is None:
         raise HTTPException(403, "Connect your own Claude Code client in User connections.")
 
 

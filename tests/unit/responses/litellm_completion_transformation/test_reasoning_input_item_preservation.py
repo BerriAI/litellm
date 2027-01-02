@@ -593,6 +593,77 @@ class TestEncryptedReasoningRoundTrip:
             message.get("thinking_blocks") for message in with_and_without_remote_mcp[1] if message["role"] == "assistant"
         ][1] == own_turn
 
+    @pytest.mark.parametrize("ends_in_a_client_tool_call", [True, False], ids=["then_function_call", "search_only"])
+    @pytest.mark.parametrize(
+        ("model", "custom_llm_provider", "reads_the_whole_turn"),
+        [
+            ("claude-opus-5-6", "anthropic", True),
+            ("claude-opus-5-6", "vertex_ai", True),
+            ("us.anthropic.claude-opus-5-6", "bedrock", False),
+            ("invoke/us.anthropic.claude-opus-5-6", "bedrock", False),
+            ("anthropic.claude-opus-5-6", "bedrock_mantle", False),
+        ],
+        ids=["anthropic", "vertex_ai", "bedrock_converse", "bedrock_invoke", "bedrock_mantle"],
+    )
+    def test_an_older_models_text_ahead_of_a_hosted_search_keeps_one_block_per_reasoning_item(
+        self, model: str, custom_llm_provider: str, reads_the_whole_turn: bool, ends_in_a_client_tool_call: bool
+    ) -> None:
+        first, second = (
+            [
+                {"type": "thinking", "thinking": text, "signature": _signature_naming("claude-opus-4-6")}
+                for text in texts
+            ]
+            for texts in (("Ask the wiki.", "Read its answer."), ("Read the results.", "Sum up."))
+        )
+        request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model=model,
+            input=[
+                {"role": "user", "content": "Ask the wiki, search the web, then record the result."},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(first)},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Wiki says."}]},
+                {
+                    "type": "web_search_call",
+                    "id": "ws_1",
+                    "status": "completed",
+                    "action": {"type": "search", "query": "latest release"},
+                },
+                {"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": json.dumps(second)},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Web says."}]},
+                *(
+                    [
+                        {"type": "function_call", "call_id": "call_1", "name": "record_result", "arguments": "{}"},
+                        {"type": "function_call_output", "call_id": "call_1", "output": "recorded"},
+                    ]
+                    if ends_in_a_client_tool_call
+                    else [{"role": "user", "content": "Say that again in one line."}]
+                ),
+            ],
+            responses_api_request={
+                "tools": [
+                    {"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"},
+                    {"type": "web_search"},
+                    {"type": "function", "name": "record_result", "parameters": {"type": "object"}},
+                ]
+            },
+            custom_llm_provider=custom_llm_provider,
+        )
+        sent_blocks: Final = list(
+            chain.from_iterable(
+                message.get("thinking_blocks") or ()
+                for message in request["messages"]
+                if message["role"] == "assistant"
+            )
+        )
+        if reads_the_whole_turn:
+            assert sent_blocks == [*first[-1:], *second[-1:]], (
+                "a remote MCP step may sit between an older model's blocks in a turn with a tool step, "
+                "so each reasoning item resends only its newest block"
+            )
+        else:
+            assert sent_blocks == (
+                [*first, *second[-1:]] if ends_in_a_client_tool_call else first[-1:]
+            ), "Bedrock was not run live with a model that binds thinking blocks, so it keeps what it sent before"
+
     def test_an_older_models_text_between_thinking_ahead_of_a_client_tool_call_keeps_one_block_per_reasoning_item(
         self,
     ) -> None:

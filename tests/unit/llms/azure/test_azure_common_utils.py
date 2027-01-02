@@ -3284,6 +3284,133 @@ async def test_embeddings_send_no_api_version_when_the_deployment_opts_out(
     assert response.data[0]["embedding"] == [0.5]
 
 
+_V1_FILE_JSON: Final = MappingProxyType(
+    {
+        "id": "file-abc123",
+        "object": "file",
+        "bytes": 2,
+        "created_at": 1,
+        "filename": "notes.txt",
+        "purpose": "assistants",
+        "status": "processed",
+    }
+)
+
+
+def _v1_files_reply(request: httpx.Request) -> httpx.Response:
+    match (request.method, request.url.path.rsplit("/files", 1)[-1]):
+        case ("POST", ""):
+            return httpx.Response(200, json=dict(_V1_FILE_JSON))
+        case ("GET", ""):
+            return httpx.Response(200, json={"object": "list", "data": [dict(_V1_FILE_JSON)]})
+        case ("GET", "/file-abc123"):
+            return httpx.Response(200, json=dict(_V1_FILE_JSON))
+        case ("GET", "/file-abc123/content"):
+            return httpx.Response(200, content=b"hi")
+        case ("DELETE", "/file-abc123"):
+            return httpx.Response(200, json={"id": "file-abc123", "object": "file", "deleted": True})
+        case _:
+            return httpx.Response(404, json={"error": {"message": f"unexpected {request.method} {request.url}"}})
+
+
+@pytest.mark.parametrize(
+    ("api_base", "api_version", "env_api_version", "files_url", "auth_header"),
+    [
+        pytest.param(
+            f"{_FOUNDRY_PROJECT_ROOT}/openai/v1",
+            "2025-04-01-preview",
+            None,
+            f"{_FOUNDRY_PROJECT_ROOT}/openai/v1/files",
+            ("authorization", "Bearer files-key"),
+            id="project-v1-dated",
+        ),
+        pytest.param(
+            f"{_FOUNDRY_PROJECT_ROOT}/openai/v1/?tenant=example",
+            None,
+            None,
+            f"{_FOUNDRY_PROJECT_ROOT}/openai/v1/files?tenant=example",
+            ("authorization", "Bearer files-key"),
+            id="project-v1-default-with-query",
+        ),
+        pytest.param(
+            "https://apim.example.com/my-foundry",
+            "none",
+            None,
+            "https://apim.example.com/my-foundry/openai/v1/files",
+            ("authorization", "Bearer files-key"),
+            id="gateway-opt-out",
+        ),
+        pytest.param(
+            "https://r.openai.azure.com/openai/v1",
+            None,
+            None,
+            "https://r.openai.azure.com/openai/v1/files",
+            ("authorization", "Bearer files-key"),
+            id="resource-v1-default",
+        ),
+        pytest.param(
+            "https://r.openai.azure.com/openai/v1",
+            None,
+            "2024-10-21",
+            "https://r.openai.azure.com/openai/v1/files",
+            ("authorization", "Bearer files-key"),
+            id="resource-v1-default-with-dated-env-as-the-proxy-sets",
+        ),
+        pytest.param(
+            "https://r.openai.azure.com",
+            "2025-04-01-preview",
+            None,
+            "https://r.openai.azure.com/openai/files?api-version=2025-04-01-preview",
+            ("api-key", "files-key"),
+            id="resource-root-dated",
+        ),
+    ],
+)
+async def test_azure_file_calls_reach_the_v1_files_route_on_v1_bases(
+    respx_mock,
+    monkeypatch,
+    api_base: str,
+    api_version: str | None,
+    env_api_version: str | None,
+    files_url: str,
+    auth_header: tuple[str, str],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    if env_api_version is None:
+        monkeypatch.delenv("AZURE_API_VERSION", raising=False)
+    else:
+        monkeypatch.setenv("AZURE_API_VERSION", env_api_version)
+    route: Final = respx_mock.route().mock(side_effect=_v1_files_reply)
+    call: Final = MappingProxyType(
+        {"custom_llm_provider": "azure", "api_base": api_base, "api_key": "files-key", "api_version": api_version}
+    )
+
+    created: Final = await litellm.acreate_file(file=("notes.txt", b"hi"), purpose="assistants", **call)
+    listed: Final = await litellm.afile_list(**call)
+    retrieved: Final = await litellm.afile_retrieve(file_id="file-abc123", **call)
+    content: Final = await litellm.afile_content(file_id="file-abc123", **call)
+    deleted: Final = await litellm.afile_delete(file_id="file-abc123", **call)
+
+    files: Final = httpx.URL(files_url)
+    file: Final = files.copy_with(path=f"{files.path}/file-abc123")
+    assert [(sent.request.method, sent.request.url) for sent in route.calls] == [
+        ("POST", files),
+        ("GET", files),
+        ("GET", file),
+        ("GET", file.copy_with(path=f"{file.path}/content")),
+        ("DELETE", file),
+    ]
+    header_name, header_value = auth_header
+    assert [sent.request.headers.get(header_name) for sent in route.calls] == [header_value] * 5
+    assert (created.id, [f.id for f in listed.data], retrieved.status, content.content, deleted.deleted) == (
+        "file-abc123",
+        ["file-abc123"],
+        "processed",
+        b"hi",
+        True,
+    )
+
+
 _TEXT_COMPLETION_BODY: Final = {
     "id": "cmpl-1",
     "object": "text_completion",

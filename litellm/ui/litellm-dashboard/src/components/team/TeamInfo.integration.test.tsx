@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders } from "../../../tests/test-utils";
 import { toast } from "@/lib/toast";
+import { ApiError } from "@/lib/http/client";
 import type { KeyResponse, Team } from "../key_team_helpers/key_list";
 import { MAX_BULK_TEAM_MEMBER_BUDGET_UPDATES } from "./memberBudgetReset";
 import TeamInfoView, { type TeamData } from "./TeamInfo";
@@ -1227,6 +1228,26 @@ describe("TeamInfoView saving a team with masked secret manager credentials", ()
     expect(JSON.stringify(body)).not.toContain("***REDACTED***");
     expect(body.metadata).not.toHaveProperty("secret_manager_settings");
     expect(networking.teamUpdateCall).not.toHaveBeenCalled();
+  });
+
+  it("shows the proxy's reason and keeps the editor open when the patch is rejected", async () => {
+    const user = userEvent.setup({ delay: null });
+    const reason = "Team max_budget (500) exceeds organization's max_budget (100)";
+    const wrapped = `{'error': "${reason}"}`;
+    teamPATCH.mockRejectedValue(new ApiError(wrapped, 400, { error: { message: wrapped } }));
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({ metadata: { secret_manager_settings: { aws_secret_access_key: "***REDACTED***" } } }),
+    );
+
+    renderWithProviders(<TeamInfoView {...props} premiumUser={true} />);
+    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    fireEvent.change(await screen.findByLabelText("Team Name"), { target: { value: "Renamed Team" } });
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(`Failed to update team settings: ${reason}`));
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /save changes/i })).toBeInTheDocument();
   });
 
   it("keeps a team admin on POST /team/update, since the patch route turns them away", async () => {

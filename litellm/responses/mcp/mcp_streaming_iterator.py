@@ -834,9 +834,14 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
         try:
             # Import the core aresponses function that doesn't have MCP logic
             from litellm.responses.main import aresponses  # noqa: TID251  # core call without MCP logic
+            from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
 
             # Make the initial response API call - but avoid the MCP wrapper
-            params: Final[dict[str, object]] = self.original_request_params.copy()
+            params: Final[dict[str, object]] = dict(
+                LiteLLM_Proxy_MCP_Handler.gateway_round_params(self.original_request_params)
+                if self.should_auto_execute
+                else self.original_request_params
+            )
             params["stream"] = True  # Ensure streaming
 
             # Use the pre-fetched all_tools from original_request_params (no re-processing needed)
@@ -1073,10 +1078,13 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
 
                 # Make follow-up call with streaming
                 follow_up_params: Final = self.original_request_params.copy()
+                if self.original_request_params.get("cache_key") is not None:
+                    follow_up_params.pop("cache_key")
                 follow_up_params.update(
                     {
                         "input": follow_up_input,
                         "stream": True,
+                        **LiteLLM_Proxy_MCP_Handler.round_cache_controls(self.original_request_params),
                     }
                 )
             else:

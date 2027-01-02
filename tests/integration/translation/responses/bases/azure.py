@@ -367,7 +367,7 @@ GPT_5_6_SOL_TEST_CASE: Final = TranslationTestCase(
             "output_tokens": 6,
             "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 0, "text_tokens": None},
             "total_tokens": 25,
-            "cost": 0.000196,
+            "cost": 0.000275,
         },
         "user": None,
         "store": True,

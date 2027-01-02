@@ -704,6 +704,26 @@ describe("Budget Reset column", () => {
     expect(screen.getByText("Nov 2, 00:00:00 UTC")).toBeInTheDocument();
   });
 
+  it("shows the window's reset, not the key's own, beside a window budget on a key with a budget_duration", async () => {
+    mockUseKeys.mockReturnValue(
+      keysResult([
+        {
+          ...mockKey,
+          max_budget: null,
+          budget_duration: "30d",
+          budget_reset_at: "2026-11-30T00:00:00Z",
+          budget_limits: [{ budget_duration: "24h", max_budget: 5, reset_at: "2026-11-02T00:00:00Z" }],
+        },
+      ]),
+    );
+
+    renderWithProviders(<VirtualKeysTable />);
+
+    expect(await screen.findByText("· $5 per 24h")).toBeInTheDocument();
+    expect(screen.getByText("Nov 2, 00:00:00 UTC")).toBeInTheDocument();
+    expect(screen.queryByText("Nov 30, 00:00:00 UTC")).not.toBeInTheDocument();
+  });
+
   it("keeps the key budget and its reset when the key also has budget_limits windows", async () => {
     const key = {
       ...mockKey,

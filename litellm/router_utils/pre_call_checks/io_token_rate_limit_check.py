@@ -20,6 +20,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
+from itertools import zip_longest
 from types import MappingProxyType
 from typing import Any, Final
 
@@ -31,9 +32,9 @@ from litellm import token_counter
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_router_logger
 from litellm._uuid import uuid
-from litellm.constants import NO_MAX_TOKENS_TPM_RESERVATION_FRACTION
+from litellm.constants import IMAGE_CALL_TYPES, NO_MAX_TOKENS_TPM_RESERVATION_FRACTION
 from litellm.litellm_core_utils.attempt_settlement import current_attempt_id, release_in_background, released
-from litellm.litellm_core_utils.core_helpers import coerce_token_limit
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, coerce_token_limit
 from litellm.litellm_core_utils.internal_call_metadata import (
     IO_TOKEN_ATTEMPT_KEY,
     IO_TOKEN_RESERVATION_ID_KEY,
@@ -47,10 +48,13 @@ from litellm.litellm_core_utils.token_counter import deployment_openai_model, of
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.redis.stores.router_usage import MAX_INCREMENT, ROUTER_USAGE_TARGET, RouterUsage, UsageCounter
 from litellm.types.router import RouterErrors
+from litellm.types.utils import Usage
 from litellm.utils import get_utc_datetime
 
 _MODEL_INFO_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _STASHED_COUNTER: Final[TypeAdapter[UsageCounter]] = TypeAdapter(UsageCounter)
+_FAILED_ATTEMPT_USAGES: Final = TypeAdapter(tuple[tuple[Usage, float], ...])
+_FAILED_ATTEMPT_DEPLOYMENTS: Final = TypeAdapter(tuple[str | None, ...])
 
 RoutingArgsTTL: Final = 60
 
@@ -348,16 +352,21 @@ def _prompt_tokens_holding_cache_reads(usage: object) -> object:
     return _usage_field(usage, "input_tokens")
 
 
-def cache_read_tokens(kwargs: Mapping[str, object], response_obj: object) -> int:
-    logged: Final = _usage_field(_usage_field(kwargs.get("standard_logging_object"), "metadata"), "usage_object")
-    usage: Final = _readable_openai_shaped_usage(
-        logged if logged is not None else _extract_response_usage(response_obj)
-    )
+def _cache_reads_of(reported_usage: object) -> int:
+    usage: Final = _readable_openai_shaped_usage(reported_usage)
     cached: Final = _cache_reads_every_report_agrees_on(usage)
     prompt_tokens: Final = _prompt_tokens_holding_cache_reads(usage)
     if isinstance(prompt_tokens, int | float) and cached > prompt_tokens:
         return 0
     return cached if _total_holds_the_prompt(usage, prompt_tokens) else 0
+
+
+def cache_read_tokens(kwargs: Mapping[str, object], response_obj: object) -> int:
+    logged: Final = _usage_field(_usage_field(kwargs.get("standard_logging_object"), "metadata"), "usage_object")
+    if logged is None:
+        return _cache_reads_of(_extract_response_usage(response_obj))
+    carried: Final = sum(_cache_reads_of(usage) for usage, _ in _failed_attempts_left_off_this_deployment(kwargs))
+    return max(0, _cache_reads_of(logged) - carried)
 
 
 def _readable_openai_shaped_usage(usage: object) -> object:
@@ -385,6 +394,30 @@ def _total_holds_the_prompt(usage: object, prompt_tokens: object) -> bool:
 
 def _leaves_cache_reads_out(model_info: object) -> bool:
     return _usage_field(model_info, TPM_COUNTS_CACHED_TOKENS_KEY) is False
+
+
+def _counted_when_they_failed(fields: Mapping[str, object]) -> bool:
+    return fields.get("call_type") in IMAGE_CALL_TYPES
+
+
+def _failed_attempts_left_off_this_deployment(kwargs: object) -> tuple[tuple[Usage, float], ...]:
+    fields: Final = as_str_mapping(kwargs) or {}
+    carried: Final = _FAILED_ATTEMPT_USAGES.validate_python(fields.get("failed_attempts_billed_on_success", ()))
+    if _counted_when_they_failed(fields):
+        return carried
+    served_by: Final = _FAILED_ATTEMPT_DEPLOYMENTS.validate_python(
+        fields.get("failed_attempt_deployments_billed_on_success", ())
+    )
+    counting: Final = _usage_field(fields.get("standard_logging_object"), "model_id")
+    return tuple(
+        attempt
+        for attempt, deployment in zip_longest(carried, served_by[: len(carried)])
+        if attempt is not None and (deployment is None or deployment != str(counting))
+    )
+
+
+def failed_attempt_tokens_left_off_this_deployment(kwargs: object) -> int:
+    return sum(usage.total_tokens for usage, _ in _failed_attempts_left_off_this_deployment(kwargs))
 
 
 def deployment_tpm_tokens(kwargs: Mapping[str, object], response_obj: object, total_tokens: int) -> int:

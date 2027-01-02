@@ -48,7 +48,7 @@ class BaseLLMException(Exception):
     def __init__(
         self,
         status_code: int,
-        message: str,
+        message: str | bytes,
         headers: dict | httpx.Headers | None = None,
         request: httpx.Request | None = None,
         response: httpx.Response | None = None,
@@ -57,7 +57,9 @@ class BaseLLMException(Exception):
     ):
         self.status_code = status_code
         self.status_code_is_synthesized = status_code_is_synthesized
-        self.message: str = message
+        self.message: str = (
+            message.decode("utf-8", errors="replace") if isinstance(message, (bytes, bytearray)) else message
+        )
         self.headers = headers
         if request:
             self.request = request
@@ -392,6 +394,20 @@ class BaseConfig(ABC):
         litellm_params: Mapping[str, object],
     ) -> Mapping[str, object]:
         return extra_body
+
+    def merge_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        request: Mapping[str, object],
+        model: str,
+        litellm_params: Mapping[str, object],
+    ) -> dict[str, object]:  # mutable-ok: the merged body is the dict the HTTP handler signs and sends
+        return {
+            **request,
+            **self.transform_extra_body(
+                extra_body=extra_body, request=request, model=model, litellm_params=litellm_params
+            ),
+        }
 
     def sign_request(
         self,

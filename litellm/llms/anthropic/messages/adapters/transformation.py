@@ -1720,8 +1720,8 @@ class LiteLLMAnthropicMessagesAdapter:
         Bedrock Converse takes the tier in ``output_config`` with or without a ``thinking`` block, so
         it travels on its own instead of only alongside ``thinking``. ``format`` stays behind, since
         ``_translate_output_format_to_openai`` carries it as ``response_format``. Without ``thinking``
-        only ``effort`` goes, since the other keys (``task_budget``) never reached Converse there and
-        it rejects them, and only through the ``bedrock`` provider, since an ARN-named model on another
+        only ``effort`` goes and the other keys (``task_budget``) stay behind, and only through the
+        ``bedrock`` provider, since an ARN-named model on another
         (``litellm_proxy``) never got it there. It also goes only when ``translate_bare_output_effort``
         says the deployment pins no ``reasoning_effort``, since that pin outranks a bare client effort
         here as on every other target.

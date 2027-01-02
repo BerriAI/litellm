@@ -210,6 +210,7 @@ def test_chat_forwards_user_to_the_orchestrator():
     ("param", "rejected", "accepted"),
     [
         ("n", 2, 1),
+        ("n", [1], 1),
         ("frequency_penalty", 0.5, 0),
         ("presence_penalty", 0.5, 0),
         ("logprobs", True, False),
