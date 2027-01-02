@@ -18239,3 +18239,29 @@ async def test_authorization_url_keeps_scopes_for_the_admitted_caller_and_not_th
     assert looked_up == ["key-user-1"]
     assert endpoints.decode_state_hash(sealed)["scope_user_id"] == "key-user-1"
 
+
+@pytest.mark.asyncio
+async def test_authorization_url_starts_for_a_server_the_route_admitted_that_is_not_in_the_callers_grants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A temporary server an admin is still setting up is admitted by the route but appears in no grant list."""
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    redis: Final = _SingleUseAsyncRedis()
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", redis)
+
+    started: Final = await endpoints.upstream_authorization_url(
+        _callback_request_with_cookies(),
+        _authorization_url_server(),
+        "stored-client",
+        "https://proxy.example.com/app/callback",
+        "app-state-bound-to-its-browser-session",
+        "c" * 43,
+        _authorization_url_caller(monkeypatch, "admin-user", allowed=False),
+    )
+
+    assert started.url.startswith("https://idp.example.com/authorize?")
+    assert len(redis.store) == 1
+

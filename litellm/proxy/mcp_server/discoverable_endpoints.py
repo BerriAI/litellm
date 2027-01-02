@@ -1537,7 +1537,15 @@ async def upstream_authorization_url(
             "error_description": "this credential cannot start an OAuth sign-in for this MCP server",
         },
     )
-    if not caller.user_id or not await can_store_oauth_credential(request, caller, mcp_server.server_id):
+    # The route admitted the caller to this server. A server that seals the person into the flow also
+    # needs the caller to be allowed to store that person's credential, as the browser route requires.
+    binding: Final = mcp_server.oauth_identity_binding
+    seals_the_person: Final = (binding is not None and binding.mode == "enforce") or (
+        mcp_server.is_dcr_bridge and mcp_server.is_oauth_delegate
+    )
+    if not caller.user_id or (
+        seals_the_person and not await can_store_oauth_credential(request, caller, mcp_server.server_id)
+    ):
         raise denied
     started: Final = await _start_upstream_authorization(
         request=request,
