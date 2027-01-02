@@ -23,6 +23,19 @@ if TYPE_CHECKING:
     from litellm.router_rust.invoke.endpoints import EndpointCore, Plan
     from litellm.router_utils.client_initalization_utils import MaxParallelRequestsLimit
 
+_ACTIVE_LIMITS_BY_CACHE: Final[
+    weakref.WeakKeyDictionary[object, weakref.WeakValueDictionary[str, "MaxParallelRequestsLimit"]]
+] = weakref.WeakKeyDictionary()
+
+
+def _active_limits_for(cache: object) -> weakref.WeakValueDictionary[str, "MaxParallelRequestsLimit"]:
+    limits: Final = _ACTIVE_LIMITS_BY_CACHE.get(cache)
+    if limits is not None:
+        return limits
+    created: Final = weakref.WeakValueDictionary[str, "MaxParallelRequestsLimit"]()
+    _ACTIVE_LIMITS_BY_CACHE[cache] = created
+    return created
+
 # The attempt helpers that run inside `_deployment_slot` (`_acompletion` holds the same slot
 # itself). Sync helpers, rerank, moderation and the search helper hold none.
 _SLOTTED_KINDS: Final = frozenset(
@@ -64,16 +77,32 @@ def _slot_counter(
     )
     model_group: Final = str(deployment.get("model_name", ""))
     cached: Final[object] = cache.get_cache(key=key, local_only=True, parent_otel_span=span)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportArgumentType]  # the cache holds untyped values
-    if isinstance(cached, MaxParallelRequestsLimit):
-        cached.max_parallel_requests = calculated or None
-        cached.model_group = model_group
-        return cached
+    active_limits: Final = _active_limits_for(cache)
+    existing: Final = cached if isinstance(cached, MaxParallelRequestsLimit) else active_limits.get(key)
+    if existing is not None:
+        existing.max_parallel_requests = calculated or None
+        existing.model_group = model_group
+        active_limits[key] = existing
+        if cached is None:
+            cache.set_cache(  # pyright: ignore[reportUnknownMemberType]  # the routing cache
+                key=key,
+                value=existing,
+                local_only=True,
+                ttl=float("inf"),
+            )
+        return existing
     if not calculated:
         return None
     limit: Final = MaxParallelRequestsLimit(
         max_parallel_requests=calculated, model_id=str(model_id), model_group=model_group
     )
-    cache.set_cache(key=key, value=limit, local_only=True)  # pyright: ignore[reportUnknownMemberType]  # the routing cache
+    active_limits[key] = limit
+    cache.set_cache(  # pyright: ignore[reportUnknownMemberType]  # the routing cache
+        key=key,
+        value=limit,
+        local_only=True,
+        ttl=float("inf"),
+    )
     return limit
 
 
