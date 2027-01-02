@@ -75,6 +75,8 @@ from litellm.llms.anthropic.messages.stream_assembly import (
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     MessageTextSlot,
+    effective_skip_system_message_for_guardrail,
+    effective_skip_tool_message_for_guardrail,
     message_speech_styles,
     stream_item_field,
     with_speech_style,
@@ -88,6 +90,7 @@ from litellm.proxy.guardrails.anthropic_sse import (
     has_unreadable_json_event,
     is_anthropic_sse_stream,
 )
+from litellm.proxy.guardrails.latest_role_message import call_reasoning_text_indices, latest_role_text_indices
 from litellm.types.guardrails import (
     GuardrailEventHooks,
     LitellmParams,
@@ -300,6 +303,14 @@ def _held_text_chunk(
     ]
     if template is not None and choices:
         yield ModelResponseStream(id=template.id, model=template.model, created=template.created, choices=choices)
+
+
+def _call_type_of(logging_obj: object) -> str | None:
+    """The call type of a request's logging object, or None for a caller that passes something else, such as the
+    proxy's own logging object."""
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    return logging_obj.call_type if isinstance(logging_obj, Logging) else None
 
 
 def _answered_from_cache(request_data: Mapping[str, object]) -> bool:
@@ -755,6 +766,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         presidio_entities_deny_list: list[PiiEntityType | str] | None = None,
         presidio_analyze_chunk_size_bytes: int | None = None,
         mask_tool_calls: bool = False,
+        experimental_use_latest_role_message_only: bool | None = False,
         _callback_role: Literal["scan", "restore"] | None = None,
         **kwargs,
     ):
@@ -771,6 +783,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self.output_parse_pii = output_parse_pii or False
         self.apply_to_output = apply_to_output
         self.mask_tool_calls: Final = mask_tool_calls
+        self.experimental_use_latest_role_message_only: bool | None = experimental_use_latest_role_message_only
         self._callback_role = _callback_role
 
         # When output_parse_pii or apply_to_output is enabled, the guardrail must
@@ -2486,9 +2499,28 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             return {**inputs, "texts": [self._unmask_pii_text(text, pii_tokens, reused) for text in texts]}
 
         masker: Final = self._pii_masker(self.output_parse_pii, None, request_data)
-        scanned: Final[GenericGuardrailAPIInputs] = {**inputs, "texts": [await masker.text(text) for text in texts]}
+        latest_user_texts: Final = (
+            self._latest_user_text_indices(
+                inputs,
+                cast("Mapping[str, object] | None", request_data),  # cast-ok: apply_guardrail's request_data is untyped
+                _call_type_of(logging_obj),
+            )
+            if input_type == "request"
+            else None
+        )
+        scanned: Final[GenericGuardrailAPIInputs] = {
+            **inputs,
+            "texts": [
+                await masker.text(text) if latest_user_texts is None or index in latest_user_texts else text
+                for index, text in enumerate(texts)
+            ],
+        }
         tool_calls: Final = inputs.get("tool_calls")
-        masks_tool_calls: Final = bool(self.pii_entities_config) if input_type == "request" else self.mask_tool_calls
+        masks_tool_calls: Final = (
+            bool(self.pii_entities_config) and latest_user_texts is None
+            if input_type == "request"
+            else self.mask_tool_calls
+        )
         if not masks_tool_calls or not tool_calls:
             return scanned
         scanned_tool_calls: Final = [await _processed_tool_call(call, masker.json) for call in tool_calls]
@@ -2498,6 +2530,55 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 list[ChatCompletionToolCallChunk], scanned_tool_calls
             ),
         }
+
+    def _latest_user_text_indices(
+        self,
+        inputs: "GenericGuardrailAPIInputs",
+        request_data: Mapping[str, object] | None,
+        call_type: str | None,
+    ) -> frozenset[int] | None:
+        """Positions in ``inputs["texts"]`` that come from the latest user message.
+
+        Returns None, meaning scan every text, when ``experimental_use_latest_role_message_only``
+        is off or the texts cannot be matched to ``inputs["structured_messages"]`` message by
+        message. Returns an empty set, meaning scan nothing as the Bedrock guardrail does, when the
+        request has no user message or the latest one has no text. A user message with an empty
+        content list, which is how a Responses reasoning item without text arrives, is never the
+        latest one. The request's ``input`` list decides which texts are Responses reasoning only
+        when ``call_type`` is a Responses call.
+        """
+        if self.experimental_use_latest_role_message_only is not True:
+            return None
+        texts: Final = inputs.get("texts", [])
+        messages: Final = [
+            message
+            for message in inputs.get("structured_messages") or []
+            if not (stream_item_field(message, "role") == "user" and stream_item_field(message, "content") == [])
+        ]
+        if messages and not any(stream_item_field(message, "role") == "user" for message in messages):
+            verbose_proxy_logger.debug("Presidio: no user message in the request, skipping the input scan")
+            return frozenset()
+        indices: Final = latest_role_text_indices(
+            texts,
+            messages,
+            call_reasoning_text_indices(
+                texts,
+                request_data or {},
+                call_type,
+                skip_system=effective_skip_system_message_for_guardrail(self),
+                skip_tool=effective_skip_tool_message_for_guardrail(self),
+            ),
+            roles=("user",),
+        )
+        if indices is None:
+            verbose_proxy_logger.debug(
+                "Presidio: cannot tell which texts are the latest user message, scanning every text instead"
+            )
+            return None
+        if not any(texts[index].strip() for index in indices):
+            verbose_proxy_logger.debug("Presidio: the latest user message has no text, skipping the input scan")
+            return frozenset()
+        return indices
 
     def supports_scan_tool_descriptions_as_text(self) -> bool:
         return True

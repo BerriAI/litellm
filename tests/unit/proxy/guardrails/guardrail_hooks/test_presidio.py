@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
 from itertools import chain
-from typing import Final, Literal
+from typing import Final, Literal, cast
 from unittest.mock import MagicMock, patch
 
 import aiohttp
@@ -47,6 +47,7 @@ from litellm.proxy.guardrails.guardrail_hooks.presidio import (
 )
 from litellm.proxy.guardrails.guardrail_initializers import initialize_presidio
 from litellm.proxy.policy_engine.pipeline_executor import UndeliverableStreamRewrite
+from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import LitellmParams, Mode, PiiAction, PiiEntityType
 from litellm.types.llms.openai import (
     BaseLiteLLMOpenAIResponseObject,
@@ -8112,3 +8113,346 @@ async def test_logging_hook_masks_pii_in_speech_metadata_style_but_keeps_the_spe
         )
 
     assert logged["messages"] == _SPEECH_STYLE_MASKED_MESSAGES
+
+
+_LATEST_ONLY_CARD_PATTERN: Final = re.compile(re.escape(_CARD_NUMBER))
+
+
+@asynccontextmanager
+async def _latest_only_guardrail(
+    action: PiiAction, *, latest_only: bool = True
+) -> AsyncIterator[tuple[OPTIONAL_PresidioPIIMasking, list[str]]]:
+    analyzed: Final[list[str]] = []
+    app: Final = _regex_presidio_app(PiiEntityType.CREDIT_CARD, _LATEST_ONLY_CARD_PATTERN)
+
+    @web.middleware
+    async def record(request: web.Request, handler):
+        if request.path == "/analyze":
+            analyzed.append(_ANALYZE_REQUEST.validate_json(await request.read()).get("text") or "")
+        return await handler(request)
+
+    app.middlewares.append(record)
+    async with TestServer(app) as server:
+        params: Final = LitellmParams(
+            guardrail="presidio",
+            mode="pre_call",
+            presidio_filter_scope="input",
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.CREDIT_CARD: action},
+            experimental_use_latest_role_message_only=latest_only,
+        )
+        callback: Final = initialize_presidio(params, {"guardrail_name": "latest-only"})[0]
+        assert isinstance(callback, OPTIONAL_PresidioPIIMasking)
+        try:
+            yield callback, analyzed
+        finally:
+            await callback._close_http_session()
+
+
+def _logging_obj_for(call_type: str) -> Logging:
+    return Logging(
+        model="gpt-4o",
+        messages=[],
+        stream=False,
+        call_type=call_type,
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id=f"latest-only-{call_type}",
+        function_id=f"latest-only-{call_type}",
+    )
+
+
+def _chat_history(older: str, latest: str) -> dict[str, object]:
+    return {
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": older},
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": latest},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_latest_role_message_only_masks_only_the_latest_user_message_on_chat() -> None:
+    data: Final = _chat_history(f"old card {_CARD_NUMBER}", f"new card {_CARD_NUMBER}")
+    async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
+        await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail)
+
+    assert analyzed == [f"new card {_CARD_NUMBER}"]
+    assert [message["content"] for message in data["messages"]] == [
+        "You are a helpful assistant.",
+        f"old card {_CARD_NUMBER}",
+        "Noted.",
+        "new card <CREDIT_CARD>",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_latest_role_message_only_off_still_masks_the_whole_history() -> None:
+    data: Final = _chat_history(f"old card {_CARD_NUMBER}", f"new card {_CARD_NUMBER}")
+    async with _latest_only_guardrail(PiiAction.MASK, latest_only=False) as (guardrail, analyzed):
+        await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail)
+
+    assert sorted(analyzed) == sorted(
+        ["You are a helpful assistant.", f"old card {_CARD_NUMBER}", "Noted.", f"new card {_CARD_NUMBER}"]
+    )
+    assert [message["content"] for message in data["messages"]][1::2] == [
+        "old card <CREDIT_CARD>",
+        "new card <CREDIT_CARD>",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_latest_role_message_only_blocks_on_the_latest_message_and_ignores_older_history() -> None:
+    async with _latest_only_guardrail(PiiAction.BLOCK) as (guardrail, analyzed):
+        await OpenAIChatCompletionsHandler().process_input_messages(
+            _chat_history(f"old card {_CARD_NUMBER}", "what is the weather"), guardrail
+        )
+        assert analyzed == ["what is the weather"]
+        with pytest.raises(BlockedPiiEntityError):
+            await OpenAIChatCompletionsHandler().process_input_messages(
+                _chat_history("what is the weather", f"new card {_CARD_NUMBER}"), guardrail
+            )
+
+
+@pytest.mark.asyncio
+async def test_latest_role_message_only_skips_tool_results_after_the_latest_user_message_on_messages() -> None:
+    data: Final = {
+        "model": "claude",
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": f"old card {_CARD_NUMBER}"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "Noted."}]},
+            {"role": "user", "content": [{"type": "text", "text": f"read my notes, card {_CARD_NUMBER}"}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "read", "input": {}}]},
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": f"notes {_CARD_NUMBER}"}],
+            },
+        ],
+    }
+    async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
+        await AnthropicMessagesHandler().process_input_messages(data, guardrail)
+
+    assert analyzed == [f"read my notes, card {_CARD_NUMBER}"]
+    assert data["messages"][0]["content"][0]["text"] == f"old card {_CARD_NUMBER}"
+    assert data["messages"][2]["content"][0]["text"] == "read my notes, card <CREDIT_CARD>"
+    assert data["messages"][4]["content"][0]["content"] == f"notes {_CARD_NUMBER}"
+
+
+@pytest.mark.asyncio
+async def test_latest_role_message_only_masks_the_latest_prompt_when_message_boundaries_shift_on_messages() -> None:
+    data: Final = {
+        "model": "claude",
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "part one"}, {"type": "text", "text": "two"}]},
+            {"role": "user", "content": [{"type": "text", "text": f"new card {_CARD_NUMBER}"}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "search", "input": {}}]},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": [
+                            {
+                                "type": "search_result",
+                                "source": "https://example.com",
+                                "title": "result",
+                                "content": [{"type": "text", "text": "found"}],
+                            }
+                        ],
+                    }
+                ],
+            },
+        ],
+    }
+    async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
+        await AnthropicMessagesHandler().process_input_messages(data, guardrail)
+
+    assert f"new card {_CARD_NUMBER}" in analyzed, analyzed
+    assert data["messages"][2]["content"][0]["text"] == "new card <CREDIT_CARD>"
+
+
+@pytest.mark.asyncio
+async def test_latest_role_message_only_skips_a_responses_reasoning_item_after_the_latest_prompt() -> None:
+    data: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {"role": "user", "content": f"card {_CARD_NUMBER}"},
+            {
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": "think"}],
+            },
+            {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "tool output"},
+        ],
+    }
+    async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
+        await OpenAIResponsesHandler().process_input_messages(data, guardrail, _logging_obj_for("aresponses"))
+
+    assert analyzed == [f"card {_CARD_NUMBER}"]
+    assert data["input"][0]["content"] == "card <CREDIT_CARD>"
+
+
+@pytest.mark.parametrize(
+    "reasoning",
+    [
+        {"type": "reasoning", "id": "rs_1", "summary": [], "content": []},
+        {"type": "reasoning", "id": "rs_1", "summary": [], "content": [], "encrypted_content": "gAAAAB"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_latest_role_message_only_scans_the_latest_prompt_before_a_reasoning_item_without_text(
+    reasoning: dict[str, object],
+) -> None:
+    data: Final = {
+        "model": "gpt-5-mini",
+        "input": [
+            {"role": "user", "content": f"card {_CARD_NUMBER}"},
+            reasoning,
+            {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "tool output"},
+        ],
+    }
+    async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
+        await OpenAIResponsesHandler().process_input_messages(data, guardrail, _logging_obj_for("aresponses"))
+
+    assert analyzed == [f"card {_CARD_NUMBER}"]
+    assert data["input"][0]["content"] == "card <CREDIT_CARD>"
+
+
+@pytest.mark.parametrize(
+    "latest_content",
+    [[{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}], "", "  "],
+)
+@pytest.mark.asyncio
+async def test_latest_role_message_only_scans_nothing_when_the_latest_user_message_has_no_text(
+    latest_content: object,
+) -> None:
+    data: Final = {
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "user", "content": f"my card {_CARD_NUMBER}"},
+            {"role": "user", "content": latest_content},
+        ],
+    }
+    async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
+        await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail, _logging_obj_for("acompletion"))
+
+    assert analyzed == []
+    assert data["messages"][0]["content"] == f"my card {_CARD_NUMBER}"
+
+
+def _chat_history_with_an_input_list_that_marks_the_latest_prompt_as_reasoning() -> dict[str, object]:
+    return {
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": f"new card {_CARD_NUMBER}"},
+        ],
+        "input": [{"content": "x"}, {"content": "y"}, {"type": "reasoning", "content": "z"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_latest_role_message_only_ignores_an_input_list_sent_to_chat_completions() -> None:
+    data: Final = _chat_history_with_an_input_list_that_marks_the_latest_prompt_as_reasoning()
+    async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
+        await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail, _logging_obj_for("acompletion"))
+
+    assert analyzed == [f"new card {_CARD_NUMBER}"]
+    assert data["messages"][2]["content"] == "new card <CREDIT_CARD>"
+
+
+@pytest.mark.asyncio
+async def test_latest_role_message_only_scans_every_text_when_an_input_list_comes_with_no_call_type() -> None:
+    data: Final = _chat_history_with_an_input_list_that_marks_the_latest_prompt_as_reasoning()
+    async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
+        await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail)
+
+    assert sorted(analyzed) == sorted(["hello", "Noted.", f"new card {_CARD_NUMBER}"])
+    assert data["messages"][2]["content"] == "new card <CREDIT_CARD>"
+
+
+@pytest.mark.parametrize("latest_only", [False, True])
+@pytest.mark.asyncio
+async def test_apply_guardrail_masks_text_from_a_caller_that_passes_the_proxy_logging_object(latest_only: bool) -> None:
+    async with _latest_only_guardrail(PiiAction.MASK, latest_only=latest_only) as (guardrail, analyzed):
+        result: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [f"my card is {_CARD_NUMBER}"]},
+            request_data={},
+            input_type="request",
+            logging_obj=cast(  # cast-ok: the policy test endpoint passes the proxy's logging object here
+                Logging, ProxyLogging(user_api_key_cache=DualCache())
+            ),
+        )
+
+    assert analyzed == [f"my card is {_CARD_NUMBER}"]
+    assert result["texts"] == ["my card is <CREDIT_CARD>"]
+
+
+@pytest.mark.asyncio
+async def test_latest_role_message_only_leaves_a_history_tool_call_unmasked() -> None:
+    data: Final = _chat_request_with_a_history_tool_call({"card": _CARD_NUMBER})
+    async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
+        await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail)
+
+    assert analyzed == ["thanks"]
+    assert json.loads(data["messages"][1]["tool_calls"][0]["function"]["arguments"]) == {"card": _CARD_NUMBER}
+
+
+@pytest.mark.asyncio
+async def test_latest_role_message_only_scans_nothing_when_there_is_no_user_message() -> None:
+    data: Final = {
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "system", "content": f"system card {_CARD_NUMBER}"},
+            {"role": "assistant", "content": f"assistant card {_CARD_NUMBER}"},
+        ],
+    }
+    async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
+        await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail)
+
+    assert analyzed == []
+    assert [message["content"] for message in data["messages"]] == [
+        f"system card {_CARD_NUMBER}",
+        f"assistant card {_CARD_NUMBER}",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_latest_role_message_only_scans_every_text_when_texts_do_not_line_up_with_messages() -> None:
+    async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
+        result: Final = await guardrail.apply_guardrail(
+            inputs={
+                "texts": [f"first {_CARD_NUMBER}", f"second {_CARD_NUMBER}"],
+                "structured_messages": [{"role": "user", "content": f"first {_CARD_NUMBER}"}],
+            },
+            request_data={},
+            input_type="request",
+        )
+
+    assert analyzed == [f"first {_CARD_NUMBER}", f"second {_CARD_NUMBER}"]
+    assert result["texts"] == ["first <CREDIT_CARD>", "second <CREDIT_CARD>"]
+
+
+@pytest.mark.asyncio
+async def test_latest_role_message_only_does_not_change_response_scanning() -> None:
+    async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
+        result: Final = await guardrail.apply_guardrail(
+            inputs={
+                "texts": [f"first {_CARD_NUMBER}", f"second {_CARD_NUMBER}"],
+                "structured_messages": [{"role": "user", "content": "hi"}],
+            },
+            request_data={},
+            input_type="response",
+        )
+
+    assert analyzed == [f"first {_CARD_NUMBER}", f"second {_CARD_NUMBER}"]
+    assert result["texts"] == ["first <CREDIT_CARD>", "second <CREDIT_CARD>"]
