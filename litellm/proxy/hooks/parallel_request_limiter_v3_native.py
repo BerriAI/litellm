@@ -704,9 +704,7 @@ async def _lookups(
     data: Mapping[str, object],
     ctx: CallContext[object],
 ) -> tuple[Mapping[str, object], PTUTeamCeiling | None]:
-    from litellm.proxy.auth.auth_utils import (
-        _get_deployment_default_limit,  # pyright: ignore[reportPrivateUsage]  # the key's per-model default comes from the router's deployments
-    )
+    from litellm.proxy.auth.auth_utils import deployment_default_limits
     from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
     from litellm.proxy.hooks.parallel_request_limiter_v3 import (
         dynamic_rate_limiter_covers,
@@ -749,13 +747,7 @@ async def _lookups(
     return {
         "candidates": list(candidates),
         "groups": groups,
-        "deployment_limits": {
-            group: {
-                "rpm": _get_deployment_default_limit(group, "default_api_key_rpm_limit"),
-                "tpm": _get_deployment_default_limit(group, "default_api_key_tpm_limit"),
-            }
-            for group in resolved
-        },
+        "deployment_limits": {group: deployment_default_limits(group) for group in resolved},
         "borrows": "team" in borrowers,
         "borrows_key": "key" in borrowers,
         "dynamic_covered": [group for group in resolved if borrowers and dynamic_rate_limiter_covers(group)],

@@ -3923,6 +3923,21 @@ def _make_deployment_dict(model_name: str, tpm: Optional[int] = None, rpm: Optio
 _ROUTER_PATCH = "litellm.proxy.proxy_server.llm_router"
 
 
+def test_deployment_defaults_use_independent_minima_and_refresh_together() -> None:
+    from litellm.proxy.auth.auth_utils import deployment_default_limits
+
+    with patch(_ROUTER_PATCH) as router:
+        deployments = router.registry.return_value.deployments
+        deployments.side_effect = (
+            [_make_deployment_dict("target", rpm=4, tpm=1000), _make_deployment_dict("target", rpm=1, tpm=2000)],
+            [_make_deployment_dict("target", tpm=3000)],
+            None,
+        )
+        assert deployment_default_limits("target") == {"rpm": 1, "tpm": 1000}
+        assert deployment_default_limits("target") == {"rpm": None, "tpm": 3000}
+        assert deployment_default_limits("target") == {"rpm": None, "tpm": None}
+
+
 class TestDeploymentDefaultRpmLimit:
     """Tests for deployment default_api_key_rpm_limit fallback in get_key_model_rpm_limit."""
 

@@ -2562,22 +2562,14 @@ def bytes_to_mb(bytes_value: int):
 
 
 # helpers used by parallel request limiter to handle model rpm/tpm limits for a given api key
-def _get_deployment_default_limit(model_name: str, field: str) -> int | None:
-    """
-    Return the minimum value of `field` across all deployments for model_name,
-    or None if no deployment has the field set.
-
-    When multiple deployments share the same model name, taking the minimum is
-    the safest choice for load-balanced setups: it ensures no deployment is
-    over-consumed regardless of which one actually serves a given request.
-    """
+def _default_limit_deployments(model_name: str) -> Sequence[DeploymentTypedDict]:
     from litellm.proxy.proxy_server import llm_router
 
-    if llm_router is None:
-        return None
-    deployments: Final = llm_router.registry().deployments(model_name)
-    if not deployments:
-        return None
+    return () if llm_router is None else llm_router.registry().deployments(model_name) or ()
+
+
+def _minimum_deployment_limit(deployments: Sequence[DeploymentTypedDict], field: str) -> int | None:
+    """Any deployment can serve the request, so use the strictest configured limit for each field."""
     limits: Final[list[int]] = []
     for deployment in deployments:
         raw = deployment.get("litellm_params", {}).get(field)
@@ -2590,12 +2582,20 @@ def _get_deployment_default_limit(model_name: str, field: str) -> int | None:
     return min(limits) if limits else None
 
 
+def deployment_default_limits(model_name: str) -> Mapping[str, int | None]:
+    deployments: Final = _default_limit_deployments(model_name)
+    return {
+        "rpm": _minimum_deployment_limit(deployments, "default_api_key_rpm_limit"),
+        "tpm": _minimum_deployment_limit(deployments, "default_api_key_tpm_limit"),
+    }
+
+
 def _get_deployment_default_rpm_limit(model_name: str) -> int | None:
-    return _get_deployment_default_limit(model_name, "default_api_key_rpm_limit")
+    return _minimum_deployment_limit(_default_limit_deployments(model_name), "default_api_key_rpm_limit")
 
 
 def _get_deployment_default_tpm_limit(model_name: str) -> int | None:
-    return _get_deployment_default_limit(model_name, "default_api_key_tpm_limit")
+    return _minimum_deployment_limit(_default_limit_deployments(model_name), "default_api_key_tpm_limit")
 
 
 def get_key_own_model_rate_limit(
