@@ -1,9 +1,9 @@
 "use client";
 
-import ClaudeCodePluginsPanel from "./_components/ClaudeCodePluginsPanel";
+import SkillsLeaderboard from "./_components/SkillsLeaderboard";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 
 export default function Skills() {
   const { accessToken, userRole, isViewOnly } = useAuthorized();
-  return <ClaudeCodePluginsPanel accessToken={accessToken} userRole={userRole} isViewOnly={isViewOnly} />;
+  return <SkillsLeaderboard accessToken={accessToken} userRole={userRole} isViewOnly={isViewOnly} />;
 }

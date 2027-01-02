@@ -80,3 +80,12 @@ unzip -q "$skill_tmp/skill.zip" -d "$skill_tmp/skill"
 DISABLE_TELEMETRY=1 INSTALL_INTERNAL_SKILLS=1 npx --yes ${skillsPackage} add "$skill_tmp/skill" -a ${options.agent} --copy --yes${scope}
 LITELLM_SKILL`;
 }
+
+export function buildPublicHubInstallCommand(gatewayUrl: string, skillName?: string): string | null {
+  const gateway = parseUrl(gatewayUrl);
+  if (!gateway || gateway.search || gateway.hash) return null;
+  const skill = skillName ? ` --skill ${shellQuote(skillName)}` : "";
+  return `DISABLE_TELEMETRY=1 npx ${skillsPackage} add ${shellQuote(gateway.href.replace(/\/+$/, ""))}${skill}`;
+}
+
+export const publicSkillCount = (index: unknown): number => publicIndexSchema.safeParse(index).data?.skills.length ?? 0;
