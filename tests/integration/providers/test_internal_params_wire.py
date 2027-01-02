@@ -598,6 +598,7 @@ CHAT_ROUTES: Final = MappingProxyType(
             streams=False,
         ),
         "gradient_ai": Route("gradient_ai/wire-model"),
+        "litellm_agent": Route("litellm_agent/openai/wire-model"),
         "litellm_proxy": Route("litellm_proxy/wire-model", protocol_fields=frozenset(VECTOR_STORE_ROUTING_SEEDS)),
         "nlp_cloud": Route("nlp_cloud/chatdolphin", base_suffix="/"),
         "predibase": Route("predibase/wire-model", MappingProxyType({**SYNTHETIC_KEY, "predibase_tenant_id": "wire"})),

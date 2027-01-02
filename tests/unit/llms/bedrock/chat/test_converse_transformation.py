@@ -40,14 +40,22 @@ from litellm.llms.anthropic.chat.transformation import (
     NATIVE_OUTPUT_MAX_OPTIONAL_PARAMETERS,
     NATIVE_OUTPUT_MAX_UNION_PARAMETERS,
 )
+from litellm.llms.bedrock.application_inference_profile import remember_budget_thinking_rejection
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 from litellm.llms.bedrock.common_utils import BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES, BedrockError, BedrockModelInfo
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.proxy.spend_tracking.spend_tracking_utils import _truncated_for_db
 from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, ContentBlock, ConverseTokenUsageBlock, RequestObject
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponseStream
-from tests.unit.conftest import NativeStructuredOutputKey, remove_cost_map_field, write_cost_map_field
+from tests.unit.conftest import (
+    BEDROCK_TTL_PROBE,
+    ONE_HOUR_CACHE_WRITE_PRICE,
+    NativeStructuredOutputKey,
+    remove_cost_map_field,
+    write_cost_map_field,
+)
 from tests.unit.llms.bedrock.passthrough.guardrail_translation.test_handler import _build_event_stream_frame
 
 
@@ -3285,6 +3293,308 @@ async def test_transform_request_replays_redacted_thinking_only_to_claude(
         if replays_redacted
         else [{"text": "hello"}],
     }
+
+
+def _jws_segment(claims: Mapping[str, object]) -> str:
+    return base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+
+
+def _signed_reasoning_signature(provider: str) -> str:
+    certificate: Final = f"{_jws_segment({'alg': 'ES256'})}.{_jws_segment({'providers': [provider]})}.c2ln"
+    header: Final = _jws_segment({"alg": "ES256", "certificate": certificate})
+    return f"rsn_{header}.{_jws_segment({'ciphertext': 'x'})}.c2ln"
+
+
+def _signed_redacted_content(provider: str) -> str:
+    return base64.b64encode(_signed_reasoning_signature(provider).encode()).decode()
+
+
+# Synthetic stand-ins shaped like the redactedContent GPT, Ergo and Grok returned on Converse in us-east-1 on
+# 2026-12-03 and 2026-12-04: base64 of "rsn_" and a JWS whose signer certificate lists providers ["oai"] on GPT,
+# ["amazon"] on Ergo and ["xai"] on Grok
+_GPT_REDACTED_CONTENT: Final = _signed_redacted_content("oai")
+_ERGO_REDACTED_CONTENT: Final = _signed_redacted_content("amazon")
+_GROK_REDACTED_CONTENT: Final = _signed_redacted_content("xai")
+_UNSIGNED_RSN_REDACTED_CONTENT: Final = base64.b64encode(b"rsn_" + base64.b64encode(b"no signer")).decode()
+# Grok 4.6 also returned its reasoning as reasoningText signed with that same unwrapped "rsn_" JWS (us-east-1, 2026-12-04)
+_GROK_REASONING_SIGNATURE: Final = _signed_reasoning_signature("xai")
+_GPT_REASONING_SIGNATURE: Final = _signed_reasoning_signature("oai")
+_UNSIGNED_RSN_REASONING_SIGNATURE: Final = "rsn_" + base64.b64encode(b"no signer").decode()
+_CUT_GROK_REASONING_SIGNATURE: Final = _truncated_for_db(f"{_GROK_REASONING_SIGNATURE}{'A' * 6000}", 4000)
+_GROK_SIGNER_INFO: Final = {"model_info": {"bedrock_converse_reasoning_signer": "xai"}}
+_GPT_SIGNER_INFO: Final = {"model_info": {"bedrock_converse_reasoning_signer": "oai"}}
+_CLAUDE_REASONING_SIGNATURE: Final = "ErUBCkYIBxgCIkB0"
+_CLAUDE_REDACTED_CONTENT: Final = base64.b64encode(
+    b"EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIwxtE3rAFBa8cr3qpP"
+).decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    "model, litellm_params, redacted_content, replays_redacted",
+    [
+        ("openai.gpt-6-luna", {}, _GPT_REDACTED_CONTENT, True),
+        ("us.openai.gpt-5.6-luna", {}, _GPT_REDACTED_CONTENT, True),
+        ("converse/global.openai.gpt-6-sol", {}, _GPT_REDACTED_CONTENT, True),
+        ("us.openai.gpt-6.1-sol", {}, _GPT_REDACTED_CONTENT, True),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "openai.gpt-6-luna"}, _GPT_REDACTED_CONTENT, True),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "bedrock/us.openai.gpt-5.6-luna"}, _GPT_REDACTED_CONTENT, True),
+        (
+            "arn:aws:bedrock:us-west-2:123456789012:provisioned-model/abc123",
+            {"base_model": "openai.gpt-6-luna"},
+            _GPT_REDACTED_CONTENT,
+            True,
+        ),
+        ("us.openai.gpt-5.5", {}, _GPT_REDACTED_CONTENT, True),
+        ("global.openai.gpt-5.4", {}, _GPT_REDACTED_CONTENT, True),
+        ("us.amazon.ergo-1.0", {}, _ERGO_REDACTED_CONTENT, True),
+        ("converse/global.amazon.ergo-1.0", {}, _ERGO_REDACTED_CONTENT, True),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "us.amazon.ergo-1.0"}, _ERGO_REDACTED_CONTENT, True),
+        ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.openai.gpt-6-luna", {}, _GPT_REDACTED_CONTENT, True),
+        (
+            "converse/arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.amazon.ergo-1.0",
+            {"base_model": "us.amazon.ergo-1.0"},
+            _ERGO_REDACTED_CONTENT,
+            True,
+        ),
+        ("us.xai.grok-4.7", {}, _GROK_REDACTED_CONTENT, True),
+        ("converse/global.xai.grok-4.6", {}, _GROK_REDACTED_CONTENT, True),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "us.xai.grok-4.7"}, _GROK_REDACTED_CONTENT, True),
+        ("converse/in.openai.gpt-5.6-luna", {}, _GPT_REDACTED_CONTENT, True),
+        ("arn:aws:bedrock:us-east-1::foundation-model/openai.gpt-6-luna", {}, _GPT_REDACTED_CONTENT, True),
+        ("openai.gpt-oss-120b-1:0", {}, _GPT_REDACTED_CONTENT, False),
+        ("us.xai.grok-4.7", {}, _GPT_REDACTED_CONTENT, False),
+        ("us.xai.grok-4.7", {}, _ERGO_REDACTED_CONTENT, False),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "openai.gpt-oss-120b-1:0"}, _GPT_REDACTED_CONTENT, False),
+        ("us.amazon.nova-pro-v1:0", {}, _GPT_REDACTED_CONTENT, False),
+        ("us.amazon.nova-pro-v1:0", {}, _ERGO_REDACTED_CONTENT, False),
+        ("us.amazon.nova-pro-v1:0", {"base_model": "openai.gpt-6-luna"}, _GPT_REDACTED_CONTENT, False),
+        (_APPLICATION_PROFILE_ARN, {}, _GPT_REDACTED_CONTENT, False),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "xai.grok-4.6"}, _GROK_REDACTED_CONTENT, True),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "amazon.ergo-1.0"}, _ERGO_REDACTED_CONTENT, True),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "bedrock/openai.gpt-5.5"}, _GPT_REDACTED_CONTENT, True),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "xai.grok-4.6"}, _GPT_REDACTED_CONTENT, False),
+        ("eu.openai.gpt-5.5", {}, _GPT_REDACTED_CONTENT, True),
+        ("converse/apac.xai.grok-4.7", {}, _GROK_REDACTED_CONTENT, True),
+        ("jp.amazon.ergo-1.0", {}, _ERGO_REDACTED_CONTENT, True),
+        ("eu.openai.gpt-5.5", {}, _ERGO_REDACTED_CONTENT, False),
+        (_APPLICATION_PROFILE_ARN, {"model_info": {"bedrock_converse_reasoning_signer": "oai"}}, _GPT_REDACTED_CONTENT, True),
+        ("us.openai.gpt-7-nova", {"model_info": {"bedrock_converse_reasoning_signer": "oai"}}, _GPT_REDACTED_CONTENT, True),
+        (
+            _APPLICATION_PROFILE_ARN,
+            {"base_model": "openai.gpt-6-luna", "model_info": {"bedrock_converse_reasoning_signer": "xai"}},
+            _GPT_REDACTED_CONTENT,
+            False,
+        ),
+    ],
+)
+async def test_transform_request_replays_signed_redacted_reasoning_exactly_as_converse_returned_it(
+    use_async: bool, model: str, litellm_params: dict[str, object], redacted_content: str, replays_redacted: bool
+):
+    config: Final = AmazonConverseConfig()
+    returned_blocks: Final = config._transform_thinking_blocks([{"redactedContent": redacted_content}])
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello", "thinking_blocks": returned_blocks},
+        {"role": "user", "content": "again"},
+    ]
+    kwargs: Final = dict(model=model, messages=messages, optional_params={}, litellm_params=dict(litellm_params))
+
+    request: Final = (
+        await config._async_transform_request(**kwargs) if use_async else config._transform_request(**kwargs)
+    )
+
+    assert request["messages"][1] == {
+        "role": "assistant",
+        "content": [{"reasoningContent": {"redactedContent": redacted_content}}, {"text": "hello"}]
+        if replays_redacted
+        else [{"text": "hello"}],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("model", "redacted_content"),
+    [
+        ("us.openai.gpt-6-luna", _CLAUDE_REDACTED_CONTENT),
+        ("us.openai.gpt-5.5", _CLAUDE_REDACTED_CONTENT),
+        ("us.openai.gpt-6-luna", _ERGO_REDACTED_CONTENT),
+        ("us.openai.gpt-5.5", _ERGO_REDACTED_CONTENT),
+        ("us.openai.gpt-6-luna", _UNSIGNED_RSN_REDACTED_CONTENT),
+        ("us.amazon.ergo-1.0", _GPT_REDACTED_CONTENT),
+        ("us.amazon.ergo-1.0", _CLAUDE_REDACTED_CONTENT),
+        ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", _GPT_REDACTED_CONTENT),
+        ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", _ERGO_REDACTED_CONTENT),
+        ("us.openai.gpt-6-luna", _GROK_REDACTED_CONTENT),
+        ("us.amazon.ergo-1.0", _GROK_REDACTED_CONTENT),
+        ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", _GROK_REDACTED_CONTENT),
+        ("us.xai.grok-4.7", _CLAUDE_REDACTED_CONTENT),
+    ],
+)
+async def test_transform_request_drops_redacted_reasoning_another_model_family_returned(
+    use_async: bool, model: str, redacted_content: str
+):
+    """Claude, GPT, Ergo and Grok on Converse 400 on redactedContent another family returned, so each gets only its own."""
+    config: Final = AmazonConverseConfig()
+    returned_blocks: Final = config._transform_thinking_blocks([{"redactedContent": redacted_content}])
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello", "thinking_blocks": returned_blocks},
+        {"role": "user", "content": "again"},
+    ]
+    kwargs: Final = dict(model=model, messages=messages, optional_params={}, litellm_params={})
+
+    request: Final = (
+        await config._async_transform_request(**kwargs) if use_async else config._transform_request(**kwargs)
+    )
+
+    assert request["messages"][1] == {"role": "assistant", "content": [{"text": "hello"}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    "model, litellm_params, signature, replays_reasoning",
+    [
+        ("us.xai.grok-4.6", {}, _GROK_REASONING_SIGNATURE, True),
+        ("converse/global.xai.grok-4.7", {}, _GROK_REASONING_SIGNATURE, True),
+        (_APPLICATION_PROFILE_ARN, {}, _GROK_REASONING_SIGNATURE, True),
+        (_APPLICATION_PROFILE_ARN, {}, _CLAUDE_REASONING_SIGNATURE, True),
+        (_APPLICATION_PROFILE_ARN, _GROK_SIGNER_INFO, _GROK_REASONING_SIGNATURE, True),
+        (_APPLICATION_PROFILE_ARN, _GROK_SIGNER_INFO, _CLAUDE_REASONING_SIGNATURE, False),
+        (_APPLICATION_PROFILE_ARN, _GPT_SIGNER_INFO, _CLAUDE_REASONING_SIGNATURE, False),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "xai.grok-4.7"}, _GROK_REASONING_SIGNATURE, True),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "bedrock/xai.grok-4.6"}, _GPT_REASONING_SIGNATURE, False),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "us.anthropic.claude-sonnet-4-6"}, _GROK_REASONING_SIGNATURE, False),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "us.amazon.nova-pro-v1:0"}, _GROK_REASONING_SIGNATURE, False),
+        ("us.openai.gpt-6-luna", {}, _GROK_REASONING_SIGNATURE, False),
+        ("us.amazon.ergo-1.0", {}, _GROK_REASONING_SIGNATURE, False),
+        ("us.anthropic.claude-sonnet-4-6", {}, _GROK_REASONING_SIGNATURE, False),
+        ("us.amazon.nova-pro-v1:0", {}, _GROK_REASONING_SIGNATURE, False),
+        ("us.xai.grok-4.6", {}, _GPT_REASONING_SIGNATURE, False),
+        ("us.openai.gpt-6-luna", {}, _GPT_REASONING_SIGNATURE, True),
+        ("us.xai.grok-4.6", {}, _CLAUDE_REASONING_SIGNATURE, False),
+        ("us.anthropic.claude-sonnet-4-6", {}, _CLAUDE_REASONING_SIGNATURE, True),
+    ],
+)
+async def test_transform_request_replays_signed_reasoning_text_only_to_the_family_that_signed_it(
+    use_async: bool, model: str, litellm_params: dict[str, object], signature: str, replays_reasoning: bool
+):
+    """Grok on Converse takes back its own signed reasoningText and loses that reasoning without the signature, while
+    GPT, Ergo and Claude 400 on Grok's (us-east-1, 2026-12-04)."""
+    config: Final = AmazonConverseConfig()
+    returned_blocks: Final = config._transform_thinking_blocks(
+        [{"reasoningText": {"text": "Lima is warmest", "signature": signature}}]
+    )
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello", "thinking_blocks": returned_blocks},
+        {"role": "user", "content": "again"},
+    ]
+    kwargs: Final = dict(model=model, messages=messages, optional_params={}, litellm_params=dict(litellm_params))
+
+    request: Final = (
+        await config._async_transform_request(**kwargs) if use_async else config._transform_request(**kwargs)
+    )
+
+    replayed: Final = {"reasoningContent": {"reasoningText": {"text": "Lima is warmest", "signature": signature}}}
+    assert request["messages"][1] == {
+        "role": "assistant",
+        "content": [replayed, {"text": "hello"}] if replays_reasoning else [{"text": "hello"}],
+    }
+
+
+@pytest.mark.parametrize(
+    "returned_reasoning",
+    [
+        {"redactedContent": _UNSIGNED_RSN_REDACTED_CONTENT},
+        {"reasoningText": {"text": "Lima is warmest", "signature": _UNSIGNED_RSN_REASONING_SIGNATURE}},
+        {"reasoningText": {"text": "Lima is warmest", "signature": _CUT_GROK_REASONING_SIGNATURE}},
+    ],
+)
+def test_transform_request_warns_when_it_drops_signed_reasoning_it_cannot_read(
+    caplog: pytest.LogCaptureFixture, returned_reasoning: dict[str, object]
+):
+    config: Final = AmazonConverseConfig()
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "hello",
+            "thinking_blocks": config._transform_thinking_blocks([returned_reasoning]),
+        },
+        {"role": "user", "content": "again"},
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        request: Final = config._transform_request(
+            model="us.xai.grok-4.6", messages=messages, optional_params={}, litellm_params={}
+        )
+
+    assert request["messages"][1] == {"role": "assistant", "content": [{"text": "hello"}]}
+    assert any("signer could not be read" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    ("model", "model_info"),
+    [
+        ("us.openai.gpt-6-luna", {}),
+        ("us.xai.grok-4.6", {}),
+        (_APPLICATION_PROFILE_ARN, {"bedrock_converse_reasoning_signer": "xai"}),
+    ],
+)
+def test_transform_request_drops_a_thinking_block_whose_signature_is_not_a_string(
+    model: str, model_info: dict[str, str], drop_params: bool
+):
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "hello",
+            "thinking_blocks": [{"type": "thinking", "thinking": "Lima is warmest", "signature": 7}],
+        },
+        {"role": "user", "content": "again"},
+    ]
+
+    request: Final = AmazonConverseConfig()._transform_request(
+        model=model,
+        messages=messages,
+        optional_params={},
+        litellm_params={"drop_params": drop_params, "model_info": model_info},
+    )
+
+    assert request["messages"][1] == {"role": "assistant", "content": [{"text": "hello"}]}
+
+
+def test_transform_request_ignores_a_deployment_reasoning_signer_it_does_not_know(caplog: pytest.LogCaptureFixture):
+    config: Final = AmazonConverseConfig()
+    returned_reasoning: Final = {"reasoningText": {"text": "Lima is warmest", "signature": _GROK_REASONING_SIGNATURE}}
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "hello",
+            "thinking_blocks": config._transform_thinking_blocks([returned_reasoning]),
+        },
+        {"role": "user", "content": "again"},
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        request: Final = config._transform_request(
+            model=_APPLICATION_PROFILE_ARN,
+            messages=messages,
+            optional_params={},
+            litellm_params={"model_info": {"bedrock_converse_reasoning_signer": "xAI"}},
+        )
+
+    assert request["messages"][1] == {
+        "role": "assistant",
+        "content": [{"reasoningContent": returned_reasoning}, {"text": "hello"}],
+    }
+    assert any("'xAI'" in record.getMessage() for record in caplog.records)
 
 
 def test_transform_request_drops_lookaround_regex_around_pre_formatted_tool_blocks():
@@ -7640,18 +7950,36 @@ def test_json_tool_is_forced_only_when_the_model_will_not_think(
     )
 
 
-def test_unforced_json_tool_keeps_the_schema_description_on_a_non_claude_model(set_native_structured_output):
-    model: Final = "us.meta.llama3-3-70b-instruct-v1:0"
+@pytest.mark.parametrize(
+    ("model", "request_params", "schema_description", "forced"),
+    [
+        ("us.meta.llama3-3-70b-instruct-v1:0", {}, "The capital of a country", False),
+        ("openai.gpt-oss-120b-1:0", {"reasoning_effort": "low"}, "The capital of a country", False),
+        ("openai.gpt-oss-120b-1:0", {"reasoning_effort": "low"}, None, False),
+        ("qwen.qwen3-32b-v1:0", {"reasoning_effort": "high"}, "The capital of a country", False),
+        ("openai.gpt-oss-120b-1:0", {}, "The capital of a country", True),
+        ("amazon.nova-pro-v1:0", {}, "The capital of a country", True),
+    ],
+    ids=[
+        "llama-cannot-force",
+        "gpt-oss-reasoning",
+        "gpt-oss-reasoning-no-schema-description",
+        "qwen-reasoning",
+        "gpt-oss-forced",
+        "nova-forced",
+    ],
+)
+def test_non_claude_json_tool_asks_to_be_called_only_when_it_is_unforced(
+    set_native_structured_output, model, request_params, schema_description, forced
+):
     set_native_structured_output(model, None)
     config: Final = AmazonConverseConfig()
+    json_schema: Final = (
+        {**CAPITAL_JSON_SCHEMA, "description": schema_description} if schema_description else CAPITAL_JSON_SCHEMA
+    )
 
     optional_params: Final = config.map_openai_params(
-        non_default_params={
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {**CAPITAL_JSON_SCHEMA, "description": "The capital of a country"},
-            }
-        },
+        non_default_params={"response_format": {"type": "json_schema", "json_schema": json_schema}, **request_params},
         optional_params={},
         model=model,
         drop_params=False,
@@ -7664,8 +7992,55 @@ def test_unforced_json_tool_keeps_the_schema_description_on_a_non_claude_model(s
         headers={},
     )
 
-    assert "toolChoice" not in request["toolConfig"]
-    assert [tool["toolSpec"]["description"] for tool in request["toolConfig"]["tools"]] == ["The capital of a country"]
+    assert (request["toolConfig"].get("toolChoice") == _JSON_TOOL_CHOICE) is forced
+    assert [tool["toolSpec"].get("description") for tool in request["toolConfig"]["tools"]] == [
+        schema_description
+        if forced
+        else " ".join(filter(None, (RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION, schema_description)))
+    ]
+
+
+@pytest.mark.parametrize(
+    ("request_params", "fronts_claude", "asks_to_be_called"),
+    [
+        ({}, False, False),
+        ({"reasoning_effort": "low"}, False, False),
+        ({"thinking": {"type": "enabled", "budget_tokens": 1024}}, True, True),
+    ],
+    ids=["unknown-model", "unknown-model-reasoning", "claude-profile-thinking"],
+)
+def test_json_tool_on_a_profile_arn_keeps_its_description_unless_it_fronts_unforced_claude(
+    request_params, fronts_claude, asks_to_be_called
+):
+    if fronts_claude:
+        remember_budget_thinking_rejection(_PROFILE_ARN)
+    config: Final = AmazonConverseConfig()
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {**CAPITAL_JSON_SCHEMA, "description": "The capital of a country"},
+            },
+            **request_params,
+        },
+        optional_params={},
+        model=_PROFILE_ARN,
+        drop_params=True,
+    )
+    request: Final = config._transform_request(
+        model=_PROFILE_ARN,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+    assert [tool["toolSpec"]["description"] for tool in request["toolConfig"]["tools"]] == [
+        f"{RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION} The capital of a country"
+        if asks_to_be_called
+        else "The capital of a country"
+    ]
 
 
 _FORCED_JSON_TOOL_CHOICE: Final = {"tool": {"name": "json_tool_call"}}
@@ -9738,6 +10113,107 @@ def test_cache_control_injection_tool_config_honors_ttl_for_regional_model_lacki
             os.environ.pop("LITELLM_LOCAL_MODEL_COST_MAP", None)
         else:
             monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", old_env)
+
+
+_FIVE_MINUTES: Final = {"type": "ephemeral", "ttl": "5m"}
+_KEPT_CACHE_POINTS: Final = (
+    {"type": "default", "ttl": "1h"},
+    {"type": "default", "ttl": "5m"},
+    {"type": "default", "ttl": "1h"},
+    {"type": "default", "ttl": "1h"},
+)
+_UNTIMED_CACHE_POINTS: Final = ({"type": "default"},) * 4
+_CACHED_HOUR_PRICED_ROW: Final = {**ONE_HOUR_CACHE_WRITE_PRICE, "supports_prompt_caching": True}
+_TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"
+_TTL_SUPPORT_CASES: Final = (
+    pytest.param(dict(ONE_HOUR_CACHE_WRITE_PRICE), {}, False, id="deployment-hour-price-alone"),
+    pytest.param({_TTL_FLAG: True}, {}, True, id="deployment-declares-support"),
+    pytest.param(
+        {_TTL_FLAG: False},
+        {BEDROCK_TTL_PROBE: _CACHED_HOUR_PRICED_ROW},
+        False,
+        id="deployment-declares-none-over-the-map-price",
+    ),
+    pytest.param(None, {BEDROCK_TTL_PROBE: _CACHED_HOUR_PRICED_ROW}, True, id="map-prices-the-hour"),
+    pytest.param(
+        None, {BEDROCK_TTL_PROBE: {_TTL_FLAG: True, "supports_prompt_caching": True}}, True, id="map-flag-without-price"
+    ),
+    pytest.param(
+        None,
+        {BEDROCK_TTL_PROBE: {**_CACHED_HOUR_PRICED_ROW, _TTL_FLAG: False}},
+        False,
+        id="map-flag-off-over-its-price",
+    ),
+    pytest.param(None, {}, False, id="neither"),
+)
+_LOOKUP_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}},
+}
+
+
+@pytest.mark.parametrize(("model_info", "map_rows", "supported"), _TTL_SUPPORT_CASES)
+def test_converse_cache_points_keep_ttls_where_the_deployment_or_the_map_supports_them(
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    model_info: Mapping[str, object] | None,
+    map_rows: Mapping[str, Mapping[str, object]],
+    supported: bool,
+) -> None:
+    map_bedrock_rows(map_rows)
+
+    request: Final = AmazonConverseConfig()._transform_request(
+        model=f"us.{BEDROCK_TTL_PROBE}",
+        messages=[
+            {
+                "role": "system",
+                "content": [{"type": "text", "text": "sys", "cache_control": dict(_CACHED_FOR_AN_HOUR)}],
+            },
+            {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": dict(_FIVE_MINUTES)}]},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "tooluse_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "tooluse_1",
+                "content": [{"type": "text", "text": "Sunny", "cache_control": dict(_CACHED_FOR_AN_HOUR)}],
+            },
+        ],
+        optional_params={"tools": [{**_LOOKUP_TOOL, "cache_control": dict(_CACHED_FOR_AN_HOUR)}]},
+        litellm_params={} if model_info is None else {"model_info": dict(model_info)},
+    )
+
+    sent: Final = (
+        *_cache_points(request["system"]),
+        *_cache_points(request["messages"]),
+        *_cache_points(request["toolConfig"]["tools"]),
+    )
+    assert sent == (_KEPT_CACHE_POINTS if supported else _UNTIMED_CACHE_POINTS)
+
+
+@pytest.mark.parametrize(("model_info", "map_rows", "supported"), _TTL_SUPPORT_CASES)
+def test_cache_control_injection_tool_config_keeps_its_ttl_where_the_deployment_or_the_map_supports_it(
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    model_info: Mapping[str, object] | None,
+    map_rows: Mapping[str, Mapping[str, object]],
+    supported: bool,
+) -> None:
+    map_bedrock_rows(map_rows)
+
+    request: Final = AmazonConverseConfig()._transform_request(
+        model=f"us.{BEDROCK_TTL_PROBE}",
+        messages=[{"role": "user", "content": "What is the weather?"}],
+        optional_params={
+            "tools": [dict(_LOOKUP_TOOL)],
+            "cache_control_injection_points": [{"location": "tool_config", "control": dict(_CACHED_FOR_AN_HOUR)}],
+        },
+        litellm_params={} if model_info is None else {"model_info": dict(model_info)},
+    )
+
+    assert request["toolConfig"]["tools"][-1] == {
+        "cachePoint": {"type": "default", "ttl": "1h"} if supported else {"type": "default"}
+    }
 
 
 def test_cache_control_injection_tool_config_drops_ttl_for_unsupported_model():

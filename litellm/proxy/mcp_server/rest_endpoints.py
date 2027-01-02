@@ -89,6 +89,7 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import ProxyLogging
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    read_json_route_body,
     safe_get_request_headers,
 )
 from litellm.types.mcp import MCPAuth
@@ -1307,10 +1308,12 @@ if MCP_AVAILABLE:
                         return (), classify_list_exception(e)
                     return tools_result, ServerListOk(tool_count=len(tools_result))
 
+                from litellm.proxy.mcp_server.artifact_tools import is_hidden_builtin_artifacts
+
                 registered_servers: Final = tuple(
                     server
                     for server in map(global_mcp_server_manager.get_mcp_server_by_id, allowed_server_ids)
-                    if server is not None
+                    if server is not None and not is_hidden_builtin_artifacts(server)
                 )
                 resolutions: Final = await resolve_effective_servers(
                     registered_servers, user_api_key_dict, preflight_token=False
@@ -1495,9 +1498,10 @@ if MCP_AVAILABLE:
         )
 
         reject_disallowed_mcp_client(request.headers, user_api_key_dict)
+        raw_body: Final = await read_json_route_body(request)
         try:
             user_api_key_dict = await acting_user_auth(user_api_key_dict)
-            body: Final = await request.json()
+            body: Final = json.loads(raw_body)
 
             tool_name: Final[str | None] = body.get("name")
             decoded_body: Final = _DECODED_JSON.validate_python(body)

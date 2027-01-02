@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use litellm_cost::money::{DiscountMultiplier, Multiplier, UnitPrice};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::error::{Error, Repr, pointer_for_key};
@@ -89,6 +90,10 @@ impl EntryWire {
             return;
         }
         if let Some(flat) = FlatKey::parse(key) {
+            if flat.is_latency_optimized() && UnitPrice::deserialize(value).is_err() {
+                self.unknown.insert(key.to_owned(), value.clone());
+                return;
+            }
             self.prices
                 .extend(reader.price(key.to_owned(), pointer_for_key(key), flat, value));
             return;
@@ -148,6 +153,29 @@ mod tests {
         assert!(wire.unknown.is_empty());
         assert_eq!(problem_keys(&wire), problems);
         assert_eq!(wire.scheduled.is_some(), problems.is_empty());
+    }
+
+    #[rstest]
+    #[case::text(json!("n/a"))]
+    #[case::negative(json!(-1))]
+    fn a_bad_latency_optimized_price_stays_unread_as_before_the_tier_existed(#[case] value: Value) {
+        let wire = read(json!({
+            "input_cost_per_token": 8e-7,
+            "input_cost_per_token_latency_optimized": value
+        }));
+
+        assert!(wire.problems.is_empty(), "{:?}", wire.problems);
+        assert_eq!(
+            wire.unknown.keys().collect::<Vec<_>>(),
+            ["input_cost_per_token_latency_optimized"]
+        );
+        assert_eq!(
+            wire.prices
+                .iter()
+                .map(|price| price.key.as_str())
+                .collect::<Vec<_>>(),
+            ["input_cost_per_token"]
+        );
     }
 
     #[rstest]

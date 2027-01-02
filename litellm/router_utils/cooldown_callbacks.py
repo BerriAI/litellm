@@ -63,6 +63,13 @@ async def cooldown_seconds_left(ctx: "RoutingContext", deployment_id: str, coold
     return 0.0 if stored is None else stored["timestamp"] + stored["cooldown_time"] - wall_seconds()
 
 
+def _serves_cooling_deployments(ctx: "RoutingContext") -> bool:
+    """Whether the router sends requests to a group whose deployments all cool down: health-check routing with an
+    allowed fails policy."""
+    settings: Final = ctx.settings()
+    return bool(settings.enable_health_check_routing) and settings.allowed_fails_policy is not None
+
+
 @renamed_router_param("litellm_router_instance")
 async def router_cooldown_event_callback(
     ctx: "RoutingContext",
@@ -93,6 +100,7 @@ async def router_cooldown_event_callback(
         model_id=labels.model_id,
         api_base=labels.api_base,
         api_provider=labels.api_provider,
+        served_while_cooling=_serves_cooling_deployments(ctx),
     )
     cooldown_length: Final = ctx.health().cooldowns.default_cooldown_time if cooldown_time is None else cooldown_time
     prometheusLogger.set_deployment_cooldown_time(

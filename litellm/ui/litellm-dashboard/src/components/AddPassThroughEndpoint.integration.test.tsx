@@ -1,15 +1,22 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
 import { chooseSelectOption, fireEvent, renderWithProviders, screen, waitFor } from "../../tests/test-utils";
-import AddPassThroughEndpoint from "./add_pass_through";
+import { ApiError } from "@/lib/http/client";
+import AddPassThroughEndpoint from "./AddPassThroughEndpoint";
 
-const createPassThroughEndpoint = vi.fn();
+const apiPost = vi.fn();
 
-vi.mock("./networking", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("./networking")>()),
-  createPassThroughEndpoint: (...args: unknown[]) => createPassThroughEndpoint(...args),
-  getGuardrailsList: vi.fn().mockResolvedValue({ guardrails: [] }),
-}));
+vi.mock("./networking", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./networking")>();
+  return {
+    ...actual,
+    apiClient: {
+      ...actual.apiClient,
+      post: (...args: unknown[]) => apiPost(...args),
+    },
+    getGuardrailsList: vi.fn().mockResolvedValue({ guardrails: [] }),
+  };
+});
 
 vi.mock("@/lib/toast", () => ({
   toast: { success: vi.fn(), fromError: vi.fn(), error: vi.fn() },
@@ -61,7 +68,8 @@ const addQueryParam = async (user: User, name: string, value: string) => {
 
 const submit = async (user: User) => user.click(screen.getByRole("button", { name: "Add Pass-Through Endpoint" }));
 
-const lastPayload = () => createPassThroughEndpoint.mock.calls.at(-1)?.[1] as Record<string, unknown>;
+const lastPayload = () =>
+  (apiPost.mock.calls.at(-1)?.[1] as { body?: Record<string, unknown> } | undefined)?.body as Record<string, unknown>;
 
 const reopenedFields: RequiredFieldValues = {
   path: "adobe",
@@ -84,10 +92,10 @@ const reopenedPayload = {
   show_in_model_hub: false,
 };
 
-describe("add_pass_through submit payload", () => {
+describe("AddPassThroughEndpoint submit payload", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    createPassThroughEndpoint.mockResolvedValue({ endpoints: [{ id: "generated-id", path: "/bria" }] });
+    apiPost.mockResolvedValue({ endpoints: [{ id: "generated-id", path: "/bria" }] });
   });
 
   it("sends the configured headers and numeric fields once", async () => {
@@ -100,10 +108,11 @@ describe("add_pass_through submit payload", () => {
 
     await submit(user);
 
-    await waitFor(() => expect(createPassThroughEndpoint).toHaveBeenCalled());
+    await waitFor(() => expect(apiPost).toHaveBeenCalled());
 
-    expect(createPassThroughEndpoint).toHaveBeenCalledTimes(1);
-    expect(createPassThroughEndpoint.mock.calls[0][0]).toBe("test-token");
+    expect(apiPost).toHaveBeenCalledTimes(1);
+    expect(apiPost.mock.calls[0][0]).toBe("/config/pass_through_endpoint");
+    expect((apiPost.mock.calls[0][1] as { accessToken?: string }).accessToken).toBe("test-token");
     expect(lastPayload()).toStrictEqual({
       path: "/bria",
       target: "https://example.com",
@@ -129,7 +138,7 @@ describe("add_pass_through submit payload", () => {
 
     await submit(user);
 
-    await waitFor(() => expect(createPassThroughEndpoint).toHaveBeenCalled());
+    await waitFor(() => expect(apiPost).toHaveBeenCalled());
     expect(lastPayload().display_name).toBe("Clinical NER");
     expect(lastPayload().show_in_model_hub).toBe(true);
   });
@@ -144,7 +153,7 @@ describe("add_pass_through submit payload", () => {
 
     await submit(user);
 
-    await waitFor(() => expect(createPassThroughEndpoint).toHaveBeenCalled());
+    await waitFor(() => expect(apiPost).toHaveBeenCalled());
     expect(lastPayload().timeout).toBe("900");
     expect(lastPayload().cost_per_request).toBe("1.5");
   });
@@ -157,7 +166,7 @@ describe("add_pass_through submit payload", () => {
 
     await submit(user);
 
-    await waitFor(() => expect(createPassThroughEndpoint).toHaveBeenCalled());
+    await waitFor(() => expect(apiPost).toHaveBeenCalled());
     expect(lastPayload().path).toBe("/bria");
   });
 
@@ -171,7 +180,7 @@ describe("add_pass_through submit payload", () => {
 
     await submit(user);
 
-    await waitFor(() => expect(createPassThroughEndpoint).toHaveBeenCalled());
+    await waitFor(() => expect(apiPost).toHaveBeenCalled());
     expect(lastPayload().methods).toStrictEqual(["POST"]);
   });
 
@@ -187,7 +196,7 @@ describe("add_pass_through submit payload", () => {
     expect(screen.getByRole("switch", { name: "Require LiteLLM authentication" })).toBeChecked();
     await submit(user);
 
-    await waitFor(() => expect(createPassThroughEndpoint).toHaveBeenCalledOnce());
+    await waitFor(() => expect(apiPost).toHaveBeenCalledOnce());
     expect(lastPayload()).toMatchObject({ path: "/example", headers: {}, auth: true });
   });
 
@@ -201,7 +210,7 @@ describe("add_pass_through submit payload", () => {
 
     await submit(user);
 
-    await waitFor(() => expect(createPassThroughEndpoint).toHaveBeenCalledOnce());
+    await waitFor(() => expect(apiPost).toHaveBeenCalledOnce());
     expect(lastPayload()).toMatchObject({ headers: {}, auth: false });
     await openModal(user);
     expect(screen.getByRole("switch", { name: "Require LiteLLM authentication" })).toBeChecked();
@@ -218,20 +227,43 @@ describe("add_pass_through submit payload", () => {
 
     await submit(user);
 
-    await waitFor(() => expect(createPassThroughEndpoint).toHaveBeenCalled());
+    await waitFor(() => expect(apiPost).toHaveBeenCalled());
     expect(lastPayload().include_subpath).toBe(false);
   });
 
-  it("does not submit when required fields are missing", async () => {
+  it("does not submit when required fields are missing and focuses the first invalid field", async () => {
     const user = setup();
     renderForm();
     await openModal(user);
+
+    const pathInput = screen.getByPlaceholderText("bria");
+    const targetInput = screen.getByPlaceholderText("https://engine.prod.bria-api.com");
+    expect(pathInput).toHaveAttribute("aria-required", "true");
+    expect(targetInput).toHaveAttribute("aria-required", "true");
 
     await submit(user);
 
     expect(await screen.findByText("Path is required")).toBeInTheDocument();
     expect(screen.getByText("Target URL is required")).toBeInTheDocument();
-    expect(createPassThroughEndpoint).not.toHaveBeenCalled();
+    expect(pathInput).toHaveAttribute("aria-invalid", "true");
+    expect(pathInput).toHaveFocus();
+    expect(apiPost).not.toHaveBeenCalled();
+  });
+
+  it("validates onTouched after blur and clears the error as soon as the user fixes it", async () => {
+    const user = setup();
+    renderForm();
+    await openModal(user);
+
+    const targetInput = screen.getByPlaceholderText("https://engine.prod.bria-api.com");
+    fireEvent.change(targetInput, { target: { value: "not-a-url" } });
+    expect(screen.queryByText(/valid URL/i)).not.toBeInTheDocument();
+
+    fireEvent.blur(targetInput);
+    expect(await screen.findByText(/valid URL/i)).toBeInTheDocument();
+
+    fireEvent.change(targetInput, { target: { value: "https://example.com" } });
+    await waitFor(() => expect(screen.queryByText(/valid URL/i)).not.toBeInTheDocument());
   });
 
   it("does not submit when the target is not a valid URL", async () => {
@@ -247,8 +279,8 @@ describe("add_pass_through submit payload", () => {
 
     await submit(user);
 
-    expect(await screen.findByText("Please enter a valid URL")).toBeInTheDocument();
-    expect(createPassThroughEndpoint).not.toHaveBeenCalled();
+    expect(await screen.findByText(/Enter a valid URL/i)).toBeInTheDocument();
+    expect(apiPost).not.toHaveBeenCalled();
   });
 
   it("submits when Enter is pressed in the path field", async () => {
@@ -259,9 +291,76 @@ describe("add_pass_through submit payload", () => {
 
     await user.type(screen.getByPlaceholderText("bria"), "{Enter}");
 
-    await waitFor(() => expect(createPassThroughEndpoint).toHaveBeenCalled());
-    expect(createPassThroughEndpoint).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(apiPost).toHaveBeenCalled());
+    expect(apiPost).toHaveBeenCalledTimes(1);
     expect(lastPayload().path).toBe("/bria");
+  });
+
+  it("locks submit while a request is in flight and prevents duplicate submissions", async () => {
+    let resolveRequest!: (value: unknown) => void;
+    apiPost.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRequest = resolve;
+        }),
+    );
+
+    const user = setup();
+    renderForm();
+    await openModal(user);
+    await fillRequiredFields(user);
+
+    const pathInput = screen.getByPlaceholderText("bria");
+    fireEvent.submit(pathInput);
+    fireEvent.submit(pathInput);
+
+    await waitFor(() => expect(apiPost).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "Creating..." })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Creating..." })).toHaveAttribute("aria-busy", "true");
+
+    resolveRequest({ endpoints: [{ id: "generated-id", path: "/bria" }] });
+    await waitFor(() => expect(screen.queryByText("Route Configuration")).not.toBeInTheDocument());
+    expect(apiPost).toHaveBeenCalledTimes(1);
+  });
+
+  it("maps 422 field errors from the server onto the matching input without clearing values", async () => {
+    apiPost.mockRejectedValueOnce(
+      new ApiError("validation failed", 422, {
+        detail: [{ loc: ["body", "target"], msg: "Target host is not allowed" }],
+      }),
+    );
+
+    const user = setup();
+    renderForm();
+    await openModal(user);
+    await fillRequiredFields(user);
+
+    await submit(user);
+
+    expect(await screen.findByText("Target host is not allowed")).toBeInTheDocument();
+    const targetInput = screen.getByPlaceholderText("https://engine.prod.bria-api.com");
+    expect(targetInput).toHaveAttribute("aria-invalid", "true");
+    expect(targetInput).toHaveValue("https://example.com");
+    expect(screen.getByPlaceholderText("bria")).toHaveValue("/bria");
+  });
+
+  it("shows unmapped 500 server errors in an in-form alert while keeping user inputs intact", async () => {
+    apiPost.mockRejectedValueOnce(
+      new ApiError("Database connection timed out", 500, {
+        detail: { error: "Database connection timed out" },
+      }),
+    );
+
+    const user = setup();
+    renderForm();
+    await openModal(user);
+    await fillRequiredFields(user);
+
+    await submit(user);
+
+    expect(await screen.findByText("Database connection timed out")).toBeInTheDocument();
+    expect(screen.getByPlaceholderText("bria")).toHaveValue("/bria");
+    expect(screen.getByPlaceholderText("https://engine.prod.bria-api.com")).toHaveValue("https://example.com");
   });
 
   it("does not submit when Cancel is clicked", async () => {
@@ -272,7 +371,7 @@ describe("add_pass_through submit payload", () => {
 
     await user.click(screen.getByRole("button", { name: "Cancel" }));
 
-    expect(createPassThroughEndpoint).not.toHaveBeenCalled();
+    expect(apiPost).not.toHaveBeenCalled();
   });
 
   it("leaves no header or query parameter rows behind when the modal is cancelled and reopened", async () => {
@@ -301,8 +400,39 @@ describe("add_pass_through submit payload", () => {
 
     await submit(user);
 
-    await waitFor(() => expect(createPassThroughEndpoint).toHaveBeenCalled());
+    await waitFor(() => expect(apiPost).toHaveBeenCalled());
     expect(screen.queryByText("Please configure the headers")).not.toBeInTheDocument();
     expect(lastPayload()).toStrictEqual(reopenedPayload);
+  });
+
+  it("disables Cancel and blocks dialog dismiss while a submit request is in flight", async () => {
+    let rejectPost!: (error: unknown) => void;
+    apiPost.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectPost = reject;
+        }),
+    );
+
+    const user = setup();
+    renderForm();
+    await openModal(user);
+    await fillRequiredFields(user);
+
+    await submit(user);
+    await waitFor(() => expect(apiPost).toHaveBeenCalledTimes(1));
+
+    const cancelButton = screen.getByRole("button", { name: "Cancel" });
+    expect(cancelButton).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Close" })).not.toBeInTheDocument();
+
+    await user.keyboard("{Escape}");
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+    rejectPost(new ApiError("Validation error", 422, { detail: [{ loc: ["body", "target"], msg: "Bad target" }] }));
+
+    expect(await screen.findByText("Bad target")).toBeVisible();
+    expect(cancelButton).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Close" })).toBeInTheDocument();
   });
 });

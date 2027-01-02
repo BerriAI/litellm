@@ -283,6 +283,15 @@ def _register_aggregated_route(router: APIRouter, resolver: EntityScopeResolver,
         api_key_limit: Annotated[
             int, Query(ge=1, le=constants.USAGE_TOP_API_KEYS_MAX)
         ] = constants.USAGE_TOP_API_KEYS_DEFAULT,
+        entity_limit: Annotated[
+            int | None,
+            Query(
+                ge=1,
+                le=constants.USAGE_TOP_ENTITIES_MAX,
+                description="Number of entities, highest spend first, in the per-entity usage and key counts. "
+                "Omit to return every entity.",
+            ),
+        ] = None,
         include_entity_breakdown: Annotated[bool, Query(description="Include per-entity usage and key counts.")] = True,
         page: Annotated[
             int | None, Query(ge=1, description="Newest-first date page. Omit to return the entire range.")
@@ -313,6 +322,7 @@ def _register_aggregated_route(router: APIRouter, resolver: EntityScopeResolver,
                     include_entity_breakdown=resolver.include_entity_breakdown and include_entity_breakdown,
                     include_guardrail_breakdown=resolver.include_guardrail_breakdown,
                     api_key_limit=api_key_limit,
+                    entity_limit=entity_limit,
                 )
             activity: Final = await get_daily_activity_aggregated(
                 repository,
@@ -321,6 +331,7 @@ def _register_aggregated_route(router: APIRouter, resolver: EntityScopeResolver,
                 include_entity_breakdown=resolver.include_entity_breakdown and include_entity_breakdown,
                 include_guardrail_breakdown=resolver.include_guardrail_breakdown,
                 api_key_limit=api_key_limit,
+                entity_limit=entity_limit,
                 page=page,
                 page_size=page_size,
             )

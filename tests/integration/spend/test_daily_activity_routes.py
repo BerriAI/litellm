@@ -12,7 +12,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from integration._support.client import JSON_OBJECT, Gateway, eventually, object_value, string_value
-from integration._support.daily_activity import DAY, TAG_SPEND, daily_rows, seeded_row
+from integration._support.daily_activity import DAY, TAG_SPEND, DailyRow, daily_rows, seeded_row
 from integration._support.database import read_rows
 from integration._support.process import owned_proxy
 from integration._support.upstream import JsonResponse, delete_scenario, register_scenario
@@ -754,3 +754,40 @@ async def test_team_routes_exclusion_keeps_unassigned_keys() -> None:
             page_body: Final = DailyActivityKeyPageResponse.model_validate_json(page.content)
             assert page_body.total_api_keys == 3
             assert frozenset(row.api_key for row in page_body.api_keys) == surviving_keys
+
+
+def test_tag_list_and_summary_keep_the_winning_tags_when_capped(gateway: Gateway) -> None:
+    day: Final = "2019-03-07"
+    suffix: Final = uuid.uuid4().hex
+    api_key: Final = f"capped-tags-{suffix}"
+    highest_spend: Final = f"capped-highest-spend-{suffix}"
+    most_requests: Final = f"capped-most-requests-{suffix}"
+    lowest: Final = f"capped-lowest-{suffix}"
+    user_agent: Final = f"User-Agent: capped-{suffix}"
+    seeded: Final = {highest_spend, most_requests, lowest, user_agent}
+
+    def row(tag: str, spend: float, requests: int) -> DailyRow:
+        return DailyRow(TAG_SPEND, "tag", tag, api_key, day, "gpt-4o-mini", "openai", 10, 5, spend, requests, 0)
+
+    rows: Final = (
+        row(highest_spend, 30.0, 2),
+        row(most_requests, 20.0, 9),
+        row(lowest, 10.0, 5),
+        row(user_agent, 1.0, 1),
+    )
+    window: Final = {"start_date": day, "end_date": day}
+    with daily_rows(rows):
+        listed: Final = gateway.request("GET", "/tag/list", params={**window, "limit": "2"})
+        assert listed.status_code == 200, listed.text
+        assert [tag["name"] for tag in listed.json() if tag["name"] in seeded] == [highest_spend, most_requests]
+
+        summary: Final = gateway.request("GET", "/tag/summary", params={**window, "limit": "2"})
+        assert summary.status_code == 200, summary.text
+        assert [(tag["tag"], tag["total_requests"], tag["total_spend"]) for tag in summary.json()["results"]] == [
+            (most_requests, 9, 20.0),
+            (user_agent, 1, 1.0),
+        ]
+
+        uncapped: Final = gateway.request("GET", "/tag/summary", params=window)
+        assert uncapped.status_code == 200, uncapped.text
+        assert [tag["tag"] for tag in uncapped.json()["results"]] == [most_requests, lowest, highest_spend, user_agent]

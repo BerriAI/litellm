@@ -1661,6 +1661,55 @@ def test_deployment_bills_each_unset_cache_and_token_rate_at_the_cost_map_rate(
 
 
 @pytest.mark.parametrize(
+    ("tier", "expected_output_rate"),
+    [
+        pytest.param({"input_cost_per_token_priority": 1e-06}, 3.2e-06, id="priority-input-only"),
+        pytest.param({"input_cost_per_token_flex": 4e-07}, 3.2e-06, id="flex-input-only"),
+        pytest.param({"input_cost_per_token_batches": 4e-07}, 3.2e-06, id="batches-input-only"),
+        pytest.param(
+            {"input_cost_per_token_priority": 1e-06, "output_cost_per_token": 4e-06}, 4e-06, id="tier-plain-output"
+        ),
+    ],
+)
+def test_deployment_tiers_with_only_a_suffixed_input_price_bill_the_flat_input(
+    tier: dict[str, float], expected_output_rate: float
+) -> None:
+    from litellm import Router
+
+    deployment_id: Final = "suffixed-tier-input-dep"
+    original_entries: Final = _snapshot_model_cost_entries(["gpt-4o-mini", "openai/gpt-4o-mini", deployment_id])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "suffixed-tier-input",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "unused"},
+                "model_info": {
+                    "id": deployment_id,
+                    "input_cost_per_token": 8e-07,
+                    "output_cost_per_token": 3.2e-06,
+                    "tiered_pricing": [{"range": [0, 256000], **tier}],
+                },
+            }
+        ]
+    )
+
+    try:
+        cost: Final = litellm.completion_cost(
+            completion_response=ModelResponse(
+                model="gpt-4o-mini", usage=Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150)
+            ),
+            model="openai/gpt-4o-mini",
+            custom_llm_provider="openai",
+            custom_pricing=True,
+            router_model_id=deployment_id,
+        )
+        assert cost == pytest.approx(100 * 8e-07 + 50 * expected_output_rate)
+    finally:
+        _restore_model_cost_entries(original_entries)
+        del router
+
+
+@pytest.mark.parametrize(
     ("params_prices", "info_prices", "cache_rate"),
     [
         pytest.param({"cache_read_input_token_cost": 0}, {}, 0, id="params-free"),

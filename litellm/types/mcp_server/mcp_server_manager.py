@@ -1,8 +1,8 @@
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Annotated, Any, Final, Literal, TypeAlias
+from typing import Annotated, Any, Final, Literal, Protocol, TypeAlias
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -173,6 +173,99 @@ class MCPOAuthIdentityBinding(LiteLLMBaseModel):
         if self.mode != "disabled" and (not per_user or delegated):
             return "oauth_identity_binding requires gateway-managed per-user OAuth2 credentials"
         return None
+
+
+def _is_http_url(value: str) -> bool:
+    parsed: Final = urlsplit(value)
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+class MCPAcceptedIssuer(LiteLLMBaseModel):
+    """One issuer whose forwarded tokens a server takes. Without ``jwks_url`` the keys come from the matching
+    ``litellm_jwtauth`` issuer, else OIDC discovery."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    issuer: str
+    jwks_url: str | None = None
+
+    @field_validator("issuer")
+    @classmethod
+    def _issuer_is_named(cls, issuer: str) -> str:
+        if not issuer.strip():
+            raise ValueError("issuer must not be blank")
+        return issuer
+
+    @field_validator("jwks_url")
+    @classmethod
+    def _jwks_url_is_http(cls, jwks_url: str | None) -> str | None:
+        if jwks_url is not None and not _is_http_url(jwks_url):
+            raise ValueError("jwks_url must be an http(s) URL")
+        return jwks_url
+
+    @model_validator(mode="after")
+    def _keys_can_be_found(self) -> Self:
+        if self.jwks_url is None and not _is_http_url(self.issuer):
+            raise ValueError("an issuer without jwks_url must be an http(s) URL")
+        return self
+
+
+def _no_issuer_twice(accepted: tuple[MCPAcceptedIssuer, ...]) -> tuple[MCPAcceptedIssuer, ...]:
+    if len({entry.issuer for entry in accepted}) != len(accepted):
+        raise ValueError("accepted_issuers lists an issuer twice")
+    return accepted
+
+
+MCPAcceptedIssuers: TypeAlias = Annotated[tuple[MCPAcceptedIssuer, ...], AfterValidator(_no_issuer_twice)]
+
+
+class TokenChecked(Protocol):
+    """What the token check rules read from a server, loaded or saved."""
+
+    @property
+    def auth_type(self) -> str | None: ...
+    @property
+    def accepted_audiences(self) -> Sequence[str]: ...
+    @property
+    def accepted_issuers(self) -> Sequence[MCPAcceptedIssuer]: ...
+    @property
+    def accepted_scopes(self) -> Sequence[str]: ...
+    @property
+    def required_scopes(self) -> Sequence[str]: ...
+    @property
+    def extra_headers(self) -> Sequence[str] | None: ...
+    @property
+    def oauth_passthrough(self) -> bool: ...
+    @property
+    def delegate_auth_to_upstream(self) -> bool: ...
+
+
+_FORWARDING_AUTH_TYPES: Final = (MCPAuth.true_passthrough, MCPAuth.oauth_delegate)
+
+
+def unused_issuers_error(server: TokenChecked) -> str | None:
+    """Why ``accepted_issuers`` may not be set on this server: it would never be read. Or None."""
+    if not server.accepted_issuers or server.auth_type in _FORWARDING_AUTH_TYPES:
+        return None
+    return "accepted_issuers needs auth_type true_passthrough or oauth_delegate"
+
+
+def token_check_error(server: TokenChecked) -> str | None:
+    """Why a server with these fields may not be saved or run, or None."""
+    if not server.accepted_audiences:
+        if server.accepted_scopes or server.required_scopes:
+            return "scope checks require at least one accepted_audiences entry"
+        return "accepted_issuers requires at least one accepted_audiences entry" if server.accepted_issuers else None
+    if server.auth_type in _FORWARDING_AUTH_TYPES:
+        return None
+    still_forwarded: Final = (
+        any(header.lower() == "authorization" for header in server.extra_headers or ())
+        or server.oauth_passthrough
+        or (server.auth_type == MCPAuth.oauth2 and server.delegate_auth_to_upstream)
+    )
+    if not still_forwarded:
+        return None
+    return "token checks need auth_type true_passthrough or oauth_delegate to forward the caller's Authorization"
 
 
 class MCPServerEventsConfig(LiteLLMBaseModel):
@@ -361,6 +454,7 @@ class MCPServer(LiteLLMBaseModel):
     use_litellm_resource_url: bool = Field(default=False, exclude=True)
     resource_metadata_cache_ttl_seconds: int | None = Field(default=None, exclude=True)
     accepted_audiences: tuple[str, ...] = Field(default_factory=tuple)
+    accepted_issuers: MCPAcceptedIssuers = Field(default=(), exclude_if=_is_empty)
     accepted_scopes: tuple[str, ...] = Field(default_factory=tuple)
     required_scopes: tuple[str, ...] = Field(default_factory=tuple)
     scopes_jwt_field: JwtClaimPath = None

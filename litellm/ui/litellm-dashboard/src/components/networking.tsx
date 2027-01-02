@@ -86,6 +86,7 @@ export const getAutoRouterAssembledPromptCall = async (
 /**
  * Helper file for calls being made to proxy
  */
+import { USAGE_TOP_TAGS_LIMIT } from "@/lib/usageTagLimit";
 import i18n from "@/i18n/i18n";
 import { toast } from "@/lib/toast";
 import { clearTokenCookies, getCookie, storeLoginToken } from "@/utils/cookieUtils";
@@ -1464,14 +1465,16 @@ export const dailyActivityAggregatedCall = (
     if (getProxyBaseUrl() !== baseUrl) {
       throw new Error("The API base changed while loading daily activity. Please retry.");
     }
+    const pageParams = {
+      page,
+      api_key_limit: req.apiKeyLimit,
+      entity_limit: entity === "tag" ? USAGE_TOP_TAGS_LIMIT : undefined,
+      include_entity_breakdown: req.includeEntityBreakdown,
+    };
     return apiClient.get<DailyActivityAggregatedResponse>(`/${entity}/daily/activity/aggregated`, {
       accessToken: req.accessToken,
       signal: req.signal,
-      query: dailyActivityQuery(entity, req, {
-        page,
-        api_key_limit: req.apiKeyLimit,
-        include_entity_breakdown: req.includeEntityBreakdown,
-      }),
+      query: dailyActivityQuery(entity, req, pageParams),
     });
   };
   return req.apiKey == null ? fetchDailyActivityPages(fetchPage) : fetchPage();
@@ -5162,15 +5165,11 @@ export const tagListCall = async (
   endTime?: Date | null,
 ): Promise<TagListResponse> => {
   try {
-    let url = proxyBaseUrl ? `${proxyBaseUrl}/tag/list` : `/tag/list`;
-
-    if (startTime && endTime) {
-      const params = new URLSearchParams({
-        start_date: formatYmd(startTime),
-        end_date: formatYmd(endTime),
-      });
-      url = `${url}?${params.toString()}`;
-    }
+    const params = new URLSearchParams({
+      ...(startTime && endTime ? { start_date: formatYmd(startTime), end_date: formatYmd(endTime) } : {}),
+      limit: String(USAGE_TOP_TAGS_LIMIT),
+    });
+    const url = `${proxyBaseUrl ? `${proxyBaseUrl}/tag/list` : `/tag/list`}?${params.toString()}`;
 
     const response = await fetch(url, {
       method: "GET",
@@ -6777,14 +6776,13 @@ export const userAgentSummaryCall = async (
       return `${year}-${month}-${day}`;
     };
 
-    return await apiClient.get(`/tag/summary`, {
-      accessToken,
-      query: {
-        start_date: formatDate(startTime),
-        end_date: formatDate(endTime),
-        tag_filters: tagFilters && tagFilters.length > 0 ? tagFilters : undefined,
-      },
-    });
+    const query = {
+      start_date: formatDate(startTime),
+      end_date: formatDate(endTime),
+      tag_filters: tagFilters && tagFilters.length > 0 ? tagFilters : undefined,
+      limit: USAGE_TOP_TAGS_LIMIT,
+    };
+    return await apiClient.get(`/tag/summary`, { accessToken, query });
   } catch (error) {
     console.error("Failed to fetch user agent summary:", error);
     throw error;

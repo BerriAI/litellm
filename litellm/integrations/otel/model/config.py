@@ -1,5 +1,7 @@
 """Typed configuration for the OpenTelemetry instrumentation."""
 
+import os
+import re
 from collections.abc import Mapping
 from enum import Enum
 from functools import cache, lru_cache
@@ -69,6 +71,15 @@ def background_service_spans_from_yaml(settings: object) -> bool | None:
     )
 
 
+def provider_model_as_request_model_from_yaml(settings: object) -> bool | None:
+    otel_settings: Final = otel_v2_yaml_settings(settings)
+    return parse_background_service_spans_setting(
+        otel_settings.get(
+            "provider_model_as_request_model", otel_settings.get("LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL")
+        )
+    )
+
+
 def server_span_metadata_keys_from_yaml(settings: object) -> tuple[str, ...] | None:
     """The YAML ``server_span_metadata_keys``, or ``None`` when the YAML does not set it."""
     otel_settings: Final = otel_v2_yaml_settings(settings)
@@ -109,6 +120,28 @@ def is_otel_v2_enabled() -> bool:
     # (auth, logging-callback setup) compounded into a measurable throughput
     # regression. Tests that toggle the env must call ``is_otel_v2_enabled.cache_clear()``.
     return _OTelV2Flag().enabled
+
+
+def ignores_context_propagation() -> bool:
+    """Whether OTel V2 is on and ``OTEL_IGNORE_CONTEXT_PROPAGATION`` is ``true``, so each request starts a new trace
+    whatever trace context its caller sends."""
+    return is_otel_v2_enabled() and (os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION") or "").strip().lower() == "true"
+
+
+#: The ``tracestate`` member a proxy ignoring context propagation sends upstream beside its own ``traceparent``: the
+#: trace id of the caller it did not continue, so a call an agent or tool makes back to the proxy keeps that
+#: caller's LiteLLM trace id and spend-log session.
+CALLER_TRACE_STATE_KEY: Final = "litellm-caller"
+_CALLER_TRACE_ID: Final = re.compile(r"(?!0{32})[0-9a-f]{32}")
+
+
+def caller_trace_id_in_tracestate(tracestate: str) -> str | None:
+    """The caller trace id ``CALLER_TRACE_STATE_KEY`` carries in a ``tracestate`` header value, if it holds one."""
+    for member in tracestate.split(","):
+        key, _, value = member.strip().partition("=")
+        if key == CALLER_TRACE_STATE_KEY:
+            return value if _CALLER_TRACE_ID.fullmatch(value) else None
+    return None
 
 
 class ExporterSpec(LiteLLMBaseModel):
@@ -279,6 +312,16 @@ class OpenTelemetryV2Config(BaseSettings):
         validation_alias=AliasChoices("emit_background_service_spans", EMIT_BACKGROUND_SERVICE_SPANS_ENV),
         description=(
             "Export service spans that start their own trace, such as background jobs and post-response cache writes"
+        ),
+    )
+    provider_model_as_request_model: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "provider_model_as_request_model", "LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL"
+        ),
+        description=(
+            "Set ``gen_ai.request.model`` on LLM call spans to the model sent to the provider, without the "
+            "provider prefix, and add the model group as ``litellm.model_group``"
         ),
     )
     langfuse_span_scope: OtelSpanScope = Field(

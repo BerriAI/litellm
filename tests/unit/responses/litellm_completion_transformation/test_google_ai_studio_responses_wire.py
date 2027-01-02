@@ -6,6 +6,7 @@ from typing import Final
 import httpx
 import pytest
 import respx
+from openai.types.responses import ResponseInputText
 from openai.types.responses.response_create_params import ResponseInputParam
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
@@ -802,3 +803,19 @@ async def test_bridged_gemini_search_tool_calls_bill_like_chat_completions() -> 
     bridged_cost: Final = litellm.completion_cost(completion_response=bridged)
     assert bridged_cost == pytest.approx(litellm.completion_cost(completion_response=chat))
     assert bridged_cost > litellm.completion_cost(completion_response=unsearched)
+
+
+def test_sdk_instruction_part_objects_reach_gemini_as_its_system_instruction() -> None:
+    with respx.mock() as mock_router:
+        route: Final = mock_router.post(url__regex=_GEMINI_3_8_URL).mock(
+            return_value=httpx.Response(status_code=200, json=_GEMINI_3_8_REPLY)
+        )
+        litellm.responses(
+            model=_GEMINI_3_8_MODEL,
+            input="Which language?",
+            api_key="test-key",
+            instructions=[ResponseInputText(type="input_text", text="Reply only with the word FRENCH.")],
+        )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["system_instruction"] == {"parts": [{"text": "Reply only with the word FRENCH."}]}

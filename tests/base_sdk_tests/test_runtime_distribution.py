@@ -126,11 +126,13 @@ def test_runtime_installs_without_sdk_and_embeds_current_catalog(tmp_path: Path,
     python: Final = env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     subprocess.run(["uv", "pip", "install", "--python", str(python), str(wheel)], check=True)
     probe: Final = """
+from importlib.metadata import version
 import importlib.util
 import sys
 from litellm_runtime import _rust
 
 assert importlib.util.find_spec("litellm") is None
+assert _rust.__version__ == version("litellm-runtime")
 sys.stdout.buffer.write(_rust.bundled_model_cost_map())
 """
     catalog: Final = subprocess.check_output([str(python), "-I", "-c", probe], cwd=tmp_path)

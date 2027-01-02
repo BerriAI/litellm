@@ -1,6 +1,7 @@
 """``CustomLogger`` adapter on the OpenTelemetry span engine."""
 
 import json
+import re
 import sys
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
@@ -10,6 +11,7 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, cast
 
+import httpx
 from opentelemetry.context import Context, attach, detach, get_current
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk.trace import TracerProvider
@@ -30,6 +32,9 @@ import litellm
 from litellm._internal_context import nested_failure_spares_request_span, without_request_parent_otel_span
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.opentelemetry import (
+    _request_model,  # pyright: ignore[reportPrivateUsage]  # the v2 value has to match the v1 span's
+)
 from litellm.integrations.otel.emitter import SpanEmitter, stamp_error
 from litellm.integrations.otel.mappers import resolve_mappers
 from litellm.integrations.otel.model.baggage import promoted_baggage
@@ -61,9 +66,9 @@ from litellm.integrations.otel.model.payloads import (
     is_mcp_list_tools,
     is_mcp_tool_call,
 )
-from litellm.integrations.otel.model.semconv import Error
+from litellm.integrations.otel.model.semconv import Error, LiteLLMError
 from litellm.integrations.otel.model.spans import SpanRole, span_role_for_service
-from litellm.integrations.otel.model.utils import as_str_mapping, to_ns
+from litellm.integrations.otel.model.utils import as_str, as_str_mapping, to_ns
 from litellm.integrations.otel.plumbing.context import (
     active_phase,
     active_phase_span,
@@ -103,6 +108,7 @@ from litellm.integrations.otel.plumbing.providers import (
     resolve_meter_provider,
 )
 from litellm.integrations.otel.plumbing.routing import TenantTracerCache
+from litellm.litellm_core_utils.attempt_settlement import current_attempt_answered
 from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
 from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
 from litellm.proxy.request_auth_context import REQUEST_AUTH
@@ -120,6 +126,26 @@ if TYPE_CHECKING:
     )
 
 _published_v2_provider: ApiTracerProvider | None = None
+_MODEL_IN_URL: Final = re.compile(r"(?<=/openai/deployments/)[^/]+|(?<=/models/)(?!count-tokens:)[^/:]+(?=:\w+/?$)")
+
+
+def _pass_through_request_model(kwargs: Mapping[str, object]) -> str | None:
+    """The model a pass-through call sent. ``kwargs["model"]`` can be the served one.
+
+    Azure and Google pick the model by the URL whatever the body says, except Vertex's ``count-tokens``.
+    """
+    sent: Final = as_str_mapping(kwargs.get("passthrough_logging_payload")) or MappingProxyType({})
+    if in_url := _MODEL_IN_URL.search((as_str(sent.get("url")) or "").partition("?")[0]):
+        return in_url.group()
+    body: Final = as_str_mapping(sent.get("request_body")) or MappingProxyType({})
+    prefix: Final = "models/" if kwargs.get("custom_llm_provider") == "gemini" else ""
+    return (as_str(body.get("model")) or "").removeprefix(prefix)
+
+
+def _provider_request_model(kwargs: Mapping[str, object]) -> str | None:
+    """The model sent to the provider, or None for a pass-through call logged as ``unknown``."""
+    model: Final = _pass_through_request_model(kwargs) or _request_model(kwargs)
+    return None if model == "unknown" else model
 
 
 def _span_error_from_exception(
@@ -160,6 +186,55 @@ def _span_error_from_exception(
         llm_provider=info.get("llm_provider") or None,
         provider_specific_fields=serialized_provider_fields,
     )
+
+
+_FAILED_PROVIDER_CALL_ATTRIBUTE: Final = "litellm_otel_failed_provider_call_id"
+_FAILED_REQUEST_ATTRIBUTE: Final = "litellm_otel_failed_the_request"
+
+
+def _provider_answered(kwargs: Mapping[str, object]) -> bool:
+    """Whether the provider already answered the call logged as failed, so that what failed is a guardrail or a
+    response check. One on the deployment runs inside the answered attempt, or after the Messages route stored the
+    provider's reply, and one on the request runs once the answer is priced."""
+    reply: Final = kwargs.get("httpx_response")
+    replied: Final = isinstance(reply, httpx.Response) and reply.is_success and kwargs.get("stream") is not True
+    return replied or current_attempt_answered(kwargs.get("litellm_call_id")) or "_accounting_usage_observed" in kwargs
+
+
+def _mark_failed_provider_call(kwargs: Mapping[str, object]) -> None:
+    """Record on the error of a call that was handed to a provider which call it failed."""
+    from openai import OpenAIError
+
+    from litellm.llms.base_llm.chat.transformation import BaseLLMException
+
+    exception: Final = kwargs.get("exception")
+    if not isinstance(exception, (OpenAIError, BaseLLMException)):
+        return
+    awaiting_provider: Final = (
+        isinstance(kwargs.get("current_attempt_api_call_start_time"), datetime)
+        and not _provider_answered(kwargs)
+        and not LLMCallEvent.from_dict(kwargs).is_no_upstream_call
+    )
+    if awaiting_provider:
+        setattr(exception, _FAILED_PROVIDER_CALL_ATTRIBUTE, kwargs.get("litellm_call_id"))
+
+
+def _confirm_failed_request(exception: Exception, request_call_id: object) -> None:
+    """Confirm that ``exception`` is the provider's error for the request itself, not for another call such as a
+    guardrail's own. An overload reaches the failure hook as a copy of the error the route is still handling."""
+    for error in (exception, sys.exc_info()[1]):
+        failed_call_id = getattr(error, _FAILED_PROVIDER_CALL_ATTRIBUTE, None)
+        if failed_call_id is not None and failed_call_id == request_call_id:
+            setattr(error, _FAILED_REQUEST_ATTRIBUTE, True)
+
+
+def _answers_provider_failure(exception: "Exception | None") -> bool:
+    """Whether ``exception`` was built around the provider's error for the request itself.
+    A route that returns its error response without raising leaves that error as the one being handled."""
+    if exception is None:
+        return False
+    answered: Final = exception.__cause__ or exception.__context__ or sys.exc_info()[1]
+    return getattr(answered, _FAILED_REQUEST_ATTRIBUTE, False) is True
 
 
 # Any callback whose class belongs to one of these modules is "the OTel
@@ -479,6 +554,7 @@ class OpenTelemetryV2(CustomLogger):
             return
         if self._emit_mcp_list_tools(kwargs, start_time, end_time):
             return
+        _mark_failed_provider_call(kwargs)
         self._close_llm_call(kwargs, start_time, end_time)
         self._record_failure_metrics(kwargs, start_time, end_time)
 
@@ -488,6 +564,7 @@ class OpenTelemetryV2(CustomLogger):
         start_time: datetime | float | None,
         end_time: datetime | float | None,
     ) -> None:
+        _mark_failed_provider_call(kwargs)
         self._close_llm_call(kwargs, start_time, end_time)
 
     def _seed_identity_baggage(self, identity: RequestIdentity, model: str | None, context: Context) -> Context:
@@ -630,6 +707,7 @@ class OpenTelemetryV2(CustomLogger):
                 start_time,
                 end_time,
                 sdk_named_trace_id(as_str_mapping(kwargs.get("litellm_params")) or MappingProxyType({})),
+                _provider_request_model(kwargs) if self.config.provider_model_as_request_model else None,
             )
         finally:
             # After the span has ended, so a release-triggered provider shutdown
@@ -667,6 +745,7 @@ class OpenTelemetryV2(CustomLogger):
         start_time: datetime | float | None,
         end_time: datetime | float | None,
         named_trace_id: int | None,
+        provider_request_model: str | None,
     ) -> Span | None:
         payload: Final = call.payload
         call_id: Final = _llm_attempt_key(call)
@@ -682,6 +761,7 @@ class OpenTelemetryV2(CustomLogger):
         data: Final = LLMCallSpanData.from_standard_logging_payload(
             payload,
             capture_content=self._capture_span_content(carrier.span if carrier is not None else None),
+            provider_request_model=provider_request_model,
             time_to_first_chunk_seconds=call.time_to_first_chunk_seconds,
             completion_start_seconds=call.completion_start_seconds,
             request_route=request_root_http_route(),
@@ -1014,12 +1094,16 @@ class OpenTelemetryV2(CustomLogger):
         error message. The instrumentor still owns the span's lifecycle, so this
         never ends it. The exception event is recorded only when nothing stamped
         this span already — ``async_post_call_failure_hook`` and the ``auth`` phase
-        span record their own, and a second event would duplicate it — while the
-        attributes are always restamped so ``error.code`` stays pinned to the real
-        response status."""
+        span record their own, and a second event would duplicate it. When the
+        hook stamped a provider's error on an authenticated request and ``exception``
+        is only the ``ProxyException`` around it, the stamp stays and just
+        ``error.code`` is repinned to the real response status."""
         if span is None or not is_recordable_span(span):
             return
         already_stamped: Final = Error.TYPE in (getattr(span, "attributes", None) or ())
+        if already_stamped and REQUEST_AUTH.get() is not None and _answers_provider_failure(exception):
+            span.set_attribute(LiteLLMError.CODE, str(status_code))
+            return
         stamp_error(
             span,
             _span_error_from_exception(
@@ -1052,6 +1136,7 @@ class OpenTelemetryV2(CustomLogger):
         span: Final = mcp_message_transport_span() or request_root_span() or user_api_key_dict.parent_otel_span
         if span is None or not is_recordable_span(span) or nested_failure_spares_request_span():
             return
+        _confirm_failed_request(original_exception, request_data.get("litellm_call_id"))
         stamp_error(
             span,
             _span_error_from_exception(

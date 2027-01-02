@@ -125,6 +125,7 @@ async def update_router_settings(
 @router.get(
     "/router/settings",
     tags=["Router Settings"],
+    openapi_extra={"x-litellm-admin-mcp": True},
     dependencies=[Depends(user_api_key_auth)],
     response_model=RouterSettingsResponse,
 )

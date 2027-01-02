@@ -18,6 +18,8 @@ Don't assume that the existing code is correct or the right way of doing things 
 
 In descending order of importance
 
+Fix the root cause, never the symptom. Before writing a fix, trace the failure back to the first place the data or behavior goes wrong and fix it there, so every caller that shares that code is fixed too. Don't patch around it downstream: no special case for the one reported model, provider or endpoint, no `try`/`except` or fallback that hides the error, no retry or sleep that masks a race, no reshaping the output after the fact, and no loosening a test or check so it passes. If the same bug could come from sibling code paths, check them and fix them in the same PR. A workaround is acceptable only when the root cause is out of our reach (a provider bug, an upstream library) or too large for one PR. Then keep it as narrow as possible and say in the PR's Caveats section what the real cause is, with a link to the upstream report or follow-up issue. This is not a license for drive-by refactors: fix the cause with the smallest change that removes it
+
 When adding new features, add meaningful tests. Don't add tests that don't check anything substantial and is there just to make the code coverage pass. Yes, code coverage is important, but I'd rather have no signal whether the code is working than tests that don't fail when code is broken. The goal is to have tests that would fail before the feature was added/if the code was mutated in a way that breaks the feature and succeed only when the feature is fully working. I should run mutation testing and see > 90% kill rate
 
 Same thing for bug fixes. The tests should make it so that this specific bug can never happen again without failing tests (i.e., regression)

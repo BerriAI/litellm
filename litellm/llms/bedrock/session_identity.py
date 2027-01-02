@@ -1,9 +1,11 @@
 import re
 import unicodedata
 from collections.abc import Mapping
+from functools import lru_cache
 from typing import Final
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.llms.bedrock import AwsSessionTag
 
@@ -50,3 +52,32 @@ def resolve_bedrock_session_identity(
     names: Final = (_identity_value(identity, field) for field in litellm.bedrock_session_name_fields or ())
     name: Final = next((value for value in names if value is not None and _SESSION_NAME.fullmatch(value)), None)
     return tags, session_name if session_name is not None else name
+
+
+def warn_identity_tags_not_applied(role: str) -> None:
+    configured: Final = litellm.bedrock_session_tag_fields or ()
+    fields: Final = tuple(
+        field for field in configured if field.startswith("user_api_key_") and field not in _CALLER_SUPPLIED_FIELDS
+    )
+    if fields:
+        _warn_identity_tags_not_applied(role, fields)
+
+
+@lru_cache(maxsize=1024)
+def _warn_identity_tags_not_applied(role: str, fields: tuple[str, ...]) -> None:
+    verbose_logger.warning(
+        "bedrock_session_tag_fields %s are not applied to role %s, because this deployment sets "
+        "aws_web_identity_token. Caller tags only reach AWS on deployments that assume the role with AssumeRole "
+        "and no web identity token.",
+        list(fields),
+        role,
+    )
+
+
+@lru_cache(maxsize=1024)
+def warn_session_tags_without_role(tag_keys: tuple[str, ...]) -> None:
+    verbose_logger.warning(
+        "aws_session_tags %s are not applied: this deployment sets no aws_role_name, so no STS AssumeRole call "
+        "carries them.",
+        list(tag_keys),
+    )

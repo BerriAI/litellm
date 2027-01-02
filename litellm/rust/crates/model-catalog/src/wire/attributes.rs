@@ -61,6 +61,7 @@ attributes! {
     bedrock_converse_min_max_tokens: u64 as NumericCount,
     bedrock_converse_reasoning_signer: String,
     bedrock_converse_supports_sampling_params: bool,
+    bedrock_converse_supports_seed: bool,
     bedrock_converse_supports_strict_tools: bool,
     bedrock_invoke_takes_openai_chat_body: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
@@ -71,13 +72,18 @@ attributes! {
     bedrock_supports_converse_cache_point_after_non_pdf_document: bool,
     /// Whether Bedrock Converse takes a tool schema `maxItems` above 10000 for this model.
     bedrock_supports_converse_tool_max_items_above_10000: bool,
+    bedrock_supports_converse_tool_result_status: bool,
     /// Whether Bedrock Converse serves the ultrafast service tier for this model.
     bedrock_supports_converse_ultrafast_service_tier: bool,
     /// Whether Bedrock Converse takes the model's unsigned reasoning back as reasoningContent in history.
     bedrock_supports_converse_unsigned_reasoning_replay: bool,
     /// Native structured output by default when the row has no `supports_bedrock_native_structured_output_by_default`.
     bedrock_supports_native_structured_output_by_default_v2: bool,
+    /// Whether Bedrock takes a ttl on prompt cache_control for this model. Without it, a 1h cache write price means it does.
+    bedrock_supports_prompt_cache_ttl: bool,
     bedrock_supports_tool_call_streaming: bool,
+    /// When an unforced Converse JSON tool tells the model to call it: `always`, `beside_caller_tools` or `never`.
+    bedrock_uses_unforced_json_tool_ask: String,
     comment: String,
     /// Reasoning effort the provider applies when the request omits reasoning_effort. Gates whether a non-default temperature or the top_p/logprobs sampling params are accepted, which hold only when the effort resolves to 'none'.
     default_reasoning_effort: EffortLevel,
@@ -172,6 +178,8 @@ attributes! {
     /// Whether the model thinks when the request carries no thinking param.
     thinking_on_by_default: bool,
     token_count_framing: u64 as NumericCount,
+    token_count_host_rendered_tool_framing: u64 as NumericCount,
+    token_count_host_tool_template: TokenCountHostToolTemplate,
     token_count_model: TokenCountModel,
     token_count_non_thinking_framing: u64 as NumericCount,
     token_count_responses_framing: u64 as NumericCount,
@@ -184,8 +192,10 @@ attributes! {
     /// The request fields this host reads to turn thinking on or off.
     token_count_thinking_switches: Vec<TokenCountThinkingSwitch>,
     token_count_tokenizer: TokenCountTokenizer,
+    token_count_tool_call_framing: u64 as NumericCount,
     token_count_tool_framing: u64 as NumericCount,
     token_count_tool_template: TokenCountToolTemplate,
+    token_count_user_turn_framing: u64 as NumericCount,
     /// Provider default tokens-per-minute limit.
     tpm: u64 as Count,
     use_openai_responses_path: bool,
@@ -198,6 +208,8 @@ attributes! {
     web_search_billing_unit: WebSearchBillingUnit,
     /// USD cost per call of the GA web_search tool, keyed by search context size, where it differs from search_context_cost_per_query.
     web_search_tool_cost_per_query: SearchContextCostPerQuery,
+    /// Whether xAI takes `reasoning_effort: none` for this model.
+    xai_supports_none_reasoning_effort: bool,
 }
 
 /// The model whose provider token counter counts tokens for this entry.
@@ -522,6 +534,14 @@ pub enum TokenCountToolTemplate {
     Grok43,
 }
 
+/// The chat template a host renders this entry's tools with, when it differs from the model's own.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Eq, Hash, strum::VariantArray)]
+pub enum TokenCountHostToolTemplate {
+    #[serde(rename = "grok-4.3-mantle")]
+    Grok43Mantle,
+}
+
 /// A Gemini `imageConfig.imageSize` tier.
 #[macro_rules_attribute::apply(crate::wire_type)]
 #[derive(Copy, Eq, Hash)]
@@ -727,14 +747,20 @@ mod tests {
     #[case::reasoning_signer_not_a_name("bedrock_converse_reasoning_signer", json!(["oai"]), false)]
     #[case::invoke_chat_body("bedrock_invoke_takes_openai_chat_body", json!(true), true)]
     #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
+    #[case::tool_result_status("bedrock_supports_converse_tool_result_status", json!(true), true)]
+    #[case::tool_result_status_not_a_flag("bedrock_supports_converse_tool_result_status", json!("yes"), false)]
     #[case::bedrock_native_output_default_v2("bedrock_supports_native_structured_output_by_default_v2", json!(true), true)]
     #[case::bedrock_native_output_default_v2_not_a_flag("bedrock_supports_native_structured_output_by_default_v2", json!("false"), false)]
+    #[case::prompt_cache_ttl("bedrock_supports_prompt_cache_ttl", json!(false), true)]
+    #[case::prompt_cache_ttl_not_a_flag("bedrock_supports_prompt_cache_ttl", json!("yes"), false)]
     #[case::bedrock_tool_max_items("bedrock_supports_converse_tool_max_items_above_10000", json!(true), true)]
     #[case::bedrock_tool_max_items_not_a_flag("bedrock_supports_converse_tool_max_items_above_10000", json!("yes"), false)]
     #[case::bedrock_tool_max_items_in_provider_config("bedrock_provider_config", json!({"supports_converse_tool_max_items_above_10000": true}), true)]
     #[case::bedrock_unsigned_reasoning_replay("bedrock_supports_converse_unsigned_reasoning_replay", json!(true), true)]
     #[case::bedrock_unsigned_reasoning_replay_not_a_flag("bedrock_supports_converse_unsigned_reasoning_replay", json!("yes"), false)]
     #[case::bedrock_unsigned_reasoning_replay_in_provider_config("bedrock_provider_config", json!({"supports_converse_unsigned_reasoning_replay": true}), true)]
+    #[case::unforced_json_tool_ask("bedrock_uses_unforced_json_tool_ask", json!("beside_caller_tools"), true)]
+    #[case::unforced_json_tool_ask_not_a_name("bedrock_uses_unforced_json_tool_ask", json!(false), false)]
     #[case::gemini_thinking_level("gemini_uses_thinking_level", json!(false), true)]
     #[case::gemini_thinking_level_not_a_flag("gemini_uses_thinking_level", json!("yes"), false)]
     #[case::gemini_media_resolution("gemini_supports_media_resolution", json!(false), true)]
@@ -744,6 +770,8 @@ mod tests {
     #[case::elevenlabs_realtime_dialogue_not_a_flag("elevenlabs_supports_realtime_dialogue", json!("yes"), false)]
     #[case::opencode_thinking_content_parts("opencode_supports_thinking_content_parts", json!(true), true)]
     #[case::opencode_thinking_content_parts_not_a_flag("opencode_supports_thinking_content_parts", json!("yes"), false)]
+    #[case::xai_none_reasoning_effort("xai_supports_none_reasoning_effort", json!(false), true)]
+    #[case::xai_none_reasoning_effort_not_a_flag("xai_supports_none_reasoning_effort", json!("no"), false)]
     #[case::mistral_expressiveness("mistral_supports_expressiveness", json!(false), true)]
     #[case::mistral_phoneme_hints_not_a_flag("mistral_supports_phoneme_hints", json!("yes"), false)]
     #[case::gemini_max_image_size("gemini_max_image_size", json!("8K"), true)]
@@ -922,6 +950,12 @@ mod tests {
     #[case::responses_framing_as_a_flag("token_count_responses_framing", json!(false), false)]
     #[case::responses_tool_framing("token_count_responses_tool_framing", json!(267), true)]
     #[case::responses_tool_framing_written_as_text("token_count_responses_tool_framing", json!("267"), false)]
+    #[case::user_turn_framing("token_count_user_turn_framing", json!(19), true)]
+    #[case::negative_user_turn_framing("token_count_user_turn_framing", json!(-1), false)]
+    #[case::tool_call_framing("token_count_tool_call_framing", json!(21), true)]
+    #[case::tool_call_framing_written_as_text("token_count_tool_call_framing", json!("21"), false)]
+    #[case::host_rendered_tool_framing("token_count_host_rendered_tool_framing", json!(236), true)]
+    #[case::host_rendered_tool_framing_written_as_text("token_count_host_rendered_tool_framing", json!("236"), false)]
     #[case::thinking_framing("token_count_thinking_framing", json!(24), true)]
     #[case::thinking_framing_as_a_flag("token_count_thinking_framing", json!(true), false)]
     #[case::non_thinking_framing("token_count_non_thinking_framing", json!(23), true)]
@@ -953,6 +987,8 @@ mod tests {
     #[case::grok_4_1_tool_template("token_count_tool_template", json!("grok-4.1"), true)]
     #[case::tool_template("token_count_tool_template", json!("grok-4.3"), true)]
     #[case::unknown_tool_template("token_count_tool_template", json!("grok-9"), false)]
+    #[case::host_tool_template("token_count_host_tool_template", json!("grok-4.3-mantle"), true)]
+    #[case::host_tool_template_as_a_model_template("token_count_host_tool_template", json!("grok-4.3"), false)]
     fn each_attribute_reads_its_own_type(
         #[case] key: &str,
         #[case] value: Value,

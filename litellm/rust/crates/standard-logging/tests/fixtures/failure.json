@@ -46,6 +46,7 @@
   },
   "id": "call-1",
   "litellm_call_id": "call-1",
+  "litellm_version": "<version>",
   "messages": [
     {
       "content": "Hey",

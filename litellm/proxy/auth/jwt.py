@@ -101,10 +101,14 @@ async def verify(settings: RustAuthSettings, token: str, *, audience: Sequence[s
 
 
 async def verify_assertion(
-    settings: RustAuthSettings, token: str, audience: Sequence[str], required_claims: Sequence[str]
+    settings: RustAuthSettings,
+    token: str,
+    audience: Sequence[str],
+    required_claims: Sequence[str],
+    issuers: Sequence[tuple[str, str | None]] | None = None,
 ) -> Mapping[str, object] | AssertionRejection:
     """`decode_trusted_assertion`: the verified claims or a rejection. A JWKS outage raises the 503 so
-    the caller does not call the assertion bad."""
+    the caller does not call the assertion bad. `issuers`, as (issuer, jwks_url), replace the trusted ones."""
     outcome: Final = await _drive(
         RustAuth.verify_jwt_assertion(
             token,
@@ -112,6 +116,7 @@ async def verify_assertion(
             settings,
             audience=list(audience),
             required_claims=list(required_claims),
+            issuers=None if issuers is None else list(issuers),
         ),
         token,
     )

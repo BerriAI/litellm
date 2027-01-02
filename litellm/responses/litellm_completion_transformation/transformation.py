@@ -23,13 +23,15 @@ from typing import (
     runtime_checkable,
 )
 
+from openai import NotGiven as OpenAINotGiven
+from openai import Omit
 from openai.types.responses import ResponseFunctionToolCall, ResponseFunctionWebSearch, ResponseOutputRefusal
 from openai.types.responses.response_compaction_item import ResponseCompactionItem
 from openai.types.responses.response_create_params import ResponseInputParam
 from openai.types.responses.tool_choice_custom_param import ToolChoiceCustomParam
 from openai.types.responses.tool_choice_function_param import ToolChoiceFunctionParam
 from openai.types.responses.tool_param import FunctionToolParam
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -151,6 +153,7 @@ from litellm.types.llms.openai import (
     GenericChatCompletionMessage,
     IncompleteDetails,
     InputTokensDetails,
+    NotGiven,
     OpenAIChatCompletionTextObject,
     OpenAIMcpServerTool,
     OpenAIMessageContent,
@@ -315,7 +318,71 @@ def _is_echoable(name: str, value: object) -> bool:
     return True
 
 
-def _echoable_request_params(request: Mapping[str, object]) -> _EchoedResponsesRequestParams:
+_FIELDS_THE_BRIDGE_CHECKS: Final = MappingProxyType(
+    {"instructions": "a string or a list of content parts", "truncation": "'auto' or 'disabled'", "text": "an object"}
+)
+
+
+class _InstructionPart(TypedDict):
+    text: ReadOnly[str]
+
+
+class _InstructionPartObject(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+
+    text: str
+
+
+_INSTRUCTION_PARTS_ADAPTER: Final = TypeAdapter(list[_InstructionPart | _InstructionPartObject])
+
+
+def _is_dict_part(part: object) -> bool:
+    return isinstance(part, Mapping)
+
+
+def _as_chat_text_part(part: object) -> object:
+    if _is_dict_part(part):
+        return part
+    return {"type": "text", "text": _InstructionPartObject.model_validate(part).text}
+
+
+def _sdk_instruction_parts(instructions: object) -> tuple[object, ...]:
+    if not isinstance(instructions, (tuple, list)):
+        return ()
+    parts: Final = _OBJECT_LIST_ADAPTER.validate_python(instructions)
+    if not _is_instruction_part_list(parts):
+        return ()
+    if isinstance(instructions, list) and all(_is_dict_part(part) for part in parts):
+        return ()
+    return tuple(_as_chat_text_part(part) for part in parts)
+
+
+def _is_instruction_part_list(value: object) -> bool:
+    try:
+        _ = _INSTRUCTION_PARTS_ADAPTER.validate_python(value)
+    except ValidationError:
+        return False
+    return True
+
+
+def _bridge_can_send(name: str, value: object) -> bool:
+    return (name == "instructions" and _is_instruction_part_list(value)) or _is_echoable(name, value)
+
+
+def _is_sdk_not_given(value: object) -> bool:
+    """Whether the value is an SDK marker for an argument the caller left out, which the bridge ignores."""
+    return isinstance(value, (Omit, OpenAINotGiven, NotGiven))
+
+
+def malformed_bridge_fields(request: Mapping[str, object]) -> tuple[tuple[str, str, object], ...]:
+    return tuple(
+        (name, expected, request[name])
+        for name, expected in _FIELDS_THE_BRIDGE_CHECKS.items()
+        if name in request and not _is_sdk_not_given(request[name]) and not _bridge_can_send(name, request[name])
+    )
+
+
+def echoable_request_params(request: Mapping[str, object]) -> _EchoedResponsesRequestParams:
     echoable: Final = {
         name: request[name]
         for name in _EchoedResponsesRequestParams.__optional_keys__
@@ -327,7 +394,7 @@ def _echoable_request_params(request: Mapping[str, object]) -> _EchoedResponsesR
 def echoed_reasoning(
     request: Mapping[str, object],
 ) -> dict[str, object] | None:  # mutable-ok: assigned to ResponsesAPIResponse.reasoning, a dict field
-    reasoning: Final = _echoable_request_params(request).get("reasoning")
+    reasoning: Final = echoable_request_params(request).get("reasoning")
     return None if reasoning is None else {"effort": None, "summary": None, **reasoning}
 
 
@@ -3976,11 +4043,16 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def transform_instructions_to_system_message(
-        instructions: str | None,
+        instructions: str | tuple[object, ...] | None,
     ) -> ChatCompletionSystemMessage:
         """
         Transform a Instructions into a system message
         """
+        sdk_parts: Final = _sdk_instruction_parts(instructions)
+        if sdk_parts:
+            return ChatCompletionSystemMessage(role="system", content=list(sdk_parts))
+        if isinstance(instructions, tuple):
+            return ChatCompletionSystemMessage(role="system", content=list(instructions) or "")
         return ChatCompletionSystemMessage(role="system", content=instructions or "")
 
     @staticmethod
@@ -4702,7 +4774,7 @@ class LiteLLMCompletionResponsesConfig:
         finish_reason: Final = choices[0].finish_reason if choices else None
         paused_turn: Final = bool(choices) and LiteLLMCompletionResponsesConfig._is_paused_turn(choices[0])
 
-        echoed: Final = _echoable_request_params(responses_api_request)
+        echoed: Final = echoable_request_params(responses_api_request)
         chat_usage: Final = getattr(chat_completion_response, "usage", None)
         incomplete_details: Final = (
             None

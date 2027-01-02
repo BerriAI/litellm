@@ -68,7 +68,7 @@ def test_sqs_outage_burst_keeps_every_image_for_the_other_callback(rig: Rig) -> 
     rig.outage.down.set()
     try:
         refused: Final = _burst(rig, "outage")
-        eventually(lambda: _offers(rig, refused), lambda counts: min(counts) >= 1, seconds=120)
+        eventually(lambda: _offers(rig, refused), lambda counts: max(counts) >= 2, seconds=120)
         eventually(lambda: _relays(rig, refused), lambda counts: counts == [1] * len(refused), seconds=120)
         assert _accepted(rig, refused) == [0] * len(refused)
     finally:

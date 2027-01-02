@@ -757,6 +757,7 @@ class BaseDecisionsConfig(ABC):
     openai_evidence_fields: frozenset[str] = frozenset()
     provider_request_fields: tuple[str, ...] = ()
     confidence_optional: bool = False
+    asks_next_hop_about_drop_params: bool = False
     health_check_questions: Mapping[str, Mapping[str, object]] = MappingProxyType(
         {"reachable": MappingProxyType({"type": "noul", "instructions": "Is the service reachable?"})}
     )
@@ -816,6 +817,34 @@ class BaseDecisionsConfig(ABC):
     ) -> str | None:
         return api_key
 
+    def forwards_global_drop_params(self, api_base: str, timeout: float | httpx.Timeout | None) -> bool:
+        return False
+
+    async def aforwards_global_drop_params(self, api_base: str, timeout: float | httpx.Timeout | None) -> bool:
+        return False
+
+    def server_refuses_drop_params(
+        self, api_base: str, model: str, api_key: str | None, headers: Mapping[str, str]
+    ) -> bool:
+        return False
+
+    def refuses_global_drop_params(self, api_base: str, model: str, api_key: str | None) -> bool:
+        return False
+
+    def remember_server_drop_params_refusal(
+        self, api_base: str, model: str, api_key: str | None, headers: Mapping[str, str], error: Exception
+    ) -> None:
+        return
+
+    def remember_global_drop_params_refusal(self, api_base: str, model: str, api_key: str | None) -> None:
+        return
+
+    def refused_drop_params(self, error: Exception) -> bool:
+        return False
+
+    def asks_for_drop_params(self, error: Exception) -> bool:
+        return False
+
     @staticmethod
     def _first_secret(names: tuple[str, ...]) -> str | None:
         return next((value for value in (get_secret_str(name) for name in names) if value), None)
@@ -858,6 +887,10 @@ class BaseDecisionsConfig(ABC):
 
     def signs_with_aws(self, api_base: str) -> bool:
         return False
+
+    def broken_session_stop_url(self, error: httpx.HTTPError, api_base: str) -> str | None:
+        """The URL that ends the provider session a failed call was pinned to, when a fresh session can answer it."""
+        return None
 
     def sign_request(
         self,

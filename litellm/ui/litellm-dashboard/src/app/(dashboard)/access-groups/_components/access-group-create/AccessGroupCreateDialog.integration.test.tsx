@@ -33,9 +33,16 @@ vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPServers", () => ({
   useMCPServers: () => ({ data: [{ server_id: "srv-1", server_name: "GitHub MCP" }] }),
 }));
 
+import type { AccessGroupResponse } from "@/app/(dashboard)/hooks/accessGroups/useAccessGroups";
+import { ApiError } from "@/lib/http/client";
+import type { AccessGroupCreateBody } from "./mapper";
 import { AccessGroupCreateDialog } from "./AccessGroupCreateDialog";
 
-const Harness = ({ createAccessGroup }: { createAccessGroup: (body: unknown) => Promise<unknown> }) => {
+const Harness = ({
+  createAccessGroup,
+}: {
+  createAccessGroup: (body: AccessGroupCreateBody) => Promise<AccessGroupResponse | undefined>;
+}) => {
   const [open, setOpen] = React.useState(true);
   return (
     <>
@@ -234,5 +241,66 @@ describe("AccessGroupCreateDialog", () => {
     expect(createAccessGroup).toHaveBeenCalledTimes(1);
     resolveCreate({});
     await waitFor(() => expect(screen.queryByLabelText("Group Name")).not.toBeInTheDocument());
+  });
+
+  it("maps server field errors to Group Name and preserves entered values", async () => {
+    const user = userEvent.setup();
+    renderDialog({
+      createAccessGroup: vi.fn().mockRejectedValue(
+        new ApiError("Validation failed", 422, {
+          detail: [{ loc: ["body", "access_group_name"], msg: "Access group name already exists" }],
+        }),
+      ),
+    });
+
+    const nameInput = screen.getByLabelText("Group Name");
+    fireEvent.change(nameInput, { target: { value: "prod-models" } });
+    await user.click(screen.getByRole("button", { name: "Create Group" }));
+
+    expect(await screen.findByText("Access group name already exists")).toBeInTheDocument();
+    expect(nameInput).toHaveAttribute("aria-invalid", "true");
+    expect(nameInput).toHaveValue("prod-models");
+  });
+
+  it("shows unmapped server errors in an inline alert and disables Cancel while submitting", async () => {
+    const user = userEvent.setup();
+    let rejectCreate: (reason: Error) => void = () => {};
+    renderDialog({
+      createAccessGroup: vi.fn().mockImplementation(
+        () =>
+          new Promise((_, reject) => {
+            rejectCreate = reject;
+          }),
+      ),
+    });
+
+    fireEvent.change(screen.getByLabelText("Group Name"), { target: { value: "prod-models" } });
+    await user.click(screen.getByRole("button", { name: "Create Group" }));
+
+    const cancelButton = screen.getByRole("button", { name: "Cancel" });
+    await waitFor(() => expect(cancelButton).toBeDisabled());
+    expect(screen.queryByRole("button", { name: /close/i })).not.toBeInTheDocument();
+
+    rejectCreate(new ApiError("Backend unavailable", 500, { detail: "Backend unavailable" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Backend unavailable");
+    expect(cancelButton).toBeEnabled();
+  });
+
+  it("shows server errors for mcp_tool_permissions in the inline alert instead of hiding them", async () => {
+    const user = userEvent.setup();
+    renderDialog({
+      createAccessGroup: vi.fn().mockRejectedValueOnce(
+        new ApiError("Validation failed", 422, {
+          detail: [{ loc: ["body", "mcp_tool_permissions"], msg: "Invalid tool permission entry" }],
+        }),
+      ),
+    });
+
+    const nameInput = screen.getByLabelText("Group Name");
+    fireEvent.change(nameInput, { target: { value: "prod-models" } });
+    await user.click(screen.getByRole("button", { name: "Create Group" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Invalid tool permission entry");
+    expect(nameInput).toHaveValue("prod-models");
   });
 });

@@ -35,6 +35,7 @@ from litellm.litellm_core_utils.routing_metrics import invalid_routing_metrics
 from litellm.litellm_core_utils.total_deadline import enforce_total_timeout_scope
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
+from litellm.proxy.container_endpoints.ownership import require_container_owner_scope
 from litellm.proxy.openai_files_endpoints.common_utils import (
     TeamProviderDeployment,
     carries_explicit_credentials,
@@ -1283,6 +1284,8 @@ async def _route_request_single_attempt(
 ) -> Awaitable[object]:
     raise_if_a_model_name_holds_a_newline(route_type=route_type, data=data)  # pyright: ignore[reportUnknownArgumentType]  # route_request takes an untyped dict body
     raise_if_required_body_param_missing(route_type=route_type, data=data, llm_router=llm_router)
+    if route_type == "acreate_container":
+        require_container_owner_scope(user_api_key_dict)
 
     await add_shared_session_to_data(data, llm_router=llm_router)  # pyright: ignore[reportUnknownArgumentType]  # route_request takes an untyped dict body
 

@@ -54,6 +54,10 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import OPENAI_LATE_SSE_FRAMING, ProxyBaseLLMRequestProcessing
+from litellm.proxy.middleware.billable_request_metrics_middleware import (
+    BillableCategory,
+    BillableRequestMetricsMiddleware,
+)
 from litellm.proxy.proxy_server import UserApiKeyCache
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     BaseOpenAIPassThroughHandler,
@@ -2177,6 +2181,44 @@ class TestBedrockPassthroughAwsErrors:
         assert response.headers["x-amzn-errortype"] == _THROTTLE_TYPE
         assert response.headers["content-type"] == "application/x-amz-json-1.1"
         assert response.headers["llm_provider-x-amzn-requestid"] == "req-1"
+
+    @pytest.mark.asyncio
+    async def test_bedrock_signature_error_reaches_the_caller_without_the_proxys_signing_details(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "callbacks", [])
+        session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+        canonical_string: Final = (
+            "POST\n/model/m/converse\n\nhost:bedrock-runtime.us-east-1.amazonaws.com\n"
+            f"x-amz-security-token:{session_token}\n\nhost;x-amz-security-token\n{hashlib.sha256(b'{}').hexdigest()}"
+        )
+        string_to_sign: Final = (
+            "AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/us-east-1/bedrock/aws4_request\n"
+            f"{hashlib.sha256(canonical_string.encode()).hexdigest()}"
+        )
+        error: Final = _bedrock_status_error(
+            403,
+            json.dumps(
+                {
+                    "message": "The request signature we calculated does not match the signature you provided."
+                    f"\n\nThe Canonical String for this request should have been\n'{canonical_string}'"
+                    f"\n\nThe String-to-Sign should have been\n'{string_to_sign}'\n"
+                }
+            ).encode(),
+            {
+                "x-amzn-errortype": "InvalidSignatureException:"
+                "http://internal.amazon.com/coral/com.amazon.coral.service/"
+            },
+        )
+
+        response: Final = await self._answer(error)
+
+        assert response.status_code == 403
+        assert response.headers["x-amzn-errortype"].startswith("InvalidSignatureException")
+        message: Final = json.loads(response.body)["message"]
+        assert message.startswith("The request signature we calculated does not match")
+        assert "should have been\nREDACTED" in message
+        assert not [detail for detail in (session_token, canonical_string, string_to_sign) if detail in message]
 
     @pytest.mark.asyncio
     async def test_arn_model_error_reaches_the_caller_as_bedrock_sent_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -7419,6 +7461,94 @@ class TestTranscribeProxyRoute:
         assert "/transcribe" in LiteLLMRoutes.mapped_pass_through_routes.value
 
 
+_AWS_SESSION_TOKEN: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+_BEDROCK_AGENT_RUNTIME_UPSTREAM: Final = "https://bedrock-agent-runtime.us-west-2.amazonaws.com/"
+
+
+def _canonical_request_of(request: httpx.Request) -> str:
+    return (
+        f"{request.method}\n{request.url.path}\n\nhost:{request.url.host}\n"
+        f"x-amz-security-token:{request.headers['x-amz-security-token']}\n\nhost;x-amz-security-token\n"
+        f"{hashlib.sha256(request.content).hexdigest()}"
+    )
+
+
+def _rejecting_the_signature(request: httpx.Request) -> httpx.Response:
+    canonical_request: Final = _canonical_request_of(request)
+    string_to_sign: Final = (
+        "AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/us-west-2/service/aws4_request\n"
+        f"{hashlib.sha256(canonical_request.encode()).hexdigest()}"
+    )
+    return httpx.Response(
+        403,
+        json={
+            "__type": "InvalidSignatureException",
+            "message": "The request signature we calculated does not match the signature you provided."
+            f"\n\nThe Canonical String for this request should have been\n'{canonical_request}'"
+            f"\n\nThe String-to-Sign should have been\n'{string_to_sign}'\n",
+        },
+        headers={
+            "x-amzn-errortype": "InvalidSignatureException:http://internal.amazon.com/coral/com.amazon.coral.service/"
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("route", "body", "upstream_url"),
+    (
+        pytest.param(
+            "/transcribe/StartTranscriptionJob",
+            dict(TestTranscribeProxyRoute.START_JOB_BODY),
+            TRANSCRIBE_UPSTREAM,
+            id="transcribe",
+        ),
+        pytest.param(
+            "/comprehendmedical/DetectEntitiesV2",
+            {"Text": "Patient was prescribed 40mg atorvastatin daily."},
+            "https://comprehendmedical.us-west-2.amazonaws.com/",
+            id="comprehend-medical",
+        ),
+        pytest.param(
+            "/bedrock/knowledgebases/KB1234567/retrieve",
+            {"retrievalQuery": {"text": "hi"}},
+            f"{_BEDROCK_AGENT_RUNTIME_UPSTREAM}knowledgebases/KB1234567/retrieve",
+            id="bedrock-agent-runtime",
+        ),
+        pytest.param(
+            "/bedrock/agents/AGENT1/agentAliases/ALIAS1/sessions/stream-chat-42/text",
+            {"inputText": "hi"},
+            f"{_BEDROCK_AGENT_RUNTIME_UPSTREAM}agents/AGENT1/agentAliases/ALIAS1/sessions/stream-chat-42/text",
+            id="bedrock-agent-runtime-streamed",
+        ),
+    ),
+)
+def test_an_aws_signature_rejection_on_an_aws_pass_through_route_keeps_the_signing_details_out_of_the_reply(
+    transcribe_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    body: dict[str, object],
+    upstream_url: str,
+) -> None:
+    monkeypatch.setenv("AWS_SESSION_TOKEN", _AWS_SESSION_TOKEN)
+    with respx.mock(assert_all_called=True) as upstream:
+        aws_route: Final = upstream.post(upstream_url).mock(side_effect=_rejecting_the_signature)
+        response: Final = transcribe_client.post(route, json=body)
+
+    sent: Final = aws_route.calls[0].request
+    assert sent.headers["x-amz-security-token"] == _AWS_SESSION_TOKEN
+    assert response.status_code == 403
+    assert response.headers["x-amzn-errortype"].startswith("InvalidSignatureException")
+    reply: Final = response.json()
+    assert reply["__type"] == "InvalidSignatureException"
+    assert reply["message"].startswith("The request signature we calculated does not match")
+    assert "should have been\nREDACTED" in reply["message"]
+    assert not [
+        detail
+        for detail in (_AWS_SESSION_TOKEN, hashlib.sha256(sent.content).hexdigest(), "host;x-amz-security-token")
+        if detail in response.text
+    ]
+
+
 LIVE_RESOURCE_PATH = "projects/proj-db/locations/global/publishers/google/models/gemini-live-2.5-flash"
 
 
@@ -9307,6 +9437,75 @@ NIM_INFER_BODY = {
 }
 
 
+class _GatewayRequestRoutes:
+    def __init__(self) -> None:
+        self.routes: list[str] = []
+
+    def record(self, *, category: BillableCategory, route: str, status_code: int) -> None:
+        self.routes.append(route)
+
+
+def _metered_app(path: str, handler: Callable[[Request], Awaitable[Response]], sink: _GatewayRequestRoutes) -> FastAPI:
+    app: Final = FastAPI()
+    app.add_api_route(path, handler, methods=["POST"])
+    app.add_middleware(BillableRequestMetricsMiddleware, sink=sink)
+    return app
+
+
+def test_a_vllm_relay_to_a_model_group_named_like_a_file_api_still_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    class GroupRouter:
+        def get_model_names(self) -> list[str]:
+            return ["v1/files"]
+
+        async def allm_passthrough_route(self, **kwargs: object) -> httpx.Response:
+            return httpx.Response(200, json={"data": []})
+
+    monkeypatch.setattr(  # test-quality-ok: vllm_proxy_route reads the proxy's router global
+        "litellm.proxy.proxy_server.llm_router", route_entry_points_to_stubs(GroupRouter())
+    )
+
+    async def relay(request: Request) -> Response:
+        return await vllm_proxy_route(
+            endpoint=request.path_params["endpoint"],
+            request=request,
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+        )
+
+    sink: Final = _GatewayRequestRoutes()
+    response: Final = TestClient(_metered_app("/vllm/{endpoint:path}", relay, sink)).post(
+        "/vllm/v1/files/v1/infer", json={"model": "v1/files", "input": "hello"}
+    )
+
+    assert response.status_code == 200
+    assert sink.routes == ["/vllm"]
+
+
+def test_a_gigachat_relay_to_a_model_group_named_like_a_file_api_still_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    router: Final = route_entry_points_to_stubs(MagicMock())
+    router.get_model_names = MagicMock(return_value=["v1/files"])
+    router.allm_passthrough_route = AsyncMock(return_value=httpx.Response(200, json={"data": []}))
+    monkeypatch.setattr(  # test-quality-ok: gigachat_proxy_route reads the proxy's router global
+        "litellm.proxy.proxy_server.llm_router", router
+    )
+
+    async def relay(request: Request) -> Response:
+        return await gigachat_proxy_route(
+            endpoint=request.path_params["endpoint"],
+            request=request,
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+        )
+
+    sink: Final = _GatewayRequestRoutes()
+    response: Final = TestClient(_metered_app("/gigachat/{endpoint:path}", relay, sink)).post(
+        "/gigachat/v1/files/v1/infer", json={"model": "v1/files", "input": "hello"}
+    )
+
+    assert response.status_code == 200
+    assert sink.routes == ["/gigachat"]
+
+
 class TestNvidiaNimProxyRoute:
     def _request(self) -> MagicMock:
         request = MagicMock(spec=Request)
@@ -9365,6 +9564,29 @@ class TestNvidiaNimProxyRoute:
         assert result.status_code == 200
         assert json.loads(result.body) == {"data": [{"index": 0, "bounding_boxes": {}}]}
         assert result.headers["x-nim-request"] == "r1"
+
+    @pytest.mark.parametrize("model_group, counted_routes", [("v1/files", ["/nvidia_nim"]), ("nim-page", [])])
+    def test_a_relay_through_a_group_named_like_a_file_api_still_counts(
+        self, model_group: str, counted_routes: list[str]
+    ) -> None:
+        router: Final = self._recording_router([], {model_group: "nvidia_nim/nvidia/nemoretriever-page-elements-v2"})
+
+        async def relay(request: Request) -> Response:
+            return await relay_nvidia_nim_request(
+                llm_router=router,
+                endpoint=request.path_params["endpoint"],
+                request=request,
+                request_body=dict(NIM_INFER_BODY),
+                user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+            )
+
+        sink: Final = _GatewayRequestRoutes()
+        client: Final = TestClient(
+            _metered_app("/nvidia_nim/{endpoint:path}", relay, sink), raise_server_exceptions=False
+        )
+        client.post("/nvidia_nim/v1/files/v1/infer", json=NIM_INFER_BODY)
+
+        assert sink.routes == counted_routes
 
     @pytest.mark.asyncio
     async def test_model_group_with_a_slash_is_matched_as_the_longest_leading_path(self):
@@ -13246,6 +13468,50 @@ class TestOpenSearchProxyRoute:
 
         assert response.status_code == status
         assert _verified_sigv4_scope(route.calls.last.request) == ("aoss", "us-east-1")
+
+    def test_an_aws_signature_rejection_keeps_the_signing_details_out_of_the_reply(
+        self, opensearch_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
+
+        _act_as(monkeypatch, _opensearch_caller("read"))
+        monkeypatch.setattr(
+            litellm,
+            "vector_store_registry",
+            VectorStoreRegistry(
+                [
+                    {
+                        "vector_store_id": "opensearch-store",
+                        "vector_store_name": "opensearch-store",
+                        "custom_llm_provider": "opensearch",
+                        "litellm_params": {
+                            "api_base": f"https://{OPENSEARCH_HOST}",
+                            "aws_access_key_id": OPENSEARCH_ACCESS_KEY,
+                            "aws_secret_access_key": OPENSEARCH_SECRET_KEY,
+                            "aws_session_token": _AWS_SESSION_TOKEN,
+                        },
+                    }
+                ]
+            ),
+        )
+        with respx.mock(assert_all_called=True) as upstream:
+            route: Final = upstream.post(f"{DOCS_UPSTREAM}/_search").mock(side_effect=_rejecting_the_signature)
+            response: Final = opensearch_client.post(
+                "/opensearch/docs/_search", content=self.SEARCH_BODY, headers={"Content-Type": JSON_TYPE}
+            )
+
+        sent: Final = route.calls.last.request
+        assert sent.headers["x-amz-security-token"] == _AWS_SESSION_TOKEN
+        assert response.status_code == 403
+        assert response.headers["x-amzn-errortype"].startswith("InvalidSignatureException")
+        message: Final = response.json()["message"]
+        assert message.startswith("The request signature we calculated does not match")
+        assert "should have been\nREDACTED" in message
+        assert not [
+            detail
+            for detail in (_AWS_SESSION_TOKEN, hashlib.sha256(sent.content).hexdigest(), "host;x-amz-security-token")
+            if detail in response.text
+        ]
 
     def test_a_proxy_admin_can_call_an_unlisted_api(
         self, opensearch_client: TestClient, monkeypatch: pytest.MonkeyPatch

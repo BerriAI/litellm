@@ -62,6 +62,11 @@ from litellm.llms.sap.credentials import (
     credential_document_names_server_files,
     reject_credential_document_naming_server_files,
 )
+from litellm.llms.watsonx.passthrough.transformation import (
+    select_watsonx_pass_through_deployment,
+    watsonx_pass_through_equal_model_groups,
+    watsonx_pass_through_model_group,
+)
 from litellm.proxy._types import *
 from litellm.proxy.auth.route_checks import GEMINI_V1_ACTION_ROUTE, RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
@@ -98,6 +103,7 @@ from litellm.types.utils import (
     oauth_token_exchange_litellm_params,
 )
 from litellm.types.videos.main import DecodedVideoId
+from litellm.utils import with_named_credential
 
 _PASS_THROUGH_AUTH_FLAG: Final = TypeAdapter(bool)
 
@@ -142,9 +148,42 @@ def pass_through_serving_entries(
     return tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, as_get))
 
 
+def _forwarded_by_a_closed_entry(
+    endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
+) -> bool:
+    """The handler forwards with the first registered entry for the path. When that is a broader include_subpath
+    entry, its own auth setting decides, since the registry stores a missing auth and auth: false alike."""
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
+
+    method: Final[object] = request.scope.get("method")
+    forwarding: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(
+        route=route, method=method if isinstance(method, str) else None
+    )
+    if forwarding is None or forwarding.get("type") == "exact":
+        return forwarding is not None and forwarding.get("auth") is True
+    parent_path: Final = forwarding.get("path")
+    at_parent_path: Final = pass_through_serving_entries(
+        endpoints, parent_path if isinstance(parent_path, str) else "", request
+    )
+    parents: Final = tuple(entry for entry in at_parent_path if entry.get("include_subpath") is True)
+    if parents:
+        return any(pass_through_auth_enabled(entry, default=default_auth) for entry in parents)
+    # the entry was saved again without include_subpath while its route still forwards: the route is open only
+    # when it was registered with an explicit auth: false and nothing now at its path asks for a key
+    return (
+        forwarding.get("auth") is True
+        or forwarding.get("auth_opt_out") is not True
+        or any(pass_through_auth_enabled(entry, default=default_auth) for entry in at_parent_path)
+    )
+
+
 def pass_through_request_is_open(
     endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
 ) -> bool:
+    if not request_dispatched_to_pass_through_endpoint(request) or _forwarded_by_a_closed_entry(
+        endpoints, route, request, default_auth=default_auth
+    ):
+        return False
     serving: Final = pass_through_serving_entries(endpoints, route, request)
     return bool(serving) and not any(pass_through_auth_enabled(endpoint, default=default_auth) for endpoint in serving)
 
@@ -607,7 +646,11 @@ def _allow_model_level_clientside_configurable_parameters(
     """
     if llm_router is None:
         return False
-    deployments: Final = _model_group_deployments(model, llm_router, team_id)
+    deployments: Final = (
+        _model_group_deployments(model, llm_router, team_id)
+        if param == "aws_region_name"
+        else _routed_group_deployments(model, llm_router, team_id)
+    )
     return bool(deployments) and all(
         _deployment_allows(param, request_body_value, deployment["litellm_params"]) for deployment in deployments
     )
@@ -1057,7 +1100,7 @@ def _opt_in_key(litellm_params: LiteLLMParamsTypedDict) -> _OptInKey:
 def _same_answer_key(
     model_group: str, llm_router: Router, team_id: str | None
 ) -> frozenset[tuple[str | None, _OptInKey]] | str:
-    deployments: Final = _model_group_deployments(model_group, llm_router, team_id)
+    deployments: Final = _routed_group_deployments(model_group, llm_router, team_id)
     key: Final = frozenset(
         (_deployment_provider(deployment["litellm_params"]), _opt_in_key(deployment["litellm_params"]))
         for deployment in deployments
@@ -2256,8 +2299,11 @@ def get_request_route(request: Request) -> str:
         if not isinstance(scope, dict):
             return str(request.url.path)
         scope_fields: Final[Mapping[str, object]] = MappingProxyType(scope)
+        raw_path: Final = scope_fields.get("path")
+        if not isinstance(raw_path, str):
+            return str(request.url.path)
         return route_without_root_path(
-            str(scope_fields.get("path", request.url.path)),
+            raw_path,
             str(scope_fields.get("app_root_path", scope_fields.get("root_path", ""))),
         )
     except Exception as e:
@@ -3230,13 +3276,13 @@ def _get_customer_id_from_standard_headers(
     for standard_header in STANDARD_CUSTOMER_ID_HEADERS:
         for header_name, header_value in request_headers.items():
             if header_name.lower() == standard_header.lower():
-                user_id_str = _coerce_user_id_to_str(header_value)
+                user_id_str = coerce_user_id_to_str(header_value)
                 if user_id_str:
                     return user_id_str
     return None
 
 
-def _coerce_user_id_to_str(value: object) -> str | None:
+def coerce_user_id_to_str(value: object) -> str | None:
     """Return a usable end-user identifier string, or None if the value isn't one.
 
     Always drops non-string structured values (dict/list/tuple/set) because
@@ -3305,20 +3351,20 @@ def get_end_user_id_from_request_body(
         if isinstance(custom_header_name_to_check, list):
             headers_lower: Final = {k.lower(): v for k, v in request_headers.items()}
             for expected_header in custom_header_name_to_check:
-                user_id_str = _coerce_user_id_to_str(headers_lower.get(expected_header))
+                user_id_str = coerce_user_id_to_str(headers_lower.get(expected_header))
                 if user_id_str:
                     return user_id_str
 
         elif isinstance(custom_header_name_to_check, str):
             for header_name, header_value in request_headers.items():
                 if header_name.lower() == custom_header_name_to_check.lower():
-                    user_id_str = _coerce_user_id_to_str(header_value)
+                    user_id_str = coerce_user_id_to_str(header_value)
                     if user_id_str:
                         return user_id_str
 
     # Check 3: 'user' field in request_body (commonly OpenAI)
     if "user" in request_body:
-        user_id_str = _coerce_user_id_to_str(request_body["user"])
+        user_id_str = coerce_user_id_to_str(request_body["user"])
         if user_id_str:
             return user_id_str
 
@@ -3335,13 +3381,13 @@ def get_end_user_id_from_request_body(
 
     # Check 4: 'litellm_metadata.user' in request_body (commonly Anthropic)
     litellm_metadata: Final = _as_dict(request_body.get("litellm_metadata"))
-    user_id_str = _coerce_user_id_to_str(litellm_metadata.get("user"))
+    user_id_str = coerce_user_id_to_str(litellm_metadata.get("user"))
     if user_id_str:
         return user_id_str
 
     # Check 5: 'metadata.user_id' in request_body (another common pattern)
     metadata_dict: Final = _as_dict(request_body.get("metadata"))
-    user_id_str = _coerce_user_id_to_str(metadata_dict.get("user_id"))
+    user_id_str = coerce_user_id_to_str(metadata_dict.get("user_id"))
     if user_id_str:
         return user_id_str
 
@@ -3350,7 +3396,7 @@ def get_end_user_id_from_request_body(
     # Only use this for end-user identification in trusted environments where you control
     # the calling application. For untrusted callers, prefer using headers or server-side
     # middleware to set the end_user_id to prevent impersonation.
-    user_id_str = _coerce_user_id_to_str(request_body.get("safety_identifier"))
+    user_id_str = coerce_user_id_to_str(request_body.get("safety_identifier"))
     if user_id_str:
         return user_id_str
 
@@ -3820,7 +3866,49 @@ def get_model_from_request(
         )
         return model if nvidia_nim_model is None else nvidia_nim_model
 
+    if route.startswith("/watsonx/"):
+        return watsonx_pass_through_model_group(
+            select_watsonx_pass_through_deployment(
+                llm_router,
+                request_data,
+                request_query_params or {},
+                route.removeprefix("/watsonx/"),
+                with_named_credential,
+                watsonx_pass_through_key_allowed_model_group(request),
+            )
+        )
+
     return model
+
+
+WATSONX_PASS_THROUGH_KEY_ALLOWED_MODEL_GROUP: Final = "litellm.watsonx_pass_through_key_allowed_model_group"
+WATSONX_PASS_THROUGH_MODEL_BUDGETS_PENDING: Final = "litellm.watsonx_pass_through_model_budgets_pending"
+
+
+def watsonx_pass_through_key_allowed_model_group(request: Request | None) -> str | None:
+    """The model group the key check chose for this request among equally matching watsonx deployments,
+    when the key is not allowed the first of them. Auth and the handler both read it, so they check and
+    use the same deployment.
+    """
+    if request is None:
+        return None
+    chosen: Final[object] = request.scope.get(WATSONX_PASS_THROUGH_KEY_ALLOWED_MODEL_GROUP)
+    return chosen if isinstance(chosen, str) else None
+
+
+def watsonx_pass_through_other_equal_model_groups(
+    request_data: Mapping[str, object], route: str, request: Request | None, llm_router: Router | None
+) -> tuple[str, ...]:
+    """The model groups that match a `/watsonx` request as well as the first pick, without that pick."""
+    if request is None or not route.startswith("/watsonx/"):
+        return ()
+    return watsonx_pass_through_equal_model_groups(
+        llm_router,
+        request_data,
+        request.query_params,
+        route.removeprefix("/watsonx/"),
+        with_named_credential,
+    )[1:]
 
 
 _HandlerModelKind: TypeAlias = Literal["completion", "image_generation", "image_edit", "path"]

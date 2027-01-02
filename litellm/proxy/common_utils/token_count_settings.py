@@ -1,5 +1,5 @@
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias, get_args
 
@@ -17,6 +17,7 @@ import litellm
 from litellm.anthropic_interface.exceptions.exception_mapping_utils import AnthropicExceptionMapping
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.token_counter import TurnFraming
 from litellm.proxy._types import ProxyException
 from litellm.types.token_count import (
     TokenCountProvider,
@@ -101,6 +102,7 @@ class TokenCountSettings:
     tool_framing: int | None = None
     responses_framing: int | None = None
     responses_tool_framing: int | None = None
+    turn_framing: TurnFraming = field(default_factory=TurnFraming)
     thinking: ThinkingFraming | None = None
 
     @property
@@ -393,6 +395,10 @@ def resolve_token_count_settings(
             "token_count_responses_tool_framing",
             "token_count_responses_framing",
             "token_count_tool_framing",
+        ),
+        turn_framing=TurnFraming(
+            user_turn=_configured_framing(configured, default, "token_count_user_turn_framing") or 0,
+            tool_call=_configured_framing(configured, default, "token_count_tool_call_framing") or 0,
         ),
         thinking=_thinking_framing(configured, default),
     )

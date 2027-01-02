@@ -1354,6 +1354,52 @@ async def test_an_image_refusal_from_a_fallback_counts_its_answered_tokens_towar
     assert refusing.call_count == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_value", [5, [1], "", "x" * 5000, ["claude-fs"]])
+async def test_a_request_cannot_set_which_deployments_ran_its_failed_attempts_to_skip_the_tpm_count(
+    monkeypatch: pytest.MonkeyPatch, request_value: object
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {
+                    "model": "gemini/gemini-3.8-flash",
+                    "api_key": "test-key",
+                    "api_base": "https://chat.invalid/v1",
+                    "tpm": 700,
+                },
+                "model_info": {"id": "chat"},
+            }
+        ],
+        routing_strategy="usage-based-routing-v2",
+        num_retries=0,
+    )
+
+    with respx.mock(assert_all_called=False) as upstream:
+        serving: Final = upstream.post(url__startswith="https://chat.invalid").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "candidates": [{"content": {"role": "model", "parts": [{"text": "hi"}]}, "finishReason": "STOP"}],
+                    "usageMetadata": {"promptTokenCount": 700, "candidatesTokenCount": 100, "totalTokenCount": 800},
+                },
+            )
+        )
+        await router.acompletion(
+            model="chat",
+            messages=[{"role": "user", "content": "hi"}],
+            failed_attempt_deployments_billed_on_success=request_value,
+        )
+        await asyncio.sleep(0)
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+        with pytest.raises(litellm.RateLimitError):
+            await router.acompletion(model="chat", messages=[{"role": "user", "content": "hi"}])
+
+    assert serving.call_count == 1
+
+
 _SERVED_IMAGE: Final = {"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1hZ2U="}}]}}
 _SERVED_USAGE: Final = {"promptTokenCount": 200, "candidatesTokenCount": 100, "totalTokenCount": 300}
 

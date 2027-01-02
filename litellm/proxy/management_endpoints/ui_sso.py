@@ -161,6 +161,7 @@ from litellm.proxy.mcp_server.outbound_credentials.sso_assertion_store import (
 from litellm.proxy.utils import (
     PrismaClient,
     ProxyLogging,
+    get_browser_redirect_url,
     get_custom_url,
     get_server_root_path,
 )
@@ -1272,7 +1273,7 @@ async def _iap_dashboard_login(request: Request, return_to: str | None) -> Redir
         request=request,
     )
     response: Final = resumed or _dashboard_redirect_response(
-        request, jwt_token, f"{get_custom_url(str(request.base_url)).rstrip('/')}/ui?login=success"
+        request, jwt_token, f"{get_browser_redirect_url(str(request.base_url)).rstrip('/')}/ui?login=success"
     )
     response.headers["Cache-Control"] = "no-store"
     return response
@@ -1365,6 +1366,16 @@ async def google_login(
                 "Enterprise features are not available. Custom UI SSO sign-in requires LiteLLM Enterprise."
             )
 
+    from litellm.proxy.mcp_server.byok_oauth_endpoints import live_browser_session_key
+
+    base_url: Final = get_browser_redirect_url(str(request.base_url)).rstrip("/")
+    resumable: Final = return_to is not None and not is_cli_sso_login
+    resumable_session: Final = await live_browser_session_key(request) if resumable else None
+    if resumable_session is not None and resumable_session[0] == resumable_session[1].user_id:
+        resume_response: Final = _login_form_redirect(f"{base_url}/login/resume", clear_session=False)
+        _persist_return_to_cookie(resume_response, return_to, request)
+        return resume_response
+
     if (
         microsoft_client_id is None
         and google_client_id is None
@@ -1403,13 +1414,7 @@ async def google_login(
     if admin_ui_is_disabled:
         return admin_ui_disabled()
 
-    # No SSO: sign in on the dashboard login page. return_to is kept in the same one-shot cookie the
-    # SSO branch uses and honoured by /login/resume, which a browser that is already signed in goes
-    # to directly, since the login page would send it to the dashboard and drop the return_to.
-    from litellm.proxy.mcp_server.byok_oauth_endpoints import live_browser_session_key
-
-    base_url: Final = get_custom_url(str(request.base_url)).rstrip("/")
-    session: Final = await live_browser_session_key(request)
+    session: Final = resumable_session if resumable else await live_browser_session_key(request)
     cli_login: Final = (key, cli_flow) if key is not None and cli_flow is not None else None
     if cli_login is not None and session is not None and prisma_client is not None:
         return await _complete_cli_sso_from_browser_session(
@@ -1428,10 +1433,8 @@ async def google_login(
         return _login_form_redirect(
             f"{base_url}/ui/login?{urlencode({'redirect_to': cli_return_path})}", clear_session=session is None
         )
-    signed_in: Final = session is not None and session[0] == session[1].user_id
     login_response: Final = _login_form_redirect(
-        f"{base_url}/login/resume" if signed_in and return_to is not None else f"{base_url}/ui/login",
-        clear_session=return_to is not None and session is None,
+        f"{base_url}/ui/login", clear_session=return_to is not None and session is None
     )
     _persist_return_to_cookie(login_response, return_to, request)
     return login_response
@@ -3145,7 +3148,7 @@ async def _complete_cli_sso_from_browser_session(
             request=request, key=key, prefill_user_code=prefill_user_code
         )
         return RedirectResponse(
-            url=f"{get_custom_url(str(request.base_url)).rstrip('/')}/ui/change-password/?"
+            url=f"{get_browser_redirect_url(str(request.base_url)).rstrip('/')}/ui/change-password/?"
             f"{urlencode({'redirect_to': cli_return_path})}",
             status_code=303,
         )
@@ -4675,7 +4678,7 @@ class SSOAuthenticationHandler:
                 else None,
             )
         )
-        litellm_dashboard_ui = get_custom_url(request_base_url=str(request.base_url), route="ui/")
+        litellm_dashboard_ui = get_browser_redirect_url(request_base_url=str(request.base_url), route="ui/")
 
         if get_secret_bool("EXPERIMENTAL_UI_LOGIN"):
             _user_info: LiteLLM_UserTable | None = None

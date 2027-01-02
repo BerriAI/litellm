@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Annotated, Any, Final
 
 from pydantic import AfterValidator, Field
@@ -13,6 +14,7 @@ HEADROOM_INTERCEPTION_PREFIX: Final = "_headroom_interception"
 WEBSEARCH_INTERCEPTION_PREFIX: Final = "_websearch_interception"
 HEADROOM_CONVERTED_STREAM_KEY: Final = f"{HEADROOM_INTERCEPTION_PREFIX}_converted_stream"
 WEBSEARCH_CONVERTED_STREAM_KEY: Final = f"{WEBSEARCH_INTERCEPTION_PREFIX}_converted_stream"
+WEBSEARCH_PROVIDER_STREAM_OPTIONS_KEY: Final = f"{WEBSEARCH_INTERCEPTION_PREFIX}_provider_stream_options"
 WEBSEARCH_STREAM_OPTIONS_KEY: Final = f"{WEBSEARCH_INTERCEPTION_PREFIX}_stream_options"
 CODE_INTERPRETER_STREAM_OPTIONS_KEY: Final = f"{CODE_INTERPRETER_INTERCEPTION_PREFIX}_stream_options"
 HEADROOM_STREAM_OPTIONS_KEY: Final = f"{HEADROOM_INTERCEPTION_PREFIX}_stream_options"
@@ -69,6 +71,14 @@ def as_converted_stream(
 
 def stashed_stream_options(params: Mapping[str, object]) -> object:
     return next((params[key] for key in STREAM_OPTIONS_STASH_KEYS if params.get(key) is not None), None)
+
+
+def provider_stream_params(params: Mapping[str, object]) -> Mapping[str, object]:
+    """Streaming from the provider on a converted request keeps its timeout bounding each read, not the generation"""
+    stream_options: Final = params.get(WEBSEARCH_PROVIDER_STREAM_OPTIONS_KEY)
+    if stream_options is None:
+        return MappingProxyType({})
+    return MappingProxyType({"stream": True, "stream_options": stream_options or None})
 
 
 class AgenticLoopSafetyError(ValueError):

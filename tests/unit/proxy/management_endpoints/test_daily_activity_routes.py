@@ -300,6 +300,7 @@ class _FakeRepository:
         *,
         include_entity_breakdown: bool = False,
         api_key_limit: int = constants.USAGE_TOP_API_KEYS_DEFAULT,
+        entity_limit: int | None = None,
         page_dates: tuple[str, str] | None = None,
     ) -> AggregatedRows:
         rows: Final = self._matching_rows(scope)
@@ -913,6 +914,25 @@ def test_search_folds_each_entity_key_across_days(
             }
         ]
     }
+
+
+def test_entities_are_capped_only_when_a_limit_is_passed(
+    daily_activity_client: tuple[TestClient, _FakeRepository],
+) -> None:
+    client, repository = daily_activity_client
+    window: Final = {"start_date": "2026-01-01", "end_date": "2026-01-02"}
+
+    assert client.get("/tag/daily/activity/aggregated", params=window).status_code == 200
+    assert repository.aggregated.call_args.kwargs["entity_limit"] is None
+
+    assert client.get("/tag/daily/activity/aggregated", params={**window, "entity_limit": 9}).status_code == 200
+    assert repository.aggregated.call_args.kwargs["entity_limit"] == 9
+
+    assert client.get("/team/daily/activity/aggregated", params=window).status_code == 200
+    assert repository.aggregated.call_args.kwargs["entity_limit"] is None
+
+    assert client.get("/team/daily/activity/aggregated", params={**window, "entity_limit": 7}).status_code == 200
+    assert repository.aggregated.call_args.kwargs["entity_limit"] == 7
 
 
 def test_search_finds_keys_outside_the_top_keys_limit_and_skips_empty_aggregate(

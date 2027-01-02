@@ -134,18 +134,23 @@ export interface ApiClient {
   patch<T = any>(path: string, options?: RequestOptions): Promise<T>;
 }
 
+const encodeQueryPair = (key: string, value: string): string => {
+  if (key === "user_id") return `user_id=${encodeURIComponent(value)}`;
+  return new URLSearchParams([[key, value]]).toString();
+};
+
 const appendQuery = (url: string, query: QueryParams | undefined): string => {
   if (!query) return url;
-  const search = new URLSearchParams();
+  const parts: string[] = [];
   for (const [key, value] of Object.entries(query)) {
     if (value === undefined || value === null) continue;
-    if (Array.isArray(value)) {
-      value.forEach((v) => v !== undefined && v !== null && search.append(key, String(v)));
-    } else {
-      search.append(key, String(value));
+    const values = Array.isArray(value) ? value : [value];
+    for (const item of values) {
+      if (item === undefined || item === null) continue;
+      parts.push(encodeQueryPair(key, String(item)));
     }
   }
-  const qs = search.toString();
+  const qs = parts.join("&");
   if (!qs) return url;
   return url.includes("?") ? `${url}&${qs}` : `${url}?${qs}`;
 };

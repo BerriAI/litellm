@@ -1,16 +1,25 @@
 from collections.abc import Coroutine, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from concurrent.futures import Future as _Future
+from itertools import chain
 from types import MappingProxyType
 from typing import Final
 
 import litellm
 from litellm._logging import print_verbose, verbose_logger
+from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
+    LITELLM_AGENT_PREFIX as _LITELLM_AGENT_PREFIX,
+)
+from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
+    routes_behind_the_agent_prefix as _routes_behind_the_agent_prefix,
+)
 from litellm.litellm_core_utils.core_helpers import (
+    KeywordArguments,
     iter_items,
     length_of,
     require_attributes,
     unpackable_mapping,
+    without,
 )
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import ModelResponse
@@ -145,17 +154,15 @@ def batch_completion(
     return results
 
 
-def deployments_for(model_list: Sequence[object], model: str) -> tuple[Mapping[str, object], ...]:
-    entries: Final = tuple(unpackable_mapping(entry) for entry in model_list)
-    deployments: Final = tuple(
+def _deployments_named(entries: Sequence[KeywordArguments], model: str) -> tuple[Mapping[str, object], ...]:
+    return tuple(
         MappingProxyType({**unpackable_mapping(entry["litellm_params"])})
         for entry in entries
         if entry["model_name"] == model
     )
-    if not deployments:
-        raise litellm.BadRequestError(
-            message=f"model_list has no deployment named {model}", model=model, llm_provider=None
-        )
+
+
+def _each_with_a_model(deployments: tuple[Mapping[str, object], ...], model: str) -> tuple[Mapping[str, object], ...]:
     if any("model" not in deployment for deployment in deployments):
         raise litellm.BadRequestError(
             message=f"every model_list deployment named {model} needs a model in its litellm_params",
@@ -163,6 +170,70 @@ def deployments_for(model_list: Sequence[object], model: str) -> tuple[Mapping[s
             llm_provider=None,
         )
     return deployments
+
+
+def _provider_for(deployment: Mapping[str, object], caller_provider: object) -> object:
+    return caller_provider if caller_provider is not None else deployment.get("custom_llm_provider")
+
+
+def _behind_the_agent_prefix(deployment: Mapping[str, object], caller_provider: object) -> Mapping[str, object]:
+    model: Final = deployment["model"]
+    if not isinstance(model, str) or not _routes_behind_the_agent_prefix(
+        model, _provider_for(deployment, caller_provider), deployment.get("use_litellm_proxy")
+    ):
+        return deployment
+    return MappingProxyType({**deployment, "model": model.removeprefix(_LITELLM_AGENT_PREFIX)})
+
+
+def _served_through(
+    entries: Sequence[KeywordArguments], deployment: Mapping[str, object], caller_provider: object
+) -> tuple[Mapping[str, object], ...]:
+    agent_model: Final = deployment["model"]
+    if not isinstance(agent_model, str) or not _routes_behind_the_agent_prefix(
+        agent_model, _provider_for(deployment, caller_provider), deployment.get("use_litellm_proxy")
+    ):
+        return (deployment,)
+    served_name: Final = agent_model.removeprefix(_LITELLM_AGENT_PREFIX)
+    served: Final = _deployments_named(entries, served_name)
+    if not served:
+        return (_behind_the_agent_prefix(deployment, caller_provider),)
+    agent_params: Final = without(deployment, "model")
+    return tuple(
+        _behind_the_agent_prefix(MappingProxyType({**target, **agent_params}), caller_provider)
+        for target in _each_with_a_model(served, served_name)
+    )
+
+
+def served_slots(
+    model_list: Sequence[object], model: str, caller_provider: object = None
+) -> tuple[tuple[Mapping[str, object], ...], ...]:
+    entries: Final = tuple(unpackable_mapping(entry) for entry in model_list)
+    deployments: Final = _deployments_named(entries, model)
+    if not deployments:
+        raise litellm.BadRequestError(
+            message=f"model_list has no deployment named {model}", model=model, llm_provider=None
+        )
+    return tuple(
+        _served_through(entries, deployment, caller_provider) for deployment in _each_with_a_model(deployments, model)
+    )
+
+
+def deployments_for(
+    model_list: Sequence[object], model: str, caller_provider: object = None
+) -> tuple[Mapping[str, object], ...]:
+    return tuple(chain.from_iterable(served_slots(model_list, model, caller_provider)))
+
+
+def _first_answer_from(
+    slot: Sequence[KeywordArguments], request: KeywordArguments, nested_kwargs: KeywordArguments
+) -> object:
+    *earlier, last = slot
+    for deployment in earlier:
+        try:
+            return litellm.completion(**{**request, **deployment, **nested_kwargs})
+        except Exception as error:  # noqa: BLE001  # a failed deployment moves the call on to the next one
+            verbose_logger.exception("model_list deployment %s failed: %s", deployment["model"], error)
+    return litellm.completion(**{**request, **last, **nested_kwargs})
 
 
 async def acompletion_from_deployments(
@@ -215,18 +286,21 @@ def batch_completion_models(*args: object, **kwargs: object):
             ):
                 if future.result() is not None:
                     return future.result()
-    elif "deployments" in kwargs:
-        deployments: Final = kwargs["deployments"]
-        kwargs.pop("deployments")
+    elif "deployments" in kwargs or "deployment_slots" in kwargs:
+        slots: Final = (
+            tuple(
+                tuple(unpackable_mapping(deployment) for deployment in iter_items(slot))
+                for slot in iter_items(kwargs.pop("deployment_slots"))
+            )
+            if "deployment_slots" in kwargs
+            else tuple((unpackable_mapping(deployment),) for deployment in iter_items(kwargs.pop("deployments")))
+        )
         kwargs.pop("model_list")
-        nested_kwargs: Final = kwargs.pop("kwargs", {})
+        nested_kwargs: Final = unpackable_mapping(kwargs.pop("kwargs", {}))
         futures = {}
-        with ThreadPoolExecutor(max_workers=length_of(deployments)) as executor:
-            for index, deployment in enumerate(iter_items(deployments)):
-                futures[index] = executor.submit(
-                    litellm.completion,
-                    **{**kwargs, **unpackable_mapping(deployment), **unpackable_mapping(nested_kwargs)},
-                )
+        with ThreadPoolExecutor(max_workers=length_of(slots)) as executor:
+            for index, slot in enumerate(slots):
+                futures[index] = executor.submit(_first_answer_from, slot, kwargs, nested_kwargs)
 
             while futures:
                 # wait for the first returned future

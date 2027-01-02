@@ -2586,6 +2586,222 @@ def test_get_model_from_request_nvidia_nim_relay_without_a_router_has_no_model()
     assert get_model_from_request(request_data=NIM_INFER_BODY, route="/nvidia_nim/nim-page-elements/v1/infer") is None
 
 
+def _watsonx_pass_through_router():
+    from litellm.router import Router
+
+    def flagged(
+        model_name: str,
+        api_base: str,
+        model: str = "watsonx/ibm/granite-4-h-small",
+        team_id: str | None = None,
+        **params: str,
+    ) -> dict[str, object]:
+        return {
+            "model_name": model_name,
+            "litellm_params": {
+                "model": model,
+                "api_key": "k",
+                "api_base": api_base,
+                "use_in_pass_through": True,
+                **params,
+            },
+            "model_info": {"team_id": team_id} if team_id is not None else {},
+        }
+
+    return Router(
+        model_list=[
+            flagged("wx-project-a", "https://eu-de.ml.cloud.ibm.com", project_id="project-a"),
+            flagged("wx-project-b", "https://us-south.ml.cloud.ibm.com", project_id="project-b"),
+            flagged("wx-team", "https://jp-tok.ml.cloud.ibm.com", project_id="project-t", team_id="team-t"),
+            flagged("wx-meta-any", "https://au-syd.ml.cloud.ibm.com", "watsonx/meta-llama/*", project_id="project-m"),
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("request_data", "query", "team_id", "expected"),
+    [
+        pytest.param({"model_id": "ibm/granite-4-h-small", "project_id": "project-b"}, {}, None, "wx-project-b", id="b"),
+        pytest.param({"model_id": "ibm/granite-4-h-small", "project_id": "project-a"}, {}, None, "wx-project-a", id="a"),
+        pytest.param({"model_id": "ibm/other-model", "project_id": "project-b"}, {}, None, None, id="model-mismatch"),
+        pytest.param({"model": "gpt-4o", "project_id": "project-b"}, {}, None, None, id="unmatched-model-field"),
+        pytest.param({"project_id": "project-t"}, {}, "team-t", None, id="own-team"),
+        pytest.param({"project_id": "project-t"}, {}, "team-other", None, id="other-team"),
+        pytest.param({}, {"project_id": "project-b"}, None, "wx-project-b", id="query-project"),
+        pytest.param({"project_id": "project-a"}, {"project_id": "project-b"}, None, None, id="query-and-body-disagree"),
+        pytest.param({"project_id": "project-b"}, {"project_id": "project-b"}, None, "wx-project-b", id="query-and-body-agree"),
+        pytest.param(
+            {"project_id": "project-a", "parameters": {"base_model": {"model_id": "meta-llama/llama-3-3-70b-instruct"}}},
+            {},
+            None,
+            None,
+            id="nested-model-no-deployment-serves",
+        ),
+        pytest.param(
+            {"project_id": "project-m", "tuned": [{"base_model_id": "meta-llama/llama-3-3-70b-instruct"}]},
+            {},
+            None,
+            "wx-meta-any",
+            id="nested-model-in-a-list",
+        ),
+        pytest.param(
+            {"model_id": "meta-llama/llama-3-3-70b-instruct", "project_id": "project-m"},
+            {},
+            None,
+            "wx-meta-any",
+            id="wildcard",
+        ),
+        pytest.param({"project_id": 7}, {}, None, None, id="malformed-project"),
+        pytest.param({"project_id": None}, {}, None, "wx-project-a", id="null-project"),
+    ],
+)
+def test_get_model_from_request_watsonx_routes_resolve_the_deployment_the_handler_uses(
+    request_data, query, team_id, expected
+):
+    assert (
+        get_model_from_request(
+            request_data={"input": "hi", **request_data},
+            route="/watsonx/ml/v1/text/generation",
+            request_query_params=query,
+            llm_router=_watsonx_pass_through_router(),
+            team_id=team_id,
+        )
+        == expected
+    )
+
+
+def _flagged_watsonx(
+    model_name: str, model: str, model_info: dict[str, str] | None = None, **params: str
+) -> dict[str, object]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {"model": model, "api_key": "k", "use_in_pass_through": True, **params},
+        "model_info": model_info or {},
+    }
+
+
+@pytest.mark.parametrize(
+    ("model_list", "request_data", "team_id", "expected"),
+    [
+        pytest.param([], {"model_id": "ibm/granite-4-h-small"}, None, "watsonx/ibm/granite-4-h-small", id="no-flagged"),
+        pytest.param(
+            [_flagged_watsonx("wx-team", "watsonx/ibm/granite-4-h-small", {"team_id": "team-t"})],
+            {"model_id": "ibm/granite-4-h-small", "project_id": "project-a"},
+            "team-t",
+            "watsonx/ibm/granite-4-h-small",
+            id="only-the-callers-own-team-deployment",
+        ),
+        pytest.param([], {"project_id": "project-a"}, None, None, id="catalog-call-names-no-model"),
+        pytest.param(
+            [],
+            {"project_id": "project-a", "parameters": {"base_model": {"model_id": "meta-llama/llama-3-3-70b-instruct"}}},
+            None,
+            "watsonx/meta-llama/llama-3-3-70b-instruct",
+            id="nested-model",
+        ),
+        pytest.param([], {"model_id": "", "model": "ibm/granite-4-h-small"}, None, None, id="blank-model-id"),
+        pytest.param([], {"model_id": 7}, None, None, id="non-string-model-id"),
+    ],
+)
+def test_get_model_from_request_watsonx_env_fallback_names_the_requested_model(
+    model_list, request_data, team_id, expected
+):
+    from litellm.router import Router
+
+    assert (
+        get_model_from_request(
+            request_data=request_data,
+            route="/watsonx/ml/v1/text/generation",
+            llm_router=Router(model_list=model_list),
+            team_id=team_id,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("request_data", "route", "expected"),
+    [
+        pytest.param({"model": "whisper-large-v3-turbo"}, "/watsonx/ml/v1/audio/transcriptions", "wx-whisper", id="form"),
+        pytest.param({"input": "hi"}, "/watsonx/ml/v1/deployments/dep-b/text/generation", "wx-dep-b", id="path"),
+        pytest.param({"input": "hi"}, "/watsonx/ml/v4/deployments/dep-b/predictions", "wx-dep-b", id="v4-path"),
+        pytest.param({}, "/watsonx/ml/v4/deployments/dep-b", "wx-dep-b", id="bare-deployment-path"),
+        pytest.param({}, "/watsonx/ml/v1/deployments/dep%2Db/text/generation", "wx-dep-b", id="encoded-path"),
+        pytest.param(
+            {"model_id": "ibm/granite-4-h-small", "model": "whisper-large-v3-turbo"},
+            "/watsonx/ml/v1/text/generation",
+            None,
+            id="model-id-and-model-disagree",
+        ),
+        pytest.param(
+            {"model_id": "ibm/granite-4-h-small"},
+            "/watsonx/ml/v1/deployments/dep-b/text/generation",
+            "wx-dep-b",
+            id="path-over-model-id",
+        ),
+    ],
+)
+def test_get_model_from_request_watsonx_reads_the_model_field_and_the_deployment_path(request_data, route, expected):
+    from litellm.router import Router
+
+    llm_router = Router(
+        model_list=[
+            _flagged_watsonx("wx-granite", "watsonx/ibm/granite-4-h-small"),
+            _flagged_watsonx("wx-whisper", "watsonx/whisper-large-v3-turbo"),
+            _flagged_watsonx("wx-dep-b", "watsonx/deployment/dep-b"),
+        ]
+    )
+
+    assert get_model_from_request(request_data=request_data, route=route, llm_router=llm_router) == expected
+
+
+@pytest.mark.parametrize(
+    ("model_name", "model", "expected"),
+    [
+        pytest.param("watsonx/*", "watsonx/*", "watsonx/meta-llama/llama-3-3-70b-instruct", id="provider-wildcard"),
+        pytest.param("wx-meta/*", "watsonx/meta-llama/*", "wx-meta/llama-3-3-70b-instruct", id="aliased-wildcard"),
+        pytest.param("wx-meta-any", "watsonx/meta-llama/*", "wx-meta-any", id="fixed-name"),
+    ],
+)
+def test_get_model_from_request_watsonx_wildcard_pick_names_the_model_a_chat_call_would_use(model_name, model, expected):
+    from litellm.router import Router
+
+    assert (
+        get_model_from_request(
+            request_data={"model_id": "meta-llama/llama-3-3-70b-instruct", "messages": []},
+            route="/watsonx/ml/v1/text/chat",
+            llm_router=Router(model_list=[_flagged_watsonx(model_name, model)]),
+        )
+        == expected
+    )
+
+
+def test_get_model_from_request_watsonx_scopes_a_deployment_by_the_project_in_its_saved_credential(monkeypatch):
+    from litellm.router import Router
+    from litellm.types.utils import CredentialItem
+
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="wx-b", credential_values={"project_id": "project-b"}, credential_info={})],
+    )
+    llm_router = Router(
+        model_list=[
+            _flagged_watsonx("wx-any-project", "watsonx/ibm/granite-4-h-small"),
+            _flagged_watsonx("wx-project-b", "watsonx/ibm/granite-4-h-small", litellm_credential_name="wx-b"),
+        ]
+    )
+
+    assert (
+        get_model_from_request(
+            request_data={"model_id": "ibm/granite-4-h-small", "project_id": "project-b"},
+            route="/watsonx/ml/v1/text/generation",
+            llm_router=llm_router,
+        )
+        == "wx-project-b"
+    )
+
+
 @pytest.mark.parametrize(
     ("route", "selector", "authorized_as"),
     [
@@ -3406,52 +3622,52 @@ def test_get_end_user_id_falls_back_to_deprecated_user_header_name():
 
 
 class TestCoerceUserIdToStr:
-    """Unit tests for the _coerce_user_id_to_str helper."""
+    """Unit tests for the coerce_user_id_to_str helper."""
 
     def test_plain_string_is_returned_verbatim(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str("alice@example.com") == "alice@example.com"
+        assert coerce_user_id_to_str("alice@example.com") == "alice@example.com"
 
     def test_string_is_stripped(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str("  bob  ") == "bob"
+        assert coerce_user_id_to_str("  bob  ") == "bob"
 
     def test_codex_opaque_identifier_is_preserved(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         codex_id = (
             "user_8a4a360c36621665b341e06fb76041d9b6def732bb183eea148d4abc9d97c1de"
             "_account__session_a2bce4a5-8887-44ef-b491-fbf0a55c6569"
         )
-        assert _coerce_user_id_to_str(codex_id) == codex_id
+        assert coerce_user_id_to_str(codex_id) == codex_id
 
     def test_none_returns_none(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str(None) is None
+        assert coerce_user_id_to_str(None) is None
 
     def test_empty_string_returns_none(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str("") is None
-        assert _coerce_user_id_to_str("   ") is None
+        assert coerce_user_id_to_str("") is None
+        assert coerce_user_id_to_str("   ") is None
 
     def test_dict_returns_none(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         payload = {
             "device_id": "abc",
             "account_uuid": "",
             "session_id": "c284b8cb",
         }
-        assert _coerce_user_id_to_str(payload) is None
+        assert coerce_user_id_to_str(payload) is None
 
     def test_list_returns_none(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str(["a", "b"]) is None
+        assert coerce_user_id_to_str(["a", "b"]) is None
 
     def test_json_encoded_dict_string_passes_through_by_default(self):
         """JSON-encoded dict strings are preserved unless opt-in flag is on.
@@ -3460,7 +3676,7 @@ class TestCoerceUserIdToStr:
         intentionally pass JSON-encoded user identifiers keep working.
         """
         import litellm
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         blob = (
             '{"device_id":"d5abe9199ee7759a0558974e9371e78c7b38d7621aae26d6609c1de61af6afb0",'
@@ -3469,13 +3685,13 @@ class TestCoerceUserIdToStr:
         original = litellm.validate_end_user_id_in_db
         litellm.validate_end_user_id_in_db = False
         try:
-            assert _coerce_user_id_to_str(blob) == blob
+            assert coerce_user_id_to_str(blob) == blob
         finally:
             litellm.validate_end_user_id_in_db = original
 
     def test_json_encoded_dict_string_returns_none_when_validation_enabled(self):
         import litellm
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         # Same broken shape we saw in spend logs, but pre-stringified to JSON.
         blob = (
@@ -3485,49 +3701,49 @@ class TestCoerceUserIdToStr:
         original = litellm.validate_end_user_id_in_db
         litellm.validate_end_user_id_in_db = True
         try:
-            assert _coerce_user_id_to_str(blob) is None
+            assert coerce_user_id_to_str(blob) is None
         finally:
             litellm.validate_end_user_id_in_db = original
 
     def test_json_encoded_list_string_passes_through_by_default(self):
         import litellm
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         original = litellm.validate_end_user_id_in_db
         litellm.validate_end_user_id_in_db = False
         try:
-            assert _coerce_user_id_to_str('["a","b"]') == '["a","b"]'
+            assert coerce_user_id_to_str('["a","b"]') == '["a","b"]'
         finally:
             litellm.validate_end_user_id_in_db = original
 
     def test_json_encoded_list_string_returns_none_when_validation_enabled(self):
         import litellm
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         original = litellm.validate_end_user_id_in_db
         litellm.validate_end_user_id_in_db = True
         try:
-            assert _coerce_user_id_to_str('["a","b"]') is None
+            assert coerce_user_id_to_str('["a","b"]') is None
         finally:
             litellm.validate_end_user_id_in_db = original
 
     def test_int_returns_str(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str(12345) == "12345"
+        assert coerce_user_id_to_str(12345) == "12345"
 
     def test_bool_returns_none(self):
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
         # bool is an int subclass — reject explicitly, never produce "True"/"False".
-        assert _coerce_user_id_to_str(True) is None
-        assert _coerce_user_id_to_str(False) is None
+        assert coerce_user_id_to_str(True) is None
+        assert coerce_user_id_to_str(False) is None
 
     def test_brace_string_that_isnt_json_is_kept(self):
         """A string starting with `{` but failing to parse stays as-is."""
-        from litellm.proxy.auth.auth_utils import _coerce_user_id_to_str
+        from litellm.proxy.auth.auth_utils import coerce_user_id_to_str
 
-        assert _coerce_user_id_to_str("{not json") == "{not json"
+        assert coerce_user_id_to_str("{not json") == "{not json"
 
 
 class TestGetEndUserIdDropsMalformedBodyValues:
@@ -6010,6 +6226,25 @@ def test_request_route_is_the_route_the_request_is_dispatched_to(root_path: str,
     assert response.json() == {"dispatched": dispatched, "auth": dispatched}
 
 
+def test_request_route_comes_from_the_scope_when_the_host_header_cannot_be_parsed() -> None:
+    from litellm.proxy.auth.auth_utils import get_request_route
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "scheme": "http",
+            "server": ("127.0.0.1", 4000),
+            "path": "/chat/completions",
+            "root_path": "",
+            "query_string": b"",
+            "headers": [(b"host", b"[1:2]")],
+        }
+    )
+
+    assert get_request_route(request) == "/chat/completions"
+
+
 class TestIsRequestBodySafeBlocksModelList:
     """model_list is an SDK-only field with no proxy API meaning; it must
     be rejected from the request body regardless of any opt-in."""
@@ -6671,6 +6906,58 @@ def test_a_saved_prompt_naming_a_provider_model_is_not_judged_by_other_models_of
     assert (None if error is None else str(error).split(" is not allowed")[0]) == (
         None if refused is None else f"Rejected Request: {refused}"
     )
+
+
+@pytest.mark.parametrize(
+    ("param", "opt_in"),
+    [
+        ("api_base", "api_base"),
+        ("base_url", "base_url"),
+        ("aws_sts_endpoint", "aws_sts_endpoint"),
+    ],
+)
+@pytest.mark.parametrize("other_deployment_id", [None, "hosted_vllm/shared-name"])
+def test_a_provider_model_name_does_not_carry_its_deployments_opt_in_for_a_connection_setting(
+    param: str, opt_in: str, other_deployment_id: str | None
+) -> None:
+    opted_in: Final = {
+        "model_name": "opted-in-group",
+        "litellm_params": {
+            "model": "hosted_vllm/shared-name",
+            "api_base": "http://127.0.0.1:1/v1",
+            "configurable_clientside_auth_params": [opt_in],
+        },
+    }
+    never_opted_in: Final = {
+        "model_name": "admin-only",
+        "litellm_params": {"model": "hosted_vllm/other-model", "api_base": "http://127.0.0.1:1/v1"},
+        "model_info": {"id": other_deployment_id},
+    }
+    router: Final = Router(model_list=[opted_in, *([never_opted_in] if other_deployment_id else [])])
+    assert is_request_body_safe(
+        request_body={"model": "opted-in-group", param: "caller-chosen"},
+        general_settings={},
+        llm_router=router,
+        model="opted-in-group",
+    )
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "hosted_vllm/shared-name", param: "caller-chosen"},
+            general_settings={},
+            llm_router=router,
+            model="hosted_vllm/shared-name",
+        )
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={
+                "model": "opted-in-group",
+                "fallbacks": ["hosted_vllm/shared-name"],
+                param: "caller-chosen",
+            },
+            general_settings={},
+            llm_router=router,
+            model="opted-in-group",
+        )
 
 
 @pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)

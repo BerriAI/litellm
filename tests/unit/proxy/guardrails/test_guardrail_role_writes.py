@@ -11,18 +11,23 @@ import pytest
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
+import litellm
 from litellm.proxy import proxy_server
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_AuditLogs, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.guardrails import guardrail_endpoints
 from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
 from litellm.proxy.management.roles.authorize import widened_by_roles
 from litellm.proxy.management.roles.permissions import Permission
+from litellm.proxy.management_helpers import audit_logs
 from litellm.types.guardrails import SupportedGuardrailIntegrations
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 SECRET: Final = "zqhidden"
 SAVED: Final = datetime(2026, 1, 2, tzinfo=timezone.utc)
 ADMIN_CAN_SEE: Final = "a proxy admin can see why"
+REAL_TEAM_IDS: Final = guardrail_endpoints._get_user_team_ids
 FILTER: Final = {"guardrail": "litellm_content_filter", "mode": "pre_call"}
 REMOTE: Final = {"guardrail": "generic_guardrail_api", "mode": "pre_call", "api_base": f"https://{SECRET}.example.com"}
 NEW: Final = {"guardrail": {"guardrail_name": "new", "litellm_params": FILTER}}
@@ -123,6 +128,7 @@ def _client(
     teams: tuple[str, ...] = (),
     memory: _Memory | None = None,
     user_id: str | None = "u",
+    team_id: str | None = None,
 ) -> TestClient:
     database: Final = SimpleNamespace(litellm_guardrailstable=table)
     monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=database, writer_db=database))
@@ -135,7 +141,8 @@ def _client(
         return list(teams)
 
     monkeypatch.setattr(guardrail_endpoints, "_get_user_team_ids", team_ids)
-    caller: Final = UserAPIKeyAuth(user_id=user_id, user_role=role).with_role_permissions(frozenset(permissions))
+    signed_in: Final = UserAPIKeyAuth(user_id=user_id, team_id=team_id, key_alias="ci-bot", user_role=role)
+    caller: Final = signed_in.with_role_permissions(frozenset(permissions))
     app: Final = FastAPI()
     app.include_router(guardrail_endpoints.router)
     app.dependency_overrides[user_api_key_auth] = lambda: caller
@@ -323,6 +330,25 @@ def test_a_save_that_cannot_be_loaded_is_undone_only_if_nobody_saved_after_it(
     assert table.rows["one"].litellm_params.get("default_on", False) is someone_saved_after
 
 
+def test_a_role_whose_signer_update_is_rejected_is_not_shown_the_stored_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    signer: Final = {
+        "guardrail": "mcp_jwt_signer",
+        "mode": "pre_mcp_call",
+        "end_user_token_header": f"x-litellm-{SECRET}",
+    }
+    table: Final = _Table(_row("one", signer))
+    edit: Final = {"litellm_params": {"mode": ["pre_mcp_call"]}}
+
+    by_role: Final = _client(monkeypatch, table, Permission.GUARDRAIL_UPDATE).patch("/guardrails/one", json=edit)
+    by_admin: Final = _client(monkeypatch, table, role=LitellmUserRoles.PROXY_ADMIN).patch("/guardrails/one", json=edit)
+
+    assert by_role.json() == {"detail": f"Invalid guardrail configuration, update rejected: {ADMIN_CAN_SEE}"}
+    assert (by_admin.status_code, "end_user_token_header" in by_admin.text) == (422, True)
+    assert table.writes == []
+
+
 @pytest.mark.parametrize(
     "operation, method, path, body, status",
     [
@@ -507,7 +533,8 @@ def _opened_by_role_alone(monkeypatch: pytest.MonkeyPatch, table: _Table, *permi
 def test_what_a_role_reads_can_be_sent_back_and_only_the_edit_is_saved(
     monkeypatch: pytest.MonkeyPatch, kind: str, route: str
 ) -> None:
-    table: Final = _Table(_row("one", {**SETTINGS, "guardrail": kind}))
+    only_mode: Final = {SupportedGuardrailIntegrations.MCP_JWT_SIGNER.value: {"mode": "pre_mcp_call"}}.get(kind, {})
+    table: Final = _Table(_row("one", {**SETTINGS, "guardrail": kind, **only_mode}))
     admin: Final = _client(monkeypatch, table, role=LitellmUserRoles.PROXY_ADMIN)
     assert admin.patch("/guardrails/one", json={}).status_code == 200
     before: Final = dict(table.rows["one"].litellm_params)
@@ -536,3 +563,78 @@ def test_a_role_cannot_confirm_a_guess_at_a_setting_it_is_not_shown(monkeypatch:
 
     assert (right.status_code, right.json()) == (wrong.status_code, wrong.json())
     assert right.status_code == 403
+
+
+def _look_teams_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reads the caller's teams from the user store, which holds no users here."""
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(guardrail_endpoints, "_get_user_team_ids", REAL_TEAM_IDS)
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+@pytest.mark.parametrize("key_team, status", [("team-theirs", 403), ("team-other", 200), (None, 200)])
+def test_a_reviewer_with_no_user_row_counts_as_in_their_keys_team(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    decision: str,
+    key_team: str | None,
+    status: int,
+) -> None:
+    client: Final = _client(monkeypatch, _rows(), *REVIEW, team_id=key_team)
+    _look_teams_up(monkeypatch)
+
+    response: Final = client.post(
+        f"/guardrails/submissions/waiting/{decision}", params={"expected_updated_at": SAVED.isoformat()}
+    )
+
+    assert response.status_code == status, response.text
+
+
+def test_a_submission_from_the_keys_own_team_needs_someone_else(monkeypatch: pytest.MonkeyPatch) -> None:
+    client: Final = _client(monkeypatch, _rows(), *REVIEW, teams=("team-other",), team_id="team-theirs")
+
+    response: Final = client.post(
+        "/guardrails/submissions/waiting/approve", params={"expected_updated_at": SAVED.isoformat()}
+    )
+
+    assert response.status_code == 403, response.text
+
+
+def test_a_caller_with_no_user_row_is_in_no_team(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+) -> None:
+    client: Final = _client(monkeypatch, _rows(), team_id="team-theirs")
+    _look_teams_up(monkeypatch)
+
+    listed: Final = client.get("/guardrails/submissions")
+    one: Final = client.get("/guardrails/submissions/waiting")
+
+    assert (listed.status_code, listed.json()["submissions"]) == (200, [])
+    assert one.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "user_id, team_id, role, author",
+    [
+        ("u", "t", LitellmUserRoles.INTERNAL_USER, "u"),
+        (None, "t", LitellmUserRoles.INTERNAL_USER, "t"),
+        (None, None, LitellmUserRoles.INTERNAL_USER, "key:ci-bot"),
+        (None, "t", LitellmUserRoles.PROXY_ADMIN, proxy_server.litellm_proxy_admin_name),
+    ],
+)
+def test_a_guardrail_audit_row_records_who_made_the_change(
+    monkeypatch: pytest.MonkeyPatch, user_id: str | None, team_id: str | None, role: LitellmUserRoles, author: str
+) -> None:
+    written: Final[list[LiteLLM_AuditLogs]] = []
+
+    async def record(request_data: LiteLLM_AuditLogs) -> None:
+        written.append(request_data)
+
+    monkeypatch.setattr(audit_logs, "create_audit_log_for_update", record)
+    monkeypatch.setattr(litellm, "store_audit_logs", True)
+    # A proxy admin never carries permissions from roles.
+    granted: Final = () if role == LitellmUserRoles.PROXY_ADMIN else (Permission.GUARDRAIL_DELETE,)
+    client: Final = _client(monkeypatch, _rows(), *granted, user_id=user_id, team_id=team_id, role=role)
+
+    assert client.delete("/guardrails/one").status_code == 200
+    assert [row.changed_by for row in written] == [author]

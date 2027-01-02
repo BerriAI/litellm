@@ -16,6 +16,7 @@ from litellm.proxy.management_endpoints.user_agent_analytics_endpoints import (
     get_daily_active_users,
     get_distinct_user_agent_tags,
     get_per_user_analytics,
+    get_tag_summary,
 )
 
 
@@ -137,3 +138,24 @@ async def test_per_user_analytics_pages_tied_users_in_user_id_order(
     ]
 
     assert [[row.user_id for row in page.results] for page in pages] == [["alice"], ["bob"], ["carol"]]
+
+
+@pytest.mark.asyncio
+async def test_tag_summary_caps_the_tags_read_from_the_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    prisma: Final = _prisma_returning([{"tag": "prod", "unique_users": 2, "total_requests": 9}])
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+
+    response: Final = await get_tag_summary(
+        start_date="2026-08-01",
+        end_date="2026-08-31",
+        tag_filter=None,
+        tag_filters=["prod", "dev"],
+        limit=25,
+        user_api_key_dict=UserAPIKeyAuth(),
+    )
+
+    assert [row.tag for row in response.results] == ["prod"]
+    sql_query, *params = prisma.db.query_raw.await_args.args
+    assert params == ["2026-08-01", "2026-08-31", "prod", "dev", 25]
+    assert "LIMIT $5" in sql_query
+    assert "ORDER BY (dts.tag LIKE 'User-Agent:%') DESC, total_requests DESC, dts.tag" in sql_query

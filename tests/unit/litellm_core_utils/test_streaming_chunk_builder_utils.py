@@ -3802,3 +3802,76 @@ def test_rebuilt_logprobs_read_back_from_a_cache_are_replayed_as_a_stream() -> N
         _logprob_entry("Yes", -0.1),
         _logprob_entry(" sure", -0.7),
     ]
+
+
+def test_get_combined_tool_content_keeps_parallel_calls_apart_when_an_upstream_sends_them_on_one_index() -> None:
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    signature: Final = {"thought_signature": "sig_1"}
+    chunks: Final = [
+        _tool_call_delta_chunk(tool_call)
+        for tool_call in (
+            {
+                "index": 0,
+                "id": "call_paris",
+                "function": {"name": "get_weather", "arguments": '{"city":"Paris"}'},
+                "provider_specific_fields": signature,
+            },
+            {"index": 0, "id": "call_tokyo", "function": {"name": "get_local_time", "arguments": '{"city":'}},
+            {"index": 0, "function": {"arguments": '"Tokyo"}'}},
+            ChatCompletionDeltaToolCall(
+                index=1,
+                id="call_object_paris",
+                function=Function(name="get_weather", arguments='{"city":"Paris"}'),
+                provider_specific_fields=signature,
+            ),
+            ChatCompletionDeltaToolCall(
+                index=1, id="call_object_tokyo", function=Function(name="get_local_time", arguments='{"city":"Tokyo"}')
+            ),
+        )
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [
+        (
+            tool_call.id,
+            tool_call.function.name,
+            tool_call.function.arguments,
+            getattr(tool_call, "provider_specific_fields", None),
+        )
+        for tool_call in combined
+    ] == [
+        ("call_paris", "get_weather", '{"city":"Paris"}', signature),
+        ("call_tokyo", "get_local_time", '{"city":"Tokyo"}', None),
+        ("call_object_paris", "get_weather", '{"city":"Paris"}', signature),
+        ("call_object_tokyo", "get_local_time", '{"city":"Tokyo"}', None),
+    ]
+
+
+def test_get_combined_tool_content_keeps_one_call_when_an_upstream_repeats_the_name_with_a_new_id_and_no_new_call() -> (
+    None
+):
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    chunks: Final = [
+        _tool_call_delta_chunk({"index": 0, "id": call_id, "function": {"name": "get_weather", "arguments": piece}})
+        for call_id, piece in (("call_a", '{"ci'), ("call_b", 'ty":"Par'), ("call_c", 'is"}'), ("call_d", "\n"))
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [(tool_call.id, tool_call.function.name, tool_call.function.arguments) for tool_call in combined] == [
+        ("call_d", "get_weather", '{"city":"Paris"}\n')
+    ]
+
+
+def test_get_combined_tool_content_keeps_one_call_when_arguments_nest_too_deep_to_parse_before_a_new_id() -> None:
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    nested: Final = "[" * 100_000
+    chunks: Final = [
+        _tool_call_delta_chunk({"index": 0, "id": call_id, "function": {"name": "get_weather", "arguments": piece}})
+        for call_id, piece in (("call_a", nested), ("call_b", "]"))
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [(tool_call.id, tool_call.function.arguments) for tool_call in combined] == [("call_b", f"{nested}]")]

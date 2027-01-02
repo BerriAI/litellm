@@ -266,12 +266,14 @@ def update_logging(
     litellm_params: dict[str, object],
     custom_llm_provider: str,
 ) -> None:
+    invoked_model_id: Final = kwargs.get("model_id")
     logger.update_from_kwargs(
         kwargs=kwargs,
         model=model,
         optional_params=optional_params,
         litellm_params=litellm_params,
         custom_llm_provider=custom_llm_provider,
+        **({"model_id": invoked_model_id} if isinstance(invoked_model_id, str) and invoked_model_id else {}),
     )
 
 

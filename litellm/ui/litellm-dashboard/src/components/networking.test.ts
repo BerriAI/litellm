@@ -1543,3 +1543,39 @@ describe("organizationMemberAddCall", () => {
     expect(JSON.parse(mockFetch.mock.calls[0][1].body)).toEqual({ organization_id: "org-1", member });
   });
 });
+
+describe("userGetInfoV2 query encoding", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const requestUrl = async (userId: string): Promise<string> => {
+    const mockFetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ user_id: userId }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", mockFetch);
+    await Networking.userGetInfoV2("token", userId);
+    return String(mockFetch.mock.calls[0][0]);
+  };
+
+  it("encodes a space in user_id as %20 on /v2/user/info", async () => {
+    const url = await requestUrl("John Doe");
+    expect(url).toContain("/v2/user/info?user_id=John%20Doe");
+    expect(url).not.toContain("John+Doe");
+  });
+
+  it("leaves a user_id without special characters unchanged", async () => {
+    const url = await requestUrl("user-1");
+    expect(url).toContain("/v2/user/info?user_id=user-1");
+    expect(url).not.toContain("%");
+  });
+
+  it("keeps a literal plus in user_id distinct from a space", async () => {
+    const url = await requestUrl("alice+ops@example.com");
+    expect(url).toContain("/v2/user/info?user_id=alice%2Bops%40example.com");
+    expect(url).not.toContain("user_id=alice+");
+  });
+});

@@ -16,10 +16,13 @@ from collections.abc import Mapping, MutableMapping
 from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows the untyped request dict for mutation
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
+from litellm.constants import INTERNAL_KWARG_PREFIX
 from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, sends_api_key_secret_reference
+from litellm.types.router import CredentialLiteLLMParams
 from litellm.types.utils import LlmProviders, server_owned_wif_litellm_params
 
 clientside_credential_keys: Final = ["api_key", "api_base", "base_url"]
@@ -88,6 +91,96 @@ def _admin_config_fields_to_clear_on_base_override() -> list[str]:
 
 _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE: Final = _admin_config_fields_to_clear_on_base_override()
 UPSTREAM_BOUND_PARAMS: Final = frozenset((*clientside_credential_keys, *_ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE))
+CREDENTIAL_AND_ENDPOINT_PARAMS: Final = UPSTREAM_BOUND_PARAMS | frozenset(
+    (
+        "custom_llm_provider",
+        "deployment_url",
+        "gemini_api_key",
+        "gigachat_access_token",
+        "gigachat_auth_url",
+        "gigachat_scope",
+        "headers",
+        "litellm_credential_name",
+        "provider_specific_header",
+        "sagemaker_base_url",
+        "secret_fields",
+        "token",
+        "use_xai_oauth",
+        "vertex_ai_credentials",
+        "watsonx_credentials",
+        "wx_credentials",
+        "zen_api_key",
+    )
+)
+FALLBACK_ENTRY_CREDENTIALS_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}fallback_entry_credentials"
+_ENTRY_HOLDINGS: Final = TypeAdapter(dict[str, tuple[str, ...] | None])
+_ABSENT: Final = object()
+
+
+def without_credential_and_endpoint_params(params: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({key: value for key, value in params.items() if key not in CREDENTIAL_AND_ENDPOINT_PARAMS})
+
+
+def _entry_keys_still_held(
+    entry_value: Mapping[str, object], current: Mapping[str, object], caller_value: object
+) -> tuple[str, ...]:
+    caller_keys: Final = as_str_mapping(caller_value) or MappingProxyType({})
+    return tuple(
+        sorted(
+            key
+            for key in entry_value
+            if key in current and current[key] == entry_value[key] and caller_keys.get(key, _ABSENT) != entry_value[key]
+        )
+    )
+
+
+def _entry_holding(
+    name: str, entry_value: object, request: Mapping[str, object], caller: Mapping[str, object]
+) -> tuple[str, tuple[str, ...] | None] | None:
+    current: Final = request.get(name, _ABSENT)
+    entry_keys: Final = as_str_mapping(entry_value)
+    current_keys: Final = as_str_mapping(current)
+    if entry_keys is not None and current_keys is not None:
+        keys: Final = _entry_keys_still_held(entry_keys, current_keys, caller.get(name))
+        return (name, keys) if keys else None
+    if current != entry_value or caller.get(name, _ABSENT) == entry_value:
+        return None
+    return (name, None)
+
+
+def with_fallback_entry_holdings(
+    request: Mapping[str, object], entry: Mapping[str, object], caller: Mapping[str, object]
+) -> Mapping[str, object]:
+    held: Final = tuple(
+        _entry_holding(name, entry[name], request, caller)
+        for name in CREDENTIAL_AND_ENDPOINT_PARAMS.intersection(entry)
+    )
+    holdings: Final = dict(holding for holding in held if holding is not None)
+    return {**request, FALLBACK_ENTRY_CREDENTIALS_KWARG: holdings} if holdings else request
+
+
+def _without_held_keys(value: object, keys: tuple[str, ...]) -> object:
+    mapping: Final = as_str_mapping(value)
+    return value if mapping is None else {key: item for key, item in mapping.items() if key not in keys}
+
+
+def without_fallback_entry_holdings(request: Mapping[str, object]) -> Mapping[str, object]:
+    try:
+        stamped: Final = _ENTRY_HOLDINGS.validate_python(request.get(FALLBACK_ENTRY_CREDENTIALS_KWARG, {}))
+    except ValidationError:
+        return request
+    holdings: Final = {name: keys for name, keys in stamped.items() if name in CREDENTIAL_AND_ENDPOINT_PARAMS}
+    trimmed: Final = {
+        name: _without_held_keys(value, holdings[name] or ()) if name in holdings else value
+        for name, value in request.items()
+    }
+    return MappingProxyType(
+        {name: value for name, value in trimmed.items() if not _held_whole_or_emptied(name, value, holdings)}
+    )
+
+
+def _held_whole_or_emptied(name: str, value: object, holdings: Mapping[str, tuple[str, ...] | None]) -> bool:
+    return name in holdings and (holdings[name] is None or value == {})
 
 
 def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:
@@ -97,7 +190,26 @@ def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:
     return any(not is_blank_credential(request_kwargs.get(key)) for key in clientside_credential_keys)
 
 
-CONFIGURABLE_CREDENTIAL_KEYS: Final = (*clientside_credential_keys, "litellm_credential_name", "organization")
+AWS_CREDENTIAL_KEYS: Final = frozenset(
+    field for field in CredentialLiteLLMParams.model_fields if field.startswith(("aws_", "s3_"))
+)
+CONFIGURABLE_CREDENTIAL_KEYS: Final = (
+    *clientside_credential_keys,
+    "litellm_credential_name",
+    "organization",
+    *AWS_CREDENTIAL_KEYS,
+)
+_AWS_IDENTITY_KEYS_A_CALLER_KEY_PAIR_CLEARS: Final = frozenset(
+    (
+        "aws_session_token",
+        "aws_session_name",
+        "aws_profile_name",
+        "aws_role_name",
+        "aws_web_identity_token",
+        "aws_external_id",
+        "aws_session_tags",
+    )
+)
 _ENDPOINT_KEYS: Final = ("api_base", "base_url")
 
 
@@ -137,7 +249,29 @@ def blank_request_credentials_over_configured(
     )
     if not blank:
         return frozenset()
-    return frozenset(key for key in blank if configures_credential(key, request, *configured))
+    caller_sends_key_pair: Final = _sends_aws_key_pair(request)
+    return frozenset(
+        key
+        for key in blank
+        if not (caller_sends_key_pair and key in _AWS_IDENTITY_KEYS_A_CALLER_KEY_PAIR_CLEARS)
+        and configures_credential(key, request, *configured)
+    )
+
+
+def aws_identity_fields_a_caller_key_pair_clears(request: Mapping[str, object]) -> frozenset[str]:
+    if not _sends_aws_key_pair(request):
+        return frozenset()
+    return frozenset(
+        key
+        for key in _AWS_IDENTITY_KEYS_A_CALLER_KEY_PAIR_CLEARS
+        if key in request and is_blank_credential(request[key])
+    )
+
+
+def _sends_aws_key_pair(request: Mapping[str, object]) -> bool:
+    return not is_blank_credential(request.get("aws_access_key_id")) and not is_blank_credential(
+        request.get("aws_secret_access_key")
+    )
 
 
 def configures_credential(key: str, request: Mapping[str, object], *configured: Mapping[str, object]) -> bool:

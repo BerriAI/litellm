@@ -1,6 +1,22 @@
 """Unit tests for litellm.setup_wizard — pure functions only, no network calls."""
 
+from unittest.mock import patch
+
+import pytest
+
+from litellm._version import version
 from litellm.setup_wizard import SetupWizard, _yaml_escape
+
+
+def test_welcome_reports_the_imported_sdk_release_over_a_stale_install_record(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with patch("importlib.metadata.version", return_value="0.0.1"):
+        SetupWizard._print_welcome()
+
+    welcome = capsys.readouterr().out
+    assert f"v{version}" in welcome
+    assert "0.0.1" not in welcome
 
 # ---------------------------------------------------------------------------
 # _yaml_escape

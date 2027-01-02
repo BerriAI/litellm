@@ -25,7 +25,9 @@ from litellm.compression.message_stubbing import (
 )
 from litellm.compression.retrieval_tool import build_retrieval_tool
 from litellm.compression.scoring.bm25 import bm25_score_messages
-from litellm.litellm_core_utils.token_counter import token_counter
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.harness_context import SYSTEM_REMINDER_MARKERS, MarkerPairs, human_text
+from litellm.litellm_core_utils.token_counter import max_input_tokens, token_counter
 from litellm.types.compression import CompressedResult
 from litellm.types.utils import CallTypes
 
@@ -169,14 +171,6 @@ def _normalize_messages_for_compression(
     return normalized_messages, original_messages
 
 
-def _extract_last_user_message(messages: Sequence[Mapping[str, object]]) -> str:
-    """Return the text content of the last user message."""
-    for msg in reversed(messages):
-        if msg.get("role") == "user":
-            return _content_to_text(msg.get("content", ""))
-    return ""
-
-
 def _extract_tool_use_ids(content: object) -> list[str]:
     if not isinstance(content, list):
         return []
@@ -310,6 +304,97 @@ def get_protected_indices(messages: Sequence[Mapping[str, object]]) -> tuple[int
     last_user: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "user")[-1:]
     assistant_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "assistant")
     return tuple(dict.fromkeys(system_indices + last_user + assistant_indices[-1:] + _cached_prefix_indices(messages)))
+
+
+_ALWAYS_KEPT_REQUEST_SHARE_OF_LIMIT: Final = 0.02
+_CLIENT_NOTICE_MARKERS: Final[MarkerPairs] = (
+    ("<environment_details>", "</environment_details>"),
+    ("<task-notification>", "</task-notification>"),
+)
+# The local token count reads up to 40% below Claude 5.x's own tokenizer, so a request whose local count passes
+# half the window can already be over it.
+COUNTED_SHARE_OF_CONTEXT_WINDOW: Final = 0.5
+
+
+def _holds_tool_result(content: object) -> bool:
+    return any((as_str_mapping(part) or {}).get("type") == "tool_result" for part in as_object_list(content) or ())
+
+
+def _request_index(messages: Sequence[Mapping[str, object]], harness_markers: MarkerPairs) -> int | None:
+    """The newest user turn holding text its user typed, past the tool results and harness text beside it."""
+    return next(
+        (
+            index
+            for index in reversed(range(len(messages)))
+            if messages[index].get("role") == "user" and human_text(messages[index].get("content"), harness_markers)
+        ),
+        None,
+    )
+
+
+def _ranking_query(messages: Sequence[Mapping[str, object]], request: int | None, harness_markers: MarkerPairs) -> str:
+    last_user: Final = next(
+        (index for index in reversed(range(len(messages))) if messages[index].get("role") == "user"), None
+    )
+    if last_user is None:
+        return ""
+    last_content: Final = messages[last_user].get("content", "")
+    if request is None or (request == last_user and not _holds_tool_result(last_content)):
+        return _content_to_text(last_content)
+    return human_text(messages[request].get("content"), harness_markers)
+
+
+def _scores_against_the_last_user_turn(
+    messages: Sequence[Mapping[str, object]], query: str, scores: Sequence[float]
+) -> Sequence[float]:
+    """A request such as "ok" shares no word with the history, so every message ranks the same against it. What the
+    last user turn holds, such as the file a tool just read, then orders the messages that tie."""
+    last_user_text: Final = next(
+        (
+            _content_to_text(message.get("content", ""))
+            for message in reversed(messages)
+            if message.get("role") == "user"
+        ),
+        "",
+    )
+    return scores if last_user_text == query else bm25_score_messages(last_user_text, messages)
+
+
+def _request_limit(model: str, stub_attachments_past_tokens: int | None, compression_trigger: int) -> int:
+    if stub_attachments_past_tokens is not None:
+        return stub_attachments_past_tokens
+    context_window: Final = max_input_tokens(model)
+    return compression_trigger if context_window is None else int(context_window * COUNTED_SHARE_OF_CONTEXT_WINDOW)
+
+
+def _request_kept_whole(
+    messages: Sequence[Mapping[str, object]],
+    request: int | None,
+    kept_indices: AbstractSet[int],
+    model: str,
+    sent_beside_kept_rows: int,
+    limit: int,
+    compression_trigger: int,
+) -> tuple[int, ...]:
+    """When the last user message is not the request, as mid tool loop, the request is kept whole while it is no
+    bigger than ``compression_trigger`` and fits under ``limit`` beside everything else sent whole. A request under 2%
+    of ``limit`` is kept anyway, since its stub would save almost nothing and the rest of the prompt decides whether it
+    overflows. A request typed beside a tool result needs nothing more, since a left-out tool exchange keeps its text
+    and stubs only the result, and one holding an image or document is left to the attachment rules, since the count
+    cannot see its size."""
+    if request is None or request in kept_indices:
+        return ()
+    content: Final = messages[request].get("content")
+    if _holds_tool_result(content) or _has_attachment(content):
+        return ()
+    request_tokens: Final = token_counter(model=model, messages=[dict(messages[request])])
+    if request_tokens > compression_trigger:
+        return ()
+    if request_tokens <= limit * _ALWAYS_KEPT_REQUEST_SHARE_OF_LIMIT:
+        return (request,)
+    kept_rows: Final = [dict(messages[index]) for index in sorted(kept_indices)]
+    kept_tokens: Final = token_counter(model=model, messages=kept_rows) if kept_rows else 0
+    return (request,) if kept_tokens + sent_beside_kept_rows + request_tokens <= limit else ()
 
 
 def _replays_thinking(message: Mapping[str, object]) -> bool:
@@ -489,6 +574,7 @@ def _select_kept_indices_for_budget(
     tool_exchange_costs: Sequence[tuple[int, int]],
     notes_removed_parts: bool = True,
     kept_whole_for_content: AbstractSet[int] = frozenset(),
+    tie_break_scores: Callable[[], Sequence[float]] | None = None,
 ) -> tuple[set[int], dict[int, dict[str, object]]]:
     kept_indices: Final = set(initial_kept_indices)
     current_tokens = sum(
@@ -515,18 +601,27 @@ def _select_kept_indices_for_budget(
             span_id_by_index[idx] = span_id
 
     # Build single-message candidate units (non-span messages).
-    candidate_units: Final[list[tuple[float, tuple[int, ...], bool, int | None]]] = []
+    scores_to_order: Final = [score for idx, score in enumerate(combined_scores) if idx not in kept_indices]
+    some_tie: Final = len(set(scores_to_order)) < len(scores_to_order)
+    has_room: Final = current_tokens < compression_target
+    ranks: Final = tuple(
+        zip(
+            combined_scores,
+            tie_break_scores() if tie_break_scores is not None and some_tie and has_room else combined_scores,
+        )
+    )
+    candidate_units: Final[list[tuple[tuple[float, float], tuple[int, ...], bool, int | None]]] = []
     for idx in range(len(normalized_messages)):
         if idx in span_id_by_index or idx in kept_indices:
             continue
-        candidate_units.append((combined_scores[idx], (idx,), True, None))
+        candidate_units.append((ranks[idx], (idx,), True, None))
 
     # Build span candidate units (atomic keep/drop for tool exchanges).
     for span, (whole, left_out) in zip(tool_exchange_spans, tool_exchange_costs):
         span_indices = tuple(sorted(span))
         if any(idx in kept_indices for idx in span_indices):
             continue
-        span_score = max(combined_scores[idx] for idx in span_indices)
+        span_score = max(ranks[idx] for idx in span_indices)
         candidate_units.append((span_score, span_indices, False, whole - left_out))
 
     # Sort by descending relevance score.
@@ -870,6 +965,7 @@ def compress(
     thinking_block_binding: bool | None = None,
     stub_attachments_past_tokens: int | None = None,
     drops_left_out_tool_exchanges: bool = False,
+    harness_markers: MarkerPairs = SYSTEM_REMINDER_MARKERS,
 ) -> CompressedResult:
     """
     Compress a list of messages by replacing low-relevance content with stubs.
@@ -908,11 +1004,22 @@ def compress(
         stub_attachments_past_tokens: Past this many tokens a request could overflow the
             model's context window, so a left-out message holding an image or document is
             stubbed too, as is a left-out tool result holding one, though only their text can
-            be read back. Below it they are sent whole.
+            be read back. Below it they are sent whole. It also caps the user's request once a
+            tool result follows it: the request stays whole while it is no bigger than
+            ``compression_trigger`` and it and everything else sent whole fit under this cap, or
+            while it is under 2% of the cap. Without it the cap is half the
+            model's context window from the cost map, or ``compression_trigger`` for a model the
+            cost map lacks.
         drops_left_out_tool_exchanges: Compress the way this function did before it kept
             left-out tool calls, for a route with no live proof of the newer behavior. A
             left-out tool exchange is dropped whole, attachments and server tool turns get
-            no special handling, and a result that saves nothing is still returned.
+            no special handling, a result that saves nothing is still returned, and the last
+            user message is the request even when it holds only tool results, since a request
+            kept whole beside dropped tool calls sends the model back to make them again.
+        harness_markers: The marker pairs around text a coding agent adds to a user turn
+            that its user never typed, such as ``<system-reminder>`` blocks, which are never
+            taken for the request. ``<environment_details>`` blocks and ``<task-notification>``
+            turns are never taken for it either.
 
     Returns:
         A ``CompressedResult`` dict containing compressed messages, token
@@ -971,6 +1078,7 @@ def compress(
                 base_model=base_model,
                 stub_attachments_past_tokens=stub_attachments_past_tokens,
                 drops_left_out_tool_exchanges=drops_left_out_tool_exchanges,
+                harness_markers=harness_markers,
             )
 
         return _compress_around_replayed_thinking(
@@ -985,7 +1093,10 @@ def compress(
         )
 
     # Extract query for relevance scoring
-    query: Final = _extract_last_user_message(normalized_messages)
+    request_markers: Final = (*harness_markers, *_CLIENT_NOTICE_MARKERS)
+    reads_request: Final = not drops_left_out_tool_exchanges and _is_anthropic_call_type(call_type_str)
+    request_index: Final = _request_index(original_messages, request_markers) if reads_request else None
+    query: Final = _ranking_query(original_messages, request_index, request_markers)
 
     # Score each message
     bm25_scores: Final = bm25_score_messages(query, normalized_messages)
@@ -1069,6 +1180,17 @@ def compress(
     opening_tokens: Final = 0 if crowded_out_opening is None else crowded_out_opening[1]
     if crowded_out_opening is not None:
         kept_indices.add(crowded_out_opening[0])
+    kept_indices.update(
+        _request_kept_whole(
+            original_messages,
+            request_index,
+            kept_indices,
+            model,
+            sent_beside_kept_rows=sum(left_out for _whole, left_out in tool_exchange_costs),
+            limit=_request_limit(model, stub_attachments_past_tokens, compression_trigger),
+            compression_trigger=compression_trigger,
+        )
+    )
     kept_indices, truncated_overrides = _select_kept_indices_for_budget(
         normalized_messages=normalized_messages,
         original_messages=original_messages,
@@ -1080,6 +1202,7 @@ def compress(
         tool_exchange_costs=tool_exchange_costs,
         notes_removed_parts=not drops_left_out_tool_exchanges,
         kept_whole_for_content=attachments_kept_whole | server_tool_turns,
+        tie_break_scores=partial(_scores_against_the_last_user_turn, normalized_messages, query, combined_scores),
     )
 
     # Build compressed messages and cache

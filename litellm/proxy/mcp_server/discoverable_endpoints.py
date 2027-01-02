@@ -3952,18 +3952,17 @@ async def openid_configuration(request: Request):
     # the signing keys and verify liteLLM-issued tokens.
     try:
         from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
-            get_mcp_jwt_signer,
+            get_all_mcp_jwt_signing_algorithms,
         )
 
-        signer: Final = get_mcp_jwt_signer()
-        if signer is not None:
+        algorithms: Final = get_all_mcp_jwt_signing_algorithms()
+        if algorithms and isinstance(response, dict):
             request_base_url: Final = get_request_base_url(request)
-            if isinstance(response, dict):
-                response = {
-                    **response,
-                    "jwks_uri": f"{request_base_url}/.well-known/jwks.json",
-                    "id_token_signing_alg_values_supported": ["RS256"],
-                }
+            response = {
+                **response,
+                "jwks_uri": f"{request_base_url}/.well-known/jwks.json",
+                "id_token_signing_alg_values_supported": list(algorithms),
+            }
     except ImportError:
         pass
 
@@ -3975,21 +3974,21 @@ async def jwks_json(request: Request):
     """
     JSON Web Key Set endpoint.
 
-    Returns the RSA public key used by MCPJWTSigner to sign outbound MCP tokens.
-    MCP servers and gateways use this endpoint to verify liteLLM-issued JWTs.
+    Returns the public signing keys used by MCPJWTSigner to sign outbound MCP and A2A tokens.
 
     Returns an empty key set if MCPJWTSigner is not configured.
     """
     try:
         from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
-            get_mcp_jwt_signer,
+            get_all_mcp_jwt_jwks,
+            get_signing_mcp_jwt_signers,
         )
 
-        signer: Final = get_mcp_jwt_signer()
-        if signer is not None:
+        signers: Final = get_signing_mcp_jwt_signers()
+        if signers:
             return JSONResponse(
-                content=signer.get_jwks(),
-                headers={"Cache-Control": f"public, max-age={signer.jwks_max_age}"},
+                content=get_all_mcp_jwt_jwks(),
+                headers={"Cache-Control": f"public, max-age={min(signer.jwks_max_age for signer in signers)}"},
             )
     except ImportError:
         pass

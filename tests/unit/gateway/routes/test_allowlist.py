@@ -192,3 +192,35 @@ _GOOGLE_GENAI_SDK_ROUTES: Final = tuple(
 @pytest.mark.parametrize("route", _GOOGLE_GENAI_SDK_ROUTES)
 def test_gateway_keeps_every_google_genai_route(route: str) -> None:
     assert _gateway_keeps(route)
+
+
+# The Terraform modules route by path pattern (an AWS ALB path-pattern, a GCP URL map path): a
+# trailing * matches any remainder and every other character is literal. A request that matches no
+# pattern goes to the backend, which answers 404 for a gateway-only route.
+_TERRAFORM_ROOT: Final = Path(__file__).parents[4] / "litellm" / "deploy" / "terraform" / "litellm"
+
+
+def _terraform_gateway_patterns(cloud: str) -> frozenset[str]:
+    match: Final = re.search(r"gateway_path_prefixes = \[(.*?)\n  \]", (_TERRAFORM_ROOT / cloud / "locals.tf").read_text(), re.S)
+    assert match is not None, f"gateway_path_prefixes not found for {cloud}"
+    return _quoted_paths(match.group(1))
+
+
+def _routed_to_gateway_by_terraform(cloud: str, path: str) -> bool:
+    return any(
+        path.startswith(pattern[:-1]) if pattern.endswith("*") else path == pattern
+        for pattern in _terraform_gateway_patterns(cloud)
+    )
+
+
+@pytest.mark.parametrize("cloud", ("aws", "gcp"))
+@pytest.mark.parametrize("prefix", _GATEWAY_ONLY_PREFIXES)
+def test_terraform_sends_every_gateway_only_prefix_to_the_gateway(cloud: str, prefix: str) -> None:
+    served: Final = (f"{prefix}child",) if prefix.endswith("/") else (prefix, f"{prefix}/child")
+    assert [path for path in served if not _routed_to_gateway_by_terraform(cloud, path)] == []
+
+
+@pytest.mark.parametrize("cloud", ("aws", "gcp"))
+@pytest.mark.parametrize("path", _GATEWAY_ONLY_EXACT_PATHS)
+def test_terraform_sends_every_gateway_only_exact_path_to_the_gateway(cloud: str, path: str) -> None:
+    assert _routed_to_gateway_by_terraform(cloud, path)

@@ -52,8 +52,7 @@ export interface paths {
          * Jwks Json
          * @description JSON Web Key Set endpoint.
          *
-         *     Returns the RSA public key used by MCPJWTSigner to sign outbound MCP tokens.
-         *     MCP servers and gateways use this endpoint to verify liteLLM-issued JWTs.
+         *     Returns the public signing keys used by MCPJWTSigner to sign outbound MCP and A2A tokens.
          *
          *     Returns an empty key set if MCPJWTSigner is not configured.
          */
@@ -5267,7 +5266,7 @@ export interface paths {
         put?: never;
         /**
          * Ask questions about an input (OpenAI Decisions format)
-         * @description Judge an `input` against 1 to 128 `questions` and get the answers back in the same order.
+         * @description Judge an `input` against one or more `questions` and get the answers back in the same order.
          *
          *     Question types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with
          *     `probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the
@@ -6215,8 +6214,9 @@ export interface paths {
          *     Example Curl:
          *     ```
          *     curl http://localhost:4000/v1/fine_tuning/jobs       -H "Content-Type: application/json"       -H "Authorization: Bearer $LITELLM_MASTER_KEY"       -d '{
-         *         "model": "gpt-3.5-turbo",
+         *         "model": "gpt-4.1-mini-2025-04-14",
          *         "training_file": "file-abc123",
+         *         "custom_llm_provider": "azure",
          *         "hyperparameters": {
          *           "n_epochs": 4
          *         }
@@ -6270,9 +6270,11 @@ export interface paths {
          *
          *     This is the equivalent of POST https://api.openai.com/v1/fine_tuning/jobs/{fine_tuning_job_id}/cancel
          *
-         *     Supported Query Params:
-         *     - `custom_llm_provider`: Name of the LiteLLM provider
+         *     Supported Path Params:
          *     - `fine_tuning_job_id`: The ID of the fine-tuning job to cancel.
+         *
+         *     Supported Body Params:
+         *     - `custom_llm_provider`: Name of the LiteLLM provider
          */
         post: operations["cancel_fine_tuning_job_fine_tuning_jobs__fine_tuning_job_id__cancel_post"];
         delete?: never;
@@ -19075,7 +19077,7 @@ export interface paths {
         };
         /**
          * List Tags
-         * @description List all available tags with their budget information.
+         * @description List the available tags with their budget information.
          */
         get: operations["list_tags_tag_list_get"];
         put?: never;
@@ -19171,6 +19173,8 @@ export interface paths {
          *         end_date: End date for the analytics period (YYYY-MM-DD)
          *         tag_filter: Optional filter to specific tag (legacy)
          *         tag_filters: Optional filter to multiple specific tags (takes precedence over tag_filter)
+         *         limit: Number of tags to return, or every tag when omitted. User-Agent tags are kept first when the cap
+         *             cuts tags, then most requests
          *
          *     Returns:
          *         TagSummaryResponse: Summary analytics data by tag
@@ -22969,7 +22973,7 @@ export interface paths {
         put?: never;
         /**
          * Ask questions about an input (OpenAI Decisions format)
-         * @description Judge an `input` against 1 to 128 `questions` and get the answers back in the same order.
+         * @description Judge an `input` against one or more `questions` and get the answers back in the same order.
          *
          *     Question types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with
          *     `probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the
@@ -23453,8 +23457,9 @@ export interface paths {
          *     Example Curl:
          *     ```
          *     curl http://localhost:4000/v1/fine_tuning/jobs       -H "Content-Type: application/json"       -H "Authorization: Bearer $LITELLM_MASTER_KEY"       -d '{
-         *         "model": "gpt-3.5-turbo",
+         *         "model": "gpt-4.1-mini-2025-04-14",
          *         "training_file": "file-abc123",
+         *         "custom_llm_provider": "azure",
          *         "hyperparameters": {
          *           "n_epochs": 4
          *         }
@@ -23508,9 +23513,11 @@ export interface paths {
          *
          *     This is the equivalent of POST https://api.openai.com/v1/fine_tuning/jobs/{fine_tuning_job_id}/cancel
          *
-         *     Supported Query Params:
-         *     - `custom_llm_provider`: Name of the LiteLLM provider
+         *     Supported Path Params:
          *     - `fine_tuning_job_id`: The ID of the fine-tuning job to cancel.
+         *
+         *     Supported Body Params:
+         *     - `custom_llm_provider`: Name of the LiteLLM provider
          */
         post: operations["cancel_fine_tuning_job_v1_fine_tuning_jobs__fine_tuning_job_id__cancel_post"];
         delete?: never;
@@ -31835,7 +31842,7 @@ export interface components {
             timeout?: number | null;
             /**
              * Unreachable Fallback
-             * @description Behavior when a guardrail endpoint is unreachable due to network errors. Implemented by guardrail='generic_guardrail_api', 'agent_365', 'akto', 'vigil_guard', 'repelloai', 'headroom', 'compresr', and 'typesafe'. 'fail_closed' raises an error (default). 'fail_open' logs a critical error and allows the request to proceed. Also implemented by guardrail='decision_model'.
+             * @description Behavior when a guardrail endpoint is unreachable due to network errors. Implemented by guardrail='generic_guardrail_api', 'agent_365', 'akto', 'vigil_guard', 'repelloai', 'headroom', 'compresr', 'typesafe', and 'trendai'. 'fail_closed' raises an error (default). 'fail_open' logs a critical error and allows the request to proceed. Also implemented by guardrail='decision_model'.
              * @default fail_closed
              * @enum {string}
              */
@@ -42228,12 +42235,16 @@ export interface components {
             oauth_scope?: string | null;
             /** Oauth Token Url */
             oauth_token_url?: string | null;
+            /** Ocr Add On Cost Per Page */
+            ocr_add_on_cost_per_page?: number | null;
             /** Ocr Cost Per Credit */
             ocr_cost_per_credit?: number | null;
             /** Ocr Cost Per Page */
             ocr_cost_per_page?: number | null;
             /** Ocr Cost Per Page Batches */
             ocr_cost_per_page_batches?: number | null;
+            /** Ocr Query Fields Cost Per Page */
+            ocr_query_fields_cost_per_page?: number | null;
             /** Openai Identity Provider Id */
             openai_identity_provider_id?: string | null;
             /** Openai Identity Token File */
@@ -43442,7 +43453,7 @@ export interface components {
             checks?: components["schemas"]["BedrockChecksConfigModel"] | components["schemas"]["DecisionModelCheck"][] | null;
             /**
              * Chunk Budget Chars
-             * @description ApplyGuardrail: batch size, in characters, used to re-send content after AWS has rejected a request as too large. Requests AWS accepts are always sent in a single call, so this has no effect until a rejection happens. Defaults to 25,000; a batch AWS still rejects is bisected automatically, so this value only trades round trips against batch size and cannot fail a request on its own.
+             * @description ApplyGuardrail: batch size, in characters, used to re-send content after AWS has rejected a request as too large. Requests AWS accepts are always sent in a single call, so this has no effect until a rejection happens. A text-units-per-second throttle on content longer than this is split the same way, and shorter content is retried whole, so raise it when the account's per-second quota is above 25 text units. Defaults to 25,000; a batch AWS still rejects is bisected automatically, so this value only trades round trips against batch size and cannot fail a request on its own.
              * @default 25000
              */
             chunk_budget_chars: number;
@@ -60968,12 +60979,16 @@ export interface components {
             oauth_scope?: string | null;
             /** Oauth Token Url */
             oauth_token_url?: string | null;
+            /** Ocr Add On Cost Per Page */
+            ocr_add_on_cost_per_page?: number | null;
             /** Ocr Cost Per Credit */
             ocr_cost_per_credit?: number | null;
             /** Ocr Cost Per Page */
             ocr_cost_per_page?: number | null;
             /** Ocr Cost Per Page Batches */
             ocr_cost_per_page_batches?: number | null;
+            /** Ocr Query Fields Cost Per Page */
+            ocr_query_fields_cost_per_page?: number | null;
             /** Openai Identity Provider Id */
             openai_identity_provider_id?: string | null;
             /** Openai Identity Token File */
@@ -62179,6 +62194,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -68755,6 +68772,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -69902,6 +69921,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -82534,6 +82555,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -89486,6 +89509,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -89808,6 +89833,8 @@ export interface operations {
                 start_date?: string | null;
                 /** @description Optional end date (YYYY-MM-DD). Must be given with start_date. */
                 end_date?: string | null;
+                /** @description Number of dynamic tags to return, highest spend first. Omit to return every dynamic tag. Stored tags are always returned. */
+                limit?: number | null;
             };
             header?: never;
             path?: never;
@@ -89913,6 +89940,8 @@ export interface operations {
                 tag_filter?: string | null;
                 /** @description Filter by multiple specific tags (optional, takes precedence over tag_filter) */
                 tag_filters?: string[] | null;
+                /** @description Number of tags to return. Omit to return every tag. User-Agent tags are kept first when the cap cuts tags, then most requests */
+                limit?: number | null;
             };
             header?: never;
             path?: never;
@@ -90184,6 +90213,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -92506,6 +92537,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */

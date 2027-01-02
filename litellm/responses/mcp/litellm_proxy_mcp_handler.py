@@ -7,13 +7,13 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias, TypedDict, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias, TypedDict, TypeVar, overload
 
 from openai.types.chat import ChatCompletionToolParam
 from openai.types.responses.function_tool_param import FunctionToolParam
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from typing_extensions import NotRequired, ReadOnly, Unpack
 from typing_extensions import TypedDict as ExtraItemsTypedDict
-from typing_extensions import Unpack
 
 from litellm._internal_context import nested_tool_call_failure
 from litellm._logging import verbose_logger
@@ -90,10 +90,14 @@ class MCPToolResult(TypedDict):
     tool_call_id: str | None
     result: str
     name: str | None
+    is_error: NotRequired[ReadOnly[bool]]
 
 
 class _AresponsesOptions(ExtraItemsTypedDict, total=False, extra_items=object):
     pass
+
+
+_V = TypeVar("_V")
 
 
 def _registered_mcp_servers() -> Collection[MCPServer]:
@@ -192,6 +196,7 @@ class _LabelScope:
 
 
 _OBJECT_LIST: Final = TypeAdapter(list[object])
+_STR_OBJECT_MAPPING: Final = TypeAdapter(Mapping[str, object])
 
 
 def _listed_allowed_tools(tool: Mapping[str, object]) -> frozenset[str] | None:
@@ -1054,6 +1059,7 @@ class LiteLLM_Proxy_MCP_Handler:
     ) -> list[MCPToolResult]:
         """Execute tool calls and return results."""
         from fastapi import HTTPException
+        from mcp.types import CallToolResult
 
         from litellm._uuid import uuid
         from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
@@ -1302,11 +1308,9 @@ class LiteLLM_Proxy_MCP_Handler:
                 # Format result for inclusion in response
                 result_text = LiteLLM_Proxy_MCP_Handler._parse_mcp_result(result)
                 tool_results.append(
-                    {
-                        "tool_call_id": tool_call_id,
-                        "result": result_text,
-                        "name": tool_name,
-                    }
+                    {"tool_call_id": tool_call_id, "result": result_text, "name": tool_name, "is_error": True}
+                    if isinstance(result, CallToolResult) and result.is_error
+                    else {"tool_call_id": tool_call_id, "result": result_text, "name": tool_name}
                 )
 
             except BlockedPiiEntityError as e:
@@ -1325,6 +1329,7 @@ class LiteLLM_Proxy_MCP_Handler:
                         "tool_call_id": tool_call_id,
                         "result": error_message,
                         "name": tool_name,
+                        "is_error": True,
                     }
                 )
             except GuardrailRaisedException as e:
@@ -1345,6 +1350,7 @@ class LiteLLM_Proxy_MCP_Handler:
                         "tool_call_id": tool_call_id,
                         "result": error_message,
                         "name": tool_name,
+                        "is_error": True,
                     }
                 )
             except HTTPException as e:
@@ -1363,6 +1369,7 @@ class LiteLLM_Proxy_MCP_Handler:
                         "tool_call_id": tool_call_id,
                         "result": error_message,
                         "name": tool_name,
+                        "is_error": True,
                     }
                 )
             except Exception as e:
@@ -1378,6 +1385,7 @@ class LiteLLM_Proxy_MCP_Handler:
                         "tool_call_id": tool_call_id,
                         "result": f"Error executing tool: {e}",
                         "name": tool_name,
+                        "is_error": True,
                     }
                 )
 
@@ -1715,7 +1723,9 @@ class LiteLLM_Proxy_MCP_Handler:
         For auto-execute scenarios, we need to disable streaming for the initial call
         so we can process the tool calls before streaming the final response.
         """
-        initial_params: Final = _AresponsesOptions(**call_params)
+        initial_params: Final = _AresponsesOptions(
+            **(LiteLLM_Proxy_MCP_Handler.gateway_round_params(call_params) if should_auto_execute else call_params)
+        )
 
         if should_auto_execute:
             # Disable streaming for initial call when auto-executing tools
@@ -1726,12 +1736,43 @@ class LiteLLM_Proxy_MCP_Handler:
     _prepare_initial_call_params = prepare_initial_call_params
 
     @staticmethod
+    def round_cache_controls(params: Mapping[str, object]) -> Mapping[str, Mapping[str, object]]:
+        """A keyed request's rounds skip the response cache, so only the client's own call reads and writes its key."""
+        if params.get("cache_key") is None:
+            return MappingProxyType({})
+        caller_cache: Final = params.get("cache")
+        return MappingProxyType(
+            {
+                "cache": {
+                    **(_STR_OBJECT_MAPPING.validate_python(caller_cache) if isinstance(caller_cache, Mapping) else {}),
+                    "no-cache": True,
+                    "no-store": True,
+                }
+            }
+        )
+
+    @staticmethod
+    def gateway_round_params(params: Mapping[str, _V]) -> Mapping[str, _V | Mapping[str, object]]:
+        if params.get("cache_key") is None:
+            return params
+        return MappingProxyType(
+            {
+                **{key: value for key, value in params.items() if key != "cache_key"},
+                **LiteLLM_Proxy_MCP_Handler.round_cache_controls(params),
+            }
+        )
+
+    @staticmethod
     def prepare_follow_up_call_params(
         call_params: Mapping[str, object], original_stream_setting: bool
     ) -> _AresponsesOptions:
         """Prepare call parameters for the follow-up LLM call after tool execution."""
         return _AresponsesOptions(
-            **{key: value for key, value in call_params.items() if key not in ("stream", "tool_choice")},
+            **{
+                key: value
+                for key, value in LiteLLM_Proxy_MCP_Handler.gateway_round_params(call_params).items()
+                if key not in ("stream", "tool_choice")
+            },
             **allowed_tools_tool_choice_kept_on_follow_up(call_params.get("tool_choice")),
             stream=original_stream_setting,
         )

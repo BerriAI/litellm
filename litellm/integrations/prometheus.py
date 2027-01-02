@@ -66,7 +66,11 @@ from litellm.litellm_core_utils.batch_utils import (
     job_charged_once_marker_key,
     job_to_charge_once,
 )
-from litellm.litellm_core_utils.clientside_credential_handler import is_blank_configurable_credential
+from litellm.litellm_core_utils.clientside_credential_handler import (
+    AWS_CREDENTIAL_KEYS,
+    is_blank_configurable_credential,
+    is_blank_credential,
+)
 from litellm.litellm_core_utils.core_helpers import (
     CONTENT_FILTER_REASONS,
     as_str_mapping,
@@ -666,15 +670,26 @@ _CALLER_TRANSPORT_FIELDS: Final = frozenset(
 )
 
 
-def _sent_a_provider_credential_or_endpoint(caller_body: Mapping[str, object]) -> bool:
+def _sent_a_provider_credential_or_endpoint(
+    caller_body: Mapping[str, object], called_with: Mapping[str, object]
+) -> bool:
     """True when the caller's request body, or its ``extra_body``, carries a provider credential field or a
     provider endpoint field."""
-    sent: Final = {*_set_fields(caller_body), *_set_fields(_logged_fields(caller_body.get("extra_body")))}
+    sent: Final = {
+        *_set_fields(caller_body, called_with),
+        *_set_fields(_logged_fields(caller_body.get("extra_body")), called_with),
+    }
     return not (_CALLER_CREDENTIAL_FIELDS.isdisjoint(sent) and _CALLER_ENDPOINT_FIELDS.isdisjoint(sent))
 
 
-def _set_fields(fields: Mapping[str, object]) -> frozenset[str]:
-    return frozenset(key for key, value in fields.items() if not is_blank_configurable_credential(key, value))
+def _set_fields(fields: Mapping[str, object], called_with: Mapping[str, object]) -> frozenset[str]:
+    return frozenset(key for key, value in fields.items() if not _replaced_by_the_deployment(key, value, called_with))
+
+
+def _replaced_by_the_deployment(key: str, value: object, called_with: Mapping[str, object]) -> bool:
+    if not is_blank_configurable_credential(key, value):
+        return False
+    return key not in AWS_CREDENTIAL_KEYS or not is_blank_credential(called_with.get(key))
 
 
 def _used_a_caller_credential(logged_call: Mapping[str, object]) -> bool:
@@ -691,7 +706,7 @@ def _used_a_caller_credential(logged_call: Mapping[str, object]) -> bool:
             isinstance(caller_credential_fields, tuple)
             and any(field in caller_credential_fields for field in _CALLER_TRANSPORT_FIELDS)
         )
-        or _sent_a_provider_credential_or_endpoint(_logged_fields(proxy_server_request.get("body")))
+        or _sent_a_provider_credential_or_endpoint(_logged_fields(proxy_server_request.get("body")), litellm_params)
         or bool(litellm_params.get("token_exchange_endpoint"))
         or logged_metadata.get("used_client_oauth_token") is True
         or is_github_copilot_per_user_request(litellm_params)
@@ -4886,10 +4901,12 @@ class PrometheusLogger(CustomLogger):
         model_id: object,
         api_base: object,
         api_provider: object,
+        served_while_cooling: bool = False,
     ) -> int:
         """Writes 2 on the cooled-down series and returns the report ``set_deployment_cooldown_time`` takes."""
         return self._deployment_state_tracker.complete_outage(
-            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider)
+            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider),
+            served_while_cooling=served_while_cooling,
         )
 
     def set_deployment_cooldown_time(

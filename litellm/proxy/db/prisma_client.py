@@ -609,8 +609,12 @@ class PrismaWrapper:
     async def _connect_prisma(prisma_client: "Prisma", timeout: int | timedelta | None = None) -> None:
         new_connection: Final = prisma_client.is_connected() is False
         if new_connection:
-            from litellm.proxy.db.prisma_engine import initialize_query_engine
+            from litellm.proxy.db.prisma_engine import (
+                initialize_query_engine,
+                keep_unicode_line_breaks_in_query_values,
+            )
 
+            keep_unicode_line_breaks_in_query_values()
             initialize_query_engine(prisma_client)
         try:
             if timeout is None:

@@ -206,29 +206,41 @@ async def test_json_mode_without_a_schema_adds_only_its_instruction(
     assert result is not None and (result.total_tokens > 9 + REPLY_PRIMER_TOKENS) is adds_tokens
 
 
+_GROK_4_1_TOOL_LINE: Final = '{"name":"quote","description":"Stock quote","parameters":{"type":"object"}}'
+_GROK_4_3_TOOL_LINE: Final = '{"name": "quote", "description": "Stock quote", "parameters": {"type": "object"}}'
+
+
 # xAI billed grok-4.3 to 4.7 and grok-4.20 a steady overhead over one JSON line per function with 1, 3 and 12 tools
-# on 2026-12-03, while a System turn holding the tool list drifted from it by up to 114 tokens
+# on 2026-12-03, while a System turn holding the tool list drifted from it by up to 114 tokens. xAI answers its
+# retired grok-4-1-fast-reasoning with grok-4.3 (https://docs.x.ai/developers/migration/may-15-retirement), while
+# Azure AI Foundry still serves grok-4-1 itself
 @pytest.mark.parametrize(
-    ("model", "rendered_tool"),
+    ("model", "deployment", "rendered_tool"),
     [
-        ("grok-4-1-fast-reasoning", '{"name":"quote","description":"Stock quote","parameters":{"type":"object"}}'),
-        ("grok-4.3", '{"name": "quote", "description": "Stock quote", "parameters": {"type": "object"}}'),
-        ("grok-4.7", '{"name": "quote", "description": "Stock quote", "parameters": {"type": "object"}}'),
+        ("grok-4-1-fast-reasoning", AZURE_DEPLOYMENT, _GROK_4_1_TOOL_LINE),
         (
-            "grok-4.20-0309-reasoning",
-            '{"name": "quote", "description": "Stock quote", "parameters": {"type": "object"}}',
+            "grok-4-1-fast-reasoning",
+            {"litellm_params": {"model": "xai/grok-4-1-fast-reasoning", "api_key": "xai-deployment-key"}},
+            _GROK_4_3_TOOL_LINE,
         ),
+        ("grok-4.3", XAI_DEPLOYMENT, _GROK_4_3_TOOL_LINE),
+        ("grok-4.7", XAI_DEPLOYMENT, _GROK_4_3_TOOL_LINE),
+        ("grok-4.20-0309-reasoning", XAI_DEPLOYMENT, _GROK_4_3_TOOL_LINE),
     ],
+    ids=["azure-grok-4-1", "xai-retired-grok-4-1", "grok-4.3", "grok-4.7", "grok-4.20"],
 )
 @pytest.mark.asyncio
-async def test_tools_go_to_xai_as_the_models_chat_template_renders_them(model: str, rendered_tool: str) -> None:
+async def test_tools_go_to_xai_as_the_models_chat_template_renders_them(
+    monkeypatch: pytest.MonkeyPatch, model: str, deployment: Mapping[str, object], rendered_tool: str
+) -> None:
+    monkeypatch.setenv("XAI_API_KEY", "xai-env-key")
     xai: Final = _XAI(_tokens(9))
 
     await _counter(xai).count_tokens(
         model_to_use=model,
         messages=[{"role": "user", "content": "price?"}],
         contents=None,
-        deployment=XAI_DEPLOYMENT,
+        deployment=deployment,
         tools=[
             {
                 "type": "function",

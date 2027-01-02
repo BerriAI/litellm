@@ -238,6 +238,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_box_questions: ReadOnly[bool | None]
     supports_embedding_image_input: bool | None
     supports_embedding_dimensions: ReadOnly[bool | None]
+    supports_embedding_mixed_input: ReadOnly[bool | None]
     supports_audio_output: bool | None
     supports_pdf_input: bool | None
     gemini_supports_global_media_resolution: ReadOnly[bool | None]
@@ -249,6 +250,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_native_structured_output: bool | None
     supports_bedrock_native_structured_output: ReadOnly[bool | None]
     supports_bedrock_native_structured_output_by_default: ReadOnly[bool | None]
+    bedrock_supports_prompt_cache_ttl: ReadOnly[bool | None]
     supports_parallel_function_calling: bool | None
     supports_web_search: bool | None
     supports_service_tier: ReadOnly[bool | None]
@@ -292,6 +294,9 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     token_count_tool_framing: ReadOnly[int | None]
     token_count_responses_framing: ReadOnly[int | None]
     token_count_responses_tool_framing: ReadOnly[int | None]
+    token_count_user_turn_framing: ReadOnly[int | None]
+    token_count_tool_call_framing: ReadOnly[int | None]
+    token_count_host_rendered_tool_framing: ReadOnly[int | None]
     token_count_thinking_framing: ReadOnly[int | None]
     token_count_non_thinking_framing: ReadOnly[int | None]
     token_count_thinking_on_by_default: ReadOnly[bool | None]
@@ -540,6 +545,8 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     ocr_cost_per_credit: float | None  # for OCR models priced by credit
     annotation_cost_per_page: float | None  # for OCR models
     annotation_cost_per_page_batches: ReadOnly[float | None]
+    ocr_add_on_cost_per_page: ReadOnly[float | None]
+    ocr_query_fields_cost_per_page: ReadOnly[float | None]
     search_context_cost_per_query: SearchContextCostPerQuery | None  # Cost for using web search tool
     search_queries_cost_per_query: ReadOnly[float | SearchContextCostPerQuery | None]
     web_search_billing_unit: (
@@ -593,6 +600,7 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_bedrock_tool_cache_point: ReadOnly[bool | None]
     supports_continuous_language_detection: ReadOnly[bool | None]
     supports_embedding_dimensions: ReadOnly[bool | None]
+    supports_embedding_mixed_input: ReadOnly[bool | None]
     supports_fast_mode: ReadOnly[bool | None]
     supports_forced_tool_use: ReadOnly[bool | None]
     supports_image_input: ReadOnly[bool | None]
@@ -3873,6 +3881,7 @@ AUDIT_GUARDRAIL_FIELDS: Final[frozenset[str]] = frozenset(
         "start_time",
         "end_time",
         "duration",
+        "latency_added",
         "masked_entity_count",
         "guardrail_id",
         "policy_template",
@@ -3904,6 +3913,13 @@ class StandardLoggingGuardrailInformation(TypedDict, total=False):
     """
     Duration of the guardrail in seconds
     """
+
+    latency_added: float | None  # writable-ok: stamped once the call this run went beside has ended
+    """Seconds a during_call or during_mcp_call run added to the model or MCP tool call it ran beside: the
+    wait past that call's end plus the time its own steps held the event loop before that call ended, capped at its
+    duration. Absent on runs that did not run beside a call and on runs of Custom Code or of a guardrail class
+    litellm does not ship. None on runs that handed their work to other tasks, on runs timed with a since-boot clock,
+    and on runs that never yielded and logged no duration. Runs without a number count their whole duration."""
 
     masked_entity_count: dict[str, int] | None
     """
@@ -4160,6 +4176,7 @@ class StandardLoggingPayload(ClassifierAudit):
     trace_id: str  # Trace multiple LLM calls belonging to same overall request (e.g. fallbacks/retries)
     session_id: str  # End-user/conversation session id (litellm_session_id), independent of trace_id
     litellm_call_id: str | None  # UUID returned in x-litellm-call-id response header
+    litellm_version: ReadOnly[str]
     call_type: str
     stream: bool | None
     response_cost: float
@@ -4509,6 +4526,8 @@ class CustomPricingLiteLLMParams(MirroredPricingParams):
     ocr_cost_per_credit: float | None = None
     annotation_cost_per_page: float | None = None
     annotation_cost_per_page_batches: float | None = None
+    ocr_add_on_cost_per_page: float | None = None
+    ocr_query_fields_cost_per_page: float | None = None
     regional_processing_uplift_multiplier_eu: float | None = None
     regional_processing_uplift_multiplier_us: float | None = None
     fedramp_uplift_multiplier: float | None = None
@@ -4552,6 +4571,7 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "supports_per_turn_control",
         "supports_thinking_token_count",
         "supports_per_turn_effort",
+        "bedrock_supports_prompt_cache_ttl",
         "supports_logprobs",
         "supports_server_side_fallback",
         "supports_pdf_input",
@@ -4568,12 +4588,17 @@ DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS: Final[frozenset[str]] = frozenset(
     {"max_input_tokens", "max_output_tokens", "max_tokens"}
 )
 
+DEPLOYMENT_SCOPED_RATE_LIMIT_FIELDS: Final[frozenset[str]] = frozenset({"tpm", "rpm"})
+
 DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "token_count_framing",
         "token_count_tool_framing",
         "token_count_responses_framing",
         "token_count_responses_tool_framing",
+        "token_count_user_turn_framing",
+        "token_count_tool_call_framing",
+        "token_count_host_rendered_tool_framing",
         "token_count_thinking_framing",
         "token_count_non_thinking_framing",
         "token_count_thinking_on_by_default",
@@ -4589,6 +4614,8 @@ SHARED_BACKEND_MODEL_INFO_FIELDS: Final[frozenset[str]] = (
     - DEPLOYMENT_SCOPED_PRICING_FIELDS
     - DEPLOYMENT_SCOPED_CAPABILITY_FIELDS
     - DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS
+    - DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS
+    - DEPLOYMENT_SCOPED_RATE_LIMIT_FIELDS
 )
 
 SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
@@ -4605,8 +4632,9 @@ def _belongs_on_shared_backend_key(field: str, value: object) -> bool:
 def shared_backend_model_info(model_info: dict[str, Any]) -> dict[str, Any]:
     """Return only the fields safe to register under a shared ``{provider}/{model}``
     key in ``litellm.model_cost``: cost-map schema fields (``ModelInfoBase``) minus
-    per-deployment pricing overrides and deployment-scoped pricing blocks such as
-    ``off_peak_pricing``. Per-deployment metadata (``id``, ``access_via_team_ids``,
+    per-deployment pricing overrides, deployment-scoped pricing blocks such as
+    ``off_peak_pricing``, and a deployment's token and rate limits, which every sibling on
+    the same backend model would otherwise report as its own. Per-deployment metadata (``id``, ``access_via_team_ids``,
     arbitrary custom keys) never belongs on the shared key; it stays under the
     deployment's unique model id.
 

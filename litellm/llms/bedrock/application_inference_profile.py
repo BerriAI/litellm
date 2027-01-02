@@ -56,6 +56,7 @@ _APPLICATION_INFERENCE_PROFILE_ARN: Final = re.compile(
 _FOUNDATION_MODEL_MARKER: Final = ":foundation-model/"
 _LOOKUP_TIMEOUTS: Final = httpx.Timeout(PROFILE_LOOKUP_TIMEOUT, connect=PROFILE_LOOKUP_CONNECT_TIMEOUT)
 _LOOKUP_CLAIMS: Final = threading.Lock()
+_REQUEST_IDENTITY_KEYS: Final = frozenset({"metadata", "litellm_metadata"})
 
 
 class _ProfileModel(BaseModel):
@@ -254,6 +255,28 @@ def _credential_fingerprint(aws_params: Mapping[str, object], bearer_token: str 
     return hashlib.sha256(json.dumps(signing_inputs, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def profile_lookup_params(
+    litellm_params: Mapping[str, object],
+    optional_params: Mapping[str, object],
+    *,
+    api_key: str | None,
+    api_base: str | None,
+) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            **_aws_params(litellm_params),
+            **_aws_params(optional_params),
+            **{key: value for key, value in litellm_params.items() if key in _REQUEST_IDENTITY_KEYS},
+            "api_key": api_key,
+            "api_base": api_base,
+        }
+    )
+
+
+def _aws_params(params: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in params.items() if key in AWS_CREDENTIAL_KWARGS_KEYS and value is not None}
+
+
 def found_claude_profile_model(model: str, found_models: ProfileLookupCache = FOUND_PROFILE_MODELS) -> str | None:
     return _claude_only(_model_id(_found_model(found_models, strip_bedrock_routing_prefix(model))))
 
@@ -276,7 +299,7 @@ def rejects_budget_thinking(
     return rejecting_profiles.get_cache(strip_bedrock_routing_prefix(model)) is True
 
 
-def claude_model_behind_profile(
+def model_behind_profile(
     model: str,
     aws_params: Mapping[str, object],
     *,
@@ -289,9 +312,34 @@ def claude_model_behind_profile(
 ) -> str | None:
     match _look_up(model, aws_params, client, lookups, found_models, lookup_pool, clock):
         case Future() as looked_up:
-            return _claude_only(_model_id(_wait_for_owner(looked_up, first_lookup_wait_seconds)))
+            return _model_id(_wait_for_owner(looked_up, first_lookup_wait_seconds))
         case model_id:
-            return _claude_only(model_id)
+            return model_id
+
+
+def claude_model_behind_profile(
+    model: str,
+    aws_params: Mapping[str, object],
+    *,
+    client: HTTPHandler | None = None,
+    lookups: ProfileLookupCache = PROFILE_LOOKUPS,
+    found_models: ProfileLookupCache = FOUND_PROFILE_MODELS,
+    lookup_pool: ProfileLookupPool = PROFILE_LOOKUP_POOL,
+    clock: Callable[[], float] = time.monotonic,
+    first_lookup_wait_seconds: float = FIRST_LOOKUP_WAIT_SECONDS,
+) -> str | None:
+    return _claude_only(
+        model_behind_profile(
+            model,
+            aws_params,
+            client=client,
+            lookups=lookups,
+            found_models=found_models,
+            lookup_pool=lookup_pool,
+            clock=clock,
+            first_lookup_wait_seconds=first_lookup_wait_seconds,
+        )
+    )
 
 
 async def aclaude_model_behind_profile(

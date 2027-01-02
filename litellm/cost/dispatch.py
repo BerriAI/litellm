@@ -620,7 +620,7 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
         case "databricks":
             return databricks_pricing.cost_per_token(model=model, usage=usage, service_tier=service_tier)
         case "fireworks_ai":
-            return fireworks_ai_pricing.cost_per_token(model=model, usage=usage)
+            return fireworks_ai_pricing.cost_per_token(model=model, usage=usage, service_tier=service_tier)
         case "azure":
             return azure_pricing.cost_per_token(
                 model=model, usage=usage, response_time_ms=call.response_time_ms, service_tier=service_tier

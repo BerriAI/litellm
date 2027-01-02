@@ -11,7 +11,6 @@ import base64
 import hashlib
 import hmac
 import json
-import os
 import secrets
 import time
 from collections.abc import Mapping
@@ -32,7 +31,7 @@ from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (
     _ui_settings_db,
     normalize_moyai_url,
 )
-from litellm.proxy.utils import CONFIG_PARAMS_TARGET
+from litellm.proxy.utils import CONFIG_PARAMS_TARGET, get_custom_url
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.table_repositories import UISettingsRepository
 
@@ -92,9 +91,7 @@ def _master_key_hmac_key(master_key: str) -> bytes:
 
 
 def _gateway_url(request: Request) -> str:
-    if os.environ.get("PROXY_BASE_URL"):
-        return os.environ["PROXY_BASE_URL"].rstrip("/")
-    return str(request.base_url).rstrip("/")
+    return get_custom_url(str(request.base_url)).rstrip("/")
 
 
 _MOYAI_KEY_ALLOWED_ROUTES: Final = ["openai_routes", "anthropic_routes", "/model/info"]

@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, RootModel, TypeAdapter, Valid
 from typing_extensions import ReadOnly, Required, TypedDict
 
 from litellm import verbose_logger
+from litellm._logging import redact_aws_sigv4_echoes
 from litellm.litellm_core_utils.aws_event_stream import EventStreamTally
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.utils import GenericStreamingChunk as GChunk
@@ -242,7 +243,7 @@ class SagemakerError(BaseLLMException):
         message: str,
         headers: dict | httpx.Headers | None = None,
     ):
-        super().__init__(status_code=status_code, message=message, headers=headers)
+        super().__init__(status_code=status_code, message=redact_aws_sigv4_echoes(message), headers=headers)
 
 
 class _StreamExceptionBody(BaseModel):

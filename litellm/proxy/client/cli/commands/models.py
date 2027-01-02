@@ -6,14 +6,14 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, get_args
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol, get_args
 
 # third party imports
 import click
 import rich
 import yaml
-from pydantic import ConfigDict, TypeAdapter, ValidationError
-from typing_extensions import NotRequired, ReadOnly, TypedDict
+from pydantic import AllowInfNan, ConfigDict, JsonValue, TypeAdapter, ValidationError
+from typing_extensions import NotRequired, ReadOnly, TypeAliasType, TypedDict
 
 from litellm.litellm_core_utils.core_helpers import (
     SupportsGet,
@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
     subscript,
 )
+from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 
 # local imports
 from ... import Client
@@ -186,36 +187,6 @@ def list_models(ctx: click.Context, output_format: Literal["table", "json"], sor
         rich.print(table)
 
 
-@models.command("add")
-@click.argument("model-name")
-@click.option(
-    "--param",
-    "-p",
-    multiple=True,
-    help="Model parameters in key=value format (can be specified multiple times)",
-)
-@click.option(
-    "--info",
-    "-i",
-    multiple=True,
-    help="Model info in key=value format (can be specified multiple times)",
-)
-@click.pass_context
-def add_model(ctx: click.Context, model_name: str, param: tuple[str, ...], info: tuple[str, ...]) -> None:
-    """Add a new model to the proxy"""
-    # Convert parameters from key=value format to dict
-    model_params: Final = dict(p.split("=", 1) for p in param)
-    model_info: Final = dict(i.split("=", 1) for i in info) if info else None
-
-    client: Final = create_client(ctx)
-    result: Final = client.models.new(
-        model_name=model_name,
-        model_params=model_params,
-        model_info=model_info,
-    )
-    rich.print_json(data=result)
-
-
 @models.command("delete")
 @click.argument("model-id")
 @click.pass_context
@@ -347,16 +318,16 @@ def _scalar_type(annotation: object) -> type[int] | type[float] | type[bool] | N
 
 
 @functools.cache
-def _chat_params() -> Mapping[str, TypeAdapter[int | float | bool] | None]:
+def _chat_params() -> Mapping[str, object]:
     """Read on first use, since importing litellm.completion starts the whole SDK"""
     import litellm
 
-    return {
-        name: TypeAdapter[int | float | bool](kind, config=ConfigDict(allow_inf_nan=False))
-        if (kind := _scalar_type(parameter.annotation)) is not None
-        else None
-        for name, parameter in inspect.signature(litellm.completion).parameters.items()
-    }
+    return {name: parameter.annotation for name, parameter in inspect.signature(litellm.completion).parameters.items()}
+
+
+@functools.cache
+def _scalar_adapter(kind: type[int] | type[float] | type[bool]) -> TypeAdapter[int | float | bool]:
+    return TypeAdapter[int | float | bool](kind, config=ConfigDict(allow_inf_nan=False))
 
 
 _ROUTER_TEXT_PARAMS: Final = frozenset(
@@ -371,38 +342,157 @@ _ROUTER_TEXT_PARAMS: Final = frozenset(
         "req_format",
     }
 )
-_INTEGER: Final = re.compile(r"-?(0|[1-9]\d*)")
-_DECIMAL: Final = re.compile(r"-?(0|[1-9]\d*)\.\d+")
 _PARAM_HELP: Final = (
     "Model parameters in key=value format (can be specified multiple times). "
-    "A number or true/false is sent as that type unless the parameter takes text. "
-    "Digits with a leading zero, like 0042, stay text, "
-    """and so does any value in JSON quotes, like -p guardrailVersion='"1"'"""
+    "A number, true/false, or JSON list or object is sent as that type unless the parameter takes text. "
+    "A JSON list or object still goes out parsed for a chat parameter that also takes one, like tool_choice. "
+    "Digits with a leading zero, like 0042, stay text unless the parameter takes only a number, like max_tokens or rpm, "
+    """and so does any value in double quotes, which are removed, like -p guardrailVersion='"1"'. """
+    "A parameter litellm does not declare whose name reads as a secret, like token, keeps its text, JSON included, "
+    "except true and false, which go out as booleans. "
+    "A true/false chat parameter, like store, also takes os.environ/NAME, which the proxy reads when it loads the model. "
+    "A bare null is refused"
 )
+_ADD_PARAM_HELP: Final = f"-p model=<provider>/<model>, the upstream model, is required. {_PARAM_HELP}"
 
 
-def _typed_param_value(name: str, value: str) -> str | int | float | bool:
+FiniteJsonValue = TypeAliasType(
+    "FiniteJsonValue",
+    "list[FiniteJsonValue] | dict[str, FiniteJsonValue] | str | bool | int | Annotated[float, AllowInfNan(False)] | None",
+)
+_JSON: Final = TypeAdapter[JsonValue](FiniteJsonValue)
+_SECRETS: Final = SensitiveDataMasker(split_camel_case=True)
+
+
+def _json_container(value: str) -> JsonValue | None:
+    if not value.startswith(("[", "{")):
+        return None
+    try:
+        return _JSON.validate_json(value)
+    except ValidationError:
+        return None
+
+
+def _container_or_text(value: str) -> JsonValue:
+    container: Final = _json_container(value)
+    return value if container is None else container
+
+
+def _admits_text(annotation: object) -> bool:
+    return annotation is str or str in get_args(annotation)
+
+
+def _takes_only_text(annotation: object) -> bool:
+    kinds: Final = frozenset[object](get_args(annotation)) - {type(None)}
+    return kinds <= {str} if kinds else annotation is str
+
+
+def _structured_value(annotation: object, value: str) -> JsonValue:
+    if value in ("true", "false") and bool in get_args(annotation):
+        return value == "true"
+    return _container_or_text(value)
+
+
+def _undeclared_value(value: str) -> JsonValue:
+    try:
+        return _JSON.validate_json(value)
+    except ValidationError:
+        return value
+
+
+def _secret_value(value: str) -> JsonValue:
+    return value == "true" if value in ("true", "false") else value
+
+
+def _takes_text_value(name: str) -> bool:
+    if name in _ROUTER_TEXT_PARAMS:
+        return True
+    from litellm.types.router import updateLiteLLMParams
+
+    declared: Final = updateLiteLLMParams.model_fields.get(name)
+    if declared is not None:
+        return _admits_text(declared.annotation)
+    return _admits_text(_chat_params().get(name, str))
+
+
+def _null_refusal(name: str) -> str:
+    refusal: Final = f"--param {name}=null is not supported, so leave it out"
+    offers_text: Final = name != "model" and _takes_text_value(name)
+    return f"{refusal}, or send the text null with -p {name}='\"null\"'" if offers_text else refusal
+
+
+def _typed_param_value(name: str, value: str) -> JsonValue:
     """The proxy converts the params it declares and stores the rest as sent, so those need their type here"""
     if len(value) > 1 and value.startswith('"') and value.endswith('"'):
         return value[1:-1]
+    if value.strip() == "null":
+        raise click.UsageError(_null_refusal(name))
+    if name in _ROUTER_TEXT_PARAMS:
+        return value
     from litellm.types.router import updateLiteLLMParams
 
-    if name in updateLiteLLMParams.model_fields or name in _ROUTER_TEXT_PARAMS:
-        return value
+    declared: Final = updateLiteLLMParams.model_fields.get(name)
+    if declared is not None:
+        return value if _admits_text(declared.annotation) else _container_or_text(value)
     chat_params: Final = _chat_params()
     if name not in chat_params:
-        if value in ("true", "false"):
-            return value == "true"
-        if _INTEGER.fullmatch(value):
-            return int(value)
-        return float(value) if _DECIMAL.fullmatch(value) else value
-    adapter: Final = chat_params[name]
-    if adapter is None:
+        return _secret_value(value) if _SECRETS.is_sensitive_key(name) else _undeclared_value(value)
+    annotation: Final = chat_params[name]
+    kind: Final = _scalar_type(annotation)
+    if kind is None:
+        return value if _takes_only_text(annotation) else _structured_value(annotation, value)
+    if kind is bool and value.startswith("os.environ/"):
         return value
     try:
-        return adapter.validate_python(value)
+        return _scalar_adapter(kind).validate_python(value)
     except ValidationError:
         raise click.UsageError(f"--param {name}={value} is not a valid value for {name}") from None
+
+
+def _key_value(option: str, raw: str) -> tuple[str, str]:
+    name, separator, value = raw.partition("=")
+    if not separator:
+        raise click.UsageError(f"{option} {raw} needs key=value")
+    return name, value
+
+
+def _typed_params(param: tuple[str, ...]) -> Mapping[str, JsonValue]:
+    return {name: _typed_param_value(name, value) for name, value in (_key_value("--param", p) for p in param)}
+
+
+@models.command("add")
+@click.argument("model-name")
+@click.option(
+    "--param",
+    "-p",
+    multiple=True,
+    help=_ADD_PARAM_HELP,
+)
+@click.option(
+    "--info",
+    "-i",
+    multiple=True,
+    help="Model info in key=value format (can be specified multiple times)",
+)
+@click.pass_context
+def add_model(ctx: click.Context, model_name: str, param: tuple[str, ...], info: tuple[str, ...]) -> None:
+    """Add a new model to the proxy"""
+    model_params: Final = _typed_params(param)
+    upstream: Final = model_params.get("model")
+    if not isinstance(upstream, str) or not upstream.strip():
+        raise click.UsageError(
+            f"--param model=<provider>/<model> is required, the upstream model {model_name} routes to, "
+            f"like -p model=<provider>/{model_name}"
+        )
+    model_info: Final = dict(_key_value("--info", i) for i in info) if info else None
+
+    client: Final = create_client(ctx)
+    result: Final = client.models.new(
+        model_name=model_name,
+        model_params=model_params,
+        model_info=model_info,
+    )
+    rich.print_json(data=result)
 
 
 @models.command("update")
@@ -422,8 +512,8 @@ def _typed_param_value(name: str, value: str) -> str | int | float | bool:
 @click.pass_context
 def update_model(ctx: click.Context, model_id: str, param: tuple[str, ...], info: tuple[str, ...]) -> None:
     """Update an existing model's configuration"""
-    model_params: Final = {name: _typed_param_value(name, value) for name, value in (p.split("=", 1) for p in param)}
-    model_info: Final = dict(i.split("=", 1) for i in info) if info else None
+    model_params: Final = _typed_params(param)
+    model_info: Final = dict(_key_value("--info", i) for i in info) if info else None
 
     info_id: Final = (model_info or {}).get("id")
     if info_id is not None and info_id != model_id:

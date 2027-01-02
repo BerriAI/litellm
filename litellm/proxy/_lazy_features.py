@@ -24,6 +24,7 @@ from starlette.routing import BaseRoute, Match
 from starlette.types import ASGIApp, Lifespan, Receive, Scope, Send
 
 from litellm._logging import verbose_proxy_logger
+from litellm.integrations.otel.mount import name_server_span_after_route_load
 from litellm.litellm_core_utils.core_helpers import has_attributes, require_attributes
 from litellm.proxy.route_metadata import RouteCategory, include_router, mark_routes
 from litellm.proxy.route_priority import (
@@ -514,6 +515,7 @@ class LazyFeatureMiddleware:
                 if _eager_route_wins(self._fastapi_app, feat, scope):
                     continue
                 await _force_load(self._fastapi_app, feat, self._features)
+        name_server_span_after_route_load(len(self._fastapi_app.routes))
         await self.app(scope, receive, send)
 
 

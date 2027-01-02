@@ -16,14 +16,15 @@ pass-through.
 """
 
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
 from typing import Final, Literal, Protocol, runtime_checkable
 
+from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from litellm._logging import verbose_proxy_logger
-from litellm.rust_bridge._rust import classify_billable_route
+from litellm.rust_bridge._rust import billable_route_management_call_prefix, classify_billable_route
 
 
 class BillableCategory(str, Enum):
@@ -69,6 +70,39 @@ def classify_billable_request(path: str, method: str = "POST") -> tuple[Billable
         return None
     category, route = classified
     return (BillableCategory(category), route)
+
+
+_MODEL_GROUP_RELAY: Final = "litellm_billable_model_group_relay"
+
+
+def mark_model_group_relay(request: Request) -> None:
+    """
+    Called by a pass-through that relays to a router model group named in its
+    path. The relay swaps or drops those segments before it forwards, so the
+    path the middleware read no longer says what ran upstream, and a path that
+    reads as a management call still counts under its pass-through prefix.
+    """
+    setattr(request.state, _MODEL_GROUP_RELAY, True)
+
+
+class _StateField(Protocol):
+    def get(self, key: Literal["state"], default: Mapping[str, object], /) -> Mapping[str, object]: ...
+
+
+def _state_field(scope: _StateField) -> _StateField:
+    return scope
+
+
+def _relayed_through_a_model_group(scope: Scope) -> bool:
+    return _state_field(scope).get("state", {}).get(_MODEL_GROUP_RELAY) is True
+
+
+def relayed_classification(
+    classification: tuple[BillableCategory, str] | None, relay_prefix: str | None, scope: Scope
+) -> tuple[BillableCategory, str] | None:
+    if classification is not None or relay_prefix is None or not _relayed_through_a_model_group(scope):
+        return classification
+    return (BillableCategory.LLM, relay_prefix)
 
 
 def _extract_model_id(headers: Sequence[tuple[bytes, bytes]]) -> str | None:
@@ -166,14 +200,14 @@ class BillableRequestMetricsMiddleware:
             return
 
         request_line: Final = _request_line_fields(scope)
-        classification: Final = classify_billable_request(
-            request_line.get("path", ""), request_line.get("method", "POST")
-        )
-        if classification is None:
+        path: Final = request_line.get("path", "")
+        method: Final = request_line.get("method", "POST")
+        classification: Final = classify_billable_request(path, method)
+        relay_prefix: Final = billable_route_management_call_prefix(path, method) if classification is None else None
+        if classification is None and relay_prefix is None:
             await self.app(scope, receive, send)
             return
 
-        category, route = classification
         status_code = 0
         model_id: str | None = None
 
@@ -187,6 +221,10 @@ class BillableRequestMetricsMiddleware:
 
         await self.app(scope, receive, send_wrapper)
 
+        counted: Final = relayed_classification(classification, relay_prefix, scope)
+        if counted is None:
+            return
+        category, route = counted
         if sink is not None:
             try:
                 sink.record(category=category, route=route, status_code=status_code)

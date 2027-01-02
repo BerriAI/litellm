@@ -1,4 +1,5 @@
 import os
+import re
 import secrets
 import subprocess
 from collections.abc import Iterator
@@ -14,6 +15,7 @@ from tests.integration._support.process import stop_child
 
 INSTALLED_LITELLM: Final = os.getenv("INSTALLED_LITELLM")
 STARTUP_TIMEOUT_SECONDS: Final = 120
+PAGE_ASSET: Final = re.compile(r"""(?:src|href)=["'](/[^"']*/_next/static/[^"']+)["']""")
 
 
 def _is_live(url: str) -> bool:
@@ -53,7 +55,14 @@ def installed_proxy(tmp_path: Path) -> Iterator[str]:
 
 
 def test_installed_wheel_serves_the_admin_ui(installed_proxy: str) -> None:
-    response: Final = httpx.get(f"{installed_proxy}/ui/", timeout=30)
+    with httpx.Client(base_url=installed_proxy, timeout=30) as client:
+        page: Final = client.get("/ui/")
+        assert page.status_code == 200, page.text
+        assert page.headers["content-type"].startswith("text/html")
 
-    assert response.status_code == 200, response.text
-    assert response.headers["content-type"].startswith("text/html")
+        assets: Final = frozenset(PAGE_ASSET.findall(page.text))
+        assert assets, "The Admin UI page loads no scripts or styles"
+
+        statuses: Final = {asset: client.get(asset).status_code for asset in assets}
+        missing: Final = sorted(asset for asset, status in statuses.items() if status != 200)
+        assert not missing, f"The Admin UI page loads files the wheel does not serve: {missing}"

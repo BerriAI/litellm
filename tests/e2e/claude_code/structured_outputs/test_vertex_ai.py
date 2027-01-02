@@ -67,6 +67,7 @@ VERTEX_AI_MODELS = [
     "claude-haiku-5-5-vertex",
     "claude-sonnet-5-6-vertex",
     "claude-opus-5-6-vertex",
+    "claude-fable-5-2-vertex",
 ]
 
 # Minimal schema with one required integer field. Kept intentionally

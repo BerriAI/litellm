@@ -5956,15 +5956,19 @@ async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enab
         inputSchema={"type": "object"},
     )
 
-    dummy_logging_obj = MagicMock()
-    dummy_logging_obj.model_call_details = {"metadata": {"spend_logs_metadata": {}}}
-    callback_finished: Final = asyncio.Event()
-    dummy_logging_obj.async_success_handler = AsyncMock(side_effect=lambda **_: callback_finished.set())
-    function_setup_kwargs = {}
+    from litellm.utils import function_setup as real_function_setup
 
-    def _capture_function_setup(*_args, **kwargs):
+    callback_finished: Final = asyncio.Event()
+    success_handler: Final = AsyncMock(side_effect=lambda **_: callback_finished.set())
+    function_setup_kwargs = {}
+    logging_objs: Final = []
+
+    def _capture_function_setup(*args, **kwargs):
         function_setup_kwargs.update(kwargs)
-        return dummy_logging_obj, None
+        logging_obj, setup_kwargs = real_function_setup(*args, **kwargs)
+        logging_obj.async_success_handler = success_handler
+        logging_objs.append(logging_obj)
+        return logging_obj, setup_kwargs
 
     with (
         patch(
@@ -6005,11 +6009,11 @@ async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enab
 
     assert listing.tools == [tool_1]
     assert callback_finished.is_set()
-    dummy_logging_obj.async_success_handler.assert_awaited_once()
-    assert dummy_logging_obj.async_success_handler.await_args.kwargs["result"] == [tool_1.model_dump(mode="json")]
+    success_handler.assert_awaited_once()
+    assert success_handler.await_args.kwargs["result"] == [tool_1.model_dump(mode="json")]
     assert function_setup_kwargs["metadata"]["tags"] == ["team-a"]
 
-    spend_meta = dummy_logging_obj.model_call_details["metadata"]["spend_logs_metadata"]
+    spend_meta = logging_objs[0].model_call_details["litellm_params"]["metadata"]["spend_logs_metadata"]
     assert spend_meta["tool_count_total"] == 1
     assert spend_meta["allowed_server_count"] == 1
     assert spend_meta["per_server_tool_counts"]["server_a"] == 1
@@ -6089,8 +6093,8 @@ async def test_get_tools_from_mcp_servers_all_failed_listing_never_runs_proxy_fa
     )
     user_auth: Final = UserAPIKeyAuth(api_key="test-key", user_id="test-user")
     logging_obj: Final = MagicMock()
-    logging_obj.model_call_details = {"metadata": {"spend_logs_metadata": {}}}
     logging_obj.async_success_handler = AsyncMock()
+    function_setup_mock: Final = MagicMock(return_value=(logging_obj, None))
     proxy_logging_obj: Final = MagicMock()
     proxy_logging_obj.post_call_failure_hook = AsyncMock()
     manager: Final = MagicMock()
@@ -6113,7 +6117,7 @@ async def test_get_tools_from_mcp_servers_all_failed_listing_never_runs_proxy_fa
         ),
         patch(
             "litellm.proxy.mcp_server.operations.function_setup",
-            return_value=(logging_obj, None),
+            function_setup_mock,
         ),
         patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging_obj),
     ):
@@ -6130,7 +6134,7 @@ async def test_get_tools_from_mcp_servers_all_failed_listing_never_runs_proxy_fa
     assert listing.tools == []
     await drain_logging_tasks()
     logging_obj.async_success_handler.assert_awaited_once()
-    spend_meta: Final = logging_obj.model_call_details["metadata"]["spend_logs_metadata"]
+    spend_meta: Final = function_setup_mock.call_args.kwargs["metadata"]["spend_logs_metadata"]
     assert spend_meta["per_server_list_outcomes"] == {
         "server_a": {"status": "internal"},
         "server_b": {"status": "internal"},
@@ -6168,7 +6172,6 @@ async def test_get_tools_from_mcp_servers_returns_tools_when_success_logging_fai
     tool_1.name = "server_a-tool_1"
 
     dummy_logging_obj = MagicMock()
-    dummy_logging_obj.model_call_details = {"metadata": {"spend_logs_metadata": {}}}
     dummy_logging_obj.async_success_handler = AsyncMock(
         side_effect=TypeError("Object of type Tool is not JSON serializable")
     )

@@ -52,6 +52,10 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
     response_holds_compaction_block,
 )
 from litellm.responses.litellm_completion_transformation.custom_tools import extract_custom_tool_names
+from litellm.responses.litellm_completion_transformation.reasoning_items import (
+    decode_late_hosted_tool_results,
+    encode_thinking_blocks,
+)
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import (
     ALL_RESPONSES_API_TOOL_PARAMS,
@@ -803,6 +807,48 @@ def _input_named_as_declared(stored_input: object, declared_names: frozenset[str
     return [_input_item_named_as_declared(item, declared_names) for item in items]
 
 
+def _is_reasoning_cut_for_spend_logs(item: object) -> bool:
+    fields: Final = as_str_mapping(item) or {}
+    return fields.get("type") == "reasoning" and LITELLM_TRUNCATED_PAYLOAD_FIELD in str(
+        fields.get("encrypted_content") or ""
+    )
+
+
+def _with_only_hosted_tool_results(reasoning_item: Mapping[str, object]) -> Mapping[str, object]:
+    encrypted_content: Final = reasoning_item.get("encrypted_content")
+    hosted_tool_results: Final = encode_thinking_blocks(
+        (),
+        decode_late_hosted_tool_results(
+            ResponsesAPIRequestUtils.unwrap_encrypted_content_with_model_id(encrypted_content)[1]
+            if isinstance(encrypted_content, str)
+            else encrypted_content
+        ),
+    )
+    return {
+        **{key: value for key, value in reasoning_item.items() if key != "encrypted_content"},
+        **({} if hosted_tool_results is None else {"encrypted_content": hosted_tool_results}),
+    }
+
+
+def _without_thinking_when_an_item_was_cut(stored_input: str | ResponseInputParam) -> str | ResponseInputParam:
+    """
+    A reasoning item cut for the spend log lost blocks, so the blocks left are not the ones the answer was
+    bound to. Claude takes the history with no thinking, and rejects it with other blocks than it saw.
+    """
+    items: Final = as_object_list(stored_input)
+    if items is None or not any(map(_is_reasoning_cut_for_spend_logs, items)):
+        return stored_input
+    return cast(  # cast-ok: the stored items with the thinking removed
+        ResponseInputParam,
+        [
+            _with_only_hosted_tool_results(fields)
+            if (fields := as_str_mapping(item)) is not None and fields.get("type") == "reasoning"
+            else item
+            for item in items
+        ],
+    )
+
+
 def _stored_instructions(proxy_server_request: Mapping[str, object] | None) -> str | None:
     instructions: Final = None if proxy_server_request is None else proxy_server_request.get("instructions")
     return instructions if isinstance(instructions, str) and instructions else None
@@ -1159,7 +1205,12 @@ class ResponsesSessionHandler:
         )
         if response_input_param is not None:
             stored_input: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
-                input=bridged_client_tool_search_input(response_input_param),
+                input=bridged_client_tool_search_input(
+                    _without_thinking_when_an_item_was_cut(response_input_param)
+                    if ran_on_a_model_that_binds_thinking_blocks
+                    and _ran_on_a_route_reading_a_whole_tool_turn_as_one_with_a_remote_mcp_step(spend_log)
+                    else response_input_param
+                ),
                 responses_api_request={},
                 replay_reasoning=True,
                 item_cache_control=item_cache_control,

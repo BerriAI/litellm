@@ -7302,6 +7302,26 @@
               }
             },
             {
+              "description": "Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity.",
+              "in": "query",
+              "name": "entity_limit",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "maximum": 5000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity.",
+                "title": "Entity Limit"
+              }
+            },
+            {
               "description": "Include per-entity usage and key counts.",
               "in": "query",
               "name": "include_entity_breakdown",
@@ -14884,7 +14904,7 @@
     "paths": {
       "/decisions": {
         "post": {
-          "description": "Judge an `input` against 1 to 128 `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe with its `confidence`, or null when the model finds no such object, plus a `found`\nscore when the provider sends one). Requests that break these rules are rejected with a 400 before\nany provider is called. `model` is any decision model in the proxy\nmodel list. System One decision models accept this format too, LiteLLM translates the request and the\nanswers. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
+          "description": "Judge an `input` against one or more `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe with its `confidence`, or null when the model finds no such object, plus a `found`\nscore when the provider sends one). Requests that break these rules are rejected with a 400 before\nany provider is called. `model` is any decision model in the proxy\nmodel list. System One decision models accept this format too, LiteLLM translates the request and the\nanswers. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
           "operationId": "decisions_decisions_post",
           "requestBody": {
             "content": {
@@ -15533,7 +15553,6 @@
                           }
                         ]
                       },
-                      "maxItems": 128,
                       "minItems": 1,
                       "title": "Questions",
                       "type": "array"
@@ -17115,7 +17134,7 @@
       },
       "/v1/decisions": {
         "post": {
-          "description": "Judge an `input` against 1 to 128 `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe with its `confidence`, or null when the model finds no such object, plus a `found`\nscore when the provider sends one). Requests that break these rules are rejected with a 400 before\nany provider is called. `model` is any decision model in the proxy\nmodel list. System One decision models accept this format too, LiteLLM translates the request and the\nanswers. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
+          "description": "Judge an `input` against one or more `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe with its `confidence`, or null when the model finds no such object, plus a `found`\nscore when the provider sends one). Requests that break these rules are rejected with a 400 before\nany provider is called. `model` is any decision model in the proxy\nmodel list. System One decision models accept this format too, LiteLLM translates the request and the\nanswers. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
           "operationId": "decisions_v1_decisions_post",
           "requestBody": {
             "content": {
@@ -17764,7 +17783,6 @@
                           }
                         ]
                       },
-                      "maxItems": 128,
                       "minItems": 1,
                       "title": "Questions",
                       "type": "array"
@@ -22388,7 +22406,7 @@
             },
             "unreachable_fallback": {
               "default": "fail_closed",
-              "description": "Behavior when a guardrail endpoint is unreachable due to network errors. Implemented by guardrail='generic_guardrail_api', 'agent_365', 'akto', 'vigil_guard', 'repelloai', 'headroom', 'compresr', and 'typesafe'. 'fail_closed' raises an error (default). 'fail_open' logs a critical error and allows the request to proceed. Also implemented by guardrail='decision_model'.",
+              "description": "Behavior when a guardrail endpoint is unreachable due to network errors. Implemented by guardrail='generic_guardrail_api', 'agent_365', 'akto', 'vigil_guard', 'repelloai', 'headroom', 'compresr', 'typesafe', and 'trendai'. 'fail_closed' raises an error (default). 'fail_open' logs a critical error and allows the request to proceed. Also implemented by guardrail='decision_model'.",
               "enum": [
                 "fail_closed",
                 "fail_open"
@@ -24001,7 +24019,7 @@
             },
             "chunk_budget_chars": {
               "default": 25000,
-              "description": "ApplyGuardrail: batch size, in characters, used to re-send content after AWS has rejected a request as too large. Requests AWS accepts are always sent in a single call, so this has no effect until a rejection happens. Defaults to 25,000; a batch AWS still rejects is bisected automatically, so this value only trades round trips against batch size and cannot fail a request on its own.",
+              "description": "ApplyGuardrail: batch size, in characters, used to re-send content after AWS has rejected a request as too large. Requests AWS accepts are always sent in a single call, so this has no effect until a rejection happens. A text-units-per-second throttle on content longer than this is split the same way, and shorter content is retried whole, so raise it when the account's per-second quota is above 25 text units. Defaults to 25,000; a batch AWS still rejects is bisected automatically, so this value only trades round trips against batch size and cannot fail a request on its own.",
               "exclusiveMinimum": 0.0,
               "title": "Chunk Budget Chars",
               "type": "integer"
@@ -47506,7 +47524,7 @@
     "paths": {
       "/.well-known/jwks.json": {
         "get": {
-          "description": "JSON Web Key Set endpoint.\n\nReturns the RSA public key used by MCPJWTSigner to sign outbound MCP tokens.\nMCP servers and gateways use this endpoint to verify liteLLM-issued JWTs.\n\nReturns an empty key set if MCPJWTSigner is not configured.",
+          "description": "JSON Web Key Set endpoint.\n\nReturns the public signing keys used by MCPJWTSigner to sign outbound MCP and A2A tokens.\n\nReturns an empty key set if MCPJWTSigner is not configured.",
           "operationId": "jwks_json__well_known_jwks_json_get",
           "responses": {
             "200": {
@@ -54637,6 +54655,7 @@
           "tags": [
             "mcp_management"
           ],
+          "x-litellm-admin-mcp": true,
           "x-litellm-route-category": "auth"
         }
       },
@@ -55611,6 +55630,7 @@
           "tags": [
             "mcp_management"
           ],
+          "x-litellm-admin-mcp": true,
           "x-litellm-route-category": "user_credentials"
         }
       },

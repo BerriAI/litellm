@@ -3716,6 +3716,106 @@ def _blocking_bedrock_httpx_response(marker: str) -> MagicMock:
     return response
 
 
+_AWS_SESSION_TOKEN: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+_GUARDRAIL_CANONICAL_REQUEST: Final = (
+    "POST\n/guardrail/test-guardrail/version/DRAFT/apply\n\nhost:bedrock.example\n"
+    f"x-amz-security-token:{_AWS_SESSION_TOKEN}\n\nhost;x-amz-security-token\n"
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+)
+
+
+_GUARDRAIL_SIGNATURE_MISMATCH: Final = (
+    "The request signature we calculated does not match the signature you provided.\n\n"
+    f"The Canonical String for this request should have been\n'{_GUARDRAIL_CANONICAL_REQUEST}'\n"
+)
+
+
+def _signature_rejection(status_code: int) -> Callable[[httpx.Request], httpx.Response]:
+    return lambda request: httpx.Response(status_code, json={"message": _GUARDRAIL_SIGNATURE_MISMATCH}, request=request)
+
+
+async def _guardrail_rejection(
+    monkeypatch: pytest.MonkeyPatch, reply: Callable[[httpx.Request], httpx.Response]
+) -> HTTPException:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "".join(("ASIA", "EXAMPLEKEYID1234")))
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", _AWS_SESSION_TOKEN)
+    guardrail: Final = BedrockGuardrail(
+        guardrail_name="signed-guard",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_region_name="us-east-1",
+        aws_bedrock_runtime_endpoint="https://bedrock.example",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(reply)),
+    )
+    with pytest.raises(HTTPException) as caught:
+        await guardrail.make_bedrock_api_request(
+            source="INPUT", messages=[{"role": "user", "content": "hi"}], request_data={}
+        )
+    return caught.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", (403, 202), ids=("handler_raises", "handler_returns_a_non_200_success"))
+async def test_a_rejected_guardrail_call_keeps_the_signing_credential_out_of_the_error(
+    monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    rejection: Final = await _guardrail_rejection(monkeypatch, _signature_rejection(status_code))
+
+    assert rejection.status_code == status_code
+    assert rejection.detail.startswith("The request signature we calculated does not match")
+    assert "should have been\nREDACTED" in rejection.detail
+    assert _AWS_SESSION_TOKEN not in rejection.detail
+    assert "/guardrail/test-guardrail" not in rejection.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    (
+        pytest.param(
+            lambda request: httpx.Response(
+                403, json={"error": {"message": _GUARDRAIL_SIGNATURE_MISMATCH}}, request=request
+            ),
+            id="nested_error_message",
+        ),
+        pytest.param(
+            lambda request: httpx.Response(403, json={"error": _GUARDRAIL_SIGNATURE_MISMATCH}, request=request),
+            id="error_string",
+        ),
+        pytest.param(
+            lambda request: httpx.Response(403, text=f"  {_GUARDRAIL_SIGNATURE_MISMATCH}  ", request=request),
+            id="plain_text",
+        ),
+    ),
+)
+async def test_each_guardrail_error_shape_reports_the_aws_message_without_the_signing_credential(
+    monkeypatch: pytest.MonkeyPatch, reply: Callable[[httpx.Request], httpx.Response]
+) -> None:
+    rejection: Final = await _guardrail_rejection(monkeypatch, reply)
+
+    assert rejection.status_code == 403
+    assert rejection.detail.startswith("The request signature we calculated does not match")
+    assert "should have been\nREDACTED" in rejection.detail
+    assert _AWS_SESSION_TOKEN not in rejection.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    (
+        pytest.param(lambda request: httpx.Response(502, text="   ", request=request), id="blank_text"),
+        pytest.param(lambda request: httpx.Response(502, json={"code": "Bad"}, request=request), id="no_message"),
+    ),
+)
+async def test_a_guardrail_error_without_a_message_reports_a_generic_failure(
+    monkeypatch: pytest.MonkeyPatch, reply: Callable[[httpx.Request], httpx.Response]
+) -> None:
+    rejection: Final = await _guardrail_rejection(monkeypatch, reply)
+
+    assert (rejection.status_code, rejection.detail) == (502, "Bedrock guardrail request failed")
+
+
 def _bedrock_guardrail_for_chunk_tests() -> "BedrockGuardrail":
     return BedrockGuardrail(
         guardrail_name="test-bedrock-guard",
@@ -4287,6 +4387,84 @@ async def test_apply_guardrail_text_units_per_second_throttle_retries_without_sp
     assert posted_texts == [[text], [text]]
     mock_sleep.assert_awaited_once()
     assert [output.get("text") for output in result.get("outputs") or []] == ["scanned"]
+
+
+_TEXT_UNITS_PER_SECOND_THROTTLE: Final = httpx.Response(
+    429,
+    json={
+        "message": "Too many requests sent to ApplyGuardrail: On-demand ApplyGuardrail content filter "
+        "policy (Classic tier) text units per second limit exceeded."
+    },
+)
+"""The 429 a live us-west-1 content filter guardrail returns for one 30,000
+character call, which alone is over its per-second text-unit quota."""
+
+
+def _bedrock_guardrail_answering(bedrock: Callable[[httpx.Request], httpx.Response]) -> BedrockGuardrail:
+    return BedrockGuardrail(
+        guardrail_name="test-bedrock-guard",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_region_name="us-west-1",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(bedrock)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_text_units_per_second_throttle_splits_text_over_the_chunk_budget():
+    """One call larger than the per-second quota is throttled however long the
+    proxy waits, so text over the chunk budget is split instead of retried whole,
+    and every piece is scanned."""
+    text: Final = "word " * 6000
+    posted_texts: Final[list[str]] = []
+
+    def bedrock(request: httpx.Request) -> httpx.Response:
+        posted = json.loads(request.content)["content"][0]["text"]["text"]
+        posted_texts.append(posted)
+        if len(posted) > BEDROCK_APPLY_GUARDRAIL_CHUNK_BUDGET_CHARS:
+            return _TEXT_UNITS_PER_SECOND_THROTTLE
+        return httpx.Response(200, json={"action": "NONE", "outputs": [{"text": posted}], "assessments": []})
+
+    result: Final = await _bedrock_guardrail_answering(bedrock).make_bedrock_api_request(
+        source="INPUT",
+        messages=[{"role": "user", "content": text}],
+        request_data={"model": "bedrock-nova-micro"},
+    )
+
+    assert len(text) == 30000
+    assert posted_texts == [text, text[:15000], text[15000:]]
+    assert "".join(output.get("text") or "" for output in result.get("outputs") or []) == text
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_text_units_per_second_throttle_retries_grounding_content_over_the_chunk_budget():
+    """Contextual grounding content cannot be split, so a throttle on it is
+    retried whole even when it is longer than the chunk budget."""
+    source_text: Final = "word " * 6000
+    posted_contents: Final[list[list[dict[str, object]]]] = []
+
+    def bedrock(request: httpx.Request) -> httpx.Response:
+        posted_contents.append(json.loads(request.content)["content"])
+        if len(posted_contents) == 1:
+            return _TEXT_UNITS_PER_SECOND_THROTTLE
+        return httpx.Response(200, json={"action": "NONE", "outputs": [], "assessments": []})
+
+    result: Final = await _bedrock_guardrail_answering(bedrock).make_bedrock_api_request(
+        source="OUTPUT",
+        response=_model_response(_GROUNDING_RESPONSE_TEXT),
+        messages=[
+            {"role": "system", "content": [{"type": "grounding_source", "text": source_text}]},
+            {"role": "user", "content": [{"type": "query", "text": _GROUNDING_QUERY_TEXT}]},
+        ],
+        request_data={"model": "bedrock-nova-micro"},
+    )
+
+    assert len(posted_contents) == 2
+    assert posted_contents[0] == posted_contents[1]
+    assert posted_contents[0][0]["text"] == {"text": source_text, "qualifiers": ["grounding_source"]}
+    assert result.get("action") == "NONE"
 
 
 @pytest.mark.asyncio
@@ -9050,3 +9228,69 @@ async def test_during_call_hook_scans_embedding_input_without_adding_chat_messag
         "model": "text-embedding-3-small",
         "input": ["first", "second"],
     }
+
+
+def _bedrock_masking_emails(request: httpx.Request) -> httpx.Response:
+    texts: Final = [block["text"]["text"] for block in json.loads(request.content)["content"]]
+    masked: Final = [text.replace("jane@example.com", "{EMAIL}") for text in texts]
+    if masked == texts:
+        return httpx.Response(200, json={"action": "NONE", "outputs": []})
+    return httpx.Response(200, json={"action": "GUARDRAIL_INTERVENED", "outputs": [{"text": text} for text in masked]})
+
+
+def _latest_user_message_guardrail() -> BedrockGuardrail:
+    return BedrockGuardrail(
+        guardrail_name="bedrock-pre",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_bedrock_masking_emails)),
+        experimental_use_latest_role_message_only=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_latest_user_message_bedrock_guardrail_reads_request_messages_with_a_text_part_that_is_not_a_string() -> None:
+    texts: Final = ["Style. a kite for jane@example.com"]
+    messages: Final = [
+        {"role": "user", "content": [{"type": "text", "text": None}]},
+        {"role": "system", "content": "Style. "},
+        {"role": "user", "content": "a kite for jane@example.com"},
+    ]
+
+    result: Final = await _latest_user_message_guardrail().apply_guardrail(
+        inputs={"texts": texts},
+        request_data={"messages": messages},
+        input_type="request",
+    )
+
+    assert result.get("texts") == texts
+
+
+@pytest.mark.parametrize(
+    "texts",
+    [
+        ["Style. a kite with a long red tail and a yellow sun"],
+        ["Style. a kite ", "for jane@", "example.com"],
+        ["Style. a kite for jane@example.com", "", ""],
+    ],
+    ids=["texts that are not the messages joined", "user message split across texts", "joined text then empty ones"],
+)
+@pytest.mark.asyncio
+async def test_a_latest_user_message_bedrock_guardrail_writes_no_mask_into_texts_it_cannot_place_the_user_message_in(
+    texts: list[str],
+) -> None:
+    messages: Final = [
+        {"role": "system", "content": "Style. "},
+        {"role": "user", "content": "a kite for jane@example.com"},
+    ]
+
+    result: Final = await _latest_user_message_guardrail().apply_guardrail(
+        inputs={"texts": texts, "structured_messages": messages},
+        request_data={"messages": messages},
+        input_type="request",
+    )
+
+    assert result.get("texts") == texts

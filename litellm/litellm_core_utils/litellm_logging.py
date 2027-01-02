@@ -49,6 +49,7 @@ from litellm._logging import (
     verbose_logger,
 )
 from litellm._uuid import uuid
+from litellm._version import version as litellm_version
 from litellm.batches.batch_utils import RecordedBatchCost, handle_completed_batch
 from litellm.caching.caching import DualCache
 from litellm.caching.caching_handler import LLMCachingHandler
@@ -191,6 +192,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.error_normalization import normalize_error
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+from litellm.litellm_core_utils.guardrail_token_map import GuardrailTokenMaps
 from litellm.litellm_core_utils.hidden_params import (
     HIDDEN_PARAMS_ATTR,
     get_hidden_params,
@@ -504,7 +506,9 @@ _METADATA_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
-_LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success", "cache_hit"})
+_LOGGING_OWNED_BILLING_FIELDS: Final = frozenset(
+    {"failed_attempts_billed_on_success", "failed_attempt_deployments_billed_on_success", "cache_hit"}
+)
 COMBINED_USAGE_BILLING_KWARGS: Final = frozenset({"failed_attempts_billed_on_success", "continued_partial_usage"})
 COMPLETED_INTERACTION_EVENT_TYPES: Final = frozenset({"interaction.completed", "interaction.complete"})
 
@@ -628,6 +632,8 @@ _DEPLOYMENT_PRICING_KEYS: Final = (
     "ocr_cost_per_page_batches",
     "annotation_cost_per_page",
     "annotation_cost_per_page_batches",
+    "ocr_add_on_cost_per_page",
+    "ocr_query_fields_cost_per_page",
 )
 _INPUT_PRICING_KEY_PREFIXES: Final = (
     "input_cost_per_token",
@@ -1471,6 +1477,10 @@ def _router_model_infos(litellm_params: object) -> Iterator[Mapping[str, object]
         yield as_str_mapping((as_str_mapping(params.get(key)) or {}).get("model_info")) or {}
 
 
+def router_model_id(litellm_params: object) -> str | None:
+    return next((str(info["id"]) for info in _router_model_infos(litellm_params) if info.get("id") is not None), None)
+
+
 def priced_router_model_id(litellm_params: object) -> str | None:
     info: Final = next((info for info in _router_model_infos(litellm_params) if info.get("id") is not None), None)
     if info is None:
@@ -1834,11 +1844,13 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stash_failure_logged: bool = False
         self._stash_billed_by_continuation: bool = False
         self._failed_attempts_owed_on_success: tuple[ServedRound, ...] = ()
+        self._failed_attempt_deployments_owed_on_success: tuple[str | None, ...] = ()
         self._owes_discarded_success: bool = False
         self._failure_logged_cost_owed_on_success: float = 0.0
         self.failed_attempts_billed_on_success: tuple[ServedRound, ...] = ()
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
         self.logging_only_guardrail_masked: bool = False
+        self.guardrail_token_maps: GuardrailTokenMaps = GuardrailTokenMaps()
 
     def copy_for_new_call(self, litellm_call_id: str, start_time: datetime.datetime) -> "Logging":
         """One turn of a long-lived connection: the connection's deployment, key and metadata under its own call id,
@@ -2325,6 +2337,7 @@ class Logging(LiteLLMLoggingBaseClass):
         so callers don't need to manually plumb them into litellm_params.
         """
         base_litellm_params: Final[dict[str, object]] = {}
+        self.model_call_details.pop("model_id", None)
 
         # The proxy creates the logger before routing. Use this attempt's resolved
         # credential type, clearing any subscription marker on an API-key retry.
@@ -4394,7 +4407,7 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         if not owed_on_success or billed_by_continuation:
             return
-        self._failed_attempts_owed_on_success = (*self._failed_attempts_owed_on_success, attempt)
+        self._owe_failed_attempt_on_success(attempt)
         if failure_logged:
             self._failure_logged_cost_owed_on_success = self._failure_logged_cost_owed_on_success + attempt[1]
 
@@ -4415,8 +4428,15 @@ class Logging(LiteLLMLoggingBaseClass):
             *self.model_call_details.get("failed_attempts_usage", ()),
             served,
         )
-        self._failed_attempts_owed_on_success = (*self._failed_attempts_owed_on_success, served)
+        self._owe_failed_attempt_on_success(served)
         return True
+
+    def _owe_failed_attempt_on_success(self, attempt: ServedRound) -> None:
+        self._failed_attempts_owed_on_success = (*self._failed_attempts_owed_on_success, attempt)
+        self._failed_attempt_deployments_owed_on_success = (
+            *self._failed_attempt_deployments_owed_on_success,
+            router_model_id(self._model_call_details_view.get("litellm_params")),
+        )
 
     def unpark_success_log(self) -> bool:
         if self.deferred_success_result is None or self.enqueue_deferred_logging is None:
@@ -4472,6 +4492,9 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details.pop("failed_attempts_usage", None)
         self.failed_attempts_billed_on_success = failed_attempts
         self.model_call_details["failed_attempts_billed_on_success"] = failed_attempts
+        self.model_call_details["failed_attempt_deployments_billed_on_success"] = (
+            self._failed_attempt_deployments_owed_on_success
+        )
         self.model_call_details["combined_usage_object"] = BaseTokenUsageProcessor.combine_usage_objects(
             usage_objects=[own_usage, *(usage for usage, _ in failed_attempts)]
         )
@@ -4583,6 +4606,13 @@ class Logging(LiteLLMLoggingBaseClass):
     @property
     def failed_attempts_owed_on_success(self) -> tuple[ServedRound, ...]:
         return self._failed_attempts_owed_on_success
+
+    def round_recorded_for_failure(self) -> ServedRound | None:
+        usage: Final = self._model_call_details_view.get("combined_usage_object")
+        response_cost: Final = self._model_call_details_view.get("response_cost")
+        if not isinstance(usage, Usage):
+            return None
+        return usage, float(response_cost) if isinstance(response_cost, (int, float)) else 0.0
 
     def record_served_rounds_for_failure(self, served_rounds: tuple[ServedRound, ...]) -> None:
         if not served_rounds:
@@ -8029,7 +8059,7 @@ def start_sentry(dsn: str) -> None:
         import sentry_sdk
     except ImportError:
         print_verbose("Package 'sentry_sdk' is missing. Installing it...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "sentry_sdk"])
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "sentry-sdk==2.21.0"])
         import sentry_sdk
     from litellm.litellm_core_utils.sentry_scrubbing import build_sentry_init_options
 
@@ -8085,7 +8115,7 @@ def set_callbacks(
                     from slack_bolt import App
                 except ImportError:
                     print_verbose("Package 'slack_bolt' is missing. Installing it...")
-                    subprocess.check_call([sys.executable, "-m", "pip", "install", "slack_bolt"])
+                    subprocess.check_call([sys.executable, "-m", "pip", "install", "slack-bolt==1.30.0"])
                     from slack_bolt import App
                 slack_app = App(
                     token=os.environ.get("SLACK_API_TOKEN"),
@@ -8443,6 +8473,7 @@ def build_custom_logger_compatible_class(
                 OpenTelemetryV2Config,
                 background_service_spans_from_yaml,
                 otel_v2_yaml_settings,
+                provider_model_as_request_model_from_yaml,
                 server_span_metadata_keys_from_yaml,
             )
 
@@ -8450,8 +8481,13 @@ def build_custom_logger_compatible_class(
             yaml_server_span_keys: Final = server_span_metadata_keys_from_yaml(
                 (litellm.callback_settings or {}).get("otel")
             )
+            yaml_provider_model: Final = provider_model_as_request_model_from_yaml(
+                (litellm.callback_settings or {}).get("otel")
+            )
             for callback in _in_memory_loggers:
                 if isinstance(callback, OpenTelemetryV2):
+                    if yaml_provider_model is not None:
+                        callback.config.provider_model_as_request_model = yaml_provider_model
                     if yaml_setting is not None:
                         callback.config.emit_background_service_spans = yaml_setting
                         callback.background_service_spans_db_override = None
@@ -10630,6 +10666,7 @@ def get_standard_logging_object_payload(
                 logging_obj=logging_obj,
                 litellm_params=litellm_params,
             ),
+            litellm_version=litellm_version,
             call_type=call_type or "",
             cache_hit=cache_hit,
             stream=stream,
