@@ -200,11 +200,15 @@ def healthcheck_seconds(healthcheck: WorkerHealthcheck) -> int:
             return int(graceful_stop_seconds())
 
 
-def _is_serving_worker(process: psutil.Process) -> bool:
+def _command_line(process: psutil.Process) -> tuple[str, ...]:
     try:
-        return _ready_worker_pid(process) is not None and WORKER_ENTRYPOINT in " ".join(process.cmdline())
-    except psutil.Error:
-        return False
+        return tuple(process.cmdline())
+    except (psutil.Error, SystemError):
+        return ()
+
+
+def _is_serving_worker(process: psutil.Process) -> bool:
+    return _ready_worker_pid(process) is not None and WORKER_ENTRYPOINT in " ".join(_command_line(process))
 
 
 def _is_gone(process: psutil.Process) -> bool:
@@ -614,10 +618,7 @@ class _Probe:
 
 
 def _runs_prisma(process: psutil.Process) -> bool:
-    try:
-        return any(Path(part).name == "prisma" for part in process.cmdline())
-    except psutil.Error:
-        return False
+    return any(Path(part).name == "prisma" for part in _command_line(process))
 
 
 def _prisma_running(launch: _Launch) -> bool:
