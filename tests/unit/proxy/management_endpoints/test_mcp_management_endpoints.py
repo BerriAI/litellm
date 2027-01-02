@@ -3055,7 +3055,7 @@ class TestTemporaryMCPSessionEndpoints:
         )
 
         oauth_routes = {
-            route.path: route
+            (next(iter(route.methods)), route.path): route
             for route in router.routes
             if isinstance(route, APIRoute)
             and route.path
@@ -3064,18 +3064,24 @@ class TestTemporaryMCPSessionEndpoints:
                 "/v1/mcp/server/oauth/{server_id}/token",
             }
         }
-
-        assert set(oauth_routes) == {
-            "/v1/mcp/server/oauth/{server_id}/authorize",
-            "/v1/mcp/server/oauth/{server_id}/token",
+        browser_routes = {
+            ("GET", "/v1/mcp/server/oauth/{server_id}/authorize"),
+            ("POST", "/v1/mcp/server/oauth/{server_id}/token"),
         }
-        for route in oauth_routes.values():
+        authorization_url_api = ("POST", "/v1/mcp/server/oauth/{server_id}/authorize")
+
+        assert set(oauth_routes) == {*browser_routes, authorization_url_api}
+        for key in browser_routes:
             dependency_names = {
                 dependant.name
-                for dependant in route.dependant.dependencies
+                for dependant in oauth_routes[key].dependant.dependencies
                 if dependant.call is _mcp_oauth_user_api_key_auth
             }
             assert dependency_names == {None, "user_api_key_dict"}
+        assert not any(
+            dependant.call is _mcp_oauth_user_api_key_auth
+            for dependant in oauth_routes[authorization_url_api].dependant.dependencies
+        ), "the authorization URL API must not accept the browser session cookie or anonymous callers"
 
     @pytest.mark.asyncio
     async def test_authorize_saved_server_on_cold_worker_without_oauth_session(self):
@@ -3194,6 +3200,95 @@ class TestTemporaryMCPSessionEndpoints:
             scope="scope1",
             ephemeral_dcr_client=None,
         )
+
+    @pytest.mark.asyncio
+    async def test_mcp_authorization_url_returns_the_upstream_url_for_the_calling_user(self):
+        from litellm.proxy._types import MCPOAuthAuthorizationURLRequest
+        from litellm.proxy.management_endpoints.mcp_management_endpoints import mcp_authorization_url
+
+        request = MagicMock()
+        server = generate_mock_mcp_server_config_record(server_id="server-1")
+        server.auth_type = MCPAuth.oauth2
+        server.client_id = "stored-client"
+        caller = generate_mock_user_api_key_auth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="user-1")
+
+        with (
+            patch(
+                "litellm.proxy.management_endpoints.mcp_management_endpoints._oauth_server_operation",
+                return_value=nullcontext(server),
+            ) as get_server,
+            patch(
+                "litellm.proxy.management_endpoints.mcp_management_endpoints.upstream_authorization_url",
+                AsyncMock(return_value="https://idp.example.com/authorize?state=handle"),
+            ) as start,
+        ):
+            result = await mcp_authorization_url(
+                request=request,
+                server_id="server-1",
+                payload=MCPOAuthAuthorizationURLRequest(
+                    redirect_uri="https://app.example.com/callback",
+                    state="app-state-0123456789",
+                    code_challenge="c" * 43,
+                ),
+                user_api_key_dict=caller,
+            )
+
+        assert result.authorization_url == "https://idp.example.com/authorize?state=handle"
+        get_server.assert_called_once_with("server-1", caller, request=request)
+        start.assert_awaited_once_with(
+            request=request,
+            mcp_server=server,
+            client_id="stored-client",
+            redirect_uri="https://app.example.com/callback",
+            state="app-state-0123456789",
+            code_challenge="c" * 43,
+            scope=None,
+            ephemeral_dcr_client=None,
+        )
+
+    @pytest.mark.asyncio
+    async def test_mcp_authorization_url_refuses_a_key_with_no_user_before_touching_the_server(self):
+        from litellm.proxy._types import MCPOAuthAuthorizationURLRequest
+        from litellm.proxy.management_endpoints.mcp_management_endpoints import mcp_authorization_url
+
+        with (
+            patch(
+                "litellm.proxy.management_endpoints.mcp_management_endpoints._oauth_server_operation"
+            ) as get_server,
+            pytest.raises(HTTPException) as refused,
+        ):
+            await mcp_authorization_url(
+                request=MagicMock(),
+                server_id="server-1",
+                payload=MCPOAuthAuthorizationURLRequest(
+                    redirect_uri="https://app.example.com/callback",
+                    state="app-state-0123456789",
+                    code_challenge="c" * 43,
+                ),
+                user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id=None),
+            )
+
+        assert refused.value.status_code == 403
+        get_server.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [{"state": "short"}, {"code_challenge": "too-short"}, {"redirect_uri": ""}, {"code_challenge_method": "plain"}],
+        ids=["guessable-state", "short-challenge", "no-redirect", "pkce-downgrade"],
+    )
+    def test_mcp_authorization_url_request_rejects_weak_flow_parameters(self, overrides):
+        from pydantic import ValidationError
+
+        from litellm.proxy._types import MCPOAuthAuthorizationURLRequest
+
+        valid = {
+            "redirect_uri": "https://app.example.com/callback",
+            "state": "app-state-0123456789",
+            "code_challenge": "c" * 43,
+        }
+        assert MCPOAuthAuthorizationURLRequest.model_validate(valid).state == valid["state"]
+        with pytest.raises(ValidationError):
+            MCPOAuthAuthorizationURLRequest.model_validate({**valid, **overrides})
 
     async def _authorize_without_client_id(
         self, server, mint_mock=None, code_challenge="chal", code_challenge_method="S256"

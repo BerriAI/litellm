@@ -5656,6 +5656,7 @@ _SELF_SCOPED_CREDENTIAL_WRITES = (
     ("POST", "/credentials/x/user_connection/claude_code"),
     ("DELETE", "/credentials/x/user_connection"),
     ("POST", "/v1/mcp/server/oauth/srv-1/register"),
+    ("POST", "/v1/mcp/server/oauth/srv-1/authorize"),
     ("POST", "/v1/mcp/server/srv-1/oauth-user-credential"),
     ("DELETE", "/v1/mcp/server/srv-1/oauth-user-credential"),
     ("POST", "/v1/mcp/server/srv-1/user-credential"),
