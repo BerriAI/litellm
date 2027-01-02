@@ -1,0 +1,9 @@
+model_list:
+  - model_name: claude-perf
+    litellm_params:
+      model: anthropic/claude-sonnet-4-5-20250929
+      api_base: http://127.0.0.1:8098
+      api_key: os.environ/MOCK_UPSTREAM_KEY
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
