@@ -1536,7 +1536,7 @@ impl Engine {
 
     pub async fn settle_io_tokens(
         &self,
-        descriptors: &[Descriptor],
+        scopes: &[(String, String)],
         input_tokens: i64,
         output_tokens: i64,
         ctx: Ctx<'_>,
@@ -1545,10 +1545,10 @@ impl Engine {
         let operations: Vec<Increment> = [(ITPM_KEYS, input_tokens), (OTPM_KEYS, output_tokens)]
             .into_iter()
             .flat_map(|(keys, amount)| {
-                let targets: Vec<(String, String)> = descriptors
+                let targets: Vec<(String, String)> = scopes
                     .iter()
-                    .filter(|descriptor| keys.contains(&descriptor.key.as_str()))
-                    .map(|descriptor| (descriptor.key.clone(), descriptor.value.clone()))
+                    .filter(|(key, _)| keys.contains(&key.as_str()))
+                    .cloned()
                     .collect();
                 self.reservation_ops(&targets, &unreserved, amount, 0)
             })

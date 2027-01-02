@@ -509,6 +509,9 @@ TEXT_COMPLETION_API_CALL_TYPES: Final = ("atext_completion", "text_completion")
 RERANK_API_CALL_TYPES: Final = (CallTypes.rerank.value, CallTypes.arerank.value)
 EXTRACTION_API_CALL_TYPES: Final = (CallTypes.extraction.value, CallTypes.aextraction.value)
 REALTIME_API_CALL_TYPES: Final = (CallTypes.arealtime.value,)
+_IO_TOKENS_CHARGED_ELSEWHERE: Final = frozenset(
+    (*REALTIME_API_CALL_TYPES, CallTypes.retrieve_batch.value, CallTypes.aretrieve_batch.value)
+)
 SOCKET_OPEN_CALL_TYPES: Final = (*REALTIME_API_CALL_TYPES, CallTypes.aresponses_websocket.value)
 GOOGLE_GENAI_NATIVE_CALL_TYPES: Final = (
     CallTypes.generate_content.value,
@@ -1575,7 +1578,12 @@ class ParallelRequestLimiterHook(CustomLogger):
                     response_obj,  # pyright: ignore[reportUnknownArgumentType]  # hook arguments are unannotated
                     end_time,  # pyright: ignore[reportUnknownArgumentType]  # hook arguments are unannotated
                     None if stash is None else stash.parallel_slot_reused_at,
-                    _settlement_resolved(self, callback_kwargs, native_state),
+                    {
+                        **_settlement_resolved(self, callback_kwargs, native_state),
+                        "unreserved_io_scopes": await _sub_call_io_scopes(self, callback_kwargs)
+                        if native_state is None and not turn
+                        else (),
+                    },
                     token_rate_limit_type(),
                     request=post_call_request() if self.rate_limits.has_redis else None,
                     turn=turn,
@@ -2911,6 +2919,26 @@ def _team_counts_cached_tokens_from_request_metadata(
 ) -> bool:
     models: Final = team_models_counting_cached_tokens(request_metadata.get("user_api_key_team_metadata"))
     return models.get(model.requested, models.get(model.group, False))
+
+
+async def _sub_call_io_scopes(
+    limiter: ParallelRequestLimiterHook, kwargs: Mapping[str, object]
+) -> tuple[tuple[str, str], ...]:
+    """The ITPM and OTPM scopes of a call that ran without a pre-call reservation, such as a context-management
+    summary. A batch's tokens were charged when it was submitted and a realtime session's on each of its turns."""
+    from litellm.litellm_core_utils.core_helpers import (
+        get_litellm_metadata_from_kwargs,  # pyright: ignore[reportUnknownVariableType]  # the helper is untyped
+    )
+
+    if kwargs.get("call_type") in _IO_TOKENS_CHARGED_ELSEWHERE:
+        return ()
+    metadata: Final = as_str_mapping(get_litellm_metadata_from_kwargs(dict(kwargs)))  # pyright: ignore[reportUnknownArgumentType]  # the helper is untyped
+    caller: Final = None if metadata is None else metadata.get("user_api_key_auth")
+    model: Final = get_model_group_from_litellm_kwargs(dict(kwargs))
+    if not isinstance(caller, UserAPIKeyAuth) or model is None:
+        return ()
+    descriptors: Final = await project_io_token_rate_limit_descriptors(limiter, caller, model)
+    return tuple((descriptor["key"], descriptor["value"]) for descriptor in descriptors)
 
 
 def _settlement_resolved(
