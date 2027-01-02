@@ -13063,6 +13063,13 @@ class ProviderConfigManager:
             from litellm.llms.volcengine.videos.transformation import VolcEngineVideoConfig
 
             return VolcEngineVideoConfig()
+        elif LlmProviders.TENCENT == provider:
+            from litellm.llms.tencent.videos.transformation import (
+                TencentVideoConfig,
+                is_tokenhub_video_model,
+            )
+
+            return TencentVideoConfig() if model is None or is_tokenhub_video_model(model) else None
         return None
 
     @staticmethod
