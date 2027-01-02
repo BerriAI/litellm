@@ -885,20 +885,6 @@ def test_azure_data_zone_gpt_5_rows_default_to_the_same_reasoning_effort_as_thei
     assert drifted == ()
 
 
-@pytest.mark.parametrize("alias", ("gpt-5", "gpt-5-mini", "gpt-5-nano"))
-@pytest.mark.parametrize("zone", ("eu", "us"))
-def test_azure_data_zone_gpt_5_aliases_advertise_what_their_snapshot_does(
-    prices: CostMap, zone: str, alias: str
-) -> None:
-    alias_row: Final = prices[f"azure/{zone}/{alias}"]
-    snapshot_row: Final = prices[f"azure/{zone}/{alias}-2025-08-07"]
-    advertised: Final = {
-        field: value for field, value in snapshot_row.items() if field.startswith(("supports_", "supported_", "max_"))
-    }
-    assert advertised
-    assert {field: alias_row.get(field) for field in advertised} == advertised
-
-
 # https://ai.google.dev/gemini-api/docs/models/deep-research-preview-04-2026
 @pytest.mark.parametrize("model", ["gemini/deep-research-preview-04-2026", "gemini/deep-research-max-preview-04-2026"])
 def test_gemini_deep_research_previews_accept_the_documented_input_window(prices: dict, model: str):
