@@ -966,6 +966,7 @@
 {"path": "/v1/mcp/server/install", "methods": ["POST"], "category": "management"},
 {"path": "/v1/mcp/server/oauth/session", "methods": ["POST"], "category": "auth"},
 {"path": "/v1/mcp/server/oauth/{server_id}/authorize", "methods": ["GET"], "category": "auth"},
+{"path": "/v1/mcp/server/oauth/{server_id}/authorize", "methods": ["POST"], "category": "auth"},
 {"path": "/v1/mcp/server/oauth/{server_id}/register", "methods": ["POST"], "category": "auth"},
 {"path": "/v1/mcp/server/oauth/{server_id}/token", "methods": ["POST"], "category": "auth"},
 {"path": "/v1/mcp/server/register", "methods": ["POST"], "category": "management"},
