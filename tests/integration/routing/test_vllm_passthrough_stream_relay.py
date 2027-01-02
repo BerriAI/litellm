@@ -330,7 +330,11 @@ def test_null_stream_options_get_usage_injected_and_the_usage_frame_removed(gate
 
 @pytest.mark.parametrize(
     "sent",
-    [pytest.param({}, id="empty"), pytest.param({"include_usage": False}, id="include_usage_false")],
+    [
+        pytest.param({}, id="empty"),
+        pytest.param({"include_usage": False}, id="include_usage_false"),
+        pytest.param({"include_usage": None}, id="include_usage_null"),
+    ],
 )
 def test_stream_options_without_include_usage_true_get_usage_injected_and_the_usage_frame_removed(
     gateway: Gateway, sent: Mapping[str, JsonValue]
@@ -348,19 +352,6 @@ def test_stream_options_without_include_usage_true_get_usage_injected_and_the_us
             "[DONE]",
         ), response.text
         _assert_reported_usage(_one_row(model, call.identity))
-
-
-def test_null_include_usage_reaches_the_upstream_as_sent_and_is_counted_locally(gateway: Gateway) -> None:
-    call: Final = _call()
-    sent: Final[dict[str, JsonValue]] = {"include_usage": None}
-    with _deployment(gateway, _scripted(call, lambda body: _plain_stream(call, body))) as (wire, model):
-        response: Final = _stream(
-            gateway, "/vllm/chat/completions", _chat_body(model, call, stream=True, stream_options=sent)
-        )
-        (posted,) = _posted(wire)
-        assert posted["stream_options"] == sent, posted
-        assert response.content == b"".join(_plain_stream(call, posted).chunks or ()), response.text
-        _assert_counted_usage(_one_row(model, call.identity))
 
 
 def test_duplicated_stream_options_key_takes_the_last_value(gateway: Gateway) -> None:
@@ -394,12 +385,40 @@ def test_include_usage_sent_as_the_string_true_still_reaches_the_caller(gateway:
         _assert_reported_usage(_one_row(model, call.identity))
 
 
-def test_stream_flag_sent_as_a_string_streams_verbatim_and_is_counted_locally(gateway: Gateway) -> None:
+def test_stream_flag_sent_as_a_string_gets_usage_injected_and_the_usage_frame_removed(gateway: Gateway) -> None:
     call: Final = _call()
     with _deployment(gateway, _scripted(call, lambda body: _plain_stream(call, body))) as (wire, model):
         response: Final = _stream(gateway, "/vllm/chat/completions", _chat_body(model, call, stream="true"))
         (posted,) = _posted(wire)
-        assert "stream_options" not in posted, posted
+        assert posted["stream"] == "true", posted
+        assert posted["stream_options"] == {"include_usage": True}, posted
+        assert _frames(response.content) == (
+            _chunk(call.identity, [_delta(0, "Hello")]),
+            _stamped(_chunk(call.identity, [_finish(0)])),
+            "[DONE]",
+        ), response.text
+        _assert_reported_usage(_one_row(model, call.identity))
+
+
+def test_a_usage_flag_only_vllm_accepts_reaches_a_non_vllm_deployment_as_sent(gateway: Gateway) -> None:
+    call: Final = _call()
+    sent: Final[dict[str, JsonValue]] = {"include_usage": "false"}
+    with (
+        wire_server(_scripted(call, lambda body: _plain_stream(call, body))) as wire,
+        gateway.scenario() as scenario,
+    ):
+        model: Final = scenario.model(
+            model=f"azure/{_SERVED_MODEL}",
+            api_base=wire.url,
+            api_version="2025-04-01-preview",
+            input_cost_per_token=_INPUT_COST,
+            output_cost_per_token=_OUTPUT_COST,
+        )
+        response: Final = _stream(
+            gateway, "/vllm/chat/completions", _chat_body(model, call, stream=True, stream_options=sent)
+        )
+        (posted,) = _posted(wire)
+        assert posted["stream_options"] == sent, posted
         assert response.content == b"".join(_plain_stream(call, posted).chunks or ()), response.text
         _assert_counted_usage(_one_row(model, call.identity))
 

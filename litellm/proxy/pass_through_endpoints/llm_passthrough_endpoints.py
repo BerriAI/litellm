@@ -365,14 +365,28 @@ def _models_served_by_group(llm_router: litellm.Router, model_group: str) -> fro
 
 
 _AZURE_PASSTHROUGH_PROVIDERS: Final = frozenset((LlmProviders.AZURE.value, LlmProviders.AZURE_AI.value))
+_VLLM_PROVIDERS: Final = frozenset((LlmProviders.VLLM.value, LlmProviders.HOSTED_VLLM.value))
+
+
+def _deployment_provider(litellm_params: LiteLLMParamsTypedDict) -> str | None:
+    model, custom_llm_provider = _declared_model_and_provider(litellm_params)
+    try:
+        return resolve_model_and_provider_for_metadata(model, custom_llm_provider)[1]
+    except litellm.BadRequestError:
+        return None
 
 
 def _is_azure_deployment(litellm_params: LiteLLMParamsTypedDict) -> bool:
-    model, custom_llm_provider = _declared_model_and_provider(litellm_params)
-    try:
-        return resolve_model_and_provider_for_metadata(model, custom_llm_provider)[1] in _AZURE_PASSTHROUGH_PROVIDERS
-    except litellm.BadRequestError:
+    return _deployment_provider(litellm_params) in _AZURE_PASSTHROUGH_PROVIDERS
+
+
+def is_vllm_router_model_group(llm_router: litellm.Router, model_group: object, team_id: str | None) -> bool:
+    if not isinstance(model_group, str):
         return False
+    deployments: Final = llm_router.registry().deployments(model_group, team_id=team_id) or ()
+    return bool(deployments) and all(
+        _deployment_provider(row["litellm_params"]) in _VLLM_PROVIDERS for row in deployments
+    )
 
 
 def is_azure_router_model_group(llm_router: litellm.Router | None, model_group: str) -> bool:
@@ -989,6 +1003,9 @@ async def vllm_proxy_route(
                 model=request_body.get("model"),
                 llm_router=llm_router,
                 team_id=user_api_key_dict.team_id,
+            ),
+            served_by_vllm=lambda: is_vllm_router_model_group(
+                llm_router, request_body.get("model"), user_api_key_dict.team_id
             ),
         )
         try:
