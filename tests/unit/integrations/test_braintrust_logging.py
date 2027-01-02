@@ -451,3 +451,44 @@ async def test_braintrust_event_input_drops_attachments_only_when_strip_base64_f
 
     event: Final = json.loads(insert.calls[0].request.content)["events"][0]
     assert event["input"] == [{"role": "user", "content": logged_content}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("log_path", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("caller_metadata", "logged_version"),
+    [({"litellm_version": "caller-v1"}, "caller-v1"), ({"team": "search"}, "server-v2")],
+    ids=["caller-sends-a-version", "caller-sends-none"],
+)
+async def test_braintrust_event_keeps_the_callers_litellm_version_without_changing_the_shared_payload(
+    monkeypatch: pytest.MonkeyPatch,
+    log_path: Literal["sync", "async"],
+    caller_metadata: dict[str, str],
+    logged_version: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    logger: Final = BraintrustLogger(api_key="test-key", api_base="https://api.braintrustdata.com/v1")
+    logger.default_project_id = "default-project"
+    payload: Final = {"id": "log-1", "litellm_version": "server-v2"}
+    kwargs: Final = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "litellm_params": {"metadata": caller_metadata},
+        "litellm_call_id": "call-version",
+        "standard_logging_object": payload,
+    }
+    call_time: Final = datetime(2026, 1, 1)
+
+    with respx.mock(assert_all_called=True) as router:
+        insert: Final = router.post("https://api.braintrustdata.com/v1/project_logs/default-project/insert").mock(
+            return_value=httpx.Response(200, json={"ok": True})
+        )
+        match log_path:
+            case "sync":
+                logger.log_success_event(kwargs, None, call_time, call_time)
+            case "async":
+                await logger.async_log_success_event(kwargs, None, call_time, call_time)
+
+    event: Final = json.loads(insert.calls[0].request.content)["events"][0]
+    assert event["metadata"]["litellm_version"] == logged_version
+    assert event["metadata"]["id"] == "log-1"
+    assert payload["litellm_version"] == "server-v2"

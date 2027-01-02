@@ -1158,6 +1158,7 @@ async def run_responses_row_through_a_router(
     body: Mapping[str, object],
     success_log: SuccessLog,
     general_settings: Mapping[str, object] = MappingProxyType({}),
+    user: UserAPIKeyAuth | None = None,
 ) -> RoutedResponsesRow:
     router: Final = Router(
         model_list=[
@@ -1172,7 +1173,7 @@ async def run_responses_row_through_a_router(
         ]
     )
     line: Final = {"custom_id": "row-1", "method": "POST", "url": "/v1/responses", "body": body}
-    harness: Final = make_runner(content=jsonl(line), general_settings=general_settings)
+    harness: Final = make_runner(content=jsonl(line), general_settings=general_settings, user=user)
     harness.router.aresponses.side_effect = router.aresponses
     with respx.mock() as upstream:
         route: Final = upstream.post(f"{UPSTREAM_BASE}/responses").mock(
@@ -1273,6 +1274,56 @@ async def test_responses_row_trace_settings_in_metadata_reach_logging_unless_lit
     assert row.logged_metadata["trace_name"] == "trace-from-metadata"
     assert row.logged_metadata["session_id"] == "session-from-litellm-metadata"
     assert row.logged_payload["trace_id"] == "session-from-litellm-metadata"
+
+
+ROW_PROMPT: Final = "row prompt that must stay private"
+MAY_OPT_OUT_OF_REDACTION: Final = {"allow_client_message_redaction_opt_out": True}
+
+
+@pytest.mark.parametrize(
+    ("redaction_is_on_for_the_proxy", "row_flag", "key_metadata", "prompt_is_logged"),
+    [
+        (False, True, {}, False),
+        (False, "true", {}, False),
+        (True, False, {}, False),
+        (True, False, MAY_OPT_OUT_OF_REDACTION, True),
+        (False, False, {}, True),
+    ],
+    ids=[
+        "row-asks-for-redaction",
+        "row-asks-for-redaction-as-a-string",
+        "row-opts-out-without-permission",
+        "row-opts-out-with-permission",
+        "row-keeps-logging-when-nothing-redacts",
+    ],
+)
+async def test_responses_row_turn_off_message_logging_in_litellm_metadata_decides_whether_its_prompt_is_logged(
+    redaction_is_on_for_the_proxy: bool,
+    row_flag: object,
+    key_metadata: Mapping[str, object],
+    prompt_is_logged: bool,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", redaction_is_on_for_the_proxy)
+    body: Final = {
+        "model": "row-model",
+        "input": ROW_PROMPT,
+        "litellm_metadata": {"turn_off_message_logging": row_flag},
+    }
+
+    row: Final = await run_responses_row_through_a_router(
+        body,
+        success_log,
+        general_settings={"allow_client_side_credentials": True},
+        user=UserAPIKeyAuth(api_key="<API_KEY>", user_id="user-1", metadata=dict(key_metadata)),
+    )
+
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert row.upstream_body["input"] == ROW_PROMPT
+    assert (ROW_PROMPT in json.dumps(row.logged_payload, default=str)) is prompt_is_logged, row.logged_payload
 
 
 @pytest.mark.parametrize("metadata", ["not json", 42, ["order"]], ids=["string", "number", "list"])

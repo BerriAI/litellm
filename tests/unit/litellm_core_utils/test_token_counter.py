@@ -861,6 +861,42 @@ def test_token_counter_counts_a_malformed_schema_keyword_as_absent(malformed: ob
     assert _count_with_property_schema(malformed) == _count_with_property_schema(without_keyword)
 
 
+@pytest.mark.parametrize(
+    ("without_type", "explicit"),
+    [
+        ({"enum": ["red", "green"]}, {"type": "string", "enum": ["red", "green"]}),
+        (
+            {"type": ["string", "null"], "enum": ["red", "green"]},
+            {"type": "string", "enum": ["red", "green"]},
+        ),
+        (
+            {"type": "array", "items": {"enum": ["red", "green"]}},
+            {"type": "array", "items": {"type": "string", "enum": ["red", "green"]}},
+        ),
+        ({"enum": []}, {}),
+    ],
+    ids=["no_type", "type_list", "array_items", "empty_enum"],
+)
+def test_token_counter_counts_an_enum_without_a_single_type(without_type: object, explicit: object) -> None:
+    assert _count_with_property_schema(without_type) == _count_with_property_schema(explicit)
+
+
+@pytest.mark.parametrize(
+    ("literals", "as_strings"),
+    [
+        ([1, 2, 3], ["1", "2", "3"]),
+        ([True, False], ["true", "false"]),
+        (["red", None], ["red", "null"]),
+        ([{(1, 2): 3}], ["{(1, 2): 3}"]),
+    ],
+    ids=["integers", "booleans", "nullable_string", "not_json_serializable"],
+)
+def test_token_counter_counts_typeless_enum_literals_without_quotes(literals: object, as_strings: object) -> None:
+    unconstrained: Final = _count_with_property_schema({})
+    counted: Final = _count_with_property_schema({"enum": literals})
+    assert unconstrained < counted < _count_with_property_schema({"enum": as_strings})
+
+
 def _count_with_property_schema(property_schema: object) -> int:
     tool: Final = {
         "type": "function",

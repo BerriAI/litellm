@@ -12,6 +12,7 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 from tests.unit.test_router.core.registry_helpers import MakeCore, unique_id
 from tests.unit.test_router.core.scripted_host import deployment
 
@@ -49,6 +50,69 @@ def test_a_user_set_service_tier_rate_wins_over_the_inherited_one(make_core: Mak
 
     assert entry["input_cost_per_token_priority"] == 9e-3
     assert entry["output_cost_per_token_priority"] == builtin("gpt-4o")["output_cost_per_token_priority"]
+
+
+FIREWORKS_TIER_MODEL: Final = "fireworks_ai/accounts/fireworks/models/service-tier-test"
+FIREWORKS_TIER_ROW: Final = {
+    "litellm_provider": "fireworks_ai",
+    "mode": "chat",
+    "input_cost_per_token": 1e-7,
+    "cache_read_input_token_cost": 1e-8,
+    "output_cost_per_token": 4e-7,
+    "input_cost_per_token_priority": 3e-7,
+    "cache_read_input_token_cost_priority": 5e-8,
+    "output_cost_per_token_priority": 9e-7,
+}
+
+
+@pytest.mark.parametrize(
+    ("own_prices", "input_rate", "cache_read_rate", "output_rate"),
+    [
+        ({"input_cost_per_token": 2e-6, "output_cost_per_token": 4e-6}, 3e-7, 5e-8, 9e-7),
+        (
+            {
+                "input_cost_per_token": 2e-6,
+                "output_cost_per_token": 4e-6,
+                "input_cost_per_token_priority": 3e-6,
+                "output_cost_per_token_priority": 6e-6,
+            },
+            3e-6,
+            5e-8,
+            6e-6,
+        ),
+        (
+            {
+                "input_cost_per_token": 2e-6,
+                "output_cost_per_token": 4e-6,
+                "cache_read_input_token_cost_priority": 8e-7,
+            },
+            3e-7,
+            8e-7,
+            9e-7,
+        ),
+    ],
+)
+def test_a_custom_priced_fireworks_deployment_bills_a_priority_call_at_each_priority_rate_it_sets_or_the_cost_maps(
+    make_core: MakeCore,
+    monkeypatch: pytest.MonkeyPatch,
+    own_prices: Mapping[str, float],
+    input_rate: float,
+    cache_read_rate: float,
+    output_rate: float,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, FIREWORKS_TIER_MODEL, FIREWORKS_TIER_ROW)
+    model_id: Final = unique_id("l8400")
+    make_core(model_list=[deployment("g", model_id, model=FIREWORKS_TIER_MODEL, **own_prices)])
+    usage: Final = Usage(
+        prompt_tokens=1000,
+        completion_tokens=200,
+        total_tokens=1200,
+        prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=300),
+    )
+
+    assert litellm.cost_per_token(
+        model=model_id, custom_llm_provider="fireworks_ai", usage_object=usage, service_tier="priority"
+    ) == pytest.approx((700 * input_rate + 300 * cache_read_rate, 200 * output_rate))
 
 
 def test_output_only_custom_pricing_inherits_service_tiers_and_the_unset_input_and_cache_rates(

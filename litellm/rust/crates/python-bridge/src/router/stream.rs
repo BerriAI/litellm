@@ -35,8 +35,9 @@ fn kind(kind: Option<&str>) -> PyResult<Option<FailureKind>> {
     .transpose()
 }
 
-/// `{"can_retry", "can_fall_back", "refusal_fallback", "context_window_fallback",
-/// "context_window_takeover", "regular_takeover", "retry_budget": int | None, "policy_applies": bool}`.
+/// `{"can_retry", "can_fall_back", "refusal_fallback", "content_filter_fallback",
+/// "context_window_fallback", "context_window_takeover", "regular_takeover", "retry_budget": int | None,
+/// "policy_applies": bool}`.
 pub(super) fn policy<'py>(
     py: Python<'py>,
     router: &Router,
@@ -49,6 +50,7 @@ pub(super) fn policy<'py>(
         can_retry,
         can_fall_back,
         refusal_fallback,
+        content_filter_fallback,
         context_window_fallback,
         context_window_takeover,
         regular_takeover,
@@ -58,6 +60,7 @@ pub(super) fn policy<'py>(
     dict.set_item("can_retry", can_retry)?;
     dict.set_item("can_fall_back", can_fall_back)?;
     dict.set_item("refusal_fallback", refusal_fallback)?;
+    dict.set_item("content_filter_fallback", content_filter_fallback)?;
     dict.set_item("context_window_fallback", context_window_fallback)?;
     dict.set_item("context_window_takeover", context_window_takeover)?;
     dict.set_item("regular_takeover", regular_takeover)?;

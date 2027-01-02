@@ -3881,6 +3881,7 @@ AUDIT_GUARDRAIL_FIELDS: Final[frozenset[str]] = frozenset(
         "start_time",
         "end_time",
         "duration",
+        "latency_added",
         "masked_entity_count",
         "guardrail_id",
         "policy_template",
@@ -3912,6 +3913,13 @@ class StandardLoggingGuardrailInformation(TypedDict, total=False):
     """
     Duration of the guardrail in seconds
     """
+
+    latency_added: float | None  # writable-ok: stamped once the call this run went beside has ended
+    """Seconds a during_call or during_mcp_call run added to the model or MCP tool call it ran beside: the
+    wait past that call's end plus the time its own steps held the event loop before that call ended, capped at its
+    duration. Absent on runs that did not run beside a call and on runs of Custom Code or of a guardrail class
+    litellm does not ship. None on runs that handed their work to other tasks, on runs timed with a since-boot clock,
+    and on runs that never yielded and logged no duration. Runs without a number count their whole duration."""
 
     masked_entity_count: dict[str, int] | None
     """
@@ -4168,6 +4176,7 @@ class StandardLoggingPayload(ClassifierAudit):
     trace_id: str  # Trace multiple LLM calls belonging to same overall request (e.g. fallbacks/retries)
     session_id: str  # End-user/conversation session id (litellm_session_id), independent of trace_id
     litellm_call_id: str | None  # UUID returned in x-litellm-call-id response header
+    litellm_version: ReadOnly[str]
     call_type: str
     stream: bool | None
     response_cost: float

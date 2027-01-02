@@ -33,7 +33,7 @@ from litellm.proxy.public_endpoints.model_hub_rows import (
     published_hub_rows,
 )
 from litellm.proxy.route_metadata import RouteCategory, route_category
-from litellm.proxy.utils import get_custom_url
+from litellm.proxy.utils import get_gateway_custom_url
 from litellm.repositories.plugin_publication import read_plugin_publisher, read_plugin_review
 from litellm.repositories.table_repositories import ClaudeCodePluginRepository
 from litellm.router_strategy.complexity_router.fuse_presets import FusePresetCatalog, get_fuse_presets
@@ -348,7 +348,7 @@ async def get_agents(request: Request):
     return [
         {
             **(agent.agent_card_params or {}),
-            "url": get_custom_url(str(request.base_url), route=f"a2a/{agent.agent_id}"),
+            "url": get_gateway_custom_url(str(request.base_url), route=f"a2a/{agent.agent_id}"),
         }
         for agent in agents
         if not global_agent_registry.ids_for_agent(agent.agent_id).isdisjoint(litellm.public_agent_groups)

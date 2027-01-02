@@ -467,6 +467,14 @@ def _hidden_by_config() -> bool:
     return service.artifacts_disabled_by_config(proxy_server.current_general_settings())
 
 
+def is_hidden_builtin_artifacts(server: object) -> bool:
+    return isinstance(server, BuiltinArtifactsServer) and _hidden_by_config()
+
+
+def is_hidden_builtin_artifacts_server(server_id: str) -> bool:
+    return server_id == ARTIFACTS_MCP_ID and _hidden_by_config() and _registered_artifacts_server() is not None
+
+
 async def builtin_artifact_tools_for_caller(
     user_api_key_auth: UserAPIKeyAuth | None,
 ) -> tuple[Tool, ...]:

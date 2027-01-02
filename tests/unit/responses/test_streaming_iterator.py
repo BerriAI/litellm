@@ -2872,6 +2872,69 @@ def test_persist_completed_response_to_cache_skips_a_response_without_output(mon
     caching_handler.should_store_result_in_cache.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "model, requested_type, answered_tools, stored",
+    [
+        pytest.param("bedrock-group", "web_search", [], False, id="search dropped"),
+        pytest.param("bedrock-group", "web_search", [{"type": "web_search"}], True, id="search kept"),
+        pytest.param("bedrock/global.openai.gpt-5.6-sol", "web_search", [], False, id="search the region dropped"),
+        pytest.param(
+            "bedrock/global.openai.gpt-5.6-sol", "web_search_preview", [], True, id="preview search never forwarded"
+        ),
+    ],
+)
+def test_stream_answered_without_the_web_search_drop_params_dropped_is_never_cached(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    requested_type: str,
+    answered_tools: list[dict[str, object]],
+    stored: bool,
+):
+    from litellm.caching.caching import Cache
+    from litellm.caching.caching_handler import LLMCachingHandler
+
+    request_kwargs: Final[dict[str, object]] = {
+        "model": model,
+        "input": "search question",
+        "tools": [{"type": requested_type}],
+        "drop_params": True,
+        "stream": True,
+    }
+    logging_obj: Final = _logging_obj_stub()
+    logging_obj.llm_caching_handler = LLMCachingHandler(
+        original_function=litellm.responses, request_kwargs=request_kwargs, start_time=datetime(2026, 1, 1)
+    )
+    iterator: Final = _make_iterator(sse_events=[], logging_obj=logging_obj)
+    iterator.completed_response = ResponseCompletedEvent(
+        type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
+        response=ResponsesAPIResponse(
+            id="resp_stream",
+            created_at=0,
+            status="completed",
+            model="test-model",
+            object="response",
+            output=[
+                {
+                    "type": "message",
+                    "id": "msg_stream",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                }
+            ],
+            tools=answered_tools,
+        ),
+    )
+    cache: Final = Cache()
+    monkeypatch.setattr(litellm, "cache", cache)
+
+    iterator._persist_completed_response_to_cache(is_async=False)
+
+    assert (cache.get_cache(**request_kwargs) is not None) is stored, (
+        f"model={model} requested={requested_type} answered={answered_tools}"
+    )
+
+
 def test_persist_completed_response_to_cache_survives_an_unserializable_response(monkeypatch):
     bad_response: Final = ResponsesAPIResponse.model_construct(id="r", output=[object()], usage=None)
     with pytest.raises(PydanticSerializationError):

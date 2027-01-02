@@ -108,6 +108,9 @@ pub struct StreamPolicy {
     pub can_fall_back: bool,
     /// `_refusal_fallback_available`.
     pub refusal_fallback: bool,
+    /// Whether a fallback would answer in place of a content-filtered response
+    /// (`_has_content_policy_fallback`).
+    pub content_filter_fallback: bool,
     /// Whether a `context_window_fallbacks` chain still has a target for the stream's group.
     pub context_window_fallback: bool,
     /// Whether a fallback the walk runs for a context window error still has a target.
@@ -309,6 +312,7 @@ impl Router {
             can_retry: stream_can_retry(&snapshot, request, origin),
             can_fall_back: stream_can_fall_back(&snapshot, request, origin),
             refusal_fallback: refusal_fallback_available(&snapshot, request, origin),
+            content_filter_fallback: content_filter_fallback_available(&snapshot, request, origin),
             context_window_fallback: context_window_fallback_available(&snapshot, request, origin),
             context_window_takeover: context_window_takeover_available(&snapshot, request, origin),
             regular_takeover: regular_takeover_available(&snapshot, request, origin),
@@ -938,6 +942,30 @@ fn context_window_fallback_available(
     lists.context_window.is_some_and(|list| {
         origin.has_unattempted(request, names(list.lookup_groups(&lookup, &lists.keys)))
     })
+}
+
+fn content_filter_fallback_available(
+    snapshot: &RouterStateSnapshot,
+    request: &RouterRequest,
+    origin: &StreamOrigin,
+) -> bool {
+    if request.disable_fallbacks {
+        return false;
+    }
+    let lists = Lists::of(snapshot, request);
+    let lookup = origin.lookup(snapshot, request);
+    match lists.content_policy {
+        Some(list) => list
+            .lookup_groups(&lookup, &lists.keys)
+            .is_some_and(|chain| chain_is_runnable(snapshot, request, origin, chain)),
+        None => {
+            has_default_fallbacks(snapshot)
+                && origin.depth
+                    < request
+                        .max_fallbacks
+                        .unwrap_or(snapshot.settings.max_fallbacks)
+        }
+    }
 }
 
 fn refusal_fallback_available(

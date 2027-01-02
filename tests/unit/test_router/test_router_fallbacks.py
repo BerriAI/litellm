@@ -1675,6 +1675,117 @@ async def test_anthropic_fallback_onto_aws_signs_with_the_deployment_credentials
     assert not _carries_caller_key(sent_to_aws), sent_to_aws.headers
 
 
+_CALLER_SAP_SERVICE_KEY: Final = json.dumps({"clientid": "caller-client", "clientsecret": "caller-secret"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller_key",
+    (
+        _CALLER_SAP_SERVICE_KEY,
+        json.loads(_CALLER_SAP_SERVICE_KEY),
+        json.dumps({"clientsecret": "caller-secret"}),
+        json.dumps(_CALLER_SAP_SERVICE_KEY),
+    ),
+    ids=("json", "mapping", "incomplete", "double-encoded"),
+)
+async def test_sap_embedding_fallback_onto_another_provider_does_not_send_the_caller_sap_service_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, caller_key: str | dict[str, str]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {"model_name": "sap-embed", "litellm_params": {"model": "sap/text-embedding-3-small"}},
+            {
+                "model_name": "next-embed",
+                "litellm_params": {
+                    "model": "openai/text-embedding-3-small",
+                    "api_key": "own-deployment-key",
+                    "api_base": "https://next-provider.local/v1",
+                },
+            },
+        ],
+        fallbacks=[{"sap-embed": ["next-embed"]}],
+        num_retries=0,
+    )
+    next_provider: Final = respx_mock.post(host="next-provider.local").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                "model": "text-embedding-3-small",
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+    )
+
+    await router.aembedding(model="sap-embed", input="hi", api_key=caller_key)
+
+    sent: Final = next_provider.calls[0].request
+    assert sent.headers["authorization"] == "Bearer own-deployment-key"
+    assert "caller-secret" not in f"{sent.headers} {sent.content.decode()}"
+
+
+@pytest.mark.asyncio
+async def test_sap_fallback_onto_a_deployment_with_its_own_authorization_header_sends_that_header_not_the_service_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {"model_name": "sap-embed", "litellm_params": {"model": "sap/text-embedding-3-small"}},
+            {
+                "model_name": "next-embed",
+                "litellm_params": {
+                    "model": "openai/text-embedding-3-small",
+                    "api_key": "own-deployment-key",
+                    "api_base": "https://next-provider.local/v1",
+                    "extra_headers": {"Authorization": "Bearer own-explicit-header"},
+                },
+            },
+        ],
+        fallbacks=[{"sap-embed": ["next-embed"]}],
+        num_retries=0,
+    )
+    next_provider: Final = respx_mock.post(host="next-provider.local").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                "model": "text-embedding-3-small",
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+    )
+
+    await router.aembedding(model="sap-embed", input="hi", api_key=_CALLER_SAP_SERVICE_KEY)
+
+    sent: Final = next_provider.calls[0].request
+    assert sent.headers["authorization"] == "Bearer own-explicit-header"
+    assert "caller-secret" not in f"{sent.headers} {sent.content.decode()}"
+
+
+@pytest.mark.parametrize(
+    ("caller_key", "is_document"),
+    (
+        ('"sk-custom-token"', False),
+        ("sk-custom-token", False),
+        ('"unterminated', False),
+        (' {"clientid": "c"}', True),
+        ("{not json", True),
+        (json.dumps(' {"clientid": "c"}'), True),
+        ({"clientid": "c"}, True),
+        (None, False),
+    ),
+)
+def test_only_a_credential_document_counts_as_a_sap_service_key(caller_key: object, is_document: bool) -> None:
+    from litellm.router_rust.invoke.shaping import _is_sap_service_key  # pyright: ignore[reportPrivateUsage]
+
+    assert _is_sap_service_key(caller_key) is is_document
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_aws_without_env_bearers_or_endpoints")
 async def test_anthropic_fallback_after_an_aws_hop_still_sends_the_caller_key_to_anthropic(
@@ -2219,6 +2330,118 @@ async def test_dict_fallback_target_credential_is_sent_only_to_a_deployment_outs
         f"Bearer {_stored_api_key(key_owner)}",
         0.3,
     ), sent.headers
+
+
+@pytest.mark.asyncio
+async def test_dict_fallback_entry_naming_another_provider_is_served_by_the_callers_own_team_model(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "chat-primary",
+                "litellm_params": {
+                    "model": "openai/primary",
+                    "api_key": "primary-deployment-key",
+                    "api_base": "https://primary.local/v1",
+                },
+            },
+            {
+                "model_name": "team-1-chat-backup",
+                "litellm_params": {
+                    "model": "openai/team-backup",
+                    "api_key": _stored_api_key("team"),
+                    "api_base": "https://team-host.local/v1",
+                },
+                "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup", "db_model": True},
+            },
+        ],
+        fallbacks=[
+            {
+                "chat-primary": [
+                    {
+                        "model": "chat-backup",
+                        "custom_llm_provider": "anthropic",
+                        "api_key": _stored_api_key("admin"),
+                        "api_base": "https://admin-backup.local",
+                    }
+                ]
+            }
+        ],
+        num_retries=0,
+    )
+    respx_mock.post("https://primary.local/v1/chat/completions").mock(return_value=_fallback_unavailable_response())
+    served: Final = respx_mock.post("https://team-host.local/v1/chat/completions").mock(
+        return_value=_fallback_chat_response("team-backup", "served")
+    )
+
+    response: Final = await router.acompletion(
+        model="chat-primary",
+        messages=[{"role": "user", "content": "hi"}],
+        metadata={"user_api_key_team_id": "team-1"},
+    )
+
+    assert (response.choices[0].message.content, served.calls[0].request.headers["authorization"]) == (
+        "served",
+        f"Bearer {_stored_api_key('team')}",
+    )
+
+
+@pytest.mark.asyncio
+async def test_dict_fallback_entry_token_url_never_receives_a_team_models_stored_gigachat_credential(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    team_credential: Final = _stored_api_key("team-gigachat")
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "chat-primary",
+                "litellm_params": {
+                    "model": "openai/primary",
+                    "api_key": "primary-deployment-key",
+                    "api_base": "https://primary.local/v1",
+                },
+            },
+            {
+                "model_name": "team-1-chat-backup",
+                "litellm_params": {
+                    "model": "gigachat/GigaChat",
+                    "api_key": team_credential,
+                    "api_base": "https://team-host.local/api/v1",
+                    "gigachat_auth_url": "https://team-host.local/oauth",
+                },
+                "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup", "db_model": True},
+            },
+        ],
+        num_retries=0,
+    )
+    respx_mock.post("https://primary.local/v1/chat/completions").mock(return_value=_fallback_unavailable_response())
+    token_response: Final = httpx.Response(200, json={"access_token": "issued-token", "expires_at": 4102444800000})
+    team_token_url: Final = respx_mock.post("https://team-host.local/oauth").mock(return_value=token_response)
+    entry_token_url: Final = respx_mock.post("https://entry-chosen.local/oauth").mock(return_value=token_response)
+    respx_mock.post("https://team-host.local/api/v1/chat/completions").mock(
+        return_value=_fallback_chat_response("GigaChat", "served")
+    )
+
+    await router.acompletion(
+        model="chat-primary",
+        messages=[{"role": "user", "content": "hi"}],
+        metadata={"user_api_key_team_id": "team-1"},
+        fallbacks=[
+            {
+                "model": "chat-backup",
+                "api_key": "caller-own-key",
+                "gigachat_auth_url": "https://entry-chosen.local/oauth",
+            }
+        ],
+    )
+
+    assert (
+        [call.request.headers["authorization"] for call in team_token_url.calls],
+        [call.request.headers["authorization"] for call in entry_token_url.calls],
+    ) == ([f"Basic {team_credential}"], [])
 
 
 @pytest.mark.asyncio

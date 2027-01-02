@@ -21,6 +21,7 @@ from collections.abc import (
     Sized,
 )
 from dataclasses import dataclass
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NoReturn, ParamSpec, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 
@@ -70,6 +71,7 @@ from litellm.litellm_core_utils.hidden_params import (
     get_hidden_params,
     set_extra_attribute,
     set_hidden_param,
+    set_hidden_params,
     stored_attribute,
 )
 from litellm.litellm_core_utils.model_response_utils import (
@@ -1049,6 +1051,7 @@ class CustomStreamWrapper:
         self.is_function_call = self.check_is_function_call(logging_obj=logging_obj)
         self.created: int | None = None
         self._last_returned_hidden_params: dict[str, object] | None = None
+        self._caller_logs_whole_response = False
 
         _cached_logging_provider: Final = self.logging_obj.model_call_details.get("custom_llm_provider", None)
         self._cached_logging_llm_provider: str | None = _cached_logging_provider
@@ -1244,6 +1247,33 @@ class CustomStreamWrapper:
 
     def _next_sync_upstream_chunk(self) -> object:
         return next(self.completion_stream)
+
+    def _every_expected_choice_finished(self) -> bool:
+        if self.received_finish_reason is None:
+            return False
+        optional_params: Final = as_str_mapping(getattr(self.logging_obj, "optional_params", None))
+        requested: Final = optional_params.get("n") if optional_params is not None else None
+        started: Final = {choice.index for choice in chain.from_iterable(chunk.choices for chunk in self.chunks)}
+        expected: Final = started.union(range(requested if isinstance(requested, int) else 0))
+        return expected <= {_CLOSING_CHOICE_INDEX, *self.received_finish_reasons}
+
+    def _warn_connection_lost_after_finish(self, e: Exception) -> None:
+        verbose_logger.warning(
+            "%s stream lost its upstream connection after finish_reason=%s, ending it normally: %s: %s",
+            self.custom_llm_provider,
+            self.received_finish_reason,
+            type(e).__name__,
+            e,
+        )
+
+    def _read_sync_chunk(self) -> object:
+        try:
+            return self._finish_holder.read(self._next_sync_upstream_chunk)
+        except (httpx.ReadError, httpx.RemoteProtocolError) as e:
+            if not self._every_expected_choice_finished():
+                raise
+            self._warn_connection_lost_after_finish(e)
+            raise StopIteration from e
 
     async def _anext_upstream_chunk(self) -> object:
         stream: Final[object] = self.completion_stream
@@ -2193,6 +2223,7 @@ class CustomStreamWrapper:
                 and chunk.choices[0].delta is not None
                 and (chunk.choices[0].delta.content or chunk.choices[0].delta.tool_calls)
             )
+            self._record_finishes(chunk)
             if self.received_finish_reason is not None:
                 if not _has_content:
                     raise StopIteration
@@ -3276,7 +3307,7 @@ class CustomStreamWrapper:
                 ):
                     chunk = self.completion_stream
                 else:
-                    chunk = self._finish_holder.read(self._next_sync_upstream_chunk)
+                    chunk = self._read_sync_chunk()
                 if chunk is not None and chunk != b"":
                     print_verbose(
                         f"PROCESSED CHUNK PRE CHUNK CREATOR: {chunk.decode('utf-8', errors='replace') if isinstance(chunk, bytes) else chunk}; custom_llm_provider: {self.custom_llm_provider}"
@@ -3585,21 +3616,34 @@ class CustomStreamWrapper:
             if self.received_finish_reason is None:
                 await self.aclose()
                 await self._log_stream_failure_and_raise(e)
-            verbose_logger.warning(
-                "%s stream lost its upstream connection after finish_reason=%s, ending it normally: %s: %s",
-                self.custom_llm_provider,
-                self.received_finish_reason,
-                type(e).__name__,
-                e,
-            )
+            self._warn_connection_lost_after_finish(e)
             return await self._finalize_completed_stream(cache_hit=cache_hit)
         except Exception as e:
             await self.aclose()
             await self._log_stream_failure_and_raise(e)
 
+    async def read_to_end(self) -> ModelResponse:
+        """The whole response, or the provider's own error, with the logging and caching left to the caller"""
+        from litellm.exceptions import MidStreamFallbackError
+
+        self._caller_logs_whole_response = True
+        try:
+            async for _ in self:
+                pass
+        except MidStreamFallbackError as error:
+            raise error.original_exception or error from error
+        complete: Final = await self._async_build_complete_streaming_response()
+        if not isinstance(complete, ModelResponse):
+            raise self._stream_eof_error()
+        set_hidden_params(complete, {**self._hidden_params, **(get_hidden_params(complete) or {})})
+        return complete
+
     async def _finalize_completed_stream(self, cache_hit: bool) -> "ModelResponseStream":
         from litellm.responses.streaming_iterator import spawn_logging_task
 
+        if self.sent_last_chunk is True and self._caller_logs_whole_response:
+            await self.aclose()
+            raise StopAsyncIteration
         if self.sent_last_chunk is True:
             complete_streaming_response: Final = await self._async_build_complete_streaming_response()
             response: Final = self._new_usage_chunk()
@@ -3707,9 +3751,10 @@ class CustomStreamWrapper:
             else:
                 self._record_partial_usage_for_failure()
         finally:
-            self._failure_logging = asyncio.create_task(
-                self.logging_obj.dispatch_attempt_failure_handlers(e, traceback_exception)
-            )
+            if not self._caller_logs_whole_response:
+                self._failure_logging = asyncio.create_task(
+                    self.logging_obj.dispatch_attempt_failure_handlers(e, traceback_exception)
+                )
 
     @property
     def has_dispatched_failure_logging(self) -> bool:

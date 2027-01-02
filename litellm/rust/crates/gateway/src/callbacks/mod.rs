@@ -236,11 +236,11 @@ impl Callbacks {
     }
 
     /// These callbacks, with the payload of a call that failed naming the deployment `router`
-    /// registers under the id it last ran on.
+    /// registers under the id it last ran on, and every payload naming `litellm_version`.
     #[must_use]
-    pub fn logging_over(self, router: Router) -> Self {
+    pub fn logging_over(self, router: Router, litellm_version: Option<String>) -> Self {
         Self {
-            payloads: LoggingPayloads::over(router),
+            payloads: LoggingPayloads::over(router, litellm_version),
             ..self
         }
     }

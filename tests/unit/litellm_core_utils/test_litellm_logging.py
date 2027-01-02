@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from datetime import datetime as datetime_standard_logging
 from datetime import datetime as datetime_unit_test
 from datetime import datetime as dt_object
+from importlib import metadata
 from importlib.machinery import ModuleSpec
 from io import BytesIO
 from pathlib import Path
@@ -43,6 +44,8 @@ from mcp.types import AudioContent, CallToolResult, ImageContent, TextContent
 from openai import AsyncOpenAI
 from openai import BadRequestError as OpenAIBadRequestError
 from openai._legacy_response import HttpxBinaryResponseContent
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 from pydantic import BaseModel, TypeAdapter
 
 import litellm
@@ -50,6 +53,7 @@ from litellm import _logging as litellm_logger_settings
 from litellm._internal_context import current_request_parent_otel_span, in_post_response_phase
 from litellm._logging import format_base64_size, session_id_var, trace_id_var, verbose_logger
 from litellm._service_logger import ServiceLogging
+from litellm._version import version as litellm_version
 from litellm.caching.caching import Cache, DualCache
 from litellm.constants import (
     FAILED_PROMPT_TOKEN_ESTIMATE_KEY,
@@ -1496,6 +1500,64 @@ def test_sentry_started_before_its_dsn_is_loaded_picks_the_dsn_up_later(monkeypa
     mock_init.assert_called_once()
     assert mock_init.call_args.kwargs["dsn"] == "https://from-db@sentry.example/3"
     assert litellm_logging.sentry_sdk_instance is sentry_sdk
+
+
+def _run_missing_package_callback(
+    monkeypatch: pytest.MonkeyPatch, callback: str, module_name: str, installed_module: ModuleType
+) -> Requirement:
+    commands: Final[list[list[str]]] = []
+
+    def fake_install(command: list[str]) -> None:
+        commands.append(command)
+        monkeypatch.setitem(sys.modules, module_name, installed_module)
+
+    monkeypatch.setitem(sys.modules, module_name, None)
+    monkeypatch.setattr(litellm_logging.subprocess, "check_call", fake_install)
+    set_callbacks([callback])
+
+    (command,) = commands
+    assert command[:-1] == [sys.executable, "-m", "pip", "install"]
+    return Requirement(command[-1])
+
+
+def _exact_version(requirement: Requirement) -> str:
+    (specifier,) = requirement.specifier
+    assert specifier.operator == "=="
+    assert "*" not in specifier.version
+    return specifier.version
+
+
+def test_missing_sentry_sdk_installs_one_exact_version_the_proxy_supports(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sentry_sdk
+
+    monkeypatch.setattr(sentry_sdk, "init", MagicMock())
+    monkeypatch.setenv("SENTRY_DSN", "https://first@sentry.example/1")
+    _reset_sentry_globals(monkeypatch)
+
+    installed: Final = _run_missing_package_callback(monkeypatch, "sentry", "sentry_sdk", sentry_sdk)
+
+    (supported,) = (
+        requirement
+        for requirement in map(Requirement, metadata.requires("litellm") or [])
+        if requirement.name == "sentry-sdk"
+    )
+    assert canonicalize_name(installed.name) == supported.name
+    assert supported.specifier.contains(_exact_version(installed))
+
+
+def test_missing_slack_bolt_installs_one_exact_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    slack_bolt: Final = ModuleType("slack_bolt")
+    app: Final = MagicMock()
+    monkeypatch.setattr(slack_bolt, "App", app, raising=False)
+    monkeypatch.setenv("SLACK_API_CHANNEL", "alerts")
+    monkeypatch.setattr(litellm_logging, "slack_app", None)
+    monkeypatch.setattr(litellm_logging, "alerts_channel", None)
+
+    installed: Final = _run_missing_package_callback(monkeypatch, "slack", "slack_bolt", slack_bolt)
+
+    assert canonicalize_name(installed.name) == "slack-bolt"
+    assert _exact_version(installed)
+    assert litellm_logging.slack_app is app.return_value
 
 
 def test_use_custom_pricing_for_model():
@@ -10836,6 +10898,26 @@ def test_get_standard_logging_object_payload_includes_litellm_call_id(logging_ob
 
     assert payload is not None
     assert payload["litellm_call_id"] == call_id
+
+
+@pytest.mark.parametrize("status", ["success", "failure"])
+def test_get_standard_logging_object_payload_names_the_running_litellm_version(
+    logging_obj: LitellmLogging, status: Literal["success", "failure"]
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    now: Final = dt_object(2026, 1, 1, 12, 0, 0)
+    payload: Final = get_standard_logging_object_payload(
+        kwargs={"model": "gpt-4o", "messages": []},
+        init_response_obj={},
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status=status,
+    )
+
+    assert payload is not None
+    assert payload["litellm_version"] == litellm_version
 
 
 @pytest.mark.parametrize(

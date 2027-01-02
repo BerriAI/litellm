@@ -1,15 +1,17 @@
+import asyncio
+import gc
+import logging
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import Mock
 
-import asyncio
-import gc
 import httpx
 import pytest
 
 import litellm
+from litellm._logging import CorrelationContextFilter
 from litellm.exceptions import MidStreamFallbackError, RateLimitError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
@@ -709,3 +711,96 @@ async def test_a_streamed_fallback_whose_retry_sends_the_caller_an_error_event_i
 
     assert frames[-1] == error_frame()
     assert events.events == [("failure", "a")]
+
+
+_ROUTER_LOGGER: Final = "LiteLLM Router"
+
+
+@pytest.fixture
+def correlated_router_lines(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> Callable[[], tuple[tuple[str, str | None, str | None], ...]]:
+    """The router's log lines with the session and trace id each one carries."""
+    monkeypatch.setattr(litellm, "request_correlation_in_logs", True)
+    correlation: Final = CorrelationContextFilter()
+    caplog.handler.addFilter(correlation)
+    caplog.set_level(logging.DEBUG, logger=_ROUTER_LOGGER)
+
+    def lines() -> tuple[tuple[str, str | None, str | None], ...]:
+        return tuple(
+            (record.getMessage(), record.__dict__.get("session_id"), record.__dict__.get("trace_id"))
+            for record in caplog.records
+            if record.name == _ROUTER_LOGGER
+        )
+
+    return lines
+
+
+async def _complete_correlated(core: object, name: str, *, stream: bool = False) -> object:
+    ids: Final = {"litellm_session_id": f"session-{name}", "litellm_trace_id": f"trace-{name}"}
+    return await core.acompletion(model="a", messages=MESSAGES, stream=stream, **ids)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # endpoint method
+
+
+async def test_every_router_line_of_a_failed_fallback_carries_the_request_ids(
+    correlated_router_lines: Callable[[], tuple[tuple[str, str | None, str | None], ...]],
+) -> None:
+    host: Final = ScriptedHost()
+    host.answer("openai/a", rate_limit())
+    host.answer("openai/b", rate_limit())
+
+    with pytest.raises(RateLimitError):
+        _ = await _complete_correlated(_core_falling_back(host), "1")
+
+    lines: Final = correlated_router_lines()
+    assert any("fallback" in message.lower() for message, _, _ in lines)
+    assert {(session_id, trace_id) for _, session_id, trace_id in lines} == {("session-1", "trace-1")}
+
+
+async def test_the_request_ids_are_gone_from_the_log_context_once_the_router_call_ends(
+    correlated_router_lines: Callable[[], tuple[tuple[str, str | None, str | None], ...]],
+) -> None:
+    host: Final = ScriptedHost()
+    host.answer("openai/a", rate_limit())
+    host.answer("openai/b", rate_limit())
+    with pytest.raises(RateLimitError):
+        _ = await _complete_correlated(_core_falling_back(host), "1")
+
+    logging.getLogger(_ROUTER_LOGGER).error("a later line")
+
+    assert correlated_router_lines()[-1] == ("a later line", None, None)
+
+
+async def test_concurrent_requests_keep_their_own_ids_on_router_lines(
+    correlated_router_lines: Callable[[], tuple[tuple[str, str | None, str | None], ...]],
+) -> None:
+    host: Final = ScriptedHost()
+    host.answer("openai/a", rate_limit())
+    host.answer("openai/b", rate_limit())
+    core: Final = _core_falling_back(host)
+
+    results: Final = await asyncio.gather(
+        *(_complete_correlated(core, name) for name in ("1", "2")),
+        return_exceptions=True,
+    )
+
+    assert all(isinstance(result, RateLimitError) for result in results)
+    assert {(session_id, trace_id) for _, session_id, trace_id in correlated_router_lines()} == {
+        ("session-1", "trace-1"),
+        ("session-2", "trace-2"),
+    }
+
+
+async def test_a_streamed_fallback_that_also_fails_logs_with_the_request_ids(
+    correlated_router_lines: Callable[[], tuple[tuple[str, str | None, str | None], ...]],
+) -> None:
+    host: Final = ScriptedHost()
+    host.answer("openai/a", chat_stream("text", error=rate_limit(), fail_after=1, leading_role_chunk=True))
+    host.answer("openai/b", rate_limit())
+    stream: Final = await _complete_correlated(_core_falling_back(host), "1", stream=True)
+
+    with pytest.raises(RateLimitError):
+        await collect_texts(stream)
+
+    failed: Final = tuple(line for line in correlated_router_lines() if "allback also failed" in line[0])
+    assert failed
+    assert {(session_id, trace_id) for _, session_id, trace_id in failed} == {("session-1", "trace-1")}

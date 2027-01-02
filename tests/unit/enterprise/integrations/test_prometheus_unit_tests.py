@@ -210,6 +210,7 @@ class CustomPrometheusLogger(PrometheusLogger):
         model_id: str,
         api_base: str,
         api_provider: str,
+        served_while_cooling: bool = False,
     ):
         self.deployment_complete_outages.append(
             [litellm_model_name, model_id, api_base, api_provider]

@@ -4078,3 +4078,98 @@ def test_a_stored_turn_whose_input_resent_an_older_models_remote_mcp_turn_replay
 
     assistants: Final = [message for message in history if message["role"] == "assistant"]
     assert [message["thinking_blocks"] for message in assistants] == [blocks[-1:]]
+
+
+@pytest.mark.parametrize(
+    ("model", "provider", "replayed_blocks"),
+    [
+        pytest.param("claude-sonnet-5-6", "anthropic", [], id="model_that_binds_thinking_blocks"),
+        pytest.param("claude-sonnet-4-6", "anthropic", [["sig-search"], ["sig-first"]], id="model_that_does_not"),
+        pytest.param(
+            "anthropic.claude-sonnet-5-6",
+            "bedrock",
+            [["sig-search"], ["sig-first"]],
+            id="route_that_never_runs_the_remote_mcp_step",
+        ),
+    ],
+)
+def test_a_stored_turn_that_offered_remote_mcp_replays_no_thinking_once_the_spend_log_cut_a_reasoning_item(
+    model: str, provider: str, replayed_blocks: list[list[str]]
+) -> None:
+    from litellm.proxy.spend_tracking.spend_tracking_utils import _sanitize_request_body_for_spend_logs_payload
+
+    search_blocks: Final = [{"type": "thinking", "thinking": "Search first.", "signature": "sig-search"}]
+    answer_blocks: Final = [
+        {"type": "thinking", "thinking": "Ask the wiki.", "signature": "sig-first"},
+        {"type": "thinking", "thinking": "Compare. " * 300, "signature": "sig-newest-" + "s" * 1500},
+    ]
+    stored_request: Final = _sanitize_request_body_for_spend_logs_payload(
+        {
+            "input": [
+                {"role": "user", "content": "Search, then read the wiki and compare."},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(search_blocks)},
+                {"type": "web_search_call", "id": "srvtoolu_1", "status": "completed", "action": {"type": "search", "query": "litellm"}},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Found it."}]},
+                {"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": json.dumps(answer_blocks)},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Compared."}]},
+                {"role": "user", "content": "What is 17 times 23?"},
+            ],
+            "tools": [_REMOTE_MCP_TOOL],
+        }
+    )
+
+    history: Final = ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
+        spend_log={"model": model, "custom_llm_provider": provider, "response": {}},
+        proxy_server_request_dict=stored_request,
+        chat_completion_message_history=[],
+    )
+
+    assert [
+        [block["signature"] for block in message["thinking_blocks"]]
+        for message in history
+        if message["role"] == "assistant" and message.get("thinking_blocks")
+    ] == replayed_blocks
+
+
+def test_a_stored_turn_keeps_its_hosted_search_result_once_the_spend_log_cut_another_reasoning_item() -> None:
+    from litellm.proxy.spend_tracking.spend_tracking_utils import _sanitize_request_body_for_spend_logs_payload
+    from litellm.responses.litellm_completion_transformation.reasoning_items import (
+        decode_late_hosted_tool_results,
+        decode_thinking_blocks,
+    )
+    from litellm.responses.litellm_completion_transformation.session_handler import (
+        _without_thinking_when_an_item_was_cut,
+    )
+
+    search_result: Final = {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []}
+    stored_request: Final = _sanitize_request_body_for_spend_logs_payload(
+        {
+            "input": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [],
+                    "encrypted_content": json.dumps(
+                        [{"type": "thinking", "thinking": "Search first.", "signature": "sig-search"}, search_result]
+                    ),
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_2",
+                    "summary": [],
+                    "encrypted_content": json.dumps(
+                        [{"type": "thinking", "thinking": "Compare. " * 300, "signature": "s" * 1500}]
+                    ),
+                },
+            ]
+        }
+    )
+
+    kept: Final = [
+        item.get("encrypted_content") for item in _without_thinking_when_an_item_was_cut(stored_request["input"])
+    ]
+
+    assert [(decode_thinking_blocks(content), list(decode_late_hosted_tool_results(content))) for content in kept] == [
+        (None, [search_result]),
+        (None, []),
+    ]

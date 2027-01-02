@@ -1306,7 +1306,7 @@ def test_redis_sync_get_cache_passes_precomputed_vector():
 
 
 @pytest.mark.asyncio
-async def test_redis_async_embedding_forwards_full_metadata(monkeypatch):
+async def test_redis_async_embedding_forwards_metadata_without_log_record_ids(monkeypatch):
     import types
 
     from litellm.caching.redis_semantic_cache import RedisSemanticCache
@@ -1324,13 +1324,22 @@ async def test_redis_async_embedding_forwards_full_metadata(monkeypatch):
 
     await cache._get_async_embedding(
         "hello",
-        metadata={"user_api_key": "sk-x", "user_api_key_team_id": "team-1"},
+        metadata={
+            "user_api_key": "sk-x",
+            "user_api_key_team_id": "team-1",
+            "trace_id": "trace-1",
+            "generation_id": "gen-1",
+            "run_id": "run-1",
+        },
     )
 
     md = router.aembedding.call_args.kwargs["metadata"]
     assert md["user_api_key"] == "sk-x"
     assert md["user_api_key_team_id"] == "team-1"  # FAILS today: team_id is dropped
     assert md["semantic-cache-embedding"] is True
+    assert md["trace_id"] == "trace-1"
+    assert "generation_id" not in md
+    assert "run_id" not in md
 
 
 LONG_PROMPT = " ".join(f"token{i}" for i in range(300))

@@ -116,6 +116,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.utils import get_utc_datetime
 from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 from tests._master_key import MASTER_KEY
 from tests._support.clock_loops import AutojumpClockLoop
 from pydantic import BaseModel
@@ -438,12 +439,20 @@ def test_session_tokens_are_header_safe_and_never_look_like_virtual_keys(valid_s
         assert ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(token) is not None
 
 
+def _configured_langfuse_pass_through() -> None:
+    return None
+
+
+setattr(_configured_langfuse_pass_through, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+
+
 @pytest.mark.asyncio
 async def test_session_token_survives_langfuse_basic_auth_parsing(valid_sso_user_defined_values):
     session_token = ExperimentalUIJWTToken.get_cli_jwt_auth_token(valid_sso_user_defined_values)
     basic_credentials = base64.b64encode(f"{session_token}:sk-lf-secret".encode()).decode()
     request = MagicMock()
     request.headers = {}
+    request.scope = {"type": "http", "endpoint": _configured_langfuse_pass_through}
 
     api_key = pass_through_key(
         request,
@@ -8005,6 +8014,8 @@ def _validation_cache():
     cache = MagicMock()
     cache.async_get_cache = AsyncMock(return_value=None)
     cache.async_set_cache = AsyncMock()
+    cache.lease = AsyncMock()
+    cache.async_set_leased = AsyncMock(return_value=True)
     return cache
 
 
@@ -8079,10 +8090,8 @@ async def test_resolve_end_user_matches_end_user_table(_validate_flag_on, monkey
         user_api_key_cache=cache,
     )
     assert result == "customer-123"
-    cache.async_set_cache.assert_awaited_once()
-    kwargs = cache.async_set_cache.await_args.kwargs
-    assert kwargs["key"] == AuthObject.end_user_validation("customer-123")
-    assert kwargs["value"] == "valid"
+    cache.lease.assert_awaited_once_with(AuthObject.end_user_validation("customer-123"))
+    cache.async_set_leased.assert_awaited_once_with(cache.lease.return_value, "valid", 300)
 
 
 @pytest.mark.asyncio
@@ -8163,9 +8172,7 @@ async def test_resolve_end_user_drops_codex_opaque_identifier(_validate_flag_on,
         user_api_key_cache=cache,
     )
     assert result is None
-    cache.async_set_cache.assert_awaited_once()
-    kwargs = cache.async_set_cache.await_args.kwargs
-    assert kwargs["value"] == "invalid"
+    cache.async_set_leased.assert_awaited_once_with(cache.lease.return_value, "invalid", 60)
 
 
 @pytest.mark.asyncio
@@ -11635,6 +11642,75 @@ def test_model_has_no_cost_mapping_resolves_model_group_alias():
     assert model_has_no_cost_mapping(model="unpriced-alias", llm_router=router) is True
 
 
+def _flagged_watsonx_router(model_name: str, model: str) -> "Router":
+    from litellm.router import Router
+
+    return Router(
+        model_list=[
+            {
+                "model_name": model_name,
+                "litellm_params": {"model": model, "api_key": "k", "use_in_pass_through": True, "project_id": "p-a"},
+            }
+        ]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_name", "model", "route", "request_body"),
+    [
+        pytest.param(
+            "watsonx/*",
+            "watsonx/*",
+            "/chat/completions",
+            {"model": "watsonx/*", "messages": [{"role": "user", "content": "hi"}]},
+            id="chat-route-sends-the-wildcard-name",
+        ),
+        pytest.param(
+            "watsonx/*",
+            "watsonx/*",
+            "/watsonx/ml/v1/text/generation",
+            {"model_id": "not-a-model/for-pricing-tests", "project_id": "p-a", "input": "hi"},
+            id="watsonx-route-names-a-served-model",
+        ),
+        pytest.param(
+            "internal/*",
+            "watsonx/not-a-model-for-pricing-tests",
+            "/watsonx/ml/v1/foundation_model_specs",
+            {"project_id": "p-a"},
+            id="watsonx-route-wildcard-name-serving-one-fixed-model",
+        ),
+    ],
+)
+async def test_common_checks_blocks_an_unpriced_wildcard_group_outside_a_watsonx_wildcard_pick(
+    monkeypatch, model_name, model, route, request_body
+):
+    monkeypatch.setattr(litellm, "block_requests_for_models_without_pricing", True)
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _run_common_checks(
+            model=None, llm_router=_flagged_watsonx_router(model_name, model), route=route, request_body=request_body
+        )
+
+    assert exc_info.value.type == ProxyErrorTypes.model_cost_map_missing
+
+
+@pytest.mark.asyncio
+async def test_common_checks_lets_a_watsonx_call_without_model_id_through_an_unpriced_wildcard_deployment(monkeypatch):
+    monkeypatch.setattr(litellm, "block_requests_for_models_without_pricing", True)
+
+    assert (
+        await _run_common_checks(
+            model=None,
+            llm_router=_flagged_watsonx_router("watsonx/*", "watsonx/*"),
+            route="/watsonx/ml/v1/foundation_model_specs",
+            request_body={"project_id": "p-a"},
+            valid_token=UserAPIKeyAuth(token="test-token", metadata={"allowed_passthrough_routes": ["/watsonx"]}),
+        )
+        is True
+    )
+
+
 def test_model_has_no_cost_mapping_no_model_or_router_is_false():
     from litellm.proxy.auth.auth_checks import model_has_no_cost_mapping
 
@@ -11733,14 +11809,22 @@ def test_model_has_no_cost_mapping_tiered_pricing_only_is_false():
 
 
 async def _run_common_checks(
-    model: str | None, llm_router: Optional["Router"], route: str = "/chat/completions"
+    model: str | None,
+    llm_router: Optional["Router"],
+    route: str = "/chat/completions",
+    request_body: Mapping[str, object] | None = None,
+    valid_token: UserAPIKeyAuth | None = None,
 ) -> bool:
     from fastapi import Request
 
     from litellm.proxy.auth.auth_checks import common_checks
 
     return await common_checks(
-        request_body={"model": model, "messages": [{"role": "user", "content": "hi"}]},
+        request_body=(
+            dict(request_body)
+            if request_body is not None
+            else {"model": model, "messages": [{"role": "user", "content": "hi"}]}
+        ),
         team_object=None,
         user_object=None,
         end_user_object=None,
@@ -11749,8 +11833,8 @@ async def _run_common_checks(
         route=route,
         llm_router=llm_router,
         proxy_logging_obj=MagicMock(),
-        valid_token=UserAPIKeyAuth(token="test-token"),
-        request=MagicMock(spec=Request),
+        valid_token=valid_token or UserAPIKeyAuth(token="test-token"),
+        request=MagicMock(spec=Request, scope={}),
     )
 
 
@@ -13817,3 +13901,37 @@ async def test_one_rows_skipped_email_does_not_hold_back_another_rows_fill() -> 
     third: Final = await _sign_in(table, claim_id="third", email="owner@example.com", cache=third_cache)
 
     assert third is not None and third.user_email == "owner@example.com"
+
+
+@pytest.mark.asyncio
+async def test_resolve_end_user_does_not_remember_unknown_when_the_id_is_registered_during_the_lookup(
+    _validate_flag_on, monkeypatch
+):
+    """A lookup that started before the customer was registered must not put "unknown" back after the
+    registration evicted it, or the new customer stays unbilled and unrestricted for another minute."""
+    from litellm.proxy.auth import auth_checks
+    from litellm.proxy.auth.auth_checks import resolve_and_validate_end_user_id
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    cache = UserApiKeyCache()
+    key = AuthObject.end_user_validation("customer-123")
+    registered = {"done": False}
+
+    async def _end_user_lookup(**_: object) -> object:
+        return MagicMock() if registered["done"] else None
+
+    async def _user_lookup_during_which_the_customer_is_registered(**_: object) -> None:
+        registered["done"] = True
+        await cache.async_delete_cache(key=key.key)
+
+    monkeypatch.setattr(auth_checks, "get_end_user_object", _end_user_lookup)
+    monkeypatch.setattr(auth_checks, "get_user_object", _user_lookup_during_which_the_customer_is_registered)
+
+    async def resolved() -> str | None:
+        return await resolve_and_validate_end_user_id(
+            raw_end_user_id="customer-123", prisma_client=MagicMock(), user_api_key_cache=cache
+        )
+
+    assert await resolved() is None
+    assert await cache.async_get_cache(key=key) is None
+    assert await resolved() == "customer-123"

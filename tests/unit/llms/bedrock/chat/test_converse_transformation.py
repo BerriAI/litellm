@@ -40,6 +40,7 @@ from litellm.llms.anthropic.chat.transformation import (
     NATIVE_OUTPUT_MAX_OPTIONAL_PARAMETERS,
     NATIVE_OUTPUT_MAX_UNION_PARAMETERS,
 )
+from litellm.llms.bedrock.application_inference_profile import remember_budget_thinking_rejection
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 from litellm.llms.bedrock.common_utils import BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES, BedrockError, BedrockModelInfo
@@ -7949,18 +7950,36 @@ def test_json_tool_is_forced_only_when_the_model_will_not_think(
     )
 
 
-def test_unforced_json_tool_keeps_the_schema_description_on_a_non_claude_model(set_native_structured_output):
-    model: Final = "us.meta.llama3-3-70b-instruct-v1:0"
+@pytest.mark.parametrize(
+    ("model", "request_params", "schema_description", "forced"),
+    [
+        ("us.meta.llama3-3-70b-instruct-v1:0", {}, "The capital of a country", False),
+        ("openai.gpt-oss-120b-1:0", {"reasoning_effort": "low"}, "The capital of a country", False),
+        ("openai.gpt-oss-120b-1:0", {"reasoning_effort": "low"}, None, False),
+        ("qwen.qwen3-32b-v1:0", {"reasoning_effort": "high"}, "The capital of a country", False),
+        ("openai.gpt-oss-120b-1:0", {}, "The capital of a country", True),
+        ("amazon.nova-pro-v1:0", {}, "The capital of a country", True),
+    ],
+    ids=[
+        "llama-cannot-force",
+        "gpt-oss-reasoning",
+        "gpt-oss-reasoning-no-schema-description",
+        "qwen-reasoning",
+        "gpt-oss-forced",
+        "nova-forced",
+    ],
+)
+def test_non_claude_json_tool_asks_to_be_called_only_when_it_is_unforced(
+    set_native_structured_output, model, request_params, schema_description, forced
+):
     set_native_structured_output(model, None)
     config: Final = AmazonConverseConfig()
+    json_schema: Final = (
+        {**CAPITAL_JSON_SCHEMA, "description": schema_description} if schema_description else CAPITAL_JSON_SCHEMA
+    )
 
     optional_params: Final = config.map_openai_params(
-        non_default_params={
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {**CAPITAL_JSON_SCHEMA, "description": "The capital of a country"},
-            }
-        },
+        non_default_params={"response_format": {"type": "json_schema", "json_schema": json_schema}, **request_params},
         optional_params={},
         model=model,
         drop_params=False,
@@ -7973,8 +7992,55 @@ def test_unforced_json_tool_keeps_the_schema_description_on_a_non_claude_model(s
         headers={},
     )
 
-    assert "toolChoice" not in request["toolConfig"]
-    assert [tool["toolSpec"]["description"] for tool in request["toolConfig"]["tools"]] == ["The capital of a country"]
+    assert (request["toolConfig"].get("toolChoice") == _JSON_TOOL_CHOICE) is forced
+    assert [tool["toolSpec"].get("description") for tool in request["toolConfig"]["tools"]] == [
+        schema_description
+        if forced
+        else " ".join(filter(None, (RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION, schema_description)))
+    ]
+
+
+@pytest.mark.parametrize(
+    ("request_params", "fronts_claude", "asks_to_be_called"),
+    [
+        ({}, False, False),
+        ({"reasoning_effort": "low"}, False, False),
+        ({"thinking": {"type": "enabled", "budget_tokens": 1024}}, True, True),
+    ],
+    ids=["unknown-model", "unknown-model-reasoning", "claude-profile-thinking"],
+)
+def test_json_tool_on_a_profile_arn_keeps_its_description_unless_it_fronts_unforced_claude(
+    request_params, fronts_claude, asks_to_be_called
+):
+    if fronts_claude:
+        remember_budget_thinking_rejection(_PROFILE_ARN)
+    config: Final = AmazonConverseConfig()
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {**CAPITAL_JSON_SCHEMA, "description": "The capital of a country"},
+            },
+            **request_params,
+        },
+        optional_params={},
+        model=_PROFILE_ARN,
+        drop_params=True,
+    )
+    request: Final = config._transform_request(
+        model=_PROFILE_ARN,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+    assert [tool["toolSpec"]["description"] for tool in request["toolConfig"]["tools"]] == [
+        f"{RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION} The capital of a country"
+        if asks_to_be_called
+        else "The capital of a country"
+    ]
 
 
 _FORCED_JSON_TOOL_CHOICE: Final = {"tool": {"name": "json_tool_call"}}

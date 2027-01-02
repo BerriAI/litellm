@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 import sys
+from collections.abc import Mapping
 from typing import Final
 
 import httpx
@@ -1035,6 +1036,66 @@ def test_azure_drop_params_cuts_part_breakpoints_down_to_what_azure_chat_accepts
     assert _azure_request_parts(config, model, litellm_params) == _TRIMMED_AZURE_PARTS
 
 
+def _azure_request_messages_for_cache_control_mark(
+    config: AzureOpenAIConfig, model: str, litellm_params: dict[str, object]
+) -> object:
+    return config.transform_request(
+        model=model,
+        messages=[
+            {
+                "role": "system",
+                "content": [{"type": "text", "text": "Stable prefix", "cache_control": {"type": "ephemeral"}}],
+            },
+            {"role": "user", "content": "Hello"},
+        ],
+        optional_params={},
+        litellm_params=litellm_params,
+        headers={},
+    )["messages"]
+
+
+@pytest.mark.parametrize("config", [AzureOpenAIConfig(), AzureOpenAIGPT5Config()])
+@pytest.mark.parametrize(
+    "model, litellm_params",
+    [
+        ("unit-breakpoint-reader", {}),
+        ("unit-breakpoint-reader", {"drop_params": True}),
+        ("my-azure-alias", {"base_model": "azure/unit-breakpoint-reader"}),
+        ("my-azure-alias", {"model_info": {"supports_prompt_cache_breakpoint": True}}),
+    ],
+    ids=("deployment-name", "deployment-name-drop-params", "litellm-params-base-model", "model-info-declares-support"),
+)
+def test_azure_sends_cache_control_as_prompt_cache_breakpoint_to_a_deployment_that_reads_breakpoints(
+    registered_azure_breakpoint_reader: None,
+    config: AzureOpenAIConfig,
+    model: str,
+    litellm_params: dict[str, object],
+) -> None:
+    assert _azure_request_messages_for_cache_control_mark(config, model, litellm_params) == [
+        {
+            "role": "system",
+            "content": [{"type": "text", "text": "Stable prefix", "prompt_cache_breakpoint": {"mode": "explicit"}}],
+        },
+        {"role": "user", "content": "Hello"},
+    ]
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    "model", ["unit-breakpoint-ignorer", "my-azure-alias", "gpt-35-turbo", "gpt-41-mini", "gpt-5-10", "gpt-5-50-ptu"]
+)
+def test_azure_keeps_cache_control_as_written_for_a_deployment_not_known_to_read_breakpoints(
+    registered_azure_breakpoint_reader: None, model: str, drop_params: bool
+) -> None:
+    assert _azure_request_messages_for_cache_control_mark(AzureOpenAIConfig(), model, {"drop_params": drop_params}) == [
+        {
+            "role": "system",
+            "content": [{"type": "text", "text": "Stable prefix", "cache_control": {"type": "ephemeral"}}],
+        },
+        {"role": "user", "content": "Hello"},
+    ]
+
+
 @pytest.mark.parametrize("litellm_params", [{}, {"drop_params": False}], ids=("no-drop-params", "drop-params-false"))
 def test_azure_sends_part_breakpoints_as_written_without_drop_params(
     registered_azure_breakpoint_reader: None, litellm_params: dict[str, object]
@@ -1147,3 +1208,75 @@ def test_azure_gets_replayed_thinking_blocks_without_text_offset() -> None:
     sent: Final = assistant_turn_sent_upstream("azure/claude", api_version="2024-10-21")
 
     assert sent == {**TURN, "thinking_blocks": [FIRST, SECOND]}
+
+
+_DESCRIBED_REF_SCHEMA: Final = {
+    "type": "object",
+    "properties": {"address": {"$ref": "#/$defs/Address", "description": "Head office"}},
+    "$defs": {"Address": {"type": "object", "properties": {"city": {"type": "string"}}}},
+}
+
+
+def _strict_described_ref_params() -> dict[str, object]:
+    return {
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "company", "strict": True, "schema": copy.deepcopy(_DESCRIBED_REF_SCHEMA)},
+        }
+    }
+
+
+def _sent_address_schema(request: Mapping[str, object]) -> object:
+    node: object = request
+    for key in ("response_format", "json_schema", "schema", "properties", "address"):
+        assert isinstance(node, Mapping)
+        node = node[key]
+    return node
+
+
+@pytest.mark.parametrize("config", [AzureOpenAIConfig(), AzureOpenAIGPT5Config()])
+def test_azure_moves_a_strict_described_ref_under_any_of(config: AzureOpenAIConfig) -> None:
+    request: Final = config.transform_request(
+        model="gpt-5",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=_strict_described_ref_params(),
+        litellm_params={"custom_llm_provider": "azure"},
+        headers={},
+    )
+
+    assert _sent_address_schema(request) == {"anyOf": [{"$ref": "#/$defs/Address"}], "description": "Head office"}
+
+
+@pytest.mark.parametrize(
+    "model, litellm_params, expected",
+    [
+        (
+            "my-deployment",
+            {"base_model": "azure/gpt-4o"},
+            {"anyOf": [{"$ref": "#/$defs/Address"}], "description": "Head office"},
+        ),
+        ("DeepSeek-V3.2", {}, {"$ref": "#/$defs/Address", "description": "Head office"}),
+        ("my-deployment", {}, {"$ref": "#/$defs/Address", "description": "Head office"}),
+        ("gpt-4o", {"base_model": "DeepSeek-V3.2"}, {"$ref": "#/$defs/Address", "description": "Head office"}),
+        ("gpt-4o", {"base_model": "azure/o3-mini"}, {"$ref": "#/$defs/Address", "description": "Head office"}),
+    ],
+    ids=(
+        "base-model-names-openai",
+        "other-model",
+        "unknown-deployment",
+        "base-model-names-other-model",
+        "base-model-names-o-series",
+    ),
+)
+def test_azure_moves_a_strict_described_ref_only_for_a_deployment_known_to_serve_an_openai_model(
+    model: str, litellm_params: dict[str, object], expected: dict[str, object]
+) -> None:
+    request: Final = AzureOpenAIConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=_strict_described_ref_params(),
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert _sent_address_schema(request) == expected

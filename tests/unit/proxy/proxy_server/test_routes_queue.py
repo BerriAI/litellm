@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AbstractContextManager
 from datetime import datetime, timezone
@@ -167,6 +168,27 @@ def test_a_queued_call_records_the_provider_credential_fields_the_caller_sent(
     assert response.status_code == 200, response.text
     recorded: Final = patched_queue.schedule_acompletion.call_args.kwargs["proxy_server_request"]
     assert recorded["caller_credential_fields"] == expected
+
+
+def test_a_queued_call_logs_the_provider_key_in_user_config_masked(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_queue: MagicMock,
+) -> None:
+    caller_key: Final = f"caller-provider-key-{uuid.uuid4().hex}"
+    user_config: Final = {
+        "model_list": [
+            {"model_name": "my-own-openai", "litellm_params": {"model": "openai/gpt-6-luna", "api_key": caller_key}}
+        ]
+    }
+    payload: Final = {"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}], "user_config": user_config}
+    with auth_as():
+        response: Final = client.post("/queue/chat/completions", json=payload)
+    assert response.status_code == 200, response.text
+    queued: Final = patched_queue.schedule_acompletion.call_args.kwargs
+    logged_body: Final = queued["proxy_server_request"]["body"]
+    assert caller_key not in json.dumps(logged_body, default=str)
+    assert logged_body["user_config"]["model_list"][0]["litellm_params"]["model"] == "openai/gpt-6-luna"
 
 
 def test_queue_chat_completions_no_router_error(client, auth_as, queue_no_router):

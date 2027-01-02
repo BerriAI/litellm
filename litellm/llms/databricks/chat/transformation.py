@@ -654,6 +654,15 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
     ) -> Mapping[str, object]:
         return extra_body
 
+    def merge_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        request: Mapping[str, object],
+        model: str,
+        litellm_params: Mapping[str, object],
+    ) -> dict[str, object]:  # mutable-ok: the merged body is the dict the HTTP handler signs and sends
+        return {**request, **extra_body}
+
     def get_supported_openai_params(self, model: str | None = None) -> list[str]:
         return [
             "stream",

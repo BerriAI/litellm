@@ -889,6 +889,28 @@ async def test_update_daily_spend_sorting():
 
 
 @pytest.mark.asyncio
+async def test_update_daily_spend_writes_rows_that_differ_only_by_a_provider_queued_as_a_number():
+    prisma_client = _RecordingPrisma()
+    daily_spend_transactions = {
+        "text-provider": _daily_txn(),
+        "number-provider": {**_daily_txn(), "custom_llm_provider": 123},
+    }
+
+    await DBSpendUpdateWriter._update_daily_spend(
+        n_retry_times=0,
+        prisma_client=prisma_client,
+        proxy_logging_obj=MagicMock(),
+        daily_spend_transactions=daily_spend_transactions,
+        entity_type="user",
+        entity_id_field="user_id",
+    )
+
+    assert len(prisma_client.db.statements) == 1
+    assert sorted(map(str, _row_values(prisma_client.db.statements[0], "custom_llm_provider"))) == ["123", "openai"]
+    assert daily_spend_transactions == {}
+
+
+@pytest.mark.asyncio
 async def test_update_daily_spend_drains_all_batches_over_batch_size():
     """
     Regression for #30281: >BATCH_SIZE (100) unique entities in one flush must all

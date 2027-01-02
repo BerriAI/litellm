@@ -56,7 +56,10 @@ OPERATOR_SECRET: Final = "operator-static-secret"
 OPERATOR_PROJECT: Final = "operator-project"
 CALLER_PROJECT: Final = "rejected-caller-project"
 REJECTED_PROFILE: Final = "rejected-caller-profile"
+UNDEFINED_PROFILE: Final = "undefined-caller-profile"
+UNDEFINED_OPERATOR_PROFILE: Final = "undefined-operator-profile"
 AWS_REGION: Final = "us-east-1"
+DOCUMENT: Final[JsonValue] = {"type": "image_url", "image_url": "data:image/png;base64,iVBORw0KGgo="}
 OPT_IN_FIELDS: Final = frozenset(
     {
         "api_key",
@@ -66,6 +69,7 @@ OPT_IN_FIELDS: Final = frozenset(
         "aws_secret_access_key",
         "aws_session_token",
         "aws_region_name",
+        "aws_bedrock_project_id",
         "vertex_credentials",
     }
 )
@@ -87,6 +91,7 @@ class Backend(Enum):
     AZURE = "azure"
     BEDROCK = "bedrock"
     VERTEX = "vertex"
+    TEXTRACT = "textract"
 
 
 def _json_reply(status: int, payload: Mapping[str, JsonValue], headers: Mapping[str, str] | None = None) -> Reply:
@@ -193,8 +198,17 @@ def _vertex(request: Request) -> Reply:
     )
 
 
+def _textract() -> Reply:
+    return _json_reply(
+        200,
+        {"DocumentMetadata": {"Pages": 1}, "Blocks": [{"BlockType": "LINE", "Id": "line", "Page": 1, "Text": SERVED}]},
+    )
+
+
 def scripted_provider(request: Request) -> Reply:
     path: Final = urlsplit(request.target).path
+    if request.headers.get("x-amz-target", "").startswith("Textract."):
+        return _textract()
     if path == "/_oauth/token":
         return _token_reply(request)
     if path.startswith("/model/"):
@@ -250,6 +264,15 @@ class Rig:
                     "vertex_location": "us-central1",
                     "vertex_credentials": self.operator_vertex_credentials,
                 }
+            case Backend.TEXTRACT:
+                return {
+                    "model": "aws_textract/detect-document-text",
+                    "api_base": self.wire.url,
+                    "api_key": None,
+                    "aws_access_key_id": OPERATOR_ACCESS_KEY,
+                    "aws_secret_access_key": OPERATOR_SECRET,
+                    "aws_region_name": AWS_REGION,
+                }
             case _:
                 assert_never(backend)
 
@@ -286,6 +309,9 @@ class Rig:
             params=query,
         )
 
+    def ocr(self, model: str, key: str, **fields: JsonValue) -> httpx.Response:
+        return self.gateway.request("POST", "/v1/ocr", {"model": model, "document": DOCUMENT, **fields}, key=key)
+
     def stream(self, endpoint: Endpoint, model: str, key: str, prompt: str, **fields: JsonValue) -> httpx.Response:
         messages: Final[list[JsonValue]] = [{"role": "user", "content": prompt}]
         match endpoint:
@@ -313,6 +339,11 @@ class Rig:
 def assert_served(response: httpx.Response) -> None:
     assert response.status_code == 200, response.text
     assert response.json()["choices"][0]["message"]["content"] == SERVED, response.text
+
+
+def assert_ocr_served(response: httpx.Response) -> None:
+    assert response.status_code == 200, response.text
+    assert response.json()["pages"][0]["markdown"] == SERVED, response.text
 
 
 def assert_stream_failed(response: httpx.Response, status: int) -> None:
@@ -502,6 +533,51 @@ def test_one_callers_rejected_credential_leaves_the_deployment_serving_other_cal
     """regression: with general_settings.allow_client_side_credentials on, a caller's own bad credential fails only
     that caller, and the next other caller is served instead of getting 429 from a cooled down deployment."""
     _assert_one_callers_rejection_leaves_the_deployment_serving(proxy_wide_rig, case)
+
+
+def _assert_a_callers_undefined_aws_profile_leaves_textract_serving(rig: Rig) -> None:
+    fields: Final[Mapping[str, JsonValue]] = {"aws_profile_name": UNDEFINED_PROFILE}
+    with rig.gateway.scenario() as scenario:
+        model: Final = rig.deployment(scenario, Backend.TEXTRACT, fields)
+        other_caller: Final = scenario.key()
+        assert_ocr_served(rig.ocr(model, other_caller))
+        rejected: Final = rig.ocr(model, scenario.key(), **fields)
+        assert rejected.status_code == 401, rejected.text
+        assert UNDEFINED_PROFILE in rejected.text, rejected.text
+        assert_ocr_served(rig.ocr(model, other_caller))
+
+
+def test_one_callers_undefined_aws_profile_leaves_textract_ocr_serving_other_callers(rig: Rig) -> None:
+    """regression: a caller's mistyped aws_profile_name on a Textract deployment that lets callers send one gets a 401,
+    and the next other caller's OCR is served instead of getting 429 from a cooled down deployment."""
+    _assert_a_callers_undefined_aws_profile_leaves_textract_serving(rig)
+
+
+def test_one_callers_undefined_aws_profile_leaves_textract_ocr_serving_other_callers_with_proxy_wide_opt_in(
+    proxy_wide_rig: Rig,
+) -> None:
+    """regression: the same with general_settings.allow_client_side_credentials on."""
+    _assert_a_callers_undefined_aws_profile_leaves_textract_serving(proxy_wide_rig)
+
+
+@pytest.mark.parametrize(
+    "sent",
+    ({}, {"aws_profile_name": UNDEFINED_OPERATOR_PROFILE}, {"aws_bedrock_project_id": "caller-project"}),
+    ids=("plain-caller", "caller-resends-it", "caller-sends-a-field-textract-ignores"),
+)
+def test_a_textract_deployments_own_undefined_profile_still_cools_it_down(
+    rig: Rig, sent: Mapping[str, JsonValue]
+) -> None:
+    """guard: when the deployment's own aws_profile_name is undefined, the next caller gets 429, whether the failing
+    request sent no AWS field, repeated that same profile, or sent a field Textract does not read."""
+    fields: Final[Mapping[str, JsonValue]] = {"aws_profile_name": UNDEFINED_OPERATOR_PROFILE}
+    with rig.gateway.scenario() as scenario:
+        model: Final = rig.deployment(
+            scenario, Backend.TEXTRACT, {**fields, **sent}, aws_access_key_id=None, aws_secret_access_key=None, **fields
+        )
+        first: Final = rig.ocr(model, scenario.key(), **sent)
+        assert first.status_code == 401, first.text
+        assert_cooled_down(rig.ocr(model, scenario.key()))
 
 
 @pytest.mark.parametrize("rejection", DEPLOYMENT_REJECTIONS)

@@ -7,6 +7,7 @@ This is a Proxy
 """
 
 import asyncio
+import copy
 import datetime
 import hashlib
 import itertools
@@ -100,6 +101,7 @@ from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_age
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 from litellm.proxy.common_utils.user_api_key_cache import get_management_object_ttl
+from litellm.proxy.guardrails.latency_added import CallBeside
 from litellm.proxy.management_endpoints.sso.id_jag_assertion_capture import (
     id_jag_assertion_capture_gap_at_startup,
 )
@@ -1605,9 +1607,11 @@ def _server_key_occupies_authorization(server: MCPServer) -> bool:
     return isinstance(spec.config, ApiKeyConfig) and spec.config.header_name.lower() == "authorization"
 
 
-def _unavailable_tool(name: str, server: MCPServer) -> BlockedTool:
+def _unavailable_tool(name: str, server: MCPServer, definitions: tuple[MCPTool, ...] = ()) -> BlockedTool:
     return BlockedTool(
-        name=name, reason=f"Tool {name} is unavailable after MCP guardrail checks for server {server.name}."
+        name=name,
+        reason=f"Tool {name} is unavailable after MCP guardrail checks for server {server.name}.",
+        definitions=definitions,
     )
 
 
@@ -7194,7 +7198,7 @@ class MCPServerManager:
             litellm_logging_obj=litellm_logging_obj,
         )
         if not scan.served or scan.blocked:
-            return _unavailable_tool(name, server)
+            return _unavailable_tool(name, server, selected)
         return scan.served[0]
 
     async def _tool_for_hooks(
@@ -7439,25 +7443,23 @@ class MCPServerManager:
                 proxy_logging_obj=proxy_logging_obj,
                 guardrail_auth=checked_auth,
                 guardrail_context=guardrail_context,
-                litellm_logging_obj=litellm_logging_obj,
+                litellm_logging_obj=litellm_logging_obj if guarded_by_metadata() else None,
                 register_tool_names=register_tool_names,
             )
 
         checked_tool: Final = await self._tool_for_hooks(
             name, server, saved_tool, listed_caller, guarded, guarded_by_metadata, fetch
         )
-        match checked_tool:
-            case BlockedTool():
-                raise HTTPException(status_code=403, detail={"error": checked_tool.reason})
-            case MCPTool() | None:
-                pass
-            case _:
-                assert_never(checked_tool)
+        refused: Final = checked_tool.definitions if isinstance(checked_tool, BlockedTool) else ()
+        if isinstance(checked_tool, BlockedTool) and (not refused or guarded_by_metadata()):
+            raise HTTPException(status_code=403, detail={"error": checked_tool.reason})
+        definition: Final = checked_tool.definitions[0] if isinstance(checked_tool, BlockedTool) else checked_tool
+        sent_arguments: Final = copy.deepcopy(arguments) if refused else arguments
         synthetic_llm_data: Final = {
             **initial_data,
             **(
-                {"mcp_tool_description": checked_tool.description, "mcp_input_schema": checked_tool.input_schema}
-                if checked_tool is not None
+                {"mcp_tool_description": definition.description, "mcp_input_schema": definition.input_schema}
+                if definition is not None
                 else {}
             ),
             "litellm_logging_obj": litellm_logging_obj,
@@ -7471,6 +7473,18 @@ class MCPServerManager:
                 data=synthetic_llm_data,
                 call_type=CallTypes.call_mcp_tool.value,
             )
+            rescan: Final = await scan_tool_descriptions(
+                refused,
+                server,
+                proxy_logging_obj,
+                checked_auth,
+                raw_headers,
+                guardrail_context=guardrail_context,
+                litellm_logging_obj=litellm_logging_obj,
+                arguments=sent_arguments,
+            )
+            if rescan.blocked:
+                raise HTTPException(status_code=403, detail={"error": _unavailable_tool(name, server).reason})
             await proxy_logging_obj.enforce_mcp_server_rate_limits(checked_auth, server)
             if modified_data:
                 # Convert response back to MCP format and apply modifications
@@ -7510,6 +7524,7 @@ class MCPServerManager:
         server_guardrails: tuple[str, ...],
         litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
         guardrail_context: Mapping[str, object] | None = None,
+        call_beside: CallBeside | None = None,
     ) -> "asyncio.Task[Mapping[str, object] | None]":
         """Create and return a during hook task for MCP tool calls.
 
@@ -7551,9 +7566,13 @@ class MCPServerManager:
                     call_type=CallTypes.call_mcp_tool.value,
                 )
             finally:
+                if call_beside is not None:
+                    call_beside.record_latency_added()
                 _record_mcp_guardrail_evaluations(synthetic_llm_data, litellm_logging_obj)
 
-        return asyncio.create_task(_run_during_call_hook())
+        if call_beside is None:
+            return asyncio.create_task(_run_during_call_hook())
+        return call_beside.start_during(_run_during_call_hook())
 
     def _get_call_semaphore(self, mcp_server: MCPServer) -> asyncio.Semaphore | None:
         limit: Final = mcp_server.max_concurrent_requests
@@ -7763,6 +7782,7 @@ class MCPServerManager:
         allow_input_required: bool = False,
         input_responses: InputResponses | None = None,
         request_state: str | None = None,
+        call_beside: CallBeside | None = None,
     ) -> CallToolResult | InputRequiredResult:
         """
         Call a regular MCP tool using the MCP client.
@@ -8026,6 +8046,8 @@ class MCPServerManager:
             tool_call_coro = _call_tool_via_client(client, call_tool_params)
 
         tasks.append(asyncio.create_task(tool_call_coro))
+        if call_beside is not None:
+            call_beside.watch(tasks[-1])
 
         _timeout: Final = mcp_server.timeout if mcp_server.timeout is not None else MCP_CLIENT_TIMEOUT
         try:
@@ -8421,6 +8443,7 @@ class MCPServerManager:
         await verify_profile_token(mcp_server, user_api_key_auth)
 
         # Prepare tasks for during hooks
+        call_beside: Final = CallBeside()
         tasks: Final = []
         if proxy_logging_obj:
             during_hook_task: Final = self._create_during_hook_task(
@@ -8433,6 +8456,7 @@ class MCPServerManager:
                 litellm_logging_obj=litellm_logging_obj,
                 guardrail_context=guardrail_context,
                 server_guardrails=tuple(mcp_server.guardrails or ()),
+                call_beside=call_beside,
             )
             tasks.append(during_hook_task)
 
@@ -8503,7 +8527,7 @@ class MCPServerManager:
                     request_extra_headers.reset(extra_token)
                     request_resolved_auth_headers.reset(resolved_token)
 
-            tasks.append(asyncio.create_task(_call_openapi_via_handler()))
+            tasks.append(call_beside.watch(asyncio.create_task(_call_openapi_via_handler())))
         else:
             return await self._call_regular_mcp_tool(
                 mcp_server=mcp_server,
@@ -8522,6 +8546,7 @@ class MCPServerManager:
                 allow_input_required=wire_compat is WireCompat.MODERN,
                 input_responses=input_responses,
                 request_state=request_state,
+                call_beside=call_beside,
             )
 
         return await self._gather_openapi_tool_tasks(tasks, proxy_logging_obj)

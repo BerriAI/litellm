@@ -10,6 +10,7 @@ import socket
 import ssl
 import struct
 import threading
+import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -778,6 +779,32 @@ def test_upstream_failure_masks_the_key_the_call_sent(credentials: Mapping[str, 
     assert _SENT_KEY not in str(mapped)
     assert "[REDACTED_API_KEY]" in str(mapped)
     assert dict(_get_response_headers(mapped) or {})["content-length"] == str(len(body.encode()))
+
+
+def test_upstream_failure_redacts_an_aws_signing_echo_when_sent_header_values_name_its_lines() -> None:
+    session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+    canonical_request: Final = (
+        "'POST\\n/model/m/invoke\\n\\nhost:bedrock-runtime.us-west-2.amazonaws.com\\nx-amz-date:20261230T000000Z"
+        f"\\nx-amz-security-token:{session_token}\\n\\nhost;x-amz-date;x-amz-security-token\\n{'a' * 64}'"
+    )
+    body: Final = (
+        '{"message":"The request signature we calculated does not match the signature you provided.'
+        f'\\n\\nThe Canonical String for this request should have been\\n{canonical_request}\\n"}}'
+    )
+    upstream: Final = ValueError(403, body)
+    upstream.headers = [("content-type", "application/json")]  # pyright: ignore[reportAttributeAccessIssue]  # set by the native host
+
+    mapped: Final = messages_host.map_failure(
+        upstream,
+        {
+            "model": "bedrock/us.anthropic.claude-sonnet-5-6",
+            "extra_headers": {"x-api-key": "x-amz-security-token", "api-key": "x-amz-date"},
+        },
+        "bedrock",
+    )
+
+    assert "The request signature we calculated does not match" in str(mapped)
+    assert session_token not in str(mapped)
 
 
 @pytest.mark.parametrize("status", [200, 500])
@@ -3284,6 +3311,31 @@ def test_a_bedrock_upstream_status_maps_to_the_bedrock_exception_python_raises(
     assert mapped.status_code == status  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # the public error's status
     assert mapped.llm_provider == "bedrock"  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # the public error's provider
     assert mapped.model == _BEDROCK_INVOKE  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # the public error's model
+
+
+def test_a_bedrock_signing_rejection_leaves_no_session_token_on_the_mapped_error_chain() -> None:
+    session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+    canonical_request: Final = (
+        "'POST\n/model/m/invoke\n\nhost:bedrock-runtime.us-east-1.amazonaws.com\nx-amz-date:20261228T000000Z"
+        f"\nx-amz-security-token:{session_token}\n\nhost;x-amz-date;x-amz-security-token\n{'a' * 64}'"
+    )
+    body: Final = json.dumps(
+        {
+            "message": "The request signature we calculated does not match the signature you provided."
+            f"\n\nThe Canonical String for this request should have been\n{canonical_request}\n"
+        }
+    )
+    request: Final[dict[str, object]] = {"model": _BEDROCK_INVOKE, "messages": [], **_AWS}
+    upstream: Final = ValueError(403, body)
+    upstream.headers = [("content-type", "application/json"), ("x-amzn-requestid", "req-1")]  # pyright: ignore[reportAttributeAccessIssue]  # set by the native host
+
+    mapped: Final = messages_host.map_failure(upstream, request, messages_host.failure_provider(request))
+
+    logged_traceback: Final = "".join(traceback.format_exception(mapped))
+    assert type(mapped) is litellm.PermissionDeniedError
+    assert "The request signature we calculated does not match" in str(mapped)
+    assert session_token not in logged_traceback
+    assert "x-amz-security-token" not in logged_traceback
 
 
 def _ssl_configuration(_ssl_verify: object) -> str:

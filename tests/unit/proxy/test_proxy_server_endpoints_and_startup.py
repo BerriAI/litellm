@@ -79,6 +79,7 @@ from litellm.redis.stores.rate_limits import RateLimitScope, RateLimitStore
 from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.rust_bridge import _rust
 from litellm.rust_bridge._rust import RedisStoreError
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.conftest import start_as_fips_build
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
@@ -828,6 +829,71 @@ def test_sso_key_generate_without_sso_keeps_the_cookie_of_a_live_session_key_own
     assert response.headers["location"].endswith("/ui/login")
     set_cookies: Final = response.headers.get_list("set-cookie")
     assert [cookie.split("=")[0] for cookie in set_cookies] == ["litellm_cp_return_to"], set_cookies
+
+
+_IDP_AUTHORIZE: Final = "https://idp.example.com/authorize"
+
+
+def _with_generic_sso(monkeypatch):
+    _without_sso(monkeypatch)
+    monkeypatch.setenv("GENERIC_CLIENT_ID", "test-client")
+    monkeypatch.setenv("GENERIC_CLIENT_SECRET", "test-secret")
+    monkeypatch.setenv("GENERIC_AUTHORIZATION_ENDPOINT", _IDP_AUTHORIZE)
+    monkeypatch.setenv("GENERIC_TOKEN_ENDPOINT", "https://idp.example.com/token")
+    monkeypatch.setenv("GENERIC_USERINFO_ENDPOINT", "https://idp.example.com/userinfo")
+
+
+def _sso_key_generate(client, *, session: str | None, return_to: str | None):
+    client.cookies.clear()
+    response: Final = client.get(
+        "/sso/key/generate",
+        params={} if return_to is None else {"return_to": return_to},
+        headers={} if session is None else {"cookie": f"token={session}"},
+        follow_redirects=False,
+    )
+    client.cookies.clear()
+    return response
+
+
+def test_sso_key_generate_with_sso_resumes_a_signed_in_browser_without_an_identity_provider_round_trip(
+    client_no_auth, monkeypatch
+):
+    _with_generic_sso(monkeypatch)
+    session: Final = _dashboard_session_cookie(monkeypatch, _stored_session_key(monkeypatch, _LIVE))
+
+    response: Final = _sso_key_generate(client_no_auth, session=session, return_to="/mcp/authorize?client_id=abc")
+
+    assert response.status_code == 303
+    assert response.headers["location"].endswith("/login/resume")
+    set_cookies: Final = response.headers.get_list("set-cookie")
+    assert [cookie.split("=")[0] for cookie in set_cookies] == ["litellm_cp_return_to"], set_cookies
+
+
+@pytest.mark.parametrize(
+    "session_state, return_to",
+    [
+        pytest.param("none", "/mcp/authorize?client_id=abc", id="no_session"),
+        pytest.param("expired", "/mcp/authorize?client_id=abc", id="expired_session_key"),
+        pytest.param("deleted", "/mcp/authorize?client_id=abc", id="deleted_session_key"),
+        pytest.param("other_user", "/mcp/authorize?client_id=abc", id="session_key_owned_by_another_user"),
+        pytest.param("live", None, id="live_session_without_return_to"),
+    ],
+)
+def test_sso_key_generate_with_sso_still_signs_in_at_the_identity_provider(
+    client_no_auth, monkeypatch, session_state, return_to
+):
+    _with_generic_sso(monkeypatch)
+    session_key: Final = _stored_session_key(
+        monkeypatch,
+        {"expired": _EXPIRED, "deleted": None}.get(session_state, _LIVE),
+        key_user_id="proxy-admin-id" if session_state == "other_user" else "u-1",
+    )
+    session: Final = None if session_state == "none" else _dashboard_session_cookie(monkeypatch, session_key)
+
+    response: Final = _sso_key_generate(client_no_auth, session=session, return_to=return_to)
+
+    assert response.status_code in (302, 303, 307)
+    assert response.headers["location"].startswith(_IDP_AUTHORIZE)
 
 
 def test_restructure_ui_html_files_handles_nested_routes(tmp_path):
@@ -9127,6 +9193,13 @@ async def test_update_general_settings_apply_user_budget_to_team_keys_yaml_wins(
         assert ps.general_settings["apply_user_budget_to_team_keys"] is True
 
 
+def _configured_pass_through_handler() -> None:
+    return None
+
+
+setattr(_configured_pass_through_handler, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+
+
 @pytest.mark.asyncio
 async def test_update_general_settings_keeps_yaml_pass_through_endpoints_next_to_db_ones():
     """user_api_key_auth honours ``auth: false`` only for entries it finds in
@@ -9144,6 +9217,7 @@ async def test_update_general_settings_keeps_yaml_pass_through_endpoints_next_to
         request.url.path = path
         request.headers = {}
         request.query_params = {}
+        request.scope = {"type": "http", "endpoint": _configured_pass_through_handler}
         return request
 
     settings: Final = patch(
@@ -9200,6 +9274,7 @@ async def test_update_general_settings_db_pass_through_endpoint_overrides_yaml_e
     request.method = "POST"
     request.headers = {}
     request.query_params = {}
+    request.scope = {"type": "http", "method": "POST", "endpoint": _configured_pass_through_handler}
 
     settings: Final = patch(
         "litellm.proxy.proxy_server.general_settings", {"pass_through_endpoints": [yaml_endpoint]}

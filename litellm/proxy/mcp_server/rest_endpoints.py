@@ -1308,10 +1308,12 @@ if MCP_AVAILABLE:
                         return (), classify_list_exception(e)
                     return tools_result, ServerListOk(tool_count=len(tools_result))
 
+                from litellm.proxy.mcp_server.artifact_tools import is_hidden_builtin_artifacts
+
                 registered_servers: Final = tuple(
                     server
                     for server in map(global_mcp_server_manager.get_mcp_server_by_id, allowed_server_ids)
-                    if server is not None
+                    if server is not None and not is_hidden_builtin_artifacts(server)
                 )
                 resolutions: Final = await resolve_effective_servers(
                     registered_servers, user_api_key_dict, preflight_token=False

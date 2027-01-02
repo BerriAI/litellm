@@ -91,7 +91,9 @@ That's it! The provider will be automatically loaded and available.
     // reach a chat model with no built-in cost map row unless
     // supports_function_calling is false here. To drop them for one model, set
     // model_info: {supports_function_calling: false} on its deployment, which
-    // covers every deployment of that model. To drop them for one deployment
+    // covers every deployment of that model. On a wildcard deployment
+    // (model: <provider>/*) it covers every such model the wildcard matches. To
+    // drop them for one deployment
     // only, set additional_drop_params: ["tools", "tool_choice",
     // "parallel_tool_calls", "functions", "function_call"] in its
     // litellm_params, though model info still reports tool support. A provider

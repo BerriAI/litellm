@@ -311,6 +311,7 @@ class LiteLLM:
     # The model string litellm actually sent to the provider (the deployment's
     # ``litellm_params.model``), distinct from the user-facing ``gen_ai.request.model``.
     PROVIDER_MODEL: Final = "litellm.provider.model"
+    MODEL_GROUP: Final = "litellm.model_group"
     REQUEST_STREAMING: Final = "litellm.request.streaming"
     REQUEST_ROUTE: Final = "litellm.request.route"
     # Which litellm feature made this LLM call when it is not the caller's own

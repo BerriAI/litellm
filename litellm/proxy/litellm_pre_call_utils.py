@@ -3,6 +3,7 @@ import copy
 import hashlib
 import itertools
 import json
+import os
 import re
 import secrets
 import time
@@ -20,7 +21,7 @@ from typing import (
     TypeAlias,
     cast,  # noqa: TID251  # narrows untyped deployment and credential payloads
 )
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
 from weakref import WeakSet
 
 from fastapi import HTTPException, Request, status
@@ -41,6 +42,7 @@ from litellm.constants import (
     CLIENT_OUTPUT_CEILING_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
+    DEFAULT_MAX_RECURSE_DEPTH,
     EXACT_CACHE_NO_PARTITION,
     EXACT_CACHE_PARTITION_METADATA_KEY,
     GOOGLE_DECISIONS_REQUEST_KWARG,
@@ -106,7 +108,8 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, redacts_no_log_request
-from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
+from litellm.litellm_core_utils.safe_json_loads import safe_json_loads, safe_json_loads_value
+from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, mask_credentials_in_payload
 from litellm.litellm_core_utils.url_utils import (
     is_url_destination_allowed_by_host,
     provider_url_destination_candidates,
@@ -350,6 +353,32 @@ def _trace_id_from_otel_span(span: "OtelSpan | None") -> str | None:
     return format(trace_id, "032x")
 
 
+def _ignored_caller_trace_id(span: "OtelSpan | None") -> str | None:
+    """The caller's trace id the request's server span did not continue because the proxy ignores context
+    propagation, so LiteLLM's trace id still follows the caller."""
+    if str_to_bool(os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION")) is not True:
+        return None
+    try:
+        from litellm.integrations.otel.plumbing.named_trace import ignored_caller_trace_id
+    except ImportError:
+        return None
+    trace_id: Final = ignored_caller_trace_id(span)
+    return None if trace_id is None else format(trace_id, "032x")
+
+
+def _caller_trace_id_in_tracestate(headers: Mapping[str, object]) -> str | None:
+    """The trace id of the original caller that a proxy ignoring context propagation wrote into the ``tracestate``
+    of a call it sent upstream, when that upstream calls the proxy back with it."""
+    tracestate: Final = headers.get("tracestate")
+    if not isinstance(tracestate, str) or str_to_bool(os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION")) is not True:
+        return None
+    try:
+        from litellm.integrations.otel.model.config import caller_trace_id_in_tracestate, ignores_context_propagation
+    except ImportError:
+        return None
+    return caller_trace_id_in_tracestate(tracestate) if ignores_context_propagation() else None
+
+
 def add_otel_trace_id_to_request(
     data: dict[str, object], _metadata_variable_name: str, parent_otel_span: "OtelSpan | None"
 ) -> None:
@@ -359,7 +388,7 @@ def add_otel_trace_id_to_request(
     requester_metadata: Final = data.get("metadata")
     if any(isinstance(m, dict) and m.get("trace_id") for m in (metadata, requester_metadata)):
         return
-    trace_id: Final = _trace_id_from_otel_span(parent_otel_span)
+    trace_id: Final = _ignored_caller_trace_id(parent_otel_span) or _trace_id_from_otel_span(parent_otel_span)
     if trace_id is None:
         return
     data["litellm_trace_id"] = trace_id  # rebind-ok: data is an out-param
@@ -1107,6 +1136,19 @@ def without_client_callback_credentials(body: Mapping[str, object]) -> Mapping[s
 
 def _opts_out_of_message_redaction(fields: Mapping[str, object]) -> bool:
     return "turn_off_message_logging" in fields and _is_false_like(fields["turn_off_message_logging"])
+
+
+def client_message_redaction_fields(
+    fields: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+) -> Mapping[str, object]:
+    if "turn_off_message_logging" not in fields:
+        return {}
+    opt_out_refused: Final = (
+        _opts_out_of_message_redaction(fields)
+        and litellm.turn_off_message_logging is True
+        and not _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
+    )
+    return {} if opt_out_refused else {"turn_off_message_logging": fields["turn_off_message_logging"]}
 
 
 def _strip_client_message_redaction_opt_out(data: dict[str, object]) -> None:
@@ -3049,7 +3091,9 @@ class LiteLLMProxyRequestSetup:
         if "litellm_trace_id" not in data:
             traceparent: Final = normalized_headers.get("traceparent")
             if isinstance(traceparent, str):
-                trace_id_from_traceparent: Final = _trace_id_from_traceparent(traceparent)
+                trace_id_from_traceparent: Final = _caller_trace_id_in_tracestate(
+                    normalized_headers
+                ) or _trace_id_from_traceparent(traceparent)
                 # The caller's metadata wins over the header fallback unless
                 # both carry the same id: stamping the root field then claims
                 # nothing the caller did not already ask for, and keeps the
@@ -3784,6 +3828,107 @@ class LiteLLMProxyRequestSetup:
         )
 
 
+_USER_CONFIG_LOG_MASKER: Final = SensitiveDataMasker(
+    non_sensitive_overrides=frozenset(
+        {"cost", "url", "endpoint", "type", "name", "limit", "cache", "groups", "params", "mode", "bos", "eos"}
+    ),
+    extra_sensitive_patterns=frozenset({"apikey"}),
+    split_camel_case=True,
+)
+_URL_QUERY_CREDENTIAL_NAMES: Final = frozenset({"sig", "signature", "code"})
+_URL_PARAM_SEPARATORS: Final = re.compile(r"([&;])")
+
+
+def with_masked_user_config(body: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: _logged_body_value(key, value) for key, value in body.items()}
+
+
+def _logged_body_value(key: str, value: object) -> object:
+    if key == "user_config":
+        return _logged_user_config(value)
+    if key.startswith("user_config["):
+        return _logged_user_config_form_field(key, value)
+    return value
+
+
+def _logged_user_config_form_field(key: str, value: object) -> object:
+    field_name: Final = next(
+        (name for name in reversed(key.replace("]", "").split("[")[1:]) if name and not name.isdigit()), ""
+    )
+    masked: Final = as_str_mapping(_masked_user_config_value({field_name: value}))
+    return value if masked is None else masked.get(field_name, value)
+
+
+def _logged_user_config(user_config: object) -> object:
+    if isinstance(user_config, str):
+        return _logged_user_config_text(user_config)
+    return _masked_user_config_value(user_config)
+
+
+def _logged_user_config_text(text: str) -> str:
+    parsed: Final = safe_json_loads_value(text)
+    if as_str_mapping(parsed) is None and as_object_list(parsed) is None:
+        return _USER_CONFIG_LOG_MASKER.mask_value(text)
+    return json.dumps(_masked_user_config_value(parsed), default=str)
+
+
+def _masked_user_config_value(user_config: object) -> object:
+    return _with_masked_url_credentials(
+        mask_credentials_in_payload(user_config, _USER_CONFIG_LOG_MASKER, max_depth=DEFAULT_MAX_RECURSE_DEPTH)
+    )
+
+
+def _with_masked_url_credentials(node: object) -> object:
+    if isinstance(node, str):
+        return _masked_url_credentials(node) if "://" in node else node
+    mapping: Final = as_str_mapping(node)
+    if mapping is not None:
+        return {key: _with_masked_url_credentials(value) for key, value in mapping.items()}
+    items: Final = as_object_list(node)
+    return node if items is None else [_with_masked_url_credentials(item) for item in items]
+
+
+def _masked_url_credentials(url: str) -> str:
+    try:
+        parts: Final = urlsplit(url)
+    except ValueError:
+        return _USER_CONFIG_LOG_MASKER.mask_value(url)
+    query: Final = _masked_url_params(parts.query)
+    fragment: Final = _masked_url_params(parts.fragment)
+    netloc: Final = _masked_userinfo(parts.netloc)
+    if (query, fragment, netloc) == (parts.query, parts.fragment, parts.netloc):
+        return url
+    return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
+
+
+def _masked_url_params(params: str) -> str:
+    return "".join(_masked_url_param(piece) for piece in _URL_PARAM_SEPARATORS.split(params))
+
+
+def _masked_url_param(param: str) -> str:
+    name, separator, value = param.partition("=")
+    if not separator:
+        return param
+    decoded_name: Final = unquote_plus(name)
+    name_segments: Final = frozenset(decoded_name.lower().replace("-", "_").split("_"))
+    if name_segments & _URL_QUERY_CREDENTIAL_NAMES or _USER_CONFIG_LOG_MASKER.is_sensitive_key(decoded_name):
+        return f"{name}={_USER_CONFIG_LOG_MASKER.mask_value(value)}"
+    return param
+
+
+def _masked_userinfo(netloc: str) -> str:
+    userinfo, at, host = netloc.rpartition("@")
+    if not at:
+        return netloc
+    user, colon, password = userinfo.partition(":")
+    masked_userinfo: Final = (
+        f"{user}:{_USER_CONFIG_LOG_MASKER.mask_value(password)}"
+        if colon
+        else _USER_CONFIG_LOG_MASKER.mask_value(userinfo)
+    )
+    return f"{masked_userinfo}@{host}"
+
+
 def refresh_proxy_server_request_body_snapshot(
     data: MutableMapping[str, object],
     *,
@@ -3831,7 +3976,9 @@ def refresh_proxy_server_request_body_snapshot(
         | _CALLBACK_CREDENTIAL_KEYS
     )
     body: Final = {
-        **{k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude},
+        **with_masked_user_config(
+            {k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude}
+        ),
         **({"no-log": True} if is_redacted_no_log_call(data) else {}),
     }
     proxy_server_request["body"] = body
@@ -5690,13 +5837,9 @@ def _guardrail_entry_names(entry: object) -> tuple[str, ...]:
 
 
 def _guardrail_names(bucket: object) -> frozenset[str]:
-    if not isinstance(bucket, Mapping):
-        return frozenset()
-    guardrails: Final = cast("Mapping[str, object]", bucket).get("guardrails")  # cast-ok: request buckets are str-keyed
-    if not isinstance(guardrails, list):
-        return frozenset()
-    entries: Final = cast("list[object]", guardrails)  # cast-ok: entries are narrowed one by one
-    return frozenset(itertools.chain.from_iterable(_guardrail_entry_names(entry) for entry in entries))
+    fields: Final = as_str_mapping(bucket)
+    entries: Final = as_object_list(fields.get("guardrails")) if fields is not None else None
+    return frozenset(itertools.chain.from_iterable(_guardrail_entry_names(entry) for entry in entries or ()))
 
 
 def _directly_enabled_guardrail_names(data: Mapping[str, object]) -> frozenset[str]:
@@ -5704,6 +5847,19 @@ def _directly_enabled_guardrail_names(data: Mapping[str, object]) -> frozenset[s
     return (
         _guardrail_names(data) | _guardrail_names(data.get("metadata")) | _guardrail_names(data.get("litellm_metadata"))
     )
+
+
+def directly_enabled_guardrails(
+    user_api_key_dict: UserAPIKeyAuth, request_guardrails: Sequence[object] = ()
+) -> frozenset[str]:
+    """Guardrails the key, team, project, or request enables by name, for a caller whose request bucket already
+    holds the guardrails policies added and so can no longer tell the two apart."""
+    auth_buckets: Final = ("metadata", "team_metadata", "project_metadata")
+    sources: Final[tuple[object, ...]] = (
+        *(getattr(user_api_key_dict, field, None) for field in auth_buckets),
+        {"guardrails": list(request_guardrails)},
+    )
+    return frozenset(itertools.chain.from_iterable(_guardrail_names(source) for source in sources))
 
 
 def add_guardrails_from_auth_metadata(

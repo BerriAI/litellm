@@ -440,11 +440,13 @@ def test_rate_limit_headers_set_the_remaining_gauges_and_keep_the_deployment_met
             for call, (endpoint, model, stream) in calls.items()
         }
         assert statuses == dict.fromkeys(calls, 200)
+        expected: Final = dict.fromkeys(calls, (1.0, (12.5,), ()))
+        # One scrape merges each worker's counter and gauge files at different instants.
         observed: Final = eventually(
             lambda: _deployment_metrics(scrape(metered), models),
-            lambda metrics: all(successes >= 1 for successes, _, _ in metrics.values()),
+            lambda metrics: metrics == expected,
             30,
             return_last_on_timeout=True,
         )
-        assert observed == dict.fromkeys(calls, (1.0, (12.5,), ())), observed
+        assert observed == expected, observed
         assert len(wire.drain()) == len(calls)

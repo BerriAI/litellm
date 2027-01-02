@@ -22,6 +22,7 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.constants import CLAUDE_CODE_CLIENT, GATEWAY_CLIENT_HEADER
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.rust_bridge import _rust
 
@@ -116,11 +117,8 @@ async def _described_batch(
     return configured_descriptions(batch, llm_router, team_id=team_id, include_all_teams=include_all_teams)
 
 
-def _model_info(deployment: Mapping[str, object]) -> Mapping[object, object]:
-    model_info: Final = deployment.get("model_info")
-    if not isinstance(model_info, Mapping):
-        return MappingProxyType({})
-    return cast(Mapping[object, object], model_info)  # cast-ok: dict field
+def _model_info(deployment: Mapping[str, object]) -> Mapping[str, object]:
+    return as_str_mapping(deployment.get("model_info")) or MappingProxyType({})
 
 
 def _team_rows(

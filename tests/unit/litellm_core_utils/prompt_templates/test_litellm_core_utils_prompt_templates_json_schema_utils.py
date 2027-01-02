@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     schema_has_open_object,
     schema_has_unresolvable_ref,
     schema_property_count,
+    strict_response_format_update,
 )
 
 _ARTIFACT_FIELD_PATTERN: Final = r'^(?!__.*__$)[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}"\\./[\]]{1,200}$'
@@ -1023,3 +1024,109 @@ class TestWithSanitizedSchemaAt:
         from litellm.litellm_core_utils.prompt_templates.json_schema_utils import with_sanitized_schema_at
 
         assert with_sanitized_schema_at(container, ("json_schema", "schema"), self._drop) is container
+
+
+_ADDRESS: Final = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+_KIND: Final = {"type": "string", "enum": ["hq", "branch"]}
+_ADDRESS_REF: Final = "#/$defs/Address"
+
+
+def _strict_response_format(schema: Mapping[str, object], strict: object = True) -> dict[str, object]:
+    return {"type": "json_schema", "json_schema": {"name": "company", "strict": strict, "schema": schema}}
+
+
+def _company_schema(address: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "address": address},
+        "required": ["name", "address"],
+        "$defs": {"Address": _ADDRESS, "Kind": _KIND},
+    }
+
+
+@pytest.mark.parametrize(
+    "annotations",
+    [
+        {"description": "Head office"},
+        {"title": "HQ"},
+        {"default": {"city": "Berlin"}},
+        {"examples": [{"city": "Berlin"}]},
+        {"deprecated": True},
+        {"$comment": "note"},
+        {"description": "Head office", "title": "HQ"},
+    ],
+)
+def test_strict_response_format_update_moves_an_annotated_nested_ref_under_any_of(
+    annotations: Mapping[str, object],
+) -> None:
+    sent: Final = _strict_response_format(_company_schema({"$ref": _ADDRESS_REF, **annotations}))
+
+    update: Final = strict_response_format_update({"response_format": sent})
+
+    assert update == {
+        "response_format": _strict_response_format(_company_schema({"anyOf": [{"$ref": _ADDRESS_REF}], **annotations}))
+    }
+
+
+def test_strict_response_format_update_reaches_refs_in_items_any_of_and_defs() -> None:
+    described: Final = {"$ref": _ADDRESS_REF, "description": "An office"}
+    moved: Final = {"anyOf": [{"$ref": _ADDRESS_REF}], "description": "An office"}
+
+    def schema(node: Mapping[str, object]) -> dict[str, object]:
+        return {
+            "type": "object",
+            "properties": {
+                "offices": {"type": "array", "items": node},
+                "main": {"anyOf": [node, {"type": "null"}]},
+                "wrapped": {"$ref": "#/$defs/Wrap"},
+            },
+            "$defs": {"Address": _ADDRESS, "Wrap": {"type": "object", "properties": {"address": node}}},
+        }
+
+    update: Final = strict_response_format_update({"response_format": _strict_response_format(schema(described))})
+
+    assert update == {"response_format": _strict_response_format(schema(moved))}
+
+
+@pytest.mark.parametrize(
+    "response_format",
+    [
+        pytest.param(_strict_response_format(_company_schema({"$ref": _ADDRESS_REF})), id="bare ref"),
+        pytest.param(
+            _strict_response_format({"$ref": _ADDRESS_REF, "description": "root", "$defs": {"Address": _ADDRESS}}),
+            id="annotated root ref",
+        ),
+        pytest.param(
+            _strict_response_format(_company_schema({"$ref": "#/$defs/Kind", "description": "d", "enum": ["hq"]})),
+            id="ref next to enum",
+        ),
+        pytest.param(
+            _strict_response_format(_company_schema({"$ref": "#/$defs/Kind", "const": "hq"})), id="ref next to const"
+        ),
+        pytest.param(
+            _strict_response_format(_company_schema({"$ref": _ADDRESS_REF, "required": ["city"]})),
+            id="ref next to required",
+        ),
+        pytest.param(
+            _strict_response_format(_company_schema({"$ref": _ADDRESS_REF, "description": "d"}), strict=False),
+            id="strict false",
+        ),
+        pytest.param(
+            _strict_response_format(_company_schema({"$ref": _ADDRESS_REF, "description": "d"}), strict=None),
+            id="strict unset",
+        ),
+        pytest.param({"type": "json_object"}, id="json object"),
+        pytest.param(None, id="no response format"),
+    ],
+)
+def test_strict_response_format_update_is_empty_for_what_must_stay_as_sent(response_format: object) -> None:
+    assert strict_response_format_update({"response_format": response_format}) == {}
+
+
+def test_strict_response_format_update_leaves_the_sent_schema_untouched() -> None:
+    sent: Final = _strict_response_format(_company_schema({"$ref": _ADDRESS_REF, "description": "Head office"}))
+    before: Final = json.dumps(sent, sort_keys=True)
+
+    strict_response_format_update({"response_format": sent})
+
+    assert json.dumps(sent, sort_keys=True) == before

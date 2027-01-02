@@ -116,13 +116,13 @@ lite models add <model-name> [options]
 
 Options:
 
-- `--param`, `-p`: Model parameters in key=value format (can be specified multiple times)
+- `--param`, `-p`: Model parameters in key=value format (can be specified multiple times). `-p model=<provider>/<model>`, the upstream model the name routes to, is required. Values are typed the same way as on `lite models update`, so `-p max_tokens=2048` stores a number
 - `--info`, `-i`: Model info in key=value format (can be specified multiple times)
 
 Example:
 
 ```bash
-lite models add gpt-4 -p api_key=sk-123 -p api_base=https://api.openai.com -i description="GPT-4 model"
+lite models add gpt-6.3-astra -p model=openai/gpt-6.3-astra -p api_key="$OPENAI_API_KEY" -i description="GPT-6.3 Astra model"
 ```
 
 #### Get Model Info
@@ -156,7 +156,7 @@ lite models update <model-id> [options]
 
 Options:
 
-- `--param`, `-p`: Model parameters in key=value format (can be specified multiple times). A value that reads as a number or as `true` or `false` is sent as that type, so `-p temperature=0.7` and `-p top_k=40` store numbers. A parameter that takes text, such as `user`, `stop`, or `vertex_ai_project`, keeps the text you typed, and so do digits with a leading zero, such as `-p aws_account_id=012345678901`. To send text that looks like a number for any other parameter, wrap the value in JSON quotes, like `-p guardrailVersion='"1"'`
+- `--param`, `-p`: Model parameters in key=value format (can be specified multiple times). A value that reads as a number, as `true` or `false`, or as a JSON list or object is sent as that type, so `-p temperature=0.7` and `-p top_k=40` store numbers and `-p tags='["prod"]'` stores a list. A parameter litellm declares as taking text, such as `user`, `stop`, or `vertex_ai_project`, keeps a number or `true` you typed as text. Digits with a leading zero, such as `-p aws_account_id=012345678901`, stay text too unless the parameter takes only a number, like `max_tokens` or `rpm`. A provider parameter litellm does not declare gets the parsed value, so `-p seconds=8` sends the number 8, unless its name reads as a secret, like `token`, which keeps the text, JSON included, so the proxy encrypts it. Only `true` and `false` go out as booleans there, which the proxy stores unencrypted. A chat parameter that takes only `true` or `false`, like `store`, also takes an environment reference, so `-p store=os.environ/MY_STORE` stores that text and the proxy reads the variable when it loads the model. A bare `null` is refused for every parameter. A JSON list or object stays text only for a parameter that takes nothing else, like `user`, or for a router setting that also takes text, like `vertex_credentials` or `api_key`, since the proxy encrypts only text values. So `-p stop='["END"]'` and `-p tool_choice='{"type": "function", "function": {"name": "get_weather"}}'` go out parsed. To send text that looks like a number for any other parameter, wrap the value in double quotes, which are removed with the rest kept as typed, like `-p guardrailVersion='"1"'`
 - `--info`, `-i`: Model info in key=value format (can be specified multiple times). An `id` here has to match `<model-id>`
 
 #### Import Models
@@ -776,7 +776,7 @@ lite models list
 2. Add a new model with parameters:
 
 ```bash
-lite models add gpt-4 -p api_key=sk-123 -p max_tokens=2048
+lite models add gpt-6.3-astra -p model=openai/gpt-6.3-astra -p api_key="$OPENAI_API_KEY" -p max_tokens=2048
 ```
 
 3. Get model information in JSON format:

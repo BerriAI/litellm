@@ -5,12 +5,16 @@ import React, { ReactNode } from "react";
 import { useUpdateProject } from "./useUpdateProject";
 import { projectKeys, ProjectResponse } from "./useProjects";
 
-vi.mock("@/components/networking", () => ({
-  getProxyBaseUrl: vi.fn(() => ""),
-  getGlobalLitellmHeaderName: vi.fn(() => "Authorization"),
-  deriveErrorMessage: vi.fn((data: any) => data?.error || "Error"),
-  handleError: vi.fn(),
-}));
+vi.mock("@/components/networking", async () => {
+  const { createApiClient } = await import("@/lib/http/client");
+  return {
+    apiClient: createApiClient({
+      getBaseUrl: () => "",
+      getAuthHeaderName: () => "Authorization",
+      onError: vi.fn(),
+    }),
+  };
+});
 
 const mockUseAuthorized = vi.fn();
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
@@ -64,7 +68,9 @@ describe("useUpdateProject", () => {
 
   it("should POST to /project/update and return the updated project", async () => {
     const updated = { ...mockProject, project_alias: "Updated Name" };
-    (global.fetch as any).mockResolvedValue({ ok: true, json: async () => updated });
+    (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValue(
+      new Response(JSON.stringify(updated), { status: 200, headers: { "content-type": "application/json" } }),
+    );
     const { result } = renderHook(() => useUpdateProject(), {
       wrapper: makeWrapper(queryClient),
     });
@@ -90,7 +96,9 @@ describe("useUpdateProject", () => {
   });
 
   it("should invalidate project queries on success", async () => {
-    (global.fetch as any).mockResolvedValue({ ok: true, json: async () => mockProject });
+    (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValue(
+      new Response(JSON.stringify(mockProject), { status: 200, headers: { "content-type": "application/json" } }),
+    );
     const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
     const { result } = renderHook(() => useUpdateProject(), {
       wrapper: makeWrapper(queryClient),
@@ -100,10 +108,12 @@ describe("useUpdateProject", () => {
   });
 
   it("should set isError when the request fails", async () => {
-    (global.fetch as any).mockResolvedValue({
-      ok: false,
-      json: async () => ({ error: "Server error" }),
-    });
+    (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValue(
+      new Response(JSON.stringify({ error: "Server error" }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      }),
+    );
     const { result } = renderHook(() => useUpdateProject(), {
       wrapper: makeWrapper(queryClient),
     });

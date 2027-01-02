@@ -363,11 +363,15 @@ class _MCPHTTPClient(httpx2.AsyncClient):
         follow_redirects: bool | UseClientDefault = httpx2.USE_CLIENT_DEFAULT,
     ) -> httpx2.Response:
         try:
+            from litellm.integrations.otel.model.config import ignores_context_propagation
             from litellm.integrations.otel.plumbing.context import mcp_trace_headers
         except ImportError:
             pass
         else:
-            request.headers.update(mcp_trace_headers(request.headers))
+            trace_headers: Final = mcp_trace_headers(request.headers)
+            if trace_headers and ignores_context_propagation():
+                request.headers.pop("tracestate", None)
+            request.headers.update(trace_headers)
         if request.method == "DELETE" and self.cleanup_scope is not None:
 
             async def terminate() -> httpx2.Response:

@@ -278,23 +278,48 @@ def seed_daily_tag_float_tie_fixture(connection: psycopg.Connection, *, schema: 
         ("key-a", 0.2),
         ("key-a", 0.1),
     )
+    entity_spends: Final = (
+        ("tag-tie-a", 0.3, 2),
+        ("tag-tie-b", 0.1, 1),
+        ("tag-tie-b", 0.2, 1),
+    )
     rows: Final = (
-        (
-            f"float-tie-{row_index}",
-            "tag-float-tie",
-            "2026-06-01",
-            api_key,
-            "float-tie-model",
-            "",
-            "provider-a",
-            None,
-            "/v1/chat/completions",
-            1,
-            spend,
-            1,
-            "2026-06-01 12:00:00",
-        )
-        for row_index, (api_key, spend) in enumerate(key_spends, start=1)
+        *(
+            (
+                f"float-tie-{row_index}",
+                "tag-float-tie",
+                "2026-06-01",
+                api_key,
+                "float-tie-model",
+                "",
+                "provider-a",
+                None,
+                "/v1/chat/completions",
+                1,
+                spend,
+                1,
+                "2026-06-01 12:00:00",
+            )
+            for row_index, (api_key, spend) in enumerate(key_spends, start=1)
+        ),
+        *(
+            (
+                f"entity-float-tie-{row_index}",
+                tag,
+                "2026-06-02",
+                f"key-entity-tie-{row_index}",
+                "float-tie-model",
+                "",
+                "provider-a",
+                None,
+                "/v1/chat/completions",
+                1,
+                spend,
+                api_requests,
+                "2026-06-02 12:00:00",
+            )
+            for row_index, (tag, spend, api_requests) in enumerate(entity_spends, start=1)
+        ),
     )
     with connection.cursor() as cursor:
         cursor.execute(

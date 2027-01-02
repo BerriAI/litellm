@@ -13,6 +13,7 @@ from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.management_helpers.audit_logs import (
     create_object_audit_log,
     is_audit_logging_enabled,
+    role_author,
     track_audit_task,
 )
 from litellm.proxy.mcp_server.auth_profile_store import AccountsWrite
@@ -47,7 +48,7 @@ def _named_author(caller: UserAPIKeyAuth, changed_by: str | None) -> str | None:
 
 def _author_without_user(caller: UserAPIKeyAuth) -> str:
     """A team's key may belong to no user, and it still must not be recorded as the proxy admin."""
-    return caller.team_id or LITELLM_PROXY_ADMIN_NAME
+    return role_author(caller) or caller.team_id or LITELLM_PROXY_ADMIN_NAME
 
 
 def _row(values: Mapping[str, object] | None, changed: tuple[str, ...] | None = None) -> str | None:

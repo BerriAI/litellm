@@ -81,6 +81,7 @@ from litellm.proxy.management_endpoints.sso.id_jag_assertion_capture import (
 from litellm.proxy.management_helpers.audit_logs import (
     get_audit_log_changed_by,
     is_audit_logging_enabled,
+    role_author,
 )
 from litellm.proxy.mcp_server.role_toolsets import check_role_toolset, servers_open_to_roles
 from litellm.proxy.mcp_server.role_view import server_shown, servers_shown, submission_shown
@@ -1233,6 +1234,7 @@ if MCP_AVAILABLE:
             )
 
         from litellm.proxy.auth.ip_address_utils import IPAddressUtils
+        from litellm.proxy.mcp_server.artifact_tools import is_hidden_builtin_artifacts
 
         client_ip: Final = IPAddressUtils.get_mcp_client_ip(request)
 
@@ -1244,9 +1246,14 @@ if MCP_AVAILABLE:
 
         # Centralized IP-based filtering: external callers only see public servers
         async with global_mcp_server_manager.catalog.operation():
-            registered_servers: Final = list(global_mcp_server_manager.get_filtered_registry(client_ip).values())
-
-        registered_servers.sort(key=_build_mcp_registry_server_name)
+            registered_servers: Final = sorted(
+                (
+                    server
+                    for server in global_mcp_server_manager.get_filtered_registry(client_ip).values()
+                    if not is_hidden_builtin_artifacts(server)
+                ),
+                key=_build_mcp_registry_server_name,
+            )
 
         for server in registered_servers:
             try:
@@ -1386,6 +1393,19 @@ if MCP_AVAILABLE:
         by_id: Final = {server.server_id: server for server in chain.from_iterable([*existing_teams, own_grants])}
         return list(by_id.values())
 
+    def _hides_builtin_artifacts(server_id: str, caller: UserAPIKeyAuth) -> bool:
+        if user_api_key_has_admin_view(caller):
+            return False
+        from litellm.proxy.mcp_server.artifact_tools import is_hidden_builtin_artifacts_server
+
+        return is_hidden_builtin_artifacts_server(server_id)
+
+    def _visible_servers_for_caller(
+        servers: Iterable[LiteLLM_MCPServerTable],
+        caller: UserAPIKeyAuth,
+    ) -> tuple[LiteLLM_MCPServerTable, ...]:
+        return tuple(server for server in servers if not _hides_builtin_artifacts(server.server_id, caller))
+
     @catalog_operation(lambda: global_mcp_server_manager)
     async def _resolve_accessible_mcp_servers(
         user_api_key_dict: UserAPIKeyAuth,
@@ -1400,13 +1420,14 @@ if MCP_AVAILABLE:
         every server even when their key carries no per-server MCP grant.
         """
         if _get_user_mcp_management_mode() == "view_all" and not _is_restricted_virtual_key_request(user_api_key_dict):
-            return await global_mcp_server_manager.get_all_mcp_servers_unfiltered()
+            unfiltered: Final = await global_mcp_server_manager.get_all_mcp_servers_unfiltered()
+            return list(_visible_servers_for_caller(unfiltered, user_api_key_dict))
 
         aggregated: Final[dict[str, LiteLLM_MCPServerTable]] = {}
         for auth_context in await build_effective_auth_contexts(user_api_key_dict):
             for server in await global_mcp_server_manager.get_all_allowed_mcp_servers(user_api_key_auth=auth_context):
                 aggregated.setdefault(server.server_id, server)
-        return list(aggregated.values())
+        return list(_visible_servers_for_caller(aggregated.values(), user_api_key_dict))
 
     @catalog_operation(lambda: global_mcp_server_manager)
     async def _connected_app_reachable_server_ids(user_api_key_dict: UserAPIKeyAuth) -> frozenset[str]:
@@ -1537,9 +1558,11 @@ if MCP_AVAILABLE:
             )
             redacted_mcp_servers = sorted(servers, key=_mcp_server_display_order)
 
+        visible_mcp_servers: Final = list(_visible_servers_for_caller(redacted_mcp_servers, user_api_key_dict))
+
         if connected_app_view is True and is_ui_session_credential(user_api_key_dict):
             reachable_ids: Final = await _connected_app_reachable_server_ids(user_api_key_dict)
-            for server in redacted_mcp_servers:
+            for server in visible_mcp_servers:
                 server.connected_app_reachable = server.server_id in reachable_ids
 
         # Annotate has_user_credential for BYOK servers (single batched query)
@@ -1547,7 +1570,7 @@ if MCP_AVAILABLE:
 
         caller_user_id: Final = user_api_key_dict.user_id or ""
         if caller_user_id and _byok_prisma_client is not None:
-            byok_server_ids: Final = [s.server_id for s in redacted_mcp_servers if getattr(s, "is_byok", False)]
+            byok_server_ids: Final = [s.server_id for s in visible_mcp_servers if getattr(s, "is_byok", False)]
             if byok_server_ids:
                 cred_rows: Final[
                     Sequence[prisma_models.LiteLLM_MCPUserCredentials]
@@ -1555,21 +1578,21 @@ if MCP_AVAILABLE:
                     where={"user_id": caller_user_id, "server_id": {"in": byok_server_ids}}
                 )
                 cred_set: Final = {r.server_id for r in cred_rows}
-                for server in redacted_mcp_servers:
+                for server in visible_mcp_servers:
                     if getattr(server, "is_byok", False):
                         server.has_user_credential = server.server_id in cred_set
 
         # Virtual keys only get a sanitized discovery view.
         if is_restricted_virtual_key:
-            return _sanitize_mcp_server_list_for_virtual_key(redacted_mcp_servers)
+            return _sanitize_mcp_server_list_for_virtual_key(visible_mcp_servers)
 
         # only a full PROXY_ADMIN sees credential-bearing fields; everyone else
         # goes through the non-admin sanitizer
         answer: Final = (
-            redacted_mcp_servers
+            visible_mcp_servers
             if _user_is_full_admin(user_api_key_dict)
             else await _non_admin_list(
-                redacted_mcp_servers,
+                visible_mcp_servers,
                 user_api_key_dict,
                 # A filter asks what that team, user or connected app can call, and a role lets nobody call a server.
                 filtered=connected_app_view is True
@@ -1589,7 +1612,12 @@ if MCP_AVAILABLE:
             return todays
         if not may(caller, Permission.MCP_SERVER_READ):
             return await _marked_for_toolsets(todays, caller)
-        every: Final = _redact_mcp_credentials_list(await global_mcp_server_manager.get_all_mcp_servers_unfiltered())
+        every: Final = _redact_mcp_credentials_list(
+            _visible_servers_for_caller(
+                await global_mcp_server_manager.get_all_mcp_servers_unfiltered(),
+                caller,
+            )
+        )
         shown: Final = sorted(servers_shown(todays, every, held(caller)), key=_mcp_server_display_order)
         return await _marked_for_toolsets(shown, caller)
 
@@ -1666,7 +1694,7 @@ if MCP_AVAILABLE:
                     "server_id": server.server_id,
                     "status": _mcp_health_status_for_response(server.status, include_reachability),
                 }
-                for server in servers
+                for server in _visible_servers_for_caller(servers, user_api_key_dict)
             ]
 
         auth_contexts: Final = await build_effective_auth_contexts(user_api_key_dict)
@@ -1691,6 +1719,7 @@ if MCP_AVAILABLE:
         return [
             {"server_id": server_id, "status": _mcp_health_status_for_response(status, include_reachability)}
             for server_id, status in server_status_map.items()
+            if not _hides_builtin_artifacts(server_id, user_api_key_dict)
         ]
 
     @router.post(
@@ -2260,7 +2289,7 @@ if MCP_AVAILABLE:
             None if server_id in global_mcp_server_manager.registry else IPAddressUtils.get_mcp_client_ip(request)
         )
         server: Final = global_mcp_server_manager.get_mcp_server_by_id(server_id, client_ip=client_ip)
-        if server is None:
+        if server is None or _hides_builtin_artifacts(server.server_id, user_api_key_dict):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail={"error": f"MCP server '{server_id}' not found."}
             )
@@ -2311,13 +2340,16 @@ if MCP_AVAILABLE:
 
         client_ip: Final = IPAddressUtils.get_mcp_client_ip(request)
         is_restricted_virtual_key: Final = _is_restricted_virtual_key_request(user_api_key_dict)
-        resolved: Final = await resolve_mcp_server(
+        found: Final = await resolve_mcp_server(
             server_id,
             manager=global_mcp_server_manager,
             db_lookup=lambda sid: get_mcp_server(prisma_client, sid),
             id_client_ip=client_ip,
             name_client_ip=client_ip,
             match_name=True,
+        )
+        resolved: Final = (
+            None if found is not None and _hides_builtin_artifacts(found.table.server_id, user_api_key_dict) else found
         )
         seen_by_role: Final = resolved is not None and _seen_by_role(resolved.table, user_api_key_dict)
         try:
@@ -2427,7 +2459,7 @@ if MCP_AVAILABLE:
             new_mcp_server: Final = await create_mcp_server_if_identifier_free(
                 prisma_client,
                 payload,
-                touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+                touched_by=role_author(user_api_key_dict) or user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
                 audit=audit_mcp_server("created", user_api_key_dict, litellm_changed_by, accounts),
                 accounts=accounts,
             )
@@ -2551,7 +2583,7 @@ if MCP_AVAILABLE:
                 created: Final = await create_mcp_server_if_identifier_free(
                     prisma_client,
                     conversion.request,
-                    touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+                    touched_by=role_author(user_api_key_dict) or user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
                     audit=audit_mcp_server("created", user_api_key_dict),
                 )
             except Exception as e:  # noqa: BLE001  # any create failure must become a per-entry error, not a 500
@@ -3307,7 +3339,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/server/{server_id}/oauth-user-credential/status",
-        openapi_extra=route_category(RouteCategory.AUTH),
+        openapi_extra={**route_category(RouteCategory.AUTH), "x-litellm-admin-mcp": True},
         description="Check whether the calling user has a stored OAuth2 credential for this MCP server",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPOAuthUserCredentialStatus,
@@ -3348,7 +3380,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/user-credentials",
-        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
+        openapi_extra={**route_category(RouteCategory.USER_CREDENTIALS), "x-litellm-admin-mcp": True},
         description="List all OAuth2 MCP credentials stored for the calling user",
         dependencies=[Depends(user_api_key_auth)],
         response_model=list[MCPUserCredentialListItem],
@@ -3365,7 +3397,11 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"error": "User ID not found in token"},
             )
-        oauth_creds: Final = await list_user_oauth_credentials(prisma_client, user_id)
+        oauth_creds: Final = tuple(
+            cred
+            for cred in await list_user_oauth_credentials(prisma_client, user_id)
+            if not _hides_builtin_artifacts(cred.get("server_id", ""), user_api_key_dict)
+        )
         if not oauth_creds:
             return []
         # Fetch server metadata for display names — single batch query instead of N+1.
@@ -3463,19 +3499,22 @@ if MCP_AVAILABLE:
             manager=global_mcp_server_manager,
             db_lookup=lambda sid: get_mcp_server(prisma_client, sid, use_writer=use_writer),
         )
+        forbidden_detail: Final = {
+            "error": (
+                f"User does not have permission to access mcp server with id {server_id}. "
+                "You can only manage mcp servers that you have access to."
+            )
+        }
         authorized: Final = await catalog.resolve(
             server_id,
             user_api_key_dict,
             is_admin_view=user_api_key_has_admin_view(user_api_key_dict),
             not_found_detail={"error": f"MCP Server {server_id} not found"},
-            forbidden_detail={
-                "error": (
-                    f"User does not have permission to access mcp server with id {server_id}. "
-                    "You can only manage mcp servers that you have access to."
-                )
-            },
+            forbidden_detail=forbidden_detail,
             non_admin_missing="forbidden",
         )
+        if _hides_builtin_artifacts(authorized.table.server_id, user_api_key_dict):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=forbidden_detail)
         return authorized.table
 
     def _compute_user_env_var_status(
@@ -3871,7 +3910,7 @@ if MCP_AVAILABLE:
         mcp_server_record_updated: Final = await update_mcp_server(
             prisma_client,
             payload,
-            touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+            touched_by=role_author(user_api_key_dict) or user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             fields_set=payload_fields_set,
             stamp_oauth_urls=by_role is None and (url_fields_updated or "mcp_info" in payload_fields_set),
             expected_updated_at=by_role.stored.updated_at if by_role else None,
@@ -4142,7 +4181,7 @@ if MCP_AVAILABLE:
             get_audit_log_changed_by(
                 litellm_changed_by=litellm_changed_by,
                 user_api_key_dict=user_api_key_dict,
-                litellm_proxy_admin_name=LITELLM_PROXY_ADMIN_NAME,
+                litellm_proxy_admin_name=role_author(user_api_key_dict) or LITELLM_PROXY_ADMIN_NAME,
             )
             or LITELLM_PROXY_ADMIN_NAME
         )
@@ -4242,7 +4281,7 @@ if MCP_AVAILABLE:
             get_audit_log_changed_by(
                 litellm_changed_by=litellm_changed_by,
                 user_api_key_dict=user_api_key_dict,
-                litellm_proxy_admin_name=LITELLM_PROXY_ADMIN_NAME,
+                litellm_proxy_admin_name=role_author(user_api_key_dict) or LITELLM_PROXY_ADMIN_NAME,
             )
             or LITELLM_PROXY_ADMIN_NAME
         )

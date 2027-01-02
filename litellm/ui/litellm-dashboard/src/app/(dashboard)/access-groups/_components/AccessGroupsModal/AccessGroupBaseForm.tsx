@@ -21,7 +21,7 @@ import VectorStoreSelector from "@/components/vector_store_management/VectorStor
 import i18n from "@/i18n/i18n";
 
 export const accessGroupFormSchema = z.object({
-  name: z.string().min(1, { error: () => i18n.t("accessGroups.form.name.required") }),
+  name: z.string().refine((value) => value.trim() !== "", { error: () => i18n.t("accessGroups.form.name.required") }),
   description: z.string(),
   modelIds: z.array(z.string()),
   mcpServerIds: z.array(z.string()),
@@ -130,7 +130,7 @@ export function AccessGroupBaseForm({
 
       <TabsContent value={GENERAL_TAB} className="pt-4">
         <FieldGroup>
-          <FormField control={form.control} name="name" label={t("accessGroups.form.name.label")}>
+          <FormField control={form.control} name="name" label={t("accessGroups.form.name.label")} required>
             {({ ref, ...field }) => (
               <Input
                 {...field}

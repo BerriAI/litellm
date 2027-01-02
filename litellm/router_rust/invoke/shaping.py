@@ -577,8 +577,9 @@ def leaves_caller_key_behind(
     deployment_params: Mapping[str, object],
     router_defaults: Mapping[str, object],
 ) -> bool:
-    """Whether an attempt onto ``deployment_params`` must not send the caller's ``api_key``, a key meant for
-    Anthropic, because the deployment has auth of its own on its provider's default endpoint: AWS IAM credentials
+    """Whether an attempt onto ``deployment_params`` must not send the caller's ``api_key``: a SAP service key
+    meant for a SAP group, on a deployment of another provider, or a key meant for Anthropic, because the
+    deployment has auth of its own on its provider's default endpoint: AWS IAM credentials
     for any caller key, or, for a recognizable Anthropic key only, an AWS bearer or an OpenAI key the deployment
     resolves itself. A blank caller key (which already turns off the env bearer), a fallback target that sets its
     own key, an explicit ``Authorization`` header, and a call sent to an endpoint of its own keep today's behavior.
@@ -591,6 +592,9 @@ def leaves_caller_key_behind(
         **deployment_params,
         **{key: value for key, value in router_defaults.items() if value is not None},
     }
+    if _is_sap_service_key(caller_key):
+        sap: Final = LlmProviders.SAP_GENERATIVE_AI_HUB.value
+        return deployment_provider(deployment) != sap and owner_provider() == sap
     if _sets_authorization_header(request, target_params, deployment):
         return False
     anthropic_key: Final = isinstance(caller_key, str) and caller_key.startswith(_ANTHROPIC_API_KEY_PREFIX)
@@ -611,6 +615,24 @@ def leaves_caller_key_behind(
         return False
     auth: Final = _aws_auth(deployment)
     return auth == "sigv4" or (anthropic_key and auth == "bearer")
+
+
+_JSON_STRING: Final[TypeAdapter[str]] = TypeAdapter(str)
+
+
+def _is_sap_service_key(caller_key: object) -> bool:
+    """Whether the caller's key is a credential document, the shape of a SAP AI Core service key: a mapping, a JSON
+    object string or one JSON-encoded again, complete or not, as SAP's own credential reader takes them. Only a SAP
+    deployment reads one; any other provider would get it whole as its bearer. A quoted opaque key is not one."""
+    if not isinstance(caller_key, str):
+        return isinstance(caller_key, Mapping)
+    text: Final = caller_key.lstrip()
+    if not text.startswith('"'):
+        return text.startswith("{")
+    try:
+        return _JSON_STRING.validate_json(text).lstrip().startswith("{")
+    except ValidationError:
+        return False
 
 
 def _resolves_its_own_openai_key(deployment: Mapping[str, object]) -> bool:

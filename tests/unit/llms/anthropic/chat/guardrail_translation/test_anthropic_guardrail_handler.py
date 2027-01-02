@@ -5399,6 +5399,38 @@ class TestOutputMcpConnectorBlocks:
 
         assert _streamed_content_block(chunks, "mcp_tool_use")["input"] == {"id": "[REDACTED]"}
 
+    def test_tool_inputs_streamed_in_many_pieces_are_rejoined_in_one_pass(self) -> None:
+        pieces: Final = 400
+        comparisons: Final = itertools.count()
+
+        class ComparisonCountingIndex(int):
+            def __eq__(self, other: object) -> bool:
+                next(comparisons)
+                return int(self) == other
+
+            def __hash__(self) -> int:
+                return int(self)
+
+        def input_delta(index: int, partial_json: str) -> dict[str, object]:
+            return {
+                "type": "content_block_delta",
+                "index": ComparisonCountingIndex(index),
+                "delta": {"type": "input_json_delta", "partial_json": partial_json},
+            }
+
+        inputs: Final = AnthropicMessagesHandler._streamed_tool_inputs(
+            [
+                input_delta(1, '{"id": "'),
+                input_delta(3, '{"cmd": "'),
+                *(input_delta(index, digit) for _ in range(pieces) for index, digit in ((1, "7"), (3, "9"))),
+                input_delta(1, '"}'),
+                input_delta(3, '"}'),
+            ]
+        )
+
+        assert dict(inputs) == {1: '{"id": "' + "7" * pieces + '"}', 3: '{"cmd": "' + "9" * pieces + '"}'}
+        assert next(comparisons) <= 20 * pieces
+
     @pytest.mark.asyncio
     async def test_ended_mcp_stream_reaches_the_guardrail_in_one_call(self) -> None:
         guardrail: Final = _CallRecordingGuardrail()

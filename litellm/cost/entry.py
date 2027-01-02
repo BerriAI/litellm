@@ -71,6 +71,7 @@ from litellm.cost.shared.response_usage import (
     get_response_model,
     get_usage_object,
     infer_call_type,
+    is_responses_call,
     normalize_service_tier,
     requested_completion_window,
     resolve_billable_service_tier,
@@ -195,6 +196,18 @@ def _bedrock_dropped_the_service_tier(
     ) is True and answering_provider in (None, "bedrock")
 
 
+def _fireworks_responses_call_ignores_the_requested_tier(
+    call_type: CallTypesLiteral, completion_response: object, model: str | None, custom_llm_provider: str | None
+) -> bool:
+    """Fireworks accepts `service_tier` on its Responses API but serves and rates the call on the standard tier,
+    and its response names no tier, so only a tier the response reports is billed there."""
+    return (
+        is_responses_call(call_type, completion_response)
+        and (get_provider_for_cost_calc(model, custom_llm_provider) or serving_provider(completion_response, model))
+        == "fireworks_ai"
+    )
+
+
 def _cost_request(
     *,
     completion_response: object | None,
@@ -240,6 +253,9 @@ def _cost_request(
                 optional_params.get("service_tier")
                 if optional_params is not None
                 and not _bedrock_dropped_the_service_tier(litellm_logging_obj, completion_response)
+                and not _fireworks_responses_call_ignores_the_requested_tier(
+                    call_type, completion_response, model, custom_llm_provider
+                )
                 else None
             ),
             served=served_service_tier(completion_response, cost_per_token_usage_object),

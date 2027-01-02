@@ -8,6 +8,7 @@ from litellm._logging import (
     DiagnosticProcessingFilter,
     _python_process_diagnostic,
     redact_secrets,
+    routed_request_correlation,
     session_id_var,
     trace_id_var,
     verbose_logger,
@@ -65,6 +66,13 @@ def test_native_context_is_scoped_and_respects_correlation_setting(
     assert "session_id" not in second.__dict__
     assert "trace_id" not in second.__dict__
     assert (session_id_var.get(), trace_id_var.get()) == context_before
+
+
+def test_native_context_carries_the_routed_request_ids_between_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "request_correlation_in_logs", True)
+
+    with routed_request_correlation({"litellm_session_id": "session", "litellm_trace_id": "trace"}):
+        assert logger.context(("LiteLLM Router",))[0] == ("session", "trace")
 
 
 def test_native_logging_observes_level_changes(caplog: pytest.LogCaptureFixture) -> None:

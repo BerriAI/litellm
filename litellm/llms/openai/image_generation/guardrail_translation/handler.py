@@ -97,6 +97,7 @@ class OpenAIImageGenerationHandler(BaseTranslation):
 
         messages: Final = data.get("messages") if self.prompt_is_mirrored_in_messages else None
         prompt_is_rebuilt_from_messages: Final = isinstance(messages, list) and messages != []
+        prompt_is_sent_beside_messages: Final = messages is not None and not prompt_is_rebuilt_from_messages
         model: Final = data.get("model")
         guarded_messages: Final = _readable_text_messages(
             prompt,
@@ -104,8 +105,10 @@ class OpenAIImageGenerationHandler(BaseTranslation):
             model if isinstance(model, str) else None,
         )
         text: Final = "".join(message["content"] for message in guarded_messages)
-        request_is_plain_text: Final = isinstance(prompt, str) and (
-            not prompt_is_rebuilt_from_messages or guarded_messages == messages
+        request_is_plain_text: Final = (
+            isinstance(prompt, str)
+            and not prompt_is_sent_beside_messages
+            and (not prompt_is_rebuilt_from_messages or guarded_messages == messages)
         )
         guarded_request: Final = (
             data
@@ -113,7 +116,7 @@ class OpenAIImageGenerationHandler(BaseTranslation):
             else {
                 **data,
                 "prompt": text,
-                **({"messages": guarded_messages} if prompt_is_rebuilt_from_messages else {}),
+                **({"messages": guarded_messages} if messages is not None else {}),
             }
         )
         request_before: Final = dict(guarded_request)
@@ -138,8 +141,12 @@ class OpenAIImageGenerationHandler(BaseTranslation):
                 )
         guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
         guardrailed_prompt: Final = guardrailed_texts[0] if guardrailed_texts else text
-        mirrored_messages: Final = (
-            {"messages": [{"role": "user", "content": guardrailed_prompt}]} if prompt_is_rebuilt_from_messages else {}
+        messages_for_endpoint: Final = (
+            {"messages": [{"role": "user", "content": guardrailed_prompt}]}
+            if prompt_is_rebuilt_from_messages
+            else {"messages": data["messages"]}
+            if prompt_is_sent_beside_messages
+            else {}
         )
 
         verbose_proxy_logger.debug(
@@ -147,7 +154,7 @@ class OpenAIImageGenerationHandler(BaseTranslation):
             len(text),
             len(guardrailed_prompt),
         )
-        return {**guarded_request, "prompt": guardrailed_prompt, **mirrored_messages}
+        return {**guarded_request, "prompt": guardrailed_prompt, **messages_for_endpoint}
 
     async def process_output_response(
         self,

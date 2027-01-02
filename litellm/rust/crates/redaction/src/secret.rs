@@ -40,6 +40,54 @@ const fn after_query(pattern: &'static str) -> Shape {
     }
 }
 
+/// A line break in a quoted string to sign: a newline, or one escaped once or twice.
+macro_rules! sigv4_line_break {
+    () => {
+        r"(?:\n|\\{1,2}n)"
+    };
+}
+
+/// The string to sign a SigV4 error quotes, from its algorithm and timestamp lines to the quote AWS closes it with
+/// right after its credential scope and request hash lines, or to the end of a text cut short before that quote.
+const QUOTED_STRING_TO_SIGN: &str = concat!(
+    r"'AWS4-HMAC-SHA256",
+    sigv4_line_break!(),
+    r"[0-9]{8}T[0-9]{6}Z",
+    sigv4_line_break!(),
+    r"(?:[0-9]{8}/[a-z0-9-]+/[a-z0-9-]+/aws4_request",
+    sigv4_line_break!(),
+    r"[0-9a-f]{64}\\{0,2}'|[\s\S]*\z)",
+);
+
+/// A header name in a canonical request: an HTTP token, which the canonical request writes in lowercase.
+const SIGV4_HEADER_NAME: &str = r"[a-z0-9!#$%&'*+.^_`|~-]+";
+
+/// The canonical request a SigV4 error quotes, with its line breaks escaped as `line_break` and a header value made of
+/// any `header_value_character`, which never reads as that line break. It runs from its opening quote to the quote AWS
+/// closes it with right after its signed headers and payload hash lines, so a quote in a header value never ends it,
+/// or, cut short before that quote, to the end of the text once it reaches an `x-amz-` header line, which every SigV4
+/// request signs ahead of the session token. Quoted text that only opens like a canonical request is kept.
+fn quoted_canonical_request(
+    line_break: &str,
+    header_value_character: &str,
+) -> (Cow<'static, str>, Shape) {
+    let header_line = format!("{SIGV4_HEADER_NAME}:{header_value_character}*");
+    (
+        Cow::Owned(format!(
+            concat!(
+                r"'(?:GET|HEAD|POST|PUT|PATCH|DELETE){lb}/[^\s'\\]*{lb}[^\s'\\]*{lb}",
+                r"(?:{hl}(?:{lb}{hl})*{lb}{lb}{name}(?:;{name})*{lb}",
+                r"(?:[0-9a-f]{{64}}|UNSIGNED-PAYLOAD|STREAMING-[A-Z0-9-]+)\\{{0,2}}'",
+                r"|(?:{hl}{lb})*?x-amz-[\s\S]*\z)",
+            ),
+            lb = line_break,
+            hl = header_line,
+            name = SIGV4_HEADER_NAME,
+        )),
+        Shape::Plain,
+    )
+}
+
 /// The secret patterns in the order they take precedence: where two match at the same place the first one wins.
 fn secret_patterns(minimum_custom_key_length: usize) -> Vec<(Cow<'static, str>, Shape)> {
     let sk_suffix_length = minimum_custom_key_length.saturating_sub("sk-".len());
@@ -49,6 +97,28 @@ fn secret_patterns(minimum_custom_key_length: usize) -> Vec<(Cow<'static, str>, 
         plain(r"\bya29\.[A-Za-z0-9_.~+/-]+"),
         plain(r#"(?:client_secret|azure_password|azure_username)\s+[^\s,'"})\]{}>]+"#),
         plain(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
+        (
+            Cow::Borrowed(concat!(
+                r#"(?:(?<=x-amz-security-token[:=])|(?<=x-amz-security-token: )|"#,
+                r#"(?<=x-amz-security-token['"][:=]['"])|(?<=x-amz-security-token['"][:=] ['"]))"#,
+                r#"[A-Za-z0-9+/=%]+"#,
+            )),
+            Shape::Around(&["x-amz-security-token"]),
+        ),
+    ]
+    .into_iter()
+    .chain([
+        quoted_canonical_request(r"\n", r"[^\n]"),
+        quoted_canonical_request(r"\\n", r"(?:[^\\\n]|\\[^n\n])"),
+        quoted_canonical_request(
+            r"\\\\n",
+            r"(?:[^\\\n]|\\[^\\\n]|\\\\(?:[^\\\nn]|\\[^\\\n]|\\\\))",
+        ),
+        plain(QUOTED_STRING_TO_SIGN),
+        plain(r"<Token-\d+>[^<]*</Token-\d+>"),
+        plain(r"<CanonicalRequest(?:Bytes)?>[^<]*</CanonicalRequest(?:Bytes)?>"),
+        plain(r"<StringToSign(?:Bytes)?>[^<]*</StringToSign(?:Bytes)?>"),
+        plain(r"<SignatureProvided>[^<]*</SignatureProvided>"),
         plain(r"Bearer\s+[A-Za-z0-9\-._~+/]{10,}=*"),
         plain(r"Basic\s+[A-Za-z0-9+/]{10,}={0,2}"),
         (
@@ -118,7 +188,8 @@ fn secret_patterns(minimum_custom_key_length: usize) -> Vec<(Cow<'static, str>, 
             after_query(r"[?&]sig=[A-Za-z0-9%+/=]+"),
         ),
         plain(r#"\{[^{}]*"type"\s*:\s*"service_account"[^{}]*(?:\{[^{}]*\}[^{}]*)*\}"#),
-    ]
+    ])
+    .collect()
 }
 
 /// Letters outside ASCII that match an ASCII letter of a gate's literal when case is ignored: KELVIN SIGN for `k`
@@ -519,7 +590,141 @@ mod tests {
     #[case::url_credentials("postgres://user:pass@host/db", "postgres://REDACTED@host/db")]
     #[case::case_insensitive("BEARER ABCDEFGHIJKLMNOP", "REDACTED")]
     #[case::aws_key("AKIAABCDEFGHIJKLMNOP", "REDACTED")]
+    #[case::aws_key_in_a_credential_scope(
+        concat!("Credential=AKIA", "IOSFODNN7EXAMPLE/20261222/us-west-2/bedrock/aws4_request, SignedHeaders=host"),
+        "Credential=REDACTED/20261222/us-west-2/bedrock/aws4_request, SignedHeaders=host"
+    )]
+    #[case::aws_key_in_s3_xml(
+        concat!("<AWSAccessKeyId>ASIA", "IOSFODNN7EXAMPLE</AWSAccessKeyId>"),
+        "<AWSAccessKeyId>REDACTED</AWSAccessKeyId>"
+    )]
+    #[case::aws_key_in_escaped_quotes(
+        concat!(r#"{\"AWSAccessKeyId\":\"AKIA"#, r#"IOSFODNN7EXAMPLE\"}"#),
+        r#"{\"AWSAccessKeyId\":\"REDACTED\"}"#
+    )]
+    #[case::aws_key_between_escaped_newlines(
+        concat!(r"Credential\nAKIA", r"IOSFODNN7EXAMPLE\n20261222"),
+        r"Credential\nREDACTED\n20261222"
+    )]
+    #[case::aws_key_after_a_unicode_escape(
+        concat!(r"\u003eAKIA", r"IOSFODNN7EXAMPLE\u003c"),
+        r"\u003eREDACTED\u003c"
+    )]
+    #[case::aws_key_in_a_url_encoded_credential(
+        concat!("X-Amz-Credential%3DAKIA", "IOSFODNN7EXAMPLE%2F20261222%2Fus-west-2%2Fs3%2Faws4_request"),
+        "X-Amz-Credential%3DREDACTED%2F20261222%2Fus-west-2%2Fs3%2Faws4_request"
+    )]
+    #[case::aws_key_in_url_encoded_quotes(concat!("%22AKIA", "IOSFODNN7EXAMPLE%22"), "%22REDACTED%22")]
+    #[case::aws_key_after_a_letter(concat!("xAKIA", "IOSFODNN7EXAMPLE"), "xREDACTED")]
+    #[case::aws_key_after_a_digit(concat!("1AKIA", "IOSFODNN7EXAMPLE"), "1REDACTED")]
     #[case::sas_signature("https://x.blob/a?sv=1&sig=abc%2B=", "https://x.blob/a?sv=1&REDACTED")]
+    #[case::aws_session_token_header(
+        concat!(r"host:bedrock-runtime.us-west-2.amazonaws.com\nx-amz-security-token:Fwo", r"GZXIvYXdz/token+value==\n\nhost;x-amz-security-token"),
+        r"host:bedrock-runtime.us-west-2.amazonaws.com\nx-amz-security-token:REDACTED\n\nhost;x-amz-security-token"
+    )]
+    #[case::aws_session_token_query(
+        concat!("GET /k?X-Amz-Security-Token=Fwo", "GZXIvYXdz%2Ftoken&X-Amz-Date=1"),
+        "GET /k?X-Amz-Security-Token=REDACTED&X-Amz-Date=1"
+    )]
+    #[case::s3_echoed_token(
+        concat!("<Code>InvalidToken</Code><Token-0>Fwo", "GZXIvYXdz/token==</Token-0><RequestId>"),
+        "<Code>InvalidToken</Code>REDACTED<RequestId>"
+    )]
+    #[case::s3_canonical_request_bytes(
+        "<CanonicalRequestBytes>50 55 54 0a</CanonicalRequestBytes><RequestId>",
+        "REDACTED<RequestId>"
+    )]
+    #[case::sigv4_quoted_canonical_string(
+        r"should have been\n'POST\n/model/m/converse\n\nhost:h\n\nhost\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'\n\nThe String-to-Sign",
+        r"should have been\nREDACTED\n\nThe String-to-Sign"
+    )]
+    #[case::s3_quoted_unsigned_canonical_request(
+        "should have been\n'PUT\n/b/k\n\nhost:h\nx-amz-security-token:FwoG\n\nhost;x-amz-security-token\nUNSIGNED-PAYLOAD'\n.",
+        "should have been\nREDACTED\n."
+    )]
+    #[case::canonical_request_cut_short(
+        r"should have been\n'POST\n/model/m/converse\n\nhost:bedrock-runtime.us-west-2.amazonaws.com\nx-amz-date:2026",
+        r"should have been\nREDACTED"
+    )]
+    #[case::canonical_request_cut_short_after_an_x_amz_line(
+        "should have been\n'POST\n/model/m/converse\n\nhost:h\nx-amz-date:20261222T072030Z\nx-amz-security-token:Fwo",
+        "should have been\nREDACTED"
+    )]
+    #[case::canonical_request_with_a_quote_in_a_header_value(
+        "should have been\n'POST\n/m\n\nhost:h\nx-amz-meta-note:it's here\nx-amz-security-token:FwoG\n\nhost;x-amz-meta-note;x-amz-security-token\nUNSIGNED-PAYLOAD'\nafter",
+        "should have been\nREDACTED\nafter"
+    )]
+    #[case::canonical_request_closed_by_a_twice_escaped_line_break(
+        r"'GET\\n/m\\n\\nhost:h\\n\\nhost\\nUNSIGNED-PAYLOAD'\\n\\nkept'",
+        r"REDACTED\\n\\nkept'"
+    )]
+    #[case::canonical_request_with_an_underscore_in_a_header_name(
+        "should have been\n'POST\n/m\n\nhost:h\nmy_header:x\n\nhost;my_header\nUNSIGNED-PAYLOAD'\nafter",
+        "should have been\nREDACTED\nafter"
+    )]
+    #[case::canonical_request_with_an_escaped_backslash_before_an_n_in_a_header_value(
+        r"should have been\n'POST\n/m\n\na-path:C:\\new\nhost:h\n\na-path;host\nUNSIGNED-PAYLOAD'\nafter",
+        r"should have been\nREDACTED\nafter"
+    )]
+    #[case::blocks_closed_without_a_line_break(
+        concat!(
+            "should have been\n'POST\n/m\n\nhost:h\n\nhost\n",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'. Check the signing key.\n",
+            "'AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/us-west-2/bedrock/aws4_request\n",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'\"}",
+        ),
+        "should have been\nREDACTED. Check the signing key.\nREDACTED\"}"
+    )]
+    #[case::canonical_request_cut_short_after_a_value_ending_in_a_quote(
+        r"should have been\n'POST\n/m\n\nhost:h\nx-amz-meta-note:here'\nx-amz-security-token:Fwo",
+        r"should have been\nREDACTED"
+    )]
+    #[case::string_to_sign_cut_short(
+        "should have been\n'AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/us-we",
+        "should have been\nREDACTED"
+    )]
+    #[case::sigv4_quoted_string_to_sign(
+        "should have been\n'AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/us-west-2/bedrock/aws4_request\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'\n",
+        "should have been\nREDACTED\n"
+    )]
+    #[case::canonical_string_in_a_bytes_repr(
+        r#"b'{"message":"should have been\\n\'POST\\n/m\\n\\nhost:h\\n\\nhost\\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\'\\n"}'"#,
+        r#"b'{"message":"should have been\\n\REDACTED\\n"}'"#
+    )]
+    #[case::quoted_route_is_kept(
+        "Invalid value for 'input': 'POST\n/v1/users is the route'.",
+        "Invalid value for 'input': 'POST\n/v1/users is the route'."
+    )]
+    #[case::quoted_route_with_escaped_newlines_is_kept(
+        r"Invalid value for 'input': 'GET\n/health\nhost;x-amz-date\nnot-a-payload-hash'.",
+        r"Invalid value for 'input': 'GET\n/health\nhost;x-amz-date\nnot-a-payload-hash'."
+    )]
+    #[case::quoted_text_opening_like_a_canonical_request_is_kept(
+        "Invalid value for 'input': 'GET\n/v1/users\n\nhost:example.com is wrong'. Please fix the request and retry.",
+        "Invalid value for 'input': 'GET\n/v1/users\n\nhost:example.com is wrong'. Please fix the request and retry."
+    )]
+    #[case::escaped_text_opening_like_a_canonical_request_is_kept(
+        r"Invalid value for 'input': 'GET\n/v1/users\n\nhost:example.com is wrong'. Please fix the request and retry.",
+        r"Invalid value for 'input': 'GET\n/v1/users\n\nhost:example.com is wrong'. Please fix the request and retry."
+    )]
+    #[case::model_name_opening_like_a_canonical_request_is_kept(
+        concat!(
+            "/chat/completions: Invalid model name passed in model='GET\n/x\n\nhost:qa. ",
+            "Call `/v1/models` to view available models for your key."
+        ),
+        concat!(
+            "/chat/completions: Invalid model name passed in model='GET\n/x\n\nhost:qa. ",
+            "Call `/v1/models` to view available models for your key."
+        )
+    )]
+    #[case::quoted_scheme_name_is_kept(
+        "Invalid value for 'scheme': 'AWS4-HMAC-SHA256\nis not accepted here'.",
+        "Invalid value for 'scheme': 'AWS4-HMAC-SHA256\nis not accepted here'."
+    )]
+    #[case::s3_signature_elements(
+        "<StringToSign>AWS4-HMAC-SHA256\n2026</StringToSign><SignatureProvided>9f2c</SignatureProvided><RequestId>",
+        "REDACTEDREDACTED<RequestId>"
+    )]
     #[case::password_needs_word_boundary("db_password=hunter2", "REDACTED")]
     #[case::plain_text_is_kept(r#"{"message": "rejected"}"#, r#"{"message": "rejected"}"#)]
     #[case::mcp_authorization_token(
@@ -562,6 +767,45 @@ mod tests {
         assert_eq!(
             SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).redact(input),
             expected
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::last_value_ends_in_a_quote(
+        "x-amz-date:20261222T072030Z\nx-amz-meta-note:here'\n",
+        "host;x-amz-date;x-amz-meta-note"
+    )]
+    #[case::quote_inside_a_value(
+        "x-amz-meta-note:it's here\nx-amz-security-token:FwoG\n",
+        "host;x-amz-meta-note;x-amz-security-token"
+    )]
+    #[case::value_before_the_token_ends_in_a_quote(
+        "x-amz-meta-note:here'\nx-amz-security-token:FwoG\n",
+        "host;x-amz-meta-note;x-amz-security-token"
+    )]
+    fn a_quote_in_a_signed_header_value_never_closes_the_canonical_request(
+        #[case] headers: &str,
+        #[case] signed_headers: &str,
+        #[values("\n", r"\n", r"\\n")] line_break: &str,
+    ) {
+        let echoed = format!(
+            concat!(
+                "should have been\n'POST\n/model/m/converse\n\nhost:bedrock-runtime.us-west-2.amazonaws.com\n",
+                "{headers}\n{signed_headers}\n",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'\n\n",
+                "The String-to-Sign should have been\n'AWS4-HMAC-SHA256\n20261222T072030Z\n",
+                "20261222/us-west-2/bedrock/aws4_request\n",
+                "7a69286f0a2c6c1a92b5b4ae4b1b5e6e8d3bd1b2f45c5f0e7c1e3e1d3f0b2a99'\n",
+            ),
+            headers = headers,
+            signed_headers = signed_headers,
+        );
+        let expected =
+            "should have been\nREDACTED\n\nThe String-to-Sign should have been\nREDACTED\n";
+
+        assert_eq!(
+            REDACTOR.redact(&echoed.replace('\n', line_break)),
+            expected.replace('\n', line_break)
         );
     }
 
@@ -631,6 +875,11 @@ mod tests {
         "bearer\t",
         "AKIA",
         "ASIA",
+        "akia",
+        "Asia",
+        "\\n",
+        "\\u003e",
+        "\\\"",
         "ya29.",
         "eyJ",
         "abc.def",
@@ -698,6 +947,42 @@ mod tests {
         "&key=",
         "&sig=",
         "db_password=",
+        "x-amz-security-token:",
+        "X-Amz-Security-Token=",
+        "<Token-0>",
+        "</Token-0>",
+        "<CanonicalRequestBytes>",
+        "</CanonicalRequestBytes>",
+        "'POST\n/",
+        "'GET\\n/",
+        "'AWS4-HMAC-SHA256\n",
+        "'AWS4-HMAC-SHA256\\n",
+        "\nhost;x-amz-date\n",
+        "\\nhost\\n",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'",
+        "UNSIGNED-PAYLOAD'",
+        "\\'",
+        "20261222T072030Z\n20261222/us-west-2/s3/aws4_request\n",
+        "<CanonicalRequest>",
+        "</CanonicalRequest>",
+        "<StringToSign>",
+        "</StringToSignBytes>",
+        "<SignatureProvided>",
+        "</SignatureProvided>",
+        "\nhost:h\n",
+        "\\n\\nhost:h\\n",
+        "x-amz-meta-note:it's",
+        "'\n",
+        "'\\\\n",
+        "'GET\n/\n\n",
+        "'GET\\\\n/\\\\n\\\\n",
+        "\\\\n",
+        "\\\\",
+        "x-amz-date:",
+        "here'\n",
+        "my_header:",
+        "\n\nhost;x-amz-meta-note\n",
+        "STREAMING-UNSIGNED-PAYLOAD-TRAILER'",
     ];
 
     /// Compiling the patterns takes longer than matching, so the generated cases share one redactor.

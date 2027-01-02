@@ -221,7 +221,7 @@ async def _name_is_claimed(prisma_client: "PrismaClient", names: Sequence[str], 
 
 def _refuse_own_submission(submitted: LiteLLM_MCPServerTable, caller: UserAPIKeyAuth) -> None:
     # Nobody decides their own submission, and an unknown submitter could be the reviewer.
-    if submitted.submitted_by is None or submitted.submitted_by == caller.user_id:
+    if submitted.submitted_by is None or not caller.user_id or submitted.submitted_by == caller.user_id:
         require(caller, NeedsProxyAdmin())
 
 

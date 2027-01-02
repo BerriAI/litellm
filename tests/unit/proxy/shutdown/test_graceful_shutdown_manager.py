@@ -13,10 +13,12 @@ import time
 from typing import Final, Literal
 from unittest.mock import AsyncMock
 
+import anyio
 import pytest
 from mcp.server.lowlevel import Server as MCPServer
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-from mcp.types import CallToolResult, TextContent
+from mcp.shared.message import SessionMessage
+from mcp.types import CallToolResult, TextContent, jsonrpc_message_adapter
 from starlette.types import Message, Scope
 from uvicorn import Config
 from uvicorn import Server as UvicornServer
@@ -430,6 +432,80 @@ async def test_in_flight_mcp_tool_call_still_returns_its_result_after_an_exit_si
 
     assert b"tool-completed-result" in b"".join(sent)
     assert shutdown_started
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_signal", [signal.SIGTERM, signal.SIGINT])
+async def test_in_flight_legacy_sse_mcp_tool_call_still_returns_its_result_after_an_exit_signal(
+    exit_signal: signal.Signals,
+) -> None:
+    from mcp.server.runner import serve_loop
+
+    from litellm.proxy.mcp_server.server import _serve_until_exit_signal
+    from litellm.proxy.mcp_server.sse_transport import UnansweredRequests
+
+    tool_started: Final = asyncio.Event()
+    release_tool: Final = asyncio.Event()
+
+    async def call_tool(_context: object, _params: object) -> CallToolResult:
+        tool_started.set()
+        await release_tool.wait()
+        return CallToolResult(content=[TextContent(type="text", text="tool-completed-result")])
+
+    server: Final = MCPServer("slow", on_call_tool=call_tool)
+    to_server, server_reads = anyio.create_memory_object_stream[SessionMessage | Exception](8)
+    server_writes, from_server = anyio.create_memory_object_stream[SessionMessage](8)
+    unanswered: Final = UnansweredRequests()
+    read_stream, write_stream = unanswered.track(server_reads, server_writes)
+
+    async def client_sends(message: dict[str, object]) -> None:
+        await to_server.send(SessionMessage(jsonrpc_message_adapter.validate_python({"jsonrpc": "2.0", **message})))
+
+    uvicorn_server: Final = UvicornServer(Config("unused:app"))
+    original_sigterm: Final = signal.signal(signal.SIGTERM, uvicorn_server.handle_exit)
+    original_sigint: Final = signal.signal(signal.SIGINT, uvicorn_server.handle_exit)
+    try:
+        with GracefulShutdownManager.drain_sse_responses_on_exit_signal():
+            serving: Final = asyncio.create_task(
+                _serve_until_exit_signal(
+                    serve_loop(
+                        server,
+                        read_stream,
+                        write_stream,
+                        lifespan_state=None,
+                        init_options=server.create_initialization_options(),
+                    ),
+                    unanswered,
+                )
+            )
+            await client_sends(
+                {
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "client", "version": "1"},
+                    },
+                }
+            )
+            await asyncio.wait_for(from_server.receive(), timeout=5)
+            await client_sends({"method": "notifications/initialized"})
+            await client_sends({"id": 2, "method": "tools/call", "params": {"name": "slow", "arguments": {}}})
+            await asyncio.wait_for(tool_started.wait(), timeout=5)
+            signal.raise_signal(exit_signal)
+            await asyncio.wait((serving,), timeout=1)
+            still_serving_the_call: Final = not serving.done()
+            release_tool.set()
+            await asyncio.wait_for(serving, timeout=5)
+            answer: Final = from_server.receive_nowait() if still_serving_the_call else None
+    finally:
+        signal.signal(signal.SIGTERM, original_sigterm)
+        signal.signal(signal.SIGINT, original_sigint)
+
+    assert still_serving_the_call, "the exit signal ended the connection while its tool call was still running"
+    assert answer is not None
+    assert "tool-completed-result" in answer.message.model_dump_json()
 
 
 @pytest.mark.asyncio
