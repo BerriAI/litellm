@@ -10325,7 +10325,7 @@ def _should_use_smtp_ssl(smtp_port: int) -> bool:
     smtplib.SMTP connection hangs waiting for an SMTP banner. Use SMTP_SSL
     there, or when SMTP_USE_SSL is explicitly enabled.
     """
-    return os.getenv("SMTP_USE_SSL", "False") == "True" or smtp_port == 465
+    return os.getenv("SMTP_USE_SSL", "False").strip().lower() == "true" or smtp_port == 465
 
 
 def _create_smtp_connection(smtp_host: str, smtp_port: int, timeout: float) -> smtplib.SMTP:
@@ -10350,7 +10350,7 @@ def _send_smtp_message(
         smtp_port=smtp_port,
         timeout=timeout,
     ) as server:
-        if not using_ssl and os.getenv("SMTP_TLS", "True") != "False":
+        if not using_ssl and os.getenv("SMTP_TLS", "True").strip().lower() != "false":
             server.starttls(context=ssl.create_default_context())
 
         if smtp_username and smtp_password:
