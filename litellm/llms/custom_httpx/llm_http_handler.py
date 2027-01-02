@@ -438,6 +438,7 @@ if TYPE_CHECKING:
         ResponsesWsFrameGuard,
         ResponsesWsModelCheck,
         ResponsesWsTurnAdmission,
+        ResponsesWsTurnCompleted,
         ResponsesWsTurnUsageRecorder,
     )
     from litellm.types.google_genai.main import GenerateContentResponse
@@ -8170,6 +8171,7 @@ class BaseLLMHTTPHandler:
         frame_guard: "ResponsesWsFrameGuard | None" = None,
         on_unfinished_turn: Callable[[], None] | None = None,
         socket_model_check: "ResponsesWsModelCheck | None" = None,
+        on_turn_completed: "ResponsesWsTurnCompleted | None" = None,
         **kwargs: object,
     ) -> Exception | None:
         """
@@ -8240,6 +8242,7 @@ class BaseLLMHTTPHandler:
                 frame_guard=frame_guard,
                 on_unfinished_turn=on_unfinished_turn,
                 socket_model_check=socket_model_check,
+                on_turn_completed=on_turn_completed,
                 **kwargs,
             )
             return await handler.run()
@@ -8336,6 +8339,7 @@ class BaseLLMHTTPHandler:
                     turn_usage_recorder=turn_usage_recorder,
                     frame_guard=frame_guard,
                     on_unfinished_turn=on_unfinished_turn,
+                    on_turn_completed=on_turn_completed,
                 )
                 return await streaming.bidirectional_forward()
 

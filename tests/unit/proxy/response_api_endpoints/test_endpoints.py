@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from tests._support.rust_parallel_request_limiter import RustParallelRequestLimiter
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
+from tests.unit.proxy.container_owner_store import ContainerOwners
 
 import httpx
 import pytest
@@ -3287,6 +3288,163 @@ def _assert_managed_socket_answers_turns(
     assert sent_models == {"claude-sonnet-5-6"}
 
 
+_SANDBOX_PROVIDER_BASE: Final = "https://sandbox-provider.example"
+_REPLAYED_CONTAINER_CALL: Final = MappingProxyType(
+    {
+        "type": "code_interpreter_call",
+        "id": "ci_replayed",
+        "container_id": "cntr_owned_by_a",
+        "code": "print(1)",
+        "status": "completed",
+        "outputs": [],
+    }
+)
+
+
+_MADE_CONTAINER: Final = "cntr_made_on_the_socket"
+_AUTO_CONTAINER_TOOLS: Final = MappingProxyType(
+    {
+        "code_interpreter": {"type": "code_interpreter", "container": {"type": "auto"}},
+        "shell": {"type": "shell", "environment": {"type": "container_auto"}},
+    }
+)
+
+
+def _container_made_by(kind: str) -> dict[str, object]:
+    if kind == "shell":
+        return {
+            "type": "shell_call",
+            "id": "sh_1",
+            "call_id": "call_1",
+            "action": {"commands": ["ls /mnt/data"]},
+            "environment": {"type": "container_reference", "container_id": _MADE_CONTAINER},
+            "status": "completed",
+        }
+    return {
+        "type": "code_interpreter_call",
+        "id": "ci_1",
+        "status": "completed",
+        "code": "print(1)",
+        "container_id": _MADE_CONTAINER,
+        "outputs": [],
+    }
+
+
+def _provider_turn(kind: str) -> Callable[[httpx.Request], httpx.Response]:
+    def turn(_request: httpx.Request) -> httpx.Response:
+        completed: Final = {
+            "type": "response.completed",
+            "sequence_number": 1,
+            "response": {
+                "id": "resp_made_a_container",
+                "object": "response",
+                "created_at": 1,
+                "status": "completed",
+                "model": "grok-4",
+                "output": [_container_made_by(kind)],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+            },
+        }
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(completed)}\n\n"
+        )
+
+    return turn
+
+
+def _socket_turn(
+    websocket: WebSocketTestSession, tools: list[dict[str, object]], input_items: object = "run it"
+) -> Mapping[str, object]:
+    websocket.send_json({"type": "response.create", "model": "sandbox-model", "input": input_items, "tools": tools})
+    return next(event for event in iter(websocket.receive_json, None) if event["type"] in _TURN_ENDINGS)
+
+
+def _made_container_id(ending: Mapping[str, object]) -> str:
+    response: Final = ending["response"]
+    assert isinstance(response, dict)
+    item: Final = response["output"][0]
+    return item["environment"]["container_id"] if item["type"] == "shell_call" else item["container_id"]
+
+
+def _tool_naming(kind: str, container_id: str) -> dict[str, object]:
+    if kind == "shell":
+        return {"type": "shell", "environment": {"type": "container_reference", "container_id": container_id}}
+    return {"type": "code_interpreter", "container": container_id}
+
+
+def _replaying(made: Mapping[str, object]) -> list[object]:
+    response: Final = made["response"]
+    assert isinstance(response, dict)
+    return [*response["output"], {"role": "user", "content": "write a file"}]
+
+
+@pytest.mark.parametrize("kind", ["code_interpreter", "shell"])
+def test_a_container_a_websocket_turn_made_stays_usable_by_its_key_and_no_one_else(
+    monkeypatch: pytest.MonkeyPatch, container_owners: ContainerOwners, kind: str
+) -> None:
+    import litellm.proxy.proxy_server as ps
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth, user_api_key_auth_websocket
+    from litellm.proxy.container_endpoints.ownership import (
+        assert_user_can_access_container,
+        refuse_code_interpreter_containers_the_key_may_not_use,
+    )
+
+    owner: Final = UserAPIKeyAuth(api_key="hashed-owner-key", user_id="user-a")
+    stranger: Final = UserAPIKeyAuth(api_key="hashed-stranger-key", user_id="user-b")
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "sandbox-model",
+                "litellm_params": {"model": "xai/grok-4", "api_key": "fixture-key", "api_base": _SANDBOX_PROVIDER_BASE},
+            }
+        ],
+        num_retries=0,
+    )
+    monkeypatch.setattr(ps, "llm_router", router)
+    monkeypatch.setattr(ps, "master_key", None)
+    monkeypatch.setattr(ps, "general_settings", {})
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    def socket_as(caller: UserAPIKeyAuth) -> contextlib.AbstractContextManager[WebSocketTestSession]:
+        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: caller)
+        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth_websocket, lambda: caller)
+        return TestClient(app).websocket_connect("/v1/responses")
+
+    with respx.mock(assert_all_called=False) as transport:
+        transport.post(url__startswith=_SANDBOX_PROVIDER_BASE).mock(side_effect=_provider_turn(kind))
+        with socket_as(owner) as websocket:
+            made: Final = _socket_turn(websocket, [dict(_AUTO_CONTAINER_TOOLS[kind])])
+            container_id: Final = _made_container_id(made)
+            reused: Final = _socket_turn(websocket, [_tool_naming(kind, container_id)])
+            replayed: Final = _socket_turn(websocket, [dict(_AUTO_CONTAINER_TOOLS[kind])], _replaying(made))
+        with socket_as(stranger) as websocket:
+            refused: Final = _socket_turn(websocket, [_tool_naming(kind, container_id)])
+            refused_replay: Final = _socket_turn(websocket, [dict(_AUTO_CONTAINER_TOOLS[kind])], _replaying(made))
+
+    async def http_refusal(caller: UserAPIKeyAuth) -> int | None:
+        try:
+            await refuse_code_interpreter_containers_the_key_may_not_use(
+                {"model": "sandbox-model", "tools": [_tool_naming(kind, container_id)]}, caller, router
+            )
+        except HTTPException as refusal:
+            return refusal.status_code
+        return None
+
+    async def route_refusal(caller: UserAPIKeyAuth) -> int | None:
+        try:
+            await assert_user_can_access_container(container_id, caller, "xai")
+        except HTTPException as refusal:
+            return refusal.status_code
+        return None
+
+    assert (made["type"], reused["type"], replayed["type"]) == ("response.completed",) * 3
+    assert (refused["type"], refused_replay["type"]) == ("error", "error")
+    assert asyncio.run(http_refusal(owner)) is None
+    assert asyncio.run(http_refusal(stranger)) == 403
+    assert asyncio.run(route_refusal(owner)) is None
+    assert asyncio.run(route_refusal(stranger)) == 403
+
+
 class TestResponsesWSFirstFrameModelAuth:
     @pytest.mark.parametrize("query_model", [None, "gpt-6.1-sol"])
     @pytest.mark.parametrize("nested", [False, True])
@@ -4574,6 +4732,63 @@ class TestResponsesWSFirstFrameModelAuth:
             owned = await guard_for("team-owner")(frame)
 
         assert refused.value.status_code == 403
+        assert json.loads(owned.frame) == json.loads(frame)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sandboxed", [False, True], ids=["no-sandbox", "sandbox-for-every-provider"])
+    @pytest.mark.parametrize("carrier", ["tools", "extra_body", "replayed_call", "shell"])
+    @pytest.mark.parametrize("nested", [True, False])
+    async def test_frame_guard_refuses_a_code_interpreter_container_of_another_user(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        container_owners: ContainerOwners,
+        nested: bool,
+        carrier: str,
+        sandboxed: bool,
+    ):
+        from litellm.integrations.code_interpreter_interception.handler import CodeInterpreterInterceptionLogger
+        from litellm.proxy import proxy_server
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+        from litellm.responses.streaming_iterator import ResponsesWsFrameRejection
+
+        owner: Final = UserAPIKeyAuth(api_key="key-a", user_id="user-a")
+        await container_owners.record("cntr_owned_by_a", owner)
+        monkeypatch.setattr(proxy_server, "llm_router", None)
+        monkeypatch.setattr(litellm, "callbacks", [CodeInterpreterInterceptionLogger()] if sandboxed else [])
+        tools: Final = [{"type": "code_interpreter", "container": "cntr_owned_by_a"}]
+        carried: Final = {
+            "tools": {"tools": tools},
+            "extra_body": {"extra_body": {"tools": tools}},
+            "replayed_call": {
+                "input": [dict(_REPLAYED_CONTAINER_CALL), {"role": "user", "content": "write a file"}],
+                "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+            },
+            "shell": {
+                "tools": [
+                    {"type": "shell", "environment": {"type": "container_reference", "container_id": "cntr_owned_by_a"}}
+                ]
+            },
+        }[carrier]
+        body: Final = {"input": "list /mnt/data", **carried}
+        frame: Final = json.dumps(
+            {"type": "response.create", "response": body} if nested else {"type": "response.create", **body}
+        )
+
+        def guard_for(caller: UserAPIKeyAuth):
+            proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
+            proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+            return proxy_logging_obj, _responses_ws_frame_guard(
+                {"model": "gpt-5", "litellm_metadata": {}}, caller, proxy_logging_obj, MagicMock()
+            )
+
+        stranger_logging, stranger_guard = guard_for(UserAPIKeyAuth(api_key="key-b", user_id="user-b"))
+        with pytest.raises(ResponsesWsFrameRejection) as refused:
+            await stranger_guard(frame)
+        _, owner_guard = guard_for(owner)
+        owned = await owner_guard(frame)
+
+        assert refused.value.status_code == 403
+        stranger_logging.pre_call_hook.assert_not_awaited()
         assert json.loads(owned.frame) == json.loads(frame)
 
     @pytest.mark.asyncio

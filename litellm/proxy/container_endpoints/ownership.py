@@ -1,6 +1,7 @@
 import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from itertools import chain
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
 
 from fastapi import HTTPException
@@ -8,8 +9,11 @@ from pydantic import BaseModel
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.litellm_core_utils.core_helpers import has_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes
+from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.auth.auth_utils import fallback_target_model_name, iter_request_fallback_targets
 from litellm.proxy.common_utils.resource_ownership import (
     get_primary_resource_owner_scope,
     get_resource_owner_scopes,
@@ -23,9 +27,11 @@ if TYPE_CHECKING:
     from prisma import models as prisma_models
 
     from litellm.proxy.utils import PrismaClient
+    from litellm.router import Router
 
 
 CONTAINER_OBJECT_PURPOSE: Final = "container"
+_DEFAULT_CONTAINER_PROVIDER: Final = "openai"
 
 # 60s LRU/TTL cache absorbs every container access check before it reaches
 # Prisma. ``_NEGATIVE_OWNER_SENTINEL`` lets us cache a true "untracked"
@@ -252,7 +258,10 @@ async def record_container_owner(
             }
         )
 
-    _CONTAINER_OWNER_CACHE.set_cache(model_object_id, owner)
+    recorded_owner: Final = getattr(existing, "created_by", None) if existing is not None else owner
+    _CONTAINER_OWNER_CACHE.set_cache(
+        model_object_id, recorded_owner if recorded_owner is not None else _NEGATIVE_OWNER_SENTINEL
+    )
     _CONTAINER_STORED_ID_CACHE.set_cache(model_object_id, container_id)
     # Drop the caller's own list-cache entry so the just-created container
     # shows up on their next ``GET /v1/containers``. Other callers with
@@ -342,11 +351,152 @@ async def assert_user_can_access_container(
     # Untracked rows (no ownership) are admin-only. Pre-isolation rows
     # that pre-date this enforcement need an admin to either re-create
     # via the now-tracked flow or assign ``created_by`` on the row.
-    owner: Final = await _get_container_owner(original_container_id, resolved_provider)
-    if not user_can_access_resource_owner(owner, user_api_key_dict):
+    if not await _owner_admits(original_container_id, resolved_provider, user_api_key_dict):
         raise HTTPException(status_code=403, detail="Forbidden")
 
     return original_container_id, resolved_provider
+
+
+async def _owner_admits(
+    original_container_id: str, custom_llm_provider: str, user_api_key_dict: UserAPIKeyAuth
+) -> bool:
+    owner: Final = await _get_container_owner(original_container_id, custom_llm_provider)
+    return user_can_access_resource_owner(owner, user_api_key_dict)
+
+
+def _code_interpreter_container_id(tool: object) -> str | None:
+    fields: Final = as_str_mapping(tool)
+    if fields is None or fields.get("type") != "code_interpreter":
+        return None
+    container: Final = fields.get("container")
+    return container if isinstance(container, str) else None
+
+
+def _referenced_container_id(environment: object) -> str | None:
+    fields: Final = as_str_mapping(environment)
+    if fields is None or fields.get("type") != "container_reference":
+        return None
+    container_id: Final = fields.get("container_id")
+    return container_id if isinstance(container_id, str) else None
+
+
+def _shell_container_id(tool: object) -> str | None:
+    fields: Final = as_str_mapping(tool)
+    return _referenced_container_id(fields.get("environment")) if fields and fields.get("type") == "shell" else None
+
+
+def _tool_container_id(tool: object) -> str | None:
+    return _code_interpreter_container_id(tool) or _shell_container_id(tool)
+
+
+def _present(container_ids: Iterable[str | None]) -> frozenset[str]:
+    return frozenset(container_id for container_id in container_ids if container_id is not None)
+
+
+def _tools_no_sandbox_replaces(data: Mapping[str, object]) -> tuple[object, ...]:
+    extra_body: Final = as_str_mapping(data.get("extra_body")) or {}
+    return (
+        *configuration_update_tool_definitions(data.get("input")),
+        *(as_object_list(extra_body.get("tools")) or ()),
+        *configuration_update_tool_definitions(extra_body.get("input")),
+    )
+
+
+def _replayed_container_id(item: object) -> str | None:
+    fields: Final = as_str_mapping(item) or {}
+    match fields.get("type"):
+        case "code_interpreter_call":
+            container_id: Final = fields.get("container_id")
+            return container_id if isinstance(container_id, str) else None
+        case "shell_call":
+            return _referenced_container_id(fields.get("environment"))
+        case _:
+            return None
+
+
+def _replayed_container_ids(data: Mapping[str, object]) -> frozenset[str]:
+    extra_body: Final = as_str_mapping(data.get("extra_body")) or {}
+    items: Final = (*(as_object_list(data.get("input")) or ()), *(as_object_list(extra_body.get("input")) or ()))
+    return _present(map(_replayed_container_id, items))
+
+
+def _deployment_provider(deployment: Mapping[str, object]) -> str | None:
+    params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+    model: Final = params.get("model")
+    provider: Final = params.get("custom_llm_provider")
+    return declared_provider(model if isinstance(model, str) else None, provider if isinstance(provider, str) else None)
+
+
+def _routed_providers(model: str, team_id: str | None, llm_router: "Router") -> tuple[str, ...]:
+    registry: Final = llm_router.registry()
+    upstreams: Final = registry.resolve(model, kind="upstreams", team_id=team_id)
+    if upstreams:
+        return tuple(provider for _, provider in upstreams if provider)
+    wildcard_providers: Final = map(
+        _deployment_provider, registry.deployments(model, source="wildcard", team_id=team_id)
+    )
+    return tuple(provider for provider in wildcard_providers if provider)
+
+
+def _model_providers(model: object, team_id: str | None, llm_router: "Router | None") -> tuple[str, ...]:
+    if not isinstance(model, str):
+        return ()
+    routed: Final = _routed_providers(model, team_id, llm_router) if llm_router is not None else ()
+    declared: Final = declared_provider(model)
+    return routed or ((declared,) if declared else ())
+
+
+def _container_provider_candidates(
+    models: Iterable[object], team_id: str | None, llm_router: "Router | None"
+) -> tuple[str, ...]:
+    routed: Final = chain.from_iterable(_model_providers(model, team_id, llm_router) for model in models)
+    return tuple(dict.fromkeys((*routed, _DEFAULT_CONTAINER_PROVIDER)))
+
+
+async def _key_may_use_container(
+    container_id: str, providers: Sequence[str], user_api_key_dict: UserAPIKeyAuth
+) -> bool:
+    for provider in providers:
+        original_container_id, resolved_provider = decode_container_id_for_ownership(container_id, provider)
+        if await _owner_admits(original_container_id, resolved_provider, user_api_key_dict):
+            return True
+    return False
+
+
+async def refuse_code_interpreter_containers_the_key_may_not_use(
+    data: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    llm_router: "Router | None",
+    top_level_tools_sandboxed: bool = False,
+) -> None:
+    fallback_targets: Final = tuple(iter_request_fallback_targets(data))
+    bodies: Final = (data, *(target for target in fallback_targets if isinstance(target, Mapping)))
+    top_level_tools: Final = tuple(chain.from_iterable(as_object_list(body.get("tools")) or () for body in bodies))
+    sandboxable_ids: Final = (
+        frozenset[str]()
+        if top_level_tools_sandboxed
+        else _present(map(_code_interpreter_container_id, top_level_tools))
+    )
+    checked_ids: Final = (
+        sandboxable_ids
+        | _present(map(_shell_container_id, top_level_tools))
+        | _present(map(_tool_container_id, chain.from_iterable(map(_tools_no_sandbox_replaces, bodies))))
+    ).union(*map(_replayed_container_ids, bodies))
+    if not checked_ids or is_proxy_admin(user_api_key_dict) or await _get_prisma_client() is None:
+        return
+    providers: Final = _container_provider_candidates(
+        (data.get("model"), *map(fallback_target_model_name, fallback_targets)), user_api_key_dict.team_id, llm_router
+    )
+    for container_id in sorted(checked_ids):
+        if not await _key_may_use_container(container_id, providers, user_api_key_dict):
+            raise HTTPException(status_code=403, detail=_container_refusal_message(container_id))
+
+
+def _container_refusal_message(container_id: str) -> str:
+    return (
+        f"This key cannot use container '{container_id}'. Only its owner (the user, or the team when the container "
+        "is shared, that created it through this proxy) or a proxy admin can use it."
+    )
 
 
 def _get_container_list_data(response: object) -> Sequence[object] | None:

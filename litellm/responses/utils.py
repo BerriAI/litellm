@@ -297,6 +297,21 @@ def _is_object_sequence(value: object) -> TypeIs[Sequence[object]]:  # guard-ok:
     return isinstance(value, list)
 
 
+def _field(source: object, name: str) -> object:
+    mapping: Final = as_str_mapping(source)
+    return mapping.get(name) if mapping is not None else getattr(source, name, None)
+
+
+def _shell_call_container_id(item: object) -> str | None:
+    if _field(item, "type") != "shell_call":
+        return None
+    environment: Final = _field(item, "environment")
+    if _field(environment, "type") != "container_reference":
+        return None
+    container_id: Final = _field(environment, "container_id")
+    return container_id if isinstance(container_id, str) and container_id else None
+
+
 def _is_object_dict(
     value: object,
 ) -> TypeIs[dict[str, object]]:  # guard-ok: wire dicts have str keys  # mutable-ok: callers rewrite ids in place
@@ -1411,6 +1426,10 @@ class ResponsesAPIRequestUtils:
         """Collect managed or raw ``container_id`` values from one output item."""
         if item is None:
             return
+
+        shell_container_id: Final = _shell_call_container_id(item)
+        if shell_container_id is not None:
+            collected.add(shell_container_id)
 
         if _is_object_dict(item):
             cid: Final = item.get("container_id")

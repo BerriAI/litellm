@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, runtime_checkable
 
 import httpx
+from fastapi import HTTPException
 from openai.types.batch import Errors
 from openai.types.batch_error import BatchError
 from openai.types.batch_request_counts import BatchRequestCounts
@@ -36,6 +37,7 @@ from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
 from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
+from litellm.proxy.container_endpoints.ownership import refuse_code_interpreter_containers_the_key_may_not_use
 from litellm.proxy.litellm_pre_call_utils import (
     ROUTER_RESERVED_METADATA_FIELDS,
     LiteLLMProxyRequestSetup,
@@ -87,6 +89,7 @@ _ROUTER_METHODS: Final[Mapping[BatchEndpoint, str]] = MappingProxyType(
         "/v1/responses": "aresponses",
     }
 )
+_TOOL_CALLING_ENDPOINTS: Final[frozenset[BatchEndpoint]] = frozenset({"/v1/chat/completions", "/v1/responses"})
 _CANCELLING_TRANSITIONS: Final[Mapping[BatchStatus, BatchStatus]] = MappingProxyType(
     {"completed": "cancelled", "expired": "cancelled", "in_progress": "cancelling", "finalizing": "cancelling"}
 )
@@ -443,9 +446,8 @@ def _error_body(error: Exception) -> _ErrorBody:
             "error": {"message": error.message, "type": error.type, "param": error.param, "code": error.code}
         }
         return proxy_body
-    body: Final[_ErrorBody] = {
-        "error": {"message": str(error), "type": type(error).__name__, "param": None, "code": None}
-    }
+    message: Final = str(error.detail) if isinstance(error, HTTPException) else str(error)
+    body: Final[_ErrorBody] = {"error": {"message": message, "type": type(error).__name__, "param": None, "code": None}}
     return body
 
 
@@ -746,6 +748,10 @@ class LiteLLMExecutedBatchRunner:
         return RowOutcome(custom_id=line.custom_id, status_code=200, body=body, succeeded=True)
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
+        if run.endpoint in _TOOL_CALLING_ENDPOINTS:
+            await refuse_code_interpreter_containers_the_key_may_not_use(
+                {**line.body, "model": run.model}, run.user_api_key_dict, self.llm_router
+            )
         body: Final = without_client_callback_credentials(
             _with_object_provider_metadata(_without_client_pricing(line.body, run.user_api_key_dict), run.endpoint)
         )

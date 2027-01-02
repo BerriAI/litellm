@@ -4486,6 +4486,72 @@ async def _run_websocket_turn(logger: CustomLogger, terminal_event: dict[str, ob
     await streaming.backend_to_client()
 
 
+async def _relay_websocket_turn(
+    terminal_event: Mapping[str, object],
+    on_turn_completed: "streaming_module.ResponsesWsTurnCompleted",
+    delivered: list[Mapping[str, object]],
+) -> None:
+    async def send_text(text: str) -> None:
+        delivered.append(json.loads(text))
+
+    backend_ws: Final = MagicMock()
+    backend_ws.recv = AsyncMock(
+        side_effect=[json.dumps(terminal_event), websockets.exceptions.ConnectionClosedOK(None, None)]
+    )
+    streaming: Final = streaming_module.ResponsesWebSocketStreaming(
+        websocket=MagicMock(send_text=send_text),
+        backend_ws=backend_ws,
+        logging_obj=_real_logging_obj(
+            call_type=CallTypes.aresponses_websocket.value,
+            litellm_params={CallTypes.aresponses_websocket.value: True},
+            stream=False,
+        ),
+        custom_llm_provider="openai",
+        on_turn_completed=on_turn_completed,
+    )
+    await streaming.backend_to_client()
+
+
+_CONTAINER_TURN_OUTPUT: Final = ({"type": "code_interpreter_call", "id": "ci_1", "container_id": "cntr_turn"},)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_type", ["response.completed", "response.incomplete"])
+async def test_a_websocket_turn_reports_what_it_made_before_the_client_sees_it_end(terminal_type: str):
+    reports: Final[list[tuple[object, str | None, int]]] = []
+    delivered: Final[list[Mapping[str, object]]] = []
+
+    async def on_turn_completed(response: Mapping[str, object], custom_llm_provider: str | None) -> None:
+        reports.append((response.get("output"), custom_llm_provider, len(delivered)))
+
+    await _relay_websocket_turn(
+        {"type": terminal_type, "response": {"id": "resp_1", "output": list(_CONTAINER_TURN_OUTPUT)}},
+        on_turn_completed,
+        delivered,
+    )
+
+    assert [(len(output), provider, seen) for output, provider, seen in reports if isinstance(output, list)] == [
+        (1, "openai", 0)
+    ]
+    assert [event["type"] for event in delivered] == [terminal_type]
+
+
+@pytest.mark.asyncio
+async def test_a_websocket_turn_whose_report_fails_still_reaches_the_client():
+    async def on_turn_completed(response: Mapping[str, object], custom_llm_provider: str | None) -> None:
+        raise RuntimeError("the owner store is down")
+
+    delivered: Final[list[Mapping[str, object]]] = []
+
+    await _relay_websocket_turn(
+        {"type": "response.completed", "response": {"id": "resp_1", "output": list(_CONTAINER_TURN_OUTPUT)}},
+        on_turn_completed,
+        delivered,
+    )
+
+    assert [event["type"] for event in delivered] == ["response.completed"]
+
+
 @pytest.mark.asyncio
 async def test_shutdown_drain_waits_for_a_completed_streams_success_logging():
     logger: Final = _GatedLogger()

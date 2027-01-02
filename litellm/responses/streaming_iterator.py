@@ -3162,6 +3162,19 @@ class GuardedResponsesWsFrame:
 ResponsesWsFrameGuard: TypeAlias = Callable[[str], Awaitable[GuardedResponsesWsFrame]]
 ResponsesWsModelCheck: TypeAlias = Callable[[str, Mapping[str, object]], Awaitable[bool | Exception]]
 ResponsesWsTurnUsageRecorder: TypeAlias = Callable[[Mapping[str, object], int], Awaitable[None]]
+ResponsesWsTurnCompleted: TypeAlias = Callable[[Mapping[str, object], str | None], Awaitable[None]]
+
+
+async def _report_completed_turn(
+    on_turn_completed: ResponsesWsTurnCompleted | None, terminal_event: object, custom_llm_provider: str | None
+) -> None:
+    response: Final = terminal_event.get("response") if _is_json_object(terminal_event) else None
+    if on_turn_completed is None or not _is_json_object(response):
+        return
+    try:
+        await on_turn_completed(response, custom_llm_provider)
+    except Exception as e:  # noqa: BLE001  # recording what a turn made never breaks the turn
+        verbose_logger.exception("Responses WS: recording a completed turn failed: %s", e)
 
 
 class ResponsesWsFrameRejection(ValueError):
@@ -3548,9 +3561,11 @@ class ResponsesWebSocketStreaming:
         frame_guard: ResponsesWsFrameGuard | None = None,
         on_unfinished_turn: Callable[[], None] | None = None,
         token_limits: ResponsesWsTokenLimits | None = None,
+        on_turn_completed: ResponsesWsTurnCompleted | None = None,
     ):
         self.websocket = websocket
         self.backend_ws = backend_ws
+        self.on_turn_completed: ResponsesWsTurnCompleted | None = on_turn_completed
         self.on_unfinished_turn: Callable[[], None] | None = on_unfinished_turn
         self.logging_obj = logging_obj
         self.user_api_key_dict = user_api_key_dict
@@ -3713,6 +3728,7 @@ class ResponsesWebSocketStreaming:
             return
         await _finish_even_if_cancelled(_settle_frame_quota(turn.quota_settlements, turn.events))
         if event_obj.get("type") in _HISTORY_TERMINAL_EVENT_TYPES:
+            await _report_completed_turn(self.on_turn_completed, event_obj, self.custom_llm_provider)
             self._served_histories = _with_served_history(self._served_histories, event_obj)
             served_response: Final = event_obj.get("response")
             self._remember_connection_timing(
@@ -4319,10 +4335,12 @@ class ManagedResponsesWebSocketHandler:
         on_unfinished_turn: Callable[[], None] | None = None,
         token_limits: ResponsesWsTokenLimits | None = None,
         socket_model_check: ResponsesWsModelCheck | None = None,
+        on_turn_completed: ResponsesWsTurnCompleted | None = None,
         **kwargs: object,
     ) -> None:
         self.websocket = websocket
         self.model = model
+        self.on_turn_completed: ResponsesWsTurnCompleted | None = on_turn_completed
         self.frame_guard = frame_guard
         self.on_unfinished_turn: Callable[[], None] | None = on_unfinished_turn
         self.guardrail_callbacks: tuple[PresidioGuardrailCallback, ...] = tuple(guardrail_callbacks or ())
@@ -4794,6 +4812,7 @@ class ManagedResponsesWebSocketHandler:
                         terminal_event = _load_json_value(serialized)
                     except Exception:
                         pass
+                    await _report_completed_turn(self.on_turn_completed, terminal_event, self._connection_provider)
                 try:
                     await self.websocket.send_text(self._unmask_for_client(serialized))
                 except Exception as send_exc:

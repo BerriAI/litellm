@@ -259,6 +259,7 @@ from litellm.proxy.common_utils.sse_keepalive import (
     seal_open_sse_frame,
     wrap_sse_stream_with_keepalive_pings,
 )
+from litellm.proxy.container_endpoints.ownership import refuse_code_interpreter_containers_the_key_may_not_use
 from litellm.proxy.dd_span_tagger import DDSpanTagger
 from litellm.proxy.guardrails.auto_router_compression import arm_pre_call as _arm_auto_router_compression
 from litellm.proxy.guardrails.latency_added import CallBeside
@@ -1551,6 +1552,31 @@ async def refuse_response_vector_stores_the_key_may_not_use(
     await _authorize_response_file_search_vector_stores(data, user_api_key_dict)
     if isinstance(managed_files, _ResponsesVectorStoreAccessChecker):
         await managed_files.check_responses_vector_store_access(data, user_api_key_dict)
+
+
+_ROUTES_THAT_CAN_SEND_A_CODE_INTERPRETER_CONTAINER: Final = frozenset(
+    {
+        "aresponses",
+        "_aresponses_websocket",
+        "acompletion",
+        "acompact_responses",
+        "anthropic_messages",
+        "acreate_interaction",
+        "agenerate_content",
+        "agenerate_content_stream",
+    }
+)
+
+
+def _code_interpreter_tools_sandboxed_on_every_provider() -> bool:
+    from litellm.integrations.code_interpreter_interception.handler import CodeInterpreterInterceptionLogger
+
+    return any(
+        isinstance(callback, CodeInterpreterInterceptionLogger)
+        and callback.enabled
+        and callback.enabled_providers is None
+        for callback in litellm.callbacks
+    )
 
 
 async def resolve_per_request_model_group_alias(
@@ -4155,6 +4181,17 @@ class ProxyBaseLLMRequestProcessing:
                     proxy_logging_obj=proxy_logging_obj,
                     apply_model_group_alias=True,
                 )
+            )
+
+        if route_type in _ROUTES_THAT_CAN_SEND_A_CODE_INTERPRETER_CONTAINER:
+            from litellm.proxy.proxy_server import llm_router as proxy_llm_router
+
+            await refuse_code_interpreter_containers_the_key_may_not_use(
+                _REQUEST_FIELDS.validate_python(self.data),  # pyright: ignore[reportUnknownMemberType]  # the post-alias request
+                user_api_key_dict,
+                llm_router if llm_router is not None else proxy_llm_router,
+                top_level_tools_sandboxed=route_type in {"aresponses", "acompletion"}
+                and _code_interpreter_tools_sandboxed_on_every_provider(),
             )
 
         aliased_model: Final = self.data.get("model")

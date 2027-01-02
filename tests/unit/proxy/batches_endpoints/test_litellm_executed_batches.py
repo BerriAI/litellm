@@ -50,6 +50,7 @@ from litellm.router import Router
 from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
 from litellm.types.utils import CallTypes, EmbeddingResponse, LiteLLMBatch, ModelResponse, SpecialEnums
+from tests.unit.proxy.container_owner_store import ContainerOwners
 
 BATCH_MODEL: Final = "batch-model"
 DEPLOYMENT_ID: Final = "deployment-id-1"
@@ -283,8 +284,8 @@ class FakeRegistry:
     def group(self, name: str, *, field: str = "info") -> None:
         return None
 
-    def resolve(self, name: str, *, kind: str = "group") -> None:
-        return None
+    def resolve(self, name: str, *, kind: str = "group", team_id: str | None = None) -> tuple[()] | None:
+        return () if kind == "upstreams" else None
 
     def deployments(
         self, model_name: str | None = None, *, source: str = "group", team_id: str | None = None
@@ -1453,6 +1454,82 @@ async def test_responses_row_cannot_claim_another_keys_semantic_cache_scope() ->
     )
     assert own_key != team_a_key
     assert claimed_key == own_key
+
+@pytest.mark.parametrize(
+    ("endpoint", "body", "method"),
+    [
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "list /mnt/data"}]}, "acompletion"),
+        ("/v1/responses", {"input": "list /mnt/data"}, "aresponses"),
+    ],
+)
+@pytest.mark.parametrize("sandboxed", [False, True], ids=["no-sandbox", "sandbox-for-every-provider"])
+@pytest.mark.parametrize("carrier", ["tools", "extra_body", "replayed_call", "shell"])
+async def test_a_row_naming_another_users_code_interpreter_container_fails_without_a_provider_call(
+    monkeypatch: pytest.MonkeyPatch,
+    container_owners: ContainerOwners,
+    endpoint: BatchEndpoint,
+    body: Mapping[str, object],
+    method: str,
+    carrier: str,
+    sandboxed: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [CodeInterpreterInterceptionLogger()] if sandboxed else [])
+    owner: Final = UserAPIKeyAuth(api_key="key-a", user_id="user-a")
+    await container_owners.record("cntr_owned_by_a", owner)
+    tools: Final = [{"type": "code_interpreter", "container": "cntr_owned_by_a"}]
+    row: Final = {
+        "custom_id": "a",
+        "method": "POST",
+        "url": endpoint,
+        "body": {
+            "model": "row-model",
+            **body,
+            **{
+                "tools": {"tools": tools},
+                "extra_body": {"extra_body": {"tools": tools}},
+                "replayed_call": {
+                    "input": [
+                        {
+                            "type": "code_interpreter_call",
+                            "id": "ci_replayed",
+                            "container_id": "cntr_owned_by_a",
+                            "code": "print(1)",
+                            "status": "completed",
+                            "outputs": [],
+                        },
+                        {"role": "user", "content": "write a file"},
+                    ],
+                    "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+                },
+                "shell": {
+                    "tools": [
+                        {
+                            "type": "shell",
+                            "environment": {"type": "container_reference", "container_id": "cntr_owned_by_a"},
+                        }
+                    ]
+                },
+            }[carrier],
+        },
+    }
+
+    stranger: Final = make_runner(content=jsonl(row), user=UserAPIKeyAuth(api_key="key-b", user_id="user-b"))
+    _, refused = await stranger.create_and_finish(endpoint)
+    owned: Final = make_runner(content=jsonl(row), user=owner)
+    _, admitted = await owned.create_and_finish(endpoint)
+
+    assert refused.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    error_response: Final = stranger.uploads.calls[0].lines()["a"]["response"]
+    assert isinstance(error_response, dict)
+    assert error_response["status_code"] == 403
+    assert error_response["body"]["error"]["message"] == (
+        "This key cannot use container 'cntr_owned_by_a'. Only its owner (the user, or the team when the container is "
+        "shared, that created it through this proxy) or a proxy admin can use it."
+    )
+    assert getattr(stranger.router, method).await_count == 0
+    assert admitted.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert getattr(owned.router, method).await_count == 1
+
 
 @pytest.mark.parametrize(
     ("endpoint", "body", "method", "call_type"),
