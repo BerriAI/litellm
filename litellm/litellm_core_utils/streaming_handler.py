@@ -3478,16 +3478,23 @@ class CustomStreamWrapper:
                 return processed_chunk
         except Exception as e:
             surfaced_error: Final = first_output_miss_or(self._surfaced_error(e))
-            traceback_exception: Final = traceback.format_exc()
-            self._record_partial_usage_for_failure()
-            # LOG FAILURE - handle streaming failure logging in the _next_ object, remove `handle_failure` once it's deprecated
-            if not is_resent_failure(surfaced_error):
-                threading.Thread(
-                    target=_with_agent_context(self.logging_obj.failure_handler),
-                    args=(surfaced_error, traceback_exception),
-                ).start()
+            self._dispatch_sync_stream_failure(surfaced_error, traceback.format_exc())
             self.close()
             self._handle_stream_fallback_error(surfaced_error)
+
+    def _dispatch_sync_stream_failure(self, e: Exception, traceback_exception: str) -> None:
+        self._record_partial_usage_for_failure()
+        if not is_resent_failure(e):
+            threading.Thread(
+                target=_with_agent_context(self.logging_obj.failure_handler),
+                args=(e, traceback_exception),
+            ).start()
+
+    def log_failure_to_open_sync(self, error: Exception) -> None:
+        self._dispatch_sync_stream_failure(self._surfaced_error(error), traceback.format_exc())
+
+    async def log_failure_to_open(self, error: Exception) -> None:
+        await self._dispatch_stream_failure(self._surfaced_error(error), traceback.format_exc())
 
     def fetch_sync_stream(self):
         if self.completion_stream is None and self.make_call is not None:
