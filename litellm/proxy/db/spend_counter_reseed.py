@@ -34,6 +34,7 @@ from litellm.proxy.spend_tracking.spend_counter_batch import (
 from litellm.redis.stores.spend_counters import END_USER_COUNTER_PREFIX, SPEND_COUNTERS_TARGET, SpendCounterStore
 from litellm.redis.stores.spend_counters.types import parse_customer_window_counter, parse_team_member_counter
 from litellm.repositories.end_user_repository import EndUserRepository
+from litellm.repositories.model_access_group_budget_repository import ModelAccessGroupBudgetRepository
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.project_repository import ProjectRepository
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
@@ -43,6 +44,7 @@ from litellm.repositories.table_repositories import (
     CustomerOrganizationRepository,
     CustomerTeamRepository,
 )
+from litellm.repositories.tag_repository import TagRepository
 from litellm.repositories.team_membership_repository import TeamMembershipRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
@@ -128,10 +130,12 @@ class SpendCounterReseed:
         spend:user:{user_id}              -> LiteLLM_UserTable.spend
         spend:org:{org_id}                -> LiteLLM_OrganizationTable.spend
         spend:project:{project_id}        -> LiteLLM_ProjectTable.spend
+        spend:tag:{tag_name}              -> LiteLLM_TagTable.spend
+        spend:model_access_group:{name}   -> LiteLLM_ModelAccessGroupBudgetTable.spend
 
-    End-user and tag spend counters intentionally do not reseed here. Their
-    auth paths already load the corresponding objects via get_end_user_object()
-    and get_tag_objects_batch(); callers pass those values as fallback_spend.
+    End-user spend counters intentionally do not reseed here. Their auth path
+    already loads the object via get_end_user_object(), and callers pass its
+    spend as fallback_spend.
     end_user_from_db is the one end-user read, used only as the budget floor when
     a counter sits below that cached spend: a worker that did not run the budget
     reset still caches the pre-reset end-user object, and LiteLLM_EndUserTable
@@ -292,7 +296,19 @@ class SpendCounterReseed:
                 return await ProjectRepository(prisma_client).table.find_unique(
                     where={"project_id": counter_key[len("spend:project:") :]}
                 )
-            return None
+            return await SpendCounterReseed._tag_or_access_group_row(prisma_client, counter_key)
+
+    @staticmethod
+    async def _tag_or_access_group_row(prisma_client: "PrismaClient", counter_key: str) -> object | None:
+        if counter_key.startswith("spend:tag:"):
+            return await TagRepository(prisma_client).table.find_unique(
+                where={"tag_name": counter_key[len("spend:tag:") :]}
+            )
+        if counter_key.startswith("spend:model_access_group:"):
+            return await ModelAccessGroupBudgetRepository(prisma_client).table.find_unique(
+                where={"access_group_name": counter_key[len("spend:model_access_group:") :]}
+            )
+        return None
 
     @staticmethod
     async def end_user_from_db(prisma_client: Optional["PrismaClient"], counter_key: str) -> float | None:
