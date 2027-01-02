@@ -3,7 +3,7 @@
 import hashlib
 import json
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import replace
 from typing import Final
@@ -20,6 +20,7 @@ from litellm.proxy.db.daily_spend_bulk_upsert import (
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import DailySpendUpdateQueue
 from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
+from tests.unit.proxy.db.fake_prisma_engine import transaction_rows
 
 TAG_TABLE = DAILY_SPEND_TABLES["tag"]
 USER_TABLE = DAILY_SPEND_TABLES["user"]
@@ -179,6 +180,9 @@ class _RecordingDb:
             return 0
         self.statements.append((query, args))
         return len(args)
+
+    async def query_raw(self, query: str, *args: object) -> Sequence[object]:
+        return transaction_rows(query) or ()
 
     @asynccontextmanager
     async def _tx(self) -> AsyncIterator["_RecordingDb"]:

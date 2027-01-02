@@ -16,7 +16,7 @@ import uuid
 from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from functools import reduce
 from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast, overload
@@ -89,6 +89,7 @@ from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction, u
 from litellm.proxy.db.request_error_tracking import request_error_accumulator
 from litellm.proxy.db.rollup_lock_timeout import apply_rollup_lock_timeout
 from litellm.proxy.db.routing_prisma_wrapper import writer_wrapper
+from litellm.proxy.db.settled_transaction import SPEND_TRANSACTION_TIMEOUT, SettledTransaction
 from litellm.proxy.route_llm_request import spend_endpoint
 from litellm.proxy.spend_tracking.compression_savings import (
     extract_compression_saved_tokens,
@@ -661,8 +662,8 @@ async def _spend_update_tx(
     if outer_transaction is not None:
         yield outer_transaction
         return
-    tx: Final[_SpendTransactionManager] = prisma_client.db.tx(timeout=timedelta(seconds=60))
-    async with db_span(call_type, table), tx as transaction:
+    tx: Final[_SpendTransactionManager] = prisma_client.db.tx(timeout=SPEND_TRANSACTION_TIMEOUT)
+    async with db_span(call_type, table), SettledTransaction(prisma_client, tx) as transaction:
         await apply_rollup_lock_timeout(transaction)
         yield transaction
 

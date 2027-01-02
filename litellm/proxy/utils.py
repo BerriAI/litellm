@@ -57,7 +57,7 @@ from typing import (
 
 import anyio
 import httpx
-from typing_extensions import Never, ReadOnly, TypedDict, Unpack
+from typing_extensions import LiteralString, Never, ReadOnly, TypedDict, Unpack
 
 from litellm import _custom_logger_compatible_callbacks_literal
 from litellm.constants import (
@@ -346,6 +346,7 @@ from litellm.proxy.db.rust_spend_log_writer import (
     rust_spend_log_queue_size,
     rust_spend_log_writer,
 )
+from litellm.proxy.db.settled_transaction import SPEND_TRANSACTION_TIMEOUT, SettledTransaction
 from litellm.proxy.db.spend_log_batching import (
     spend_log_queue_within_budget,
     spend_log_row_bytes,
@@ -550,11 +551,13 @@ def query_raw_rows(
 class _EndUserSpendTransaction(Protocol):
     def batch_(self) -> contextlib.AbstractAsyncContextManager[_EndUserSpendBatch]: ...
 
+    async def query_raw(self, query: LiteralString, *args: object) -> Sequence[object]: ...
+
 
 def _end_user_spend_transaction(
-    db: PrismaWrapper | RoutingPrismaWrapper, timeout: timedelta
+    prisma_client: "PrismaClient",
 ) -> contextlib.AbstractAsyncContextManager[_EndUserSpendTransaction]:
-    return db.tx(timeout=timeout)
+    return SettledTransaction(prisma_client, prisma_client.db.tx(timeout=SPEND_TRANSACTION_TIMEOUT))
 
 
 unified_guardrail: Final = UnifiedLLMGuardrails()
@@ -10649,7 +10652,7 @@ class ProxyUpdateSpend:
                     (
                         contextlib.nullcontext(outer_transaction)
                         if outer_transaction is not None
-                        else _end_user_spend_transaction(prisma_client.db, timedelta(seconds=60))
+                        else _end_user_spend_transaction(prisma_client)
                     ) as transaction,
                 ):
                     batcher: _EndUserSpendBatch

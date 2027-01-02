@@ -17,7 +17,7 @@ it replaces (and every other spend column) already has.
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from itertools import chain, groupby
 from types import TracebackType
 from typing import TYPE_CHECKING, Final, Protocol
@@ -34,6 +34,7 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     to_naive_utc,
     window_spend_group_key,
 )
+from litellm.proxy.db.settled_transaction import SPEND_TRANSACTION_TIMEOUT, SettledTransaction
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -133,8 +134,6 @@ _SEED_FROM_SPEND_LOGS_USER_SQL: Final = _SEED_FROM_SPEND_LOGS_TEAM_SQL.replace("
 _SEED_FROM_SPEND_LOGS_USER_UNBOUNDED_SQL: Final = _SEED_FROM_SPEND_LOGS_TEAM_UNBOUNDED_SQL.replace(
     "team_id =", '"user" ='
 )
-
-_UPSERT_TRANSACTION_TIMEOUT: Final = timedelta(seconds=60)
 
 
 class _SeedTotalsRow(TypedDict):
@@ -247,8 +246,9 @@ def _existing_keys_query(prisma_client: "PrismaClient") -> _ExistingKeysQuery:
     return query_raw
 
 
-def _upsert_transaction(prisma_client: "PrismaClient") -> _UpsertTransactionManager:
-    return prisma_client.db.tx(timeout=_UPSERT_TRANSACTION_TIMEOUT)
+def _upsert_transaction(prisma_client: "PrismaClient") -> SettledTransaction[_UpsertTransaction]:
+    tx: Final[_UpsertTransactionManager] = prisma_client.db.tx(timeout=SPEND_TRANSACTION_TIMEOUT)
+    return SettledTransaction(prisma_client, tx)
 
 
 @dataclass(frozen=True, slots=True)

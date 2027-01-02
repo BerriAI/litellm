@@ -7,8 +7,8 @@ connection pinned until the chain drains. The aborted statement never applied,
 so the caller requeues its rows (SQLSTATE 55P03, see
 ``PrismaDBExceptionHandler.is_lock_timeout_error``).
 
-``SET LOCAL`` lasts for the enclosing transaction only and is issued as the first
-statement of every rollup transaction. It is not ``set_config(..., true)``, which
+``SET LOCAL`` lasts for the enclosing transaction only and is issued before the first
+row lock of every rollup transaction. It is not ``set_config(..., true)``, which
 pins the connection behind AWS RDS Proxy. ``SET`` takes no bind parameters, so the
 integer millisecond budget is formatted into the statement.
 """

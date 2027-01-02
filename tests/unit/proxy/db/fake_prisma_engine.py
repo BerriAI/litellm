@@ -2,12 +2,14 @@
 marking the DB I/O witness the way ``_TrackedPrismaEngine`` does, so the producer under test
 emits its service event."""
 
+from collections.abc import Mapping, Sequence
 from typing import Final, TypeVar
 from unittest.mock import AsyncMock, MagicMock
 
 from prisma.errors import DataError
 
 from litellm.proxy.db.log_db_metrics import record_db_io
+from litellm.proxy.db.settled_transaction import TRANSACTION_ID_SQL, TRANSACTION_STATUS_SQL
 
 _T = TypeVar("_T")
 
@@ -18,6 +20,30 @@ def engine_call(return_value: _T | None = None) -> AsyncMock:
         return return_value
 
     return AsyncMock(side_effect=run)
+
+
+def transaction_rows(query: str, status: str | None = None) -> tuple[Mapping[str, str | None], ...] | None:
+    """What Postgres answers when a transaction asks for its id or its final status, None for any other query."""
+    if query == TRANSACTION_ID_SQL:
+        return ({"transaction_id": "771"},)
+    if query == TRANSACTION_STATUS_SQL:
+        return ({"status": status},)
+    return None
+
+
+def transaction_query_raw(rows: Sequence[object] = ()) -> AsyncMock:
+    async def run(query: str, *args: object) -> Sequence[object]:
+        record_db_io()
+        return transaction_rows(query) or rows
+
+    return AsyncMock(side_effect=run)
+
+
+def open_transactions_on(db: MagicMock) -> None:
+    """Make ``db.tx()`` hand out ``db`` itself, so statements sent inside a transaction reach the same mocks."""
+    db.query_raw = transaction_query_raw()
+    db.tx.return_value.__aenter__ = AsyncMock(return_value=db)
+    db.tx.return_value.__aexit__ = AsyncMock(return_value=None)
 
 
 class RecordingReadTransaction:

@@ -4659,12 +4659,22 @@ DB_CONNECTION_ERROR_TYPES: Final = (
     httpx.ReadTimeout,
 )
 
-# What a NON-IDEMPOTENT write (increment upsert) may retry: only ConnectError
-# proves the statements never reached the database. Post-send errors are
+
+class DBTransactionRolledBackError(Exception):
+    """Postgres confirmed that a transaction whose connection was lost did not commit."""
+
+
+class DBTransactionOutcomeUnknownError(Exception):
+    """COMMIT was sent, its reply was lost and Postgres never said whether it applied."""
+
+
+# What a NON-IDEMPOTENT write (increment upsert) may retry: ConnectError proves
+# the statements never reached the database, and DBTransactionRolledBackError
+# that they did not survive it. Any other post-send error is
 # ambiguous; a stalled statement can leave its transaction open on the pooled
 # connection, where a retry stacks a second increment set into the same commit.
 # Idempotent writes (create_many with skip_duplicates) may retry the full tuple.
-DB_RETRY_SAFE_ERROR_TYPES: Final = (httpx.ConnectError,)
+DB_RETRY_SAFE_ERROR_TYPES: Final = (httpx.ConnectError, DBTransactionRolledBackError)
 
 
 class SSOUserDefinedValues(TypedDict):
