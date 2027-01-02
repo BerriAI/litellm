@@ -2122,6 +2122,7 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
         "pillar_session_id_response": "spoofed-session",
         "applied_guardrails": ["spoofed"],
         "applied_policies": ["spoofed-policy"],
+        "_requested_policies": ["spoofed-policy"],
         "policy_sources": {"spoofed-policy": "request"},
         "routing_decision": {"cause": "forged", "routed_model": "spoofed"},
         "litellm_gateway_injected_cache": "forged-deployment-id",
@@ -2186,6 +2187,7 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
         "pillar_session_id_response",
         "applied_guardrails",
         "applied_policies",
+        "_requested_policies",
         "policy_sources",
         "routing_decision",
         "litellm_gateway_injected_cache",
@@ -7507,6 +7509,27 @@ async def test_add_guardrails_from_policy_engine_accepts_dynamic_policies_and_po
     assert "messages" in data
     assert data["messages"] == [{"role": "user", "content": "Hello"}]
     assert "metadata" in data
+
+
+@pytest.mark.asyncio
+async def test_add_guardrails_from_policy_engine_leaves_the_callers_metadata_as_sent_without_the_policy_engine(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+
+    monkeypatch.setattr(get_policy_registry(), "_initialized", False)
+    data = {
+        "model": "gpt-4",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "policies": ["pii-policy"],
+        "metadata": {"requested_policies": ["my-own-tag"]},
+    }
+
+    await add_guardrails_from_policy_engine(
+        data=data, metadata_variable_name="metadata", user_api_key_dict=UserAPIKeyAuth(api_key="test-key")
+    )
+
+    assert data["metadata"] == {"requested_policies": ["my-own-tag"]}
 
 
 @pytest.mark.asyncio

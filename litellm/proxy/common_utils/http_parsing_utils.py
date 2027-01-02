@@ -1385,18 +1385,21 @@ def extract_nested_form_metadata(
     return metadata
 
 
-def get_tags_from_request_body(request_body: Mapping[str, object]) -> list[str]:
+def get_tags_from_request_body(
+    request_body: Mapping[str, object], metadata_variable_name: str | None = None
+) -> list[str]:
     """
     Extract tags from request body metadata.
 
     Args:
         request_body: The request body dictionary
+        metadata_variable_name: The metadata field the proxy wrote for the route, else the one the body holds
 
     Returns:
         List of tag names (strings), empty list if no valid tags found
     """
-    metadata_variable_name: Final = get_metadata_variable_name_from_kwargs(request_body)
-    metadata = request_body.get(metadata_variable_name)
+    metadata_name: Final = metadata_variable_name or get_metadata_variable_name_from_kwargs(request_body)
+    metadata = request_body.get(metadata_name)
     # metadata can arrive as a JSON string from multipart/form-data or extra_body;
     # coerce defensively so .get() below never raises AttributeError.
     if isinstance(metadata, str):

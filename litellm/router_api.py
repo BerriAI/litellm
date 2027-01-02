@@ -332,6 +332,16 @@ def fallback_target_name(target: object) -> str | None:
     return target_name(target)
 
 
+def fallbacks_name_their_targets(fallbacks: Sequence[object] | None) -> bool:
+    """
+    Whether a fallbacks list names its targets directly, as model names or request dicts, instead of mapping each
+    model group to its own list (was ``check_non_standard_fallback_format``).
+    """
+    from litellm.router_utils.fallback_event_handlers import check_non_standard_fallback_format
+
+    return check_non_standard_fallback_format(fallbacks)
+
+
 def request_fallback_chain(
     fallbacks: Sequence[Mapping[str, list[str]]],  # mutable-ok: the fallbacks config shape
     request_kwargs: Mapping[str, object],
