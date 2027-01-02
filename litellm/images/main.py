@@ -21,6 +21,7 @@ import litellm
 from litellm import client
 from litellm.constants import request_timeout as DEFAULT_REQUEST_TIMEOUT
 from litellm.exceptions import LiteLLMUnknownProvider
+from litellm.llms.openai.image_edit.transformation import OpenAIImageEditConfig
 from litellm.images.streaming import AsyncImageStream, ImageStream
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of, optional_str
 from litellm.litellm_core_utils.core_helpers import (
@@ -1229,6 +1230,19 @@ def image_edit(
             )
         )
 
+        request_format: Final = litellm_params.image_edit_request_format
+        if request_format not in (None, "auto"):
+            if (
+                request_format not in ("json", "multipart")
+                or type(image_edit_provider_config) is not OpenAIImageEditConfig
+            ):
+                raise litellm.BadRequestError(
+                    message=f"image_edit_request_format={request_format!r} is not supported for this deployment",
+                    model=model,
+                    llm_provider=custom_llm_provider,
+                )
+            image_edit_provider_config.request_format = request_format
+
         if image_edit_provider_config.use_multipart_form_data() and (
             custom_llm_provider == "openai"
             or custom_llm_provider == "azure"
@@ -1263,6 +1277,12 @@ def image_edit(
                 if image_edit_provider_config.uses_json_body(images, {**image_edit_request_params, **json_fields})
                 else flatten_form_field_values(caller_fields, extra_body_fields)
             )
+            if request_format == "multipart":
+                # keep references whole so the transform can decode them into file parts
+                references: Final = {key: json_fields[key] for key in ("images", "mask") if key in json_fields}
+                for key in [k for k in image_edit_request_params if k.split("[", 1)[0] in references]:
+                    del image_edit_request_params[key]
+                image_edit_request_params.update(references)
 
         # Pre Call logging
         litellm_logging_obj.update_from_kwargs(

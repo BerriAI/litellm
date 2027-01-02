@@ -1,3 +1,4 @@
+import base64
 import os
 from collections.abc import Mapping, Sequence
 from io import BufferedReader
@@ -95,11 +96,42 @@ def _has_uploaded_file(value: object) -> bool:
     return any(map(_is_uploaded_file, items)) if items is not None else _is_uploaded_file(value)
 
 
+def _to_data_url(upload: object) -> str:
+    part: Final = _build_upload_part(upload, "image.png")
+    content, content_type = part[1], part[2]
+    if hasattr(content, "read"):
+        position: Final = content.tell()
+        content.seek(0)
+        raw = content.read()
+        content.seek(position)  # leave the input intact for retries and fallbacks
+    else:
+        raw = content
+    return f"data:{content_type};base64,{base64.b64encode(raw).decode()}"
+
+
+def _as_reference(upload: object) -> object:
+    return upload if isinstance(upload, Mapping) else {"image_url": _to_data_url(upload)}
+
+
+def _from_reference(reference: object) -> object:
+    url: Final = reference.get("image_url") if isinstance(reference, Mapping) else reference
+    if not isinstance(url, str):
+        return reference
+    header, _, payload = url.partition(",")
+    if not (header.startswith("data:") and header.endswith(";base64")):
+        raise ValueError("multipart image edits accept files or base64 data URLs, not remote URLs or file IDs")
+    content_type: Final = header[len("data:") : -len(";base64")]
+    extension: Final = content_type.rpartition("/")[2] or "png"
+    return (f"image.{extension}", base64.b64decode(payload, validate=True), content_type)
+
+
 class OpenAIImageEditConfig(BaseImageEditConfig):
     """
     Base configuration for OpenAI image edit API.
     Used for models like gpt-image-1 that support multiple images.
     """
+
+    request_format: str | None = None
 
     def get_supported_openai_params(self, model: str) -> list[str]:  # mutable-ok: BaseImageEditConfig contract
         """
@@ -149,6 +181,8 @@ class OpenAIImageEditConfig(BaseImageEditConfig):
         image: FileTypes | Sequence[FileTypes | None] | None,
         image_edit_optional_request_params: Mapping[str, object],
     ) -> bool:
+        if self.request_format is not None:
+            return self.request_format == "json"
         return super().uses_json_body(image, image_edit_optional_request_params) or (
             "images" in image_edit_optional_request_params
             and not _has_uploaded_file(image)
@@ -172,7 +206,7 @@ class OpenAIImageEditConfig(BaseImageEditConfig):
         to support multiple images (e.g., for gpt-image-1).
         """
         # Build request params, only including non-None values
-        request_dict: Final = MappingProxyType[str, object](
+        request_dict = MappingProxyType[str, object](
             {
                 **({"model": model} if model else {}),
                 **image_edit_optional_request_params,
@@ -181,12 +215,36 @@ class OpenAIImageEditConfig(BaseImageEditConfig):
             }
         )
         if self.uses_json_body(image, request_dict):
-            return {key: value for key, value in request_dict.items() if key != "image"}, []
+            body: Final = {key: value for key, value in request_dict.items() if key != "image"}
+            if self.request_format == "json":
+                uploads: Final = image if isinstance(image, list) else [image]
+                references: Final = [_as_reference(item) for item in uploads if item is not None]
+                if references:
+                    body["images"] = [*body.get("images", []), *references]
+                for name in ("mask", "markup"):
+                    if _first_upload(body.get(name)) is not None:
+                        body[name] = _as_reference(_first_upload(body[name]))
+            return body, []
 
         #########################################################
         # Separate images, masks, and markup as `files` and send other parameters as `data`
         #########################################################
-        _image_list: Final = request_dict.get("image")
+        _image_list = request_dict.get("image")
+        if self.request_format == "multipart":
+            uploads: Final = _image_list if isinstance(_image_list, list) else [_image_list]
+            try:
+                _image_list = [item for item in uploads if item is not None] + [
+                    _from_reference(item) for item in request_dict.get("images") or []
+                ]
+                request_dict = {
+                    key: _from_reference(value) if key in ("mask", "markup") else value
+                    for key, value in request_dict.items()
+                    if key != "images"
+                }
+            except ValueError as e:
+                raise litellm.BadRequestError(
+                    message=str(e), model=model, llm_provider=litellm_params.custom_llm_provider or "openai"
+                )
         single_file_uploads: Final = (
             ("mask", _first_upload(request_dict.get("mask"))),
             ("markup", _first_upload(request_dict.get("markup"))),
