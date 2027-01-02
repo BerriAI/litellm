@@ -8412,6 +8412,40 @@ async def test_async_connection_drop_before_a_requested_choice_started_raises(lo
 
 
 @pytest.mark.asyncio
+async def test_async_connection_drop_after_custom_provider_finished_its_only_nonzero_choice_ends_normally(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "_custom_providers", ["my-custom-llm"])
+    stream: Final = _dropped_stream(
+        logging_obj,
+        _CUSTOM_PROVIDER_ONLY_CHOICE_AT_INDEX_ONE,
+        httpx.ReadError("connection dropped"),
+        custom_llm_provider="my-custom-llm",
+    )
+
+    received: Final = [chunk async for chunk in stream]
+    assert "Hello" in _content_by_choice(received).values()
+    assert "stop" in _finish_reason_by_choice(received).values()
+
+
+@pytest.mark.asyncio
+async def test_async_connection_drop_after_only_choice_one_finished_with_two_requested_raises(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "_custom_providers", ["my-custom-llm"])
+    logging_obj.optional_params = {"n": 2}  # rebind-ok: test configures two requested choices on the fixture
+    stream: Final = _dropped_stream(
+        logging_obj,
+        _CUSTOM_PROVIDER_ONLY_CHOICE_AT_INDEX_ONE,
+        httpx.ReadError("connection dropped"),
+        custom_llm_provider="my-custom-llm",
+    )
+
+    with pytest.raises(MidStreamFallbackError):
+        _ = [chunk async for chunk in stream]
+
+
+@pytest.mark.asyncio
 async def test_connection_drop_with_unfinished_first_custom_provider_choice_raises(
     logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
 ):
