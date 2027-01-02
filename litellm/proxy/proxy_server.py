@@ -15377,7 +15377,7 @@ async def completion(
             e,
             str(attribute_of(e, "message", e)),
             status.HTTP_500_INTERNAL_SERVER_ERROR,
-            headers=litellm_call_id_headers(litellm_call_id),
+            headers=_route_failure_headers(litellm_call_id, base_llm_response_processor.request_fields),
             openai_code=getattr(e, "code", None),
         )
 
@@ -15621,7 +15621,7 @@ async def moderations(
             e,
             str(attribute_of(e, "message", e)),
             status.HTTP_500_INTERNAL_SERVER_ERROR,
-            headers=litellm_call_id_headers(litellm_call_id),
+            headers=_route_failure_headers(litellm_call_id, data),
         )
 
 
@@ -15839,7 +15839,7 @@ async def audio_speech(
             e,
             str(attribute_of(e, "message", e)),
             status.HTTP_500_INTERNAL_SERVER_ERROR,
-            headers=litellm_call_id_headers(litellm_call_id),
+            headers=_route_failure_headers(litellm_call_id, data),
             openai_code=getattr(e, "code", None),
         )
 
@@ -15851,7 +15851,7 @@ def _form_fields_without_file(form_data: Mapping[str, object]) -> Mapping[str, o
 PLAIN_TEXT_TRANSCRIPTION_FORMATS: Final = frozenset({"text", "srt", "vtt"})
 
 
-def _transcription_failure_headers(
+def _route_failure_headers(
     litellm_call_id: str | None, data: Mapping[str, object]
 ) -> dict[str, str] | None:  # mutable-ok: ProxyException.headers
     logging_obj: Final = data.get("litellm_logging_obj")
@@ -16061,7 +16061,7 @@ async def audio_transcriptions(
             dispatched_call_type=CallTypes.atranscription.value,
         )
         log_llm_api_exception(e, litellm_call_id)
-        failure_headers: Final = _transcription_failure_headers(litellm_call_id, data)
+        failure_headers: Final = _route_failure_headers(litellm_call_id, data)
         if isinstance(e, HTTPException):
             raise route_failure_proxy_exception(
                 e,

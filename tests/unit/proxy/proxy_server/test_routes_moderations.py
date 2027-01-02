@@ -156,3 +156,16 @@ def test_moderation_keeps_the_safe_headers_of_a_litellm_error_a_callback_raised(
     relayed: Final = {name: response.headers.get(name) for name in ("retry-after", "x-check", "set-cookie")}
     assert relayed == {"retry-after": "17", "x-check": "kept", "set-cookie": None}, response.headers
     assert response.headers["content-length"] == str(len(response.content))
+
+
+def test_a_provider_failure_names_the_moderation_deployment_that_failed(
+    client: TestClient,
+    auth_as: Callable[..., contextlib.AbstractContextManager[object]],
+    provider_rejecting_router: None,
+) -> None:
+    with auth_as():
+        response: Final = client.post("/v1/moderations", json={"model": "omni-moderation", "input": "Sample text"})
+
+    assert response.status_code == 401, response.text
+    assert response.headers["x-litellm-call-id"]
+    assert response.headers["x-litellm-model-id"] == "omni-moderation-deployment"
