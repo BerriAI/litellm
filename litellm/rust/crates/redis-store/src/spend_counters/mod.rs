@@ -1,4 +1,6 @@
+mod holds;
 mod keys;
+mod lua;
 mod types;
 
 use std::{
@@ -15,6 +17,7 @@ use tokio::sync::{Mutex, MutexGuard};
 use litellm_python_compat::repr::to_str;
 use litellm_redis_client::{Declared, Expiry, RedisBatch, commands};
 
+use self::holds::Write;
 pub use self::keys::{NotASpendCounter, SpendCounter};
 pub use self::types::{LostSeed, Reading};
 use crate::{
@@ -24,10 +27,12 @@ use crate::{
     remote::{Remote, RemoteSlot},
 };
 
-/// `RedisCache.async_set_max`, byte for byte, sent as `EVAL` like it: a counter only ever rises to
-/// the authoritative spend.
+/// `RedisCache.async_set_max`, sent as `EVAL` like it: a counter only ever rises to the
+/// authoritative spend. The keys after the counter are the records of its holds, which a counter
+/// this creates does not carry.
 const SET_MAX: &str = concat!(
     "local cur = redis.call('GET', KEYS[1]) ",
+    "if cur == false then for i = 2, #KEYS do redis.call('DEL', KEYS[i]) end end ",
     "if cur == false or tonumber(cur) < tonumber(ARGV[1]) then ",
     "redis.call('SET', KEYS[1], ARGV[1]) ",
     "if tonumber(ARGV[2]) > 0 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end ",
@@ -357,14 +362,19 @@ impl SpendCounters {
             to_str(&spend.to_value()),
             self.ttl(counter, remote.default_ttl).as_secs().to_string(),
         );
+        let records = holds::record_keys(&remote.client, std::slice::from_ref(counter));
+        let keys: Vec<&str> = std::iter::once(&key)
+            .chain(&records)
+            .map(String::as_str)
+            .collect();
         let stored: Option<f64> = remote
             .client
-            .send(commands::eval_source(SET_MAX, &[&key], args))
+            .send(commands::eval_source(SET_MAX, &keys, args))
             .await?;
         Ok(stored.map(Number::Float))
     }
 
-    /// `SpendCounterReseed.coalesced(_window)`: seed a cold counter with `SET NX` so one pod wins,
+    /// `SpendCounterReseed.coalesced(_window)`: seed a cold counter only while it is missing, so one pod wins,
     /// answer with whatever the counter holds, and mirror it into memory. Without Redis, memory
     /// keeps the larger of the seed and what it held.
     pub async fn seed(
@@ -389,10 +399,7 @@ impl SpendCounters {
             })?);
         };
         let ttl = self.ttl(counter, *default_ttl);
-        let current = if client
-            .send(commands::set_nx(&key, spend.to_json(), ttl))
-            .await?
-        {
+        let current = if holds::start_over(client, counter, spend, ttl, Write::IfMissing).await? {
             spend
         } else {
             match types::decode(client.send(commands::get::<Vec<u8>>(&key)).await?)? {
@@ -427,16 +434,22 @@ impl SpendCounters {
             return Ok(());
         };
         let ttl = ttl.unwrap_or_else(|| self.ttl(counter, remote.default_ttl));
-        remote
-            .client
-            .send(commands::set(&key, spend.to_json(), ttl))
-            .await?;
+        holds::start_over(&remote.client, counter, spend, ttl, Write::Always).await?;
         Ok(())
     }
 
-    /// Drop counters from memory, then from Redis in one round trip.
+    /// Drop counters and the records of their holds from memory, then from Redis in one round trip.
     pub async fn delete(&self, counters: &[SpendCounter]) -> Result<(), Error> {
-        let keys: Vec<String> = counters.iter().map(SpendCounter::stored_key).collect();
+        let records = self
+            .cache
+            .redis()
+            .client()
+            .map(|client| holds::record_keys(client, counters));
+        let keys: Vec<String> = counters
+            .iter()
+            .map(SpendCounter::stored_key)
+            .chain(records.unwrap_or_default())
+            .collect();
         self.cache.delete_keys(&keys).await
     }
 

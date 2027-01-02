@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import socket
 import threading
 import time
@@ -50,6 +51,10 @@ def refused_redis_client() -> RedisClient:
 
 
 SET_MAX_SCRIPT_MARKER: Final = "tonumber(cur) < tonumber(ARGV[1])"
+HOLD_SCRIPT_MARKER: Final = "redis.call('INCRBYFLOAT', KEYS[1], ARGV[2])"
+START_OVER_SCRIPT_MARKER: Final = "redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])"
+RENEW_SCRIPT_MARKER: Final = "return keep(ARGV[2])"
+HOLD_RECORD_LABELS: Final = (":hold_expiries:", ":hold_amounts:")
 _INFO_SERVER_TEXT: Final = b"# Server\r\nredis_version:7.4.0\r\n"
 _INFO_SERVER_REPLY: Final = b"$%d\r\n%s\r\n" % (len(_INFO_SERVER_TEXT), _INFO_SERVER_TEXT)
 # The client's connection setup, which no test counts among the commands it sends
@@ -68,8 +73,16 @@ async def _bulk_string(reader: asyncio.StreamReader) -> str:
     return (await reader.readexactly(size + 2))[:-2].decode()
 
 
+def _is_hold_record(key: str) -> bool:
+    return any(label in key for label in HOLD_RECORD_LABELS)
+
+
 @dataclass
 class RespRedis:
+    """A Redis that keeps counters but not the records of the holds on them, so no hold ever expires here. A hold
+    script shows up in ``commands`` as the writes it makes to its counter. The scripts themselves are covered against a
+    real Redis by ``litellm/rust/crates/redis-store/tests/spend_counters.rs``."""
+
     values: dict[str, float]
     failing: frozenset[str] = frozenset()
     expires_after_increment: str | None = None
@@ -79,6 +92,7 @@ class RespRedis:
     expires_at: dict[str, float] = field(default_factory=dict)
     refresh_attempts: int = 0
     refresh_count: int = 0
+    scripts: dict[str, str] = field(default_factory=dict)
 
     def get(self, key: str) -> float | None:
         self._evict(key)
@@ -128,10 +142,36 @@ class RespRedis:
         self.expires_at[key] = time.monotonic() + self.ttl
         return b":1\r\n"
 
+    def _load_script(self, source: str) -> bytes:
+        digest: Final = hashlib.sha1(source.encode(), usedforsecurity=False).hexdigest()
+        self.scripts[digest] = source
+        return b"$%d\r\n%s\r\n" % (len(digest), digest.encode())
+
+    def _run_hold_script(self, digest: str, key: str, args: Sequence[str]) -> bytes:
+        source: Final = self.scripts.get(digest)
+        if source is None:
+            return b"-NOSCRIPT No matching script\r\n"
+        if HOLD_SCRIPT_MARKER in source:
+            total: Final = self.answer(("INCRBYFLOAT", key, args[1]))
+            if not total.startswith(b"-"):
+                _ = self.answer(("EXPIRE", key, args[2]))
+            return total
+        if START_OVER_SCRIPT_MARKER in source:
+            only_missing: Final = ("NX",) if args[2] == "1" else ()
+            stored: Final = self.answer(("SET", key, args[0], "EX", args[1], *only_missing))
+            return {b"+OK\r\n": b":1\r\n", b"$-1\r\n": b":0\r\n"}.get(stored, stored)
+        if RENEW_SCRIPT_MARKER in source:
+            return self.answer(("EXPIRE", key, args[1]))
+        return b"$1\r\n0\r\n"
+
     def answer(self, command: tuple[str, ...]) -> bytes:
         handshake_reply: Final = _HANDSHAKE_REPLIES.get(command[0].upper())
         if handshake_reply is not None:
             return handshake_reply
+        if command[0].upper() == "SCRIPT":
+            return self._load_script(command[2])
+        if command[0].upper() == "EVALSHA":
+            return self._run_hold_script(command[1], command[3], command[3 + int(command[2]) :])
         self.commands.append(command)
         name, *args = command
         for key in self.values.keys() & set(args):
@@ -158,7 +198,7 @@ class RespRedis:
             case "SET":
                 return self._set(args[0], args[1], args[2:])
             case "EVAL" if SET_MAX_SCRIPT_MARKER in args[0]:
-                return self._set_max(args[2], args[3])
+                return self._set_max(args[2], args[2 + int(args[1])])
             case "EVAL":
                 return b"-ERR script not emulated by the test\r\n"
             case _:
@@ -168,7 +208,8 @@ class RespRedis:
         return [command for command in self.commands if command[0].upper() not in ("GET", "MGET")]
 
     def deleted(self) -> set[str]:
-        return {key for command in self.commands if command[0].upper() == "DEL" for key in command[1:]}
+        dropped: Final = (key for command in self.commands if command[0].upper() == "DEL" for key in command[1:])
+        return {key for key in dropped if not _is_hold_record(key)}
 
     def count(self, name: str) -> int:
         return sum(command[0].upper() == name for command in self.commands)

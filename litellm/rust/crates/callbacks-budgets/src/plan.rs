@@ -20,6 +20,7 @@ pub struct Plan {
     pub throttle_counter: Option<String>,
     pub fail_closed: bool,
     pub status_code: u16,
+    pub reservation_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +66,7 @@ impl TryFrom<BudgetPlan> for Plan {
             throttle_counter: plan.throttle_counter,
             fail_closed: plan.fail_closed.unwrap_or_default(),
             status_code: require_member(plan.status_code, "status_code")?,
+            reservation_id: plan.reservation_id,
         })
     }
 }

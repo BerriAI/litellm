@@ -1,11 +1,17 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use litellm_callbacks::{BudgetPlan, BudgetPlanCounter, BudgetReservation};
-use litellm_callbacks_budgets::{Admission, BudgetCounterSpend, Budgets, Settle, Settlement};
+use litellm_callbacks_budgets::{
+    Admission, BudgetCounterSpend, Budgets, EngineError, Settle, Settlement,
+};
+use litellm_redis_client::{
+    Credentials, Namespace, RedisClient, RedisConfig, RedisUrl, Target, Timeouts, commands,
+};
 use litellm_redis_store::{
-    Number,
+    Number, Remote,
     spend_counters::{SpendCounter, SpendCounters},
 };
+use litellm_redis_testing::RedisServer;
 use rstest::rstest;
 use serde_json::json;
 
@@ -95,6 +101,18 @@ async fn settle(
     record: &BudgetReservation,
     actual: f64,
 ) -> Settlement {
+    try_settle(budgets, store, record, actual, true)
+        .await
+        .unwrap()
+}
+
+async fn try_settle(
+    budgets: &Budgets,
+    store: &SpendCounters,
+    record: &BudgetReservation,
+    actual: f64,
+    apply_consistent: bool,
+) -> Result<Settlement, EngineError> {
     let mut observed = Vec::new();
     for entry in record.entries.iter().flatten().flatten() {
         let counter = SpendCounter::parse(entry.counter_key.as_deref().unwrap()).unwrap();
@@ -113,10 +131,9 @@ async fn settle(
             window_resets: &[],
             observed: &observed,
             actual,
-            apply_consistent: true,
+            apply_consistent,
         })
         .await
-        .unwrap()
 }
 
 #[rstest]
@@ -230,4 +247,158 @@ async fn an_observed_spend_with_no_room_charges_counters_one_at_a_time_and_refus
     assert_eq!(kind, "budget_exceeded");
     assert_eq!(value(&store, KEY), Some(10.0));
     assert_eq!(value(&store, TEAM), Some(0.0));
+}
+
+const HOLD_TTL: Duration = Duration::from_secs(1);
+
+fn expiring_store(server: &RedisServer) -> Arc<SpendCounters> {
+    Arc::new(SpendCounters::new(Some(Remote {
+        client: connect(server),
+        default_ttl: HOLD_TTL,
+    })))
+}
+
+fn connect(server: &RedisServer) -> RedisClient {
+    RedisClient::new(RedisConfig {
+        target: Target::Url(RedisUrl {
+            url: litellm_secret_value::SecretValue::new(server.url().to_owned()),
+            tls: None,
+            db: None,
+            username: None,
+            password: None,
+        }),
+        credentials: Credentials::NONE,
+        namespace: Namespace::default(),
+        timeouts: Timeouts::new(Duration::from_millis(500), None),
+        breaker: None,
+        events: None,
+        health_check: None,
+        keepalive: true,
+    })
+    .unwrap()
+}
+
+async fn spend(store: &SpendCounters) -> Option<f64> {
+    let counter = SpendCounter::parse(KEY).unwrap();
+    store
+        .read(&counter)
+        .await
+        .unwrap()
+        .value()
+        .map(Number::as_f64)
+}
+
+fn request(id: &str, cost: f64) -> BudgetPlan {
+    BudgetPlan {
+        reservation_id: Some(id.to_owned()),
+        ..plan(vec![counter(KEY, 10.0, "Key", "hashed")], cost)
+    }
+}
+
+/// Charges nothing to the counter for longer than a hold lives, so only its TTL moves.
+async fn outlive_a_hold(store: &SpendCounters) {
+    let counter = SpendCounter::parse(KEY).unwrap();
+    for _ in 0..5 {
+        tokio::time::sleep(HOLD_TTL * 13 / 50).await;
+        store.increment(&counter, Number::Float(0.0)).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_request_whose_process_died_stops_blocking_its_budget_while_traffic_continues() {
+    let server = RedisServer::start().await.unwrap();
+    let store = expiring_store(&server);
+    let budgets = Budgets::new(Arc::clone(&store));
+    held(&budgets, &request("crashed", 10.0)).await;
+    assert!(matches!(
+        admit(&budgets, &request("blocked", 10.0), &[]).await,
+        Admission::Refused { .. }
+    ));
+    assert_eq!(spend(&store).await, Some(10.0));
+
+    outlive_a_hold(&store).await;
+
+    held(&budgets, &request("next", 10.0)).await;
+    assert_eq!(spend(&store).await, Some(10.0));
+}
+
+#[rstest]
+#[case::charged(2.0)]
+#[case::charged_what_it_held(6.0)]
+#[case::released(0.0)]
+#[tokio::test]
+async fn a_request_that_settles_after_its_hold_expired_keeps_the_other_holds(#[case] actual: f64) {
+    let server = RedisServer::start().await.unwrap();
+    let store = expiring_store(&server);
+    let budgets = Budgets::new(Arc::clone(&store));
+    let mut slow = held(&budgets, &request("slow", 6.0)).await;
+    outlive_a_hold(&store).await;
+    let other = held(&budgets, &request("other", 6.0)).await;
+    assert_eq!(spend(&store).await, Some(6.0));
+
+    let settled = settle(&budgets, &store, &slow, actual).await;
+    stamp(&mut slow, &settled.adjustments);
+    assert_eq!(spend(&store).await, Some(6.0 + actual));
+    settle(&budgets, &store, &slow, actual).await;
+    assert_eq!(spend(&store).await, Some(6.0 + actual));
+
+    settle(&budgets, &store, &other, 1.0).await;
+    assert_eq!(spend(&store).await, Some(actual + 1.0));
+}
+
+#[rstest]
+#[case::charged(2.0)]
+#[case::charged_what_it_held(6.0)]
+#[case::released(0.0)]
+#[tokio::test]
+async fn settling_before_and_after_the_spend_is_stored_gives_an_expired_hold_back_once(
+    #[case] actual: f64,
+) {
+    let server = RedisServer::start().await.unwrap();
+    let store = expiring_store(&server);
+    let budgets = Budgets::new(Arc::clone(&store));
+    let mut slow = held(&budgets, &request("slow", 6.0)).await;
+    outlive_a_hold(&store).await;
+    held(&budgets, &request("other", 6.0)).await;
+    assert_eq!(spend(&store).await, Some(6.0));
+
+    let before = try_settle(&budgets, &store, &slow, actual, false)
+        .await
+        .unwrap();
+    stamp(&mut slow, &before.adjustments);
+    assert_eq!(spend(&store).await, Some(6.0));
+    let after = try_settle(&budgets, &store, &slow, actual, false)
+        .await
+        .unwrap();
+    for pending in &after.pending {
+        let counter = SpendCounter::parse(&pending.counter_key).unwrap();
+        store
+            .increment(&counter, Number::Float(pending.increment))
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(spend(&store).await, Some(6.0 + actual));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_counter_whose_expired_hold_cannot_be_read_is_dropped_to_be_seeded_again(
+    #[values(true, false)] apply_consistent: bool,
+) {
+    let server = RedisServer::start().await.unwrap();
+    let store = expiring_store(&server);
+    let budgets = Budgets::new(Arc::clone(&store));
+    let reservation = held(&budgets, &request("slow", 6.0)).await;
+    let client = connect(&server);
+    let amounts = client.sibling_key(KEY, "hold_amounts").unwrap();
+    client
+        .send(commands::set(&amounts, "not a hash", HOLD_TTL))
+        .await
+        .unwrap();
+
+    let settled = try_settle(&budgets, &store, &reservation, 2.0, apply_consistent).await;
+
+    assert!(settled.is_err());
+    assert_eq!(spend(&store).await, None);
 }

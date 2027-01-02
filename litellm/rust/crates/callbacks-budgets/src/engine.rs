@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use litellm_callbacks::{BudgetReservation, ReservationEntry};
 use litellm_python_compat::repr::float_repr;
@@ -31,6 +34,9 @@ pub struct Entry {
     pub entity_id: String,
     pub reserved_cost: f64,
     pub applied_adjustment: f64,
+    /// The id the counter's store records this hold under, so it expires with its owner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold_id: Option<String>,
     #[serde(skip)]
     id: usize,
     #[serde(skip)]
@@ -42,13 +48,14 @@ impl Entry {
         &self.counter
     }
 
-    fn new(counter: &Counter, reserved_cost: f64) -> Self {
+    fn new(counter: &Counter, reserved_cost: f64, hold_id: Option<String>) -> Self {
         Self {
             counter_key: counter.planned.counter_key.clone(),
             entity_type: counter.planned.entity_type.clone(),
             entity_id: counter.planned.entity_id.clone(),
             reserved_cost,
             applied_adjustment: 0.0,
+            hold_id,
             id: ENTRY_IDS.fetch_add(1, Ordering::Relaxed),
             counter: counter.counter.clone(),
         }
@@ -274,8 +281,20 @@ pub(crate) async fn apply_actual(
     Ok(())
 }
 
+/// Forgets a hold its own admission gives back, which is never old enough to have expired.
+async fn end_hold(store: &SpendCounters, entry: &Entry) {
+    if let Some(id) = &entry.hold_id
+        && let Err(error) = store
+            .claim_holds(id, std::slice::from_ref(&entry.counter))
+            .await
+    {
+        tracing::debug!(%error, "dropping the record of a budget hold failed");
+    }
+}
+
 pub(crate) async fn release_best_effort(store: &SpendCounters, entries: &mut [Entry]) {
     for entry in entries {
+        end_hold(store, entry).await;
         if apply_actual(store, std::slice::from_mut(entry), 0.0, Inconsistent::Drop)
             .await
             .is_err()
@@ -313,16 +332,30 @@ impl Admission<'_> {
         Ok(())
     }
 
+    fn hold_id(&self) -> Option<String> {
+        self.plan
+            .reservation_id
+            .clone()
+            .filter(|_| self.store.has_redis())
+    }
+
     async fn charge_group(&mut self, group: &[Counter]) -> Result<(), EngineError> {
         let charged = self.cost;
-        let entries: Vec<Entry> = group.iter().map(|c| Entry::new(c, charged)).collect();
+        let entries: Vec<Entry> = group
+            .iter()
+            .map(|c| Entry::new(c, charged, self.hold_id()))
+            .collect();
         let ids: Vec<usize> = entries.iter().map(|entry| entry.id).collect();
         self.applied.extend(entries);
         let increments: Vec<(SpendCounter, Number)> = group
             .iter()
             .map(|counter| (counter.counter.clone(), Number::Float(charged)))
             .collect();
-        let totals = match self.store.increment_many(&increments).await {
+        let held = match &self.plan.reservation_id {
+            Some(id) => self.store.hold_many(id, &increments).await,
+            None => self.store.increment_many(&increments).await,
+        };
+        let totals = match held {
             Ok(totals) => totals,
             Err(error) => {
                 tracing::warn!(%error, "Skipping budget reservation because spend counter reservation failed");
@@ -385,6 +418,14 @@ impl Admission<'_> {
             Inconsistent::Refuse,
         )
         .await?;
+        if let Some(id) = self.hold_id() {
+            let counters: Vec<SpendCounter> = self
+                .applied
+                .iter()
+                .map(|entry| entry.counter.clone())
+                .collect();
+            self.store.resize_holds(&id, &counters, remaining).await?;
+        }
         for entry in &mut self.applied {
             entry.reserved_cost = remaining;
             entry.applied_adjustment = 0.0;
@@ -434,6 +475,9 @@ pub struct PendingIncrement {
     pub increment: f64,
 }
 
+/// `adjustments` holds what each entry's counter has been adjusted by since the entry was reserved,
+/// `None` where that is unchanged. For a `pending` entry that is only what its expired hold already
+/// lost, so settling the entry again still gives it back.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Settlement {
     pub adjustments: Vec<Option<f64>>,
@@ -467,6 +511,7 @@ fn held_adjustment(
     window_reset: Option<&str>,
     actual: f64,
     default_reserved_cost: f64,
+    expired: f64,
     now: &Moment,
 ) -> Result<Option<(Adjustment, f64)>, EngineError> {
     let names = entry.rejected.as_deref();
@@ -495,10 +540,11 @@ fn held_adjustment(
         .into());
     }
     let target = settled_cost - reserved_cost;
-    let adjustment = target - entry.applied_adjustment.unwrap_or(0.0);
-    if adjustment == 0.0 {
+    let unapplied = target - entry.applied_adjustment.unwrap_or(0.0);
+    if unapplied == 0.0 && expired == 0.0 {
         return Ok(None);
     }
+    let adjustment = unapplied + expired;
     Ok(Some((
         Adjustment {
             index,
@@ -509,6 +555,36 @@ fn held_adjustment(
         },
         settled_cost,
     )))
+}
+
+/// Ends every hold the entries record, answering by entry what was already taken out of its counter
+/// because the hold expired before its request settled. A settlement gives that much back, so the
+/// counter ends at the actual cost and never loses another request's hold. When Redis does not say
+/// what was taken out, the counters are dropped and read again from the stored spend.
+async fn claim_expired(
+    store: &SpendCounters,
+    entries: &[Option<ReservationEntry>],
+) -> Result<HashMap<usize, f64>, EngineError> {
+    let held: Vec<(usize, &str, SpendCounter)> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let entry = entry.as_ref()?;
+            let counter = SpendCounter::parse(entry.counter_key.as_deref()?).ok()?;
+            Some((index, entry.hold_id.as_deref()?, counter))
+        })
+        .collect();
+    let Some((_, id, _)) = held.first() else {
+        return Ok(HashMap::new());
+    };
+    let counters: Vec<SpendCounter> = held.iter().map(|(_, _, c)| c.clone()).collect();
+    match store.claim_holds(id, &counters).await {
+        Ok(expired) => Ok(held.iter().map(|(index, ..)| *index).zip(expired).collect()),
+        Err(error) => {
+            store.invalidate(&counters).await;
+            Err(error.into())
+        }
+    }
 }
 
 pub async fn settle(
@@ -523,6 +599,7 @@ pub async fn settle(
         );
     }
     let default_reserved_cost = request.reservation.reserved_cost.unwrap_or(0.0);
+    let expired = claim_expired(store, entries).await?;
     let mut adjustments = Vec::new();
     let mut settled_costs = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
@@ -534,6 +611,7 @@ pub async fn settle(
             window_reset,
             request.actual,
             default_reserved_cost,
+            expired.get(&index).copied().unwrap_or(0.0),
             now,
         )? {
             adjustments.push(adjustment);
@@ -581,6 +659,13 @@ pub async fn settle(
                 counter_key: adjustment.counter_key.clone(),
                 increment: adjustment.adjustment,
             });
+            if expired
+                .get(&adjustment.index)
+                .is_some_and(|taken| *taken != 0.0)
+            {
+                settlement.adjustments[adjustment.index] =
+                    Some(adjustment.target - adjustment.adjustment);
+            }
             continue;
         }
         settlement.adjustments[adjustment.index] = Some(adjustment.target);
@@ -625,6 +710,7 @@ mod tests {
             throttle_counter: None,
             fail_closed: false,
             status_code: 400,
+            reservation_id: None,
         }
     }
 

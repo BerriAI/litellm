@@ -549,6 +549,7 @@ def _built_reservation() -> dict[str, object]:  # mutable-ok: budget_reservation
                 "entity_id": "hash",
                 "reserved_cost": 0.75,
                 "applied_adjustment": 0.0,
+                "hold_id": "reservation-1",
             },
             {
                 "counter_key": "spend:model_access_group:g1",
@@ -587,7 +588,12 @@ def test_the_reservation_dict_budget_reservation_py_builds_reads_with_its_extra_
     )
     assert reserved_groups == frozenset({"g1"})
     assert read.entries[0] == ReservationEntry(
-        counter_key="spend:key:hash", entity_type="Key", entity_id="hash", reserved_cost=0.75, applied_adjustment=0.0
+        counter_key="spend:key:hash",
+        entity_type="Key",
+        entity_id="hash",
+        reserved_cost=0.75,
+        applied_adjustment=0.0,
+        hold_id="reservation-1",
     )
 
 
@@ -734,6 +740,7 @@ def test_an_infinite_reservation_write_lands_in_the_shared_dict_as_floats_with_e
             "entity_id": "hash",
             "reserved_cost": 0.75,
             "applied_adjustment": 0.0,
+            "hold_id": "reservation-1",
         },
         None,
     ]

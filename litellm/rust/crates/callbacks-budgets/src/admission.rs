@@ -74,6 +74,7 @@ fn reservation_record(reservation: &Reservation) -> BudgetReservation {
                         entity_id: Some(entry.entity_id.clone()),
                         reserved_cost: Some(entry.reserved_cost),
                         applied_adjustment: Some(entry.applied_adjustment),
+                        hold_id: entry.hold_id.clone(),
                         ..ReservationEntry::default()
                     })
                 })

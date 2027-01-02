@@ -158,8 +158,8 @@ class SpendCounterStore:
         await self._handle.delete(counters)
 
     @with_service_target(SPEND_COUNTERS_TARGET)
-    async def refresh_ttl(self, counter: str) -> bool:
-        return await self._handle.refresh_ttl(counter)
+    async def refresh_ttl(self, counter: str, hold_id: str | None = None) -> bool:
+        return await self._handle.refresh_ttl(counter, hold_id)
 
     def get_local(self, counter: str) -> float | None:
         return self._handle.get_local(counter)

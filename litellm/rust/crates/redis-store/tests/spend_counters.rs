@@ -6,7 +6,7 @@ use litellm_redis_client::commands;
 use litellm_redis_client::{Operation, RedisClient, Ttl};
 use litellm_redis_store::Send as RedisSend;
 use litellm_redis_store::{
-    Number, RequestRedis,
+    Number, Remote, RequestRedis,
     router_cooldowns::RouterCooldowns,
     spend_counters::{LostSeed, Reading, SpendCounter, SpendCounters},
 };
@@ -829,7 +829,7 @@ async fn without_redis_counters_live_in_memory() {
 }
 
 // Python's RedisCache: async_increment(refresh_ttl=True), MGET for a batched read, async_set_max as
-// a plain EVAL, SET EX NX for a seed and one multi-key DEL per chunk
+// a plain EVAL and one multi-key DEL per chunk. A seed is a script, which also drops old holds
 #[rstest]
 #[tokio::test]
 async fn spend_counters_send_the_commands_main_sends(
@@ -868,9 +868,222 @@ async fn spend_counters_send_the_commands_main_sends(
     assert_eq!(calls("incrbyfloat").await, 1);
     assert_eq!(calls("expire").await, 2);
     assert_eq!(calls("eval").await, 1);
-    assert_eq!(calls("evalsha").await, 0);
+    assert!(calls("evalsha").await > 0);
     assert_eq!(calls("set").await, 2);
     assert!(calls("mget").await > 0);
     assert_eq!(calls("get").await, 1);
     assert!(calls("del").await > 0);
+}
+
+const SHORT_TTL: Duration = Duration::from_secs(1);
+const PAST_SHORT_TTL: Duration = Duration::from_millis(1300);
+
+fn expiring_store(client: RedisClient) -> SpendCounters {
+    SpendCounters::new(Some(Remote {
+        client,
+        default_ttl: SHORT_TTL,
+    }))
+}
+
+async fn hold(store: &SpendCounters, id: &str, amount: f64) -> f64 {
+    store
+        .hold_many(id, &[(team("t"), Number::Float(amount))])
+        .await
+        .unwrap()[0]
+        .as_f64()
+}
+
+/// What keeps the counter alive after one owner died.
+#[derive(Clone, Copy, Debug)]
+enum Traffic {
+    RenewedHold,
+    NewHolds,
+    Charges,
+}
+
+async fn keep_counter_alive(store: &SpendCounters, traffic: Traffic) {
+    for turn in 0..5 {
+        tokio::time::sleep(PAST_SHORT_TTL / 5).await;
+        match traffic {
+            Traffic::RenewedHold => assert!(store.renew_hold("live", &team("t")).await.unwrap()),
+            Traffic::NewHolds => {
+                let id = format!("new-{turn}");
+                hold(store, &id, 0.0).await;
+                store.claim_holds(&id, &[team("t")]).await.unwrap();
+            }
+            Traffic::Charges => {
+                store
+                    .increment(&team("t"), Number::Float(0.0))
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+}
+
+#[rstest]
+#[case::renewed_hold(Traffic::RenewedHold)]
+#[case::new_holds(Traffic::NewHolds)]
+#[case::charges(Traffic::Charges)]
+#[tokio::test]
+async fn a_hold_its_owner_stopped_renewing_leaves_a_counter_that_traffic_keeps_alive(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+    #[case] traffic: Traffic,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let store = expiring_store(connect(&deployment));
+    store
+        .seed(&team("t"), Number::Float(3.0), LostSeed::ReturnSeed)
+        .await
+        .unwrap();
+    assert_eq!(hold(&store, "crashed", 5.0).await, 8.0);
+    if matches!(traffic, Traffic::RenewedHold) {
+        hold(&store, "live", 0.5).await;
+    }
+
+    keep_counter_alive(&store, traffic).await;
+
+    let live = match traffic {
+        Traffic::RenewedHold => 0.5,
+        Traffic::NewHolds | Traffic::Charges => 0.0,
+    };
+    assert_eq!(hold(&store, "next", 1.0).await, 3.0 + live + 1.0);
+    assert_eq!(
+        store.claim_holds("crashed", &[team("t")]).await.unwrap(),
+        [5.0]
+    );
+    assert_eq!(
+        store.claim_holds("crashed", &[team("t")]).await.unwrap(),
+        [0.0]
+    );
+    assert_eq!(
+        store.claim_holds("next", &[team("t")]).await.unwrap(),
+        [0.0]
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_expired_hold_gives_back_the_amount_it_was_resized_to() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let store = expiring_store(connect(&deployment));
+    hold(&store, "crashed", 5.0).await;
+    store
+        .increment(&team("t"), Number::Float(-3.0))
+        .await
+        .unwrap();
+    store
+        .resize_holds("crashed", &[team("t")], 2.0)
+        .await
+        .unwrap();
+
+    keep_counter_alive(&store, Traffic::Charges).await;
+
+    assert_eq!(hold(&store, "next", 1.0).await, 1.0);
+}
+
+#[rstest]
+#[case::seeded(false)]
+#[case::set(true)]
+#[tokio::test]
+async fn a_hold_placed_while_its_counter_starts_over_still_expires(#[case] set: bool) {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let writer = expiring_store(connect(&deployment));
+    let holder = expiring_store(connect(&deployment));
+    let raw = connect(&deployment);
+    let fresh = Number::Float(3.0);
+    let counters: Vec<SpendCounter> = (0..40).map(|id| team(&id.to_string())).collect();
+
+    for counter in &counters {
+        let start_over = async {
+            if set {
+                writer.set(counter, fresh, None).await.unwrap();
+            } else {
+                writer
+                    .seed(counter, fresh, LostSeed::ReturnSeed)
+                    .await
+                    .unwrap();
+            }
+        };
+        let hold_at_once = async {
+            while raw
+                .send(commands::get::<Vec<u8>>(&counter.key()))
+                .await
+                .unwrap()
+                .is_none()
+            {}
+            holder
+                .hold_many("crashed", &[(counter.clone(), Number::Float(5.0))])
+                .await
+                .unwrap();
+        };
+        tokio::join!(start_over, hold_at_once);
+    }
+    for _ in 0..5 {
+        tokio::time::sleep(PAST_SHORT_TTL / 5).await;
+        for counter in &counters {
+            holder.increment(counter, Number::Float(0.0)).await.unwrap();
+        }
+    }
+
+    for counter in &counters {
+        let totals = holder
+            .hold_many("next", &[(counter.clone(), Number::Float(1.0))])
+            .await
+            .unwrap();
+        assert_eq!(totals, [Number::Float(4.0)], "{}", counter.key());
+    }
+}
+
+/// How a counter is started over while an old hold on it is still recorded.
+#[derive(Clone, Copy, Debug)]
+enum Restart {
+    EvictedThenSeeded,
+    EvictedThenRaised,
+    EvictedThenHeld,
+    Set,
+    DeletedThenSeeded,
+}
+
+#[rstest]
+#[case::evicted_then_seeded(Restart::EvictedThenSeeded, 3.0)]
+#[case::evicted_then_raised(Restart::EvictedThenRaised, 3.0)]
+#[case::evicted_then_held(Restart::EvictedThenHeld, 0.0)]
+#[case::set(Restart::Set, 3.0)]
+#[case::deleted_then_seeded(Restart::DeletedThenSeeded, 3.0)]
+#[tokio::test]
+async fn a_counter_that_starts_over_never_gives_back_the_holds_of_the_old_one(
+    #[case] restart: Restart,
+    #[case] spend: f64,
+) {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let raw = connect(&deployment);
+    let store = expiring_store(connect(&deployment));
+    let counter = team("t");
+    hold(&store, "old", 2.0).await;
+
+    let fresh = Number::Float(3.0);
+    match restart {
+        Restart::Set => store.set(&counter, fresh, None).await.unwrap(),
+        Restart::DeletedThenSeeded => store.delete(&[counter.clone()]).await.unwrap(),
+        Restart::EvictedThenSeeded | Restart::EvictedThenRaised | Restart::EvictedThenHeld => {
+            raw.send(commands::del(&[&counter.key()])).await.unwrap();
+        }
+    }
+    match restart {
+        Restart::EvictedThenSeeded | Restart::DeletedThenSeeded => {
+            store
+                .seed(&counter, fresh, LostSeed::ReturnSeed)
+                .await
+                .unwrap();
+        }
+        Restart::EvictedThenRaised => {
+            store.set_max(&counter, fresh).await.unwrap();
+        }
+        Restart::EvictedThenHeld | Restart::Set => {}
+    }
+    hold(&store, "live", 0.5).await;
+    keep_counter_alive(&store, Traffic::RenewedHold).await;
+
+    assert_eq!(hold(&store, "next", 1.0).await, spend + 1.5);
 }

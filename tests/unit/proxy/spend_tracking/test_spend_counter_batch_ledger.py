@@ -80,7 +80,7 @@ async def test_post_call_cold_counters_seed_from_the_mget_miss_without_a_second_
 
     commands: Final = redis.commands
     seeds: Final = [command[:3] for command in commands if command[0] == "SET"]
-    assert Counter[str](reported) == Counter[str]({"MGET": 1, "SET": 1, "pipeline": 1})
+    assert Counter[str](reported) == Counter[str]({"MGET": 1, "eval": 1, "pipeline": 1})
     assert [command[0] for command in commands[:2]] == ["MGET", "SET"]
     assert Counter[str](command[0] for command in commands)["MGET"] == 1
     assert seeds == [("SET", "spend:team:team", "4.0")]

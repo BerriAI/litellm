@@ -280,6 +280,7 @@ class ReservationEntry(Record):
     entity_id: str | None = None
     reserved_cost: FloatOrZero | None = None
     applied_adjustment: FloatOrZero | None = None
+    hold_id: str | None = None
 
 
 class BudgetReservation(Record):
