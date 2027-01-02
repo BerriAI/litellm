@@ -623,6 +623,7 @@ async def create_realtime_client_secret(
             message=getattr(e, "message", str(e)),
             type=openai_error_type(e, error_status_code(e, 500)),
             param=openai_error_param(e),
+            headers=relayable_raised_headers(e),
             code=error_status_code(e, 500),
         )
 
@@ -858,6 +859,7 @@ async def proxy_realtime_calls(
             message=getattr(e, "message", str(e)),
             type=openai_error_type(e, error_status_code(e, 500)),
             param=openai_error_param(e),
+            headers=relayable_raised_headers(e),
             code=error_status_code(e, 500),
         )
 
@@ -1010,6 +1012,7 @@ async def create_realtime_transcription_session(
             message=getattr(e, "message", str(e)),
             type=openai_error_type(e, error_status_code(e, 500)),
             param=openai_error_param(e),
+            headers=relayable_raised_headers(e),
             code=error_status_code(e, 500),
         )
 

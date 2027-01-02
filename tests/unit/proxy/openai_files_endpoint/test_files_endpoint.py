@@ -6,7 +6,7 @@ import json
 import tempfile
 import tracemalloc
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.parser import BytesParser
@@ -27,13 +27,14 @@ from pytest_mock import MockerFixture
 import litellm
 from litellm import CreateFileRequest, Router
 from litellm.constants import ANTHROPIC_DEFAULT_FILE_LIST_LIMIT
+from litellm.exceptions import ServiceUnavailableError
 from litellm.files.types import FileContentStreamingResult
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import rewrite_rows_naming_model
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import extract_file_data
 from litellm.llms.openai.common_utils import CreatedOnSomeDeployments
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
-from litellm.proxy._types import LiteLLM_UserTableFiltered, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_UserTableFiltered, LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.hooks import get_proxy_hook
 from litellm.proxy.management_endpoints.internal_user_endpoints import ui_view_users
 from litellm.proxy.openai_files_endpoints.file_content_streaming_handler import (
@@ -874,6 +875,41 @@ def test_a_guardrails_retry_after_reaches_the_caller_of_every_file_route(
     assert "authorization" not in response.headers
 
 
+@pytest.mark.parametrize(
+    ("method", "route"),
+    [("GET", "/v1/files/file-abc123"), ("DELETE", "/v1/files/file-abc123")],
+    ids=["lookup", "delete"],
+)
+def test_a_callbacks_proxy_exception_keeps_its_retry_after_but_not_its_credentials(
+    monkeypatch: pytest.MonkeyPatch, llm_router: Router, method: str, route: str
+) -> None:
+    import litellm.proxy.proxy_server as ps
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
+    proxy_logging: Final = setup_proxy_logging_object(monkeypatch, llm_router)
+    refusal: Final = ProxyException(
+        message="busy",
+        type="throttling_error",
+        param=None,
+        code=429,
+        headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"},
+    )
+    monkeypatch.setattr(proxy_logging, "pre_call_hook", AsyncMock(side_effect=refusal))
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+    )
+
+    response: Final = client.request(method, route)
+
+    assert response.status_code == 429, response.text
+    assert response.headers.get("retry-after") == "3"
+    assert "authorization" not in response.headers
+
+
 def test_a_guardrails_retry_after_reaches_the_uploader(monkeypatch: pytest.MonkeyPatch, llm_router: Router):
     import litellm.proxy.proxy_server as ps
 
@@ -905,6 +941,57 @@ def test_a_guardrails_retry_after_reaches_the_uploader(monkeypatch: pytest.Monke
     assert response.status_code == 429
     assert response.headers.get("retry-after") == "3"
     assert "authorization" not in response.headers
+
+
+class _RejectsBeforeTheCall(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        rejection: Final = ServiceUnavailableError(message="budget reached", llm_provider="", model="")
+        rejection.headers = {"Retry-After": "17", "X-Check": "kept", "Authorization": "<CALLBACK_CREDENTIAL>"}
+        raise rejection
+
+
+@pytest.mark.parametrize(
+    ("method", "route", "request_kwargs"),
+    [
+        pytest.param(
+            "POST",
+            "/v1/files",
+            {"files": {"file": ("notes.txt", b"hello", "text/plain")}, "data": {"purpose": "user_data"}},
+            id="upload",
+        ),
+        pytest.param("GET", "/v1/files/file-abc123", {}, id="lookup"),
+        pytest.param("GET", "/v1/files/file-abc123/content", {}, id="download"),
+        pytest.param("DELETE", "/v1/files/file-abc123", {}, id="delete"),
+        pytest.param("GET", "/v1/files", {}, id="list"),
+    ],
+)
+def test_every_file_route_keeps_the_safe_headers_of_a_litellm_error_a_callback_raised(
+    monkeypatch: pytest.MonkeyPatch,
+    llm_router: Router,
+    method: str,
+    route: str,
+    request_kwargs: Mapping[str, object],
+) -> None:
+    import litellm.proxy.proxy_server as ps
+
+    monkeypatch.setattr(ps, "master_key", None)
+    monkeypatch.setattr(ps, "prisma_client", None)
+    monkeypatch.setattr(ps, "llm_router", llm_router)
+    monkeypatch.setattr(ps, "proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+    monkeypatch.setattr(litellm, "callbacks", [_RejectsBeforeTheCall()])
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+    )
+
+    response: Final = client.request(method, route, **request_kwargs)
+
+    assert response.status_code == 503, response.text
+    relayed: Final = {name: response.headers.get(name) for name in ("retry-after", "x-check", "authorization")}
+    assert relayed == {"retry-after": "17", "x-check": "kept", "authorization": None}, response.headers
 
 
 @pytest.mark.flaky(retries=3, delay=2)

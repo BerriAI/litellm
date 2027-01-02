@@ -25,10 +25,12 @@ from starlette.routing import Match
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
+from litellm.exceptions import ServiceUnavailableError
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.realtime_errors import close_after_upstream_handshake_refusal
 from litellm.litellm_core_utils.realtime_streaming import TRANSLATION_GUARDRAILS_UNSUPPORTED_MESSAGE
 from litellm.proxy._lazy_features import LAZY_FEATURES, attach_lazy_features, reserve_lazy_slot
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
@@ -42,7 +44,7 @@ from litellm.proxy.realtime_endpoints.endpoints import (
     _prepare_client_secret_session,
 )
 from litellm.proxy.realtime_endpoints.sideband import SidebandClientWebSocket
-from litellm.proxy.utils import InternalUsageCache
+from litellm.proxy.utils import InternalUsageCache, ProxyLogging
 from litellm.redis.stores.rate_limits import RateLimitScope
 from litellm.types.realtime import (
     RealtimeAudioInputConfig,
@@ -2756,6 +2758,81 @@ def test_a_guardrails_retry_after_reaches_the_realtime_client(
     assert response.status_code == 429
     assert response.headers.get("retry-after") == "3"
     assert "authorization" not in response.headers
+
+
+def test_a_callbacks_proxy_exception_keeps_its_retry_after_but_not_its_credentials_on_realtime_calls(
+    proxy_app: FastAPI,
+    mock_add_litellm_data: AddLitellmDataToRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proxy_logging: Final = MagicMock()
+    proxy_logging.pre_call_hook = AsyncMock(
+        side_effect=ProxyException(
+            message="busy",
+            type="throttling_error",
+            param=None,
+            code=429,
+            headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"},
+        )
+    )
+    proxy_logging.post_call_failure_hook = AsyncMock()
+    monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", mock_add_litellm_data)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
+    proxy_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="test-user")
+    try:
+        response: Final = TestClient(proxy_app, raise_server_exceptions=False).post(
+            "/v1/realtime/calls", **_realtime_calls_request()
+        )
+    finally:
+        proxy_app.dependency_overrides.pop(user_api_key_auth, None)
+
+    assert response.status_code == 429
+    assert response.headers.get("retry-after") == "3"
+    assert "authorization" not in response.headers
+
+
+class _RejectsBeforeTheCall(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        rejection: Final = ServiceUnavailableError(message="budget reached", llm_provider="", model="")
+        rejection.headers = {"Retry-After": "17", "X-Check": "kept", "Authorization": "<CALLBACK_CREDENTIAL>"}
+        raise rejection
+
+
+@pytest.mark.parametrize(
+    ("route", "request_kwargs"),
+    [
+        pytest.param(
+            "/v1/realtime/client_secrets",
+            lambda: {"json": {"model": "gpt-4o-realtime-preview"}},
+            id="client_secrets",
+        ),
+        pytest.param("/v1/realtime/calls", _realtime_calls_request, id="calls"),
+        pytest.param(
+            "/v1/realtime/transcription_sessions",
+            lambda: {"json": {"input_audio_transcription": {"model": "gpt-realtime-whisper"}}},
+            id="transcription_sessions",
+        ),
+    ],
+)
+def test_every_realtime_http_route_keeps_the_safe_headers_of_a_litellm_error_a_callback_raised(
+    proxy_app: FastAPI,
+    mock_add_litellm_data: AddLitellmDataToRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    request_kwargs: Callable[[], Mapping[str, object]],
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", mock_add_litellm_data)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+    monkeypatch.setattr(litellm, "callbacks", [_RejectsBeforeTheCall()])
+    monkeypatch.setitem(proxy_app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(user_id="test-user"))
+
+    response: Final = TestClient(proxy_app, raise_server_exceptions=False).post(route, **request_kwargs())
+
+    assert response.status_code == 503, response.text
+    relayed: Final = {name: response.headers.get(name) for name in ("retry-after", "x-check", "authorization")}
+    assert relayed == {"retry-after": "17", "x-check": "kept", "authorization": None}, response.headers
 
 
 @pytest.mark.parametrize(

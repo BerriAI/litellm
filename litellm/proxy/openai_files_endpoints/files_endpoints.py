@@ -1089,6 +1089,7 @@ async def create_file(
                         message=getattr(e, "message", error_msg),
                         type=openai_error_type(e, error_status_code(e, 500)),
                         param=openai_error_param(e),
+                        headers=relayable_raised_headers(e),
                         code=error_status_code(e, 500),
                     ),
                     litellm_call_id,
@@ -1412,6 +1413,7 @@ async def get_file_content(
                 message=getattr(e, "message", error_msg),
                 type=openai_error_type(e, error_status_code(e, 500)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, 500),
             )
 
@@ -1614,6 +1616,7 @@ async def get_file(
                 message=getattr(e, "message", error_msg),
                 type=openai_error_type(e, error_status_code(e, 500)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, 500),
             )
 
@@ -1838,6 +1841,7 @@ async def delete_file(
                 message=getattr(e, "message", error_msg),
                 type=openai_error_type(e, error_status_code(e, 500)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, 500),
             )
 
@@ -2277,5 +2281,6 @@ async def list_files(
                 message=getattr(e, "message", error_msg),
                 type=openai_error_type(e, error_status_code(e, 500)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, 500),
             )
