@@ -54,6 +54,7 @@ from .payload import (
     collect_json_leaves,
     collect_response_item,
     detached,
+    gemini_reply_slots,
     read_field,
     read_list,
     rehydrate_slots,
@@ -63,9 +64,10 @@ from .request_walk import (
     locate_request_texts,
 )
 from .stream_restorers import (
-    AnthropicSSERestorer,
     CarryKey,
     CarryWindows,
+    GeminiStreamRestorer,
+    RawSSERestorer,
     ResponsesStreamRestorer,
     carry_sort_key,
     continuation_delta,
@@ -383,6 +385,11 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
         if response_slots:
             return await self._restore_responses_api_response(response, response_slots, data)
 
+        gemini_slots: Final = gemini_reply_slots(response)
+        if gemini_slots:
+            await rehydrate_slots(gemini_slots, functools.partial(self._rehydrate, session_id=self._session_id(data)))
+            return response
+
         choices: Final = attribute_items(response, "choices")
         if not choices:
             return response
@@ -491,9 +498,9 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
         windows are locals of this generator, so they are scoped to a single stream and
         cannot leak between concurrent requests.
 
-        The two native stream shapes have no `choices` and are restored by their own
-        walkers, with the same per-stream windows: Anthropic `/v1/messages` arrives as raw
-        SSE frames, and the Responses API as typed events.
+        The native stream shapes have no `choices` and are restored by their own walkers,
+        with the same per-stream windows: Anthropic `/v1/messages` and Gemini
+        `streamGenerateContent` arrive as raw SSE frames, and the Responses API as typed events.
         """
         if self.should_run_guardrail(data=request_data, event_type=GuardrailEventHooks.post_call) is not True:
             async for chunk in response:
@@ -503,7 +510,7 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
         session_id: Final = self._session_id(request_data)
         step: Final = functools.partial(self._stream_step, session_id=session_id)
         rehydrate: Final = functools.partial(self._rehydrate, session_id=session_id)
-        sse: Final = AnthropicSSERestorer(step)
+        sse: Final = RawSSERestorer(step, GeminiStreamRestorer(step, rehydrate))
         events: Final = ResponsesStreamRestorer(step, rehydrate)
         carries: Final[CarryWindows] = {}
         last_chunk = None  # rebind-ok: tracks the most recent chunk with choices for the final flush.
