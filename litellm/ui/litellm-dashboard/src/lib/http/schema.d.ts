@@ -60344,6 +60344,8 @@ export interface components {
             } | null;
             /** Team Id */
             team_id?: string | null;
+            /** Team Model Added Public Name */
+            team_model_added_public_name?: boolean | null;
             /** Team Public Model Name */
             team_public_model_name?: string | null;
             /** Tier */

@@ -5,7 +5,7 @@ import inspect
 import json
 import socket
 import threading
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 from datetime import datetime, time, timezone
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -3989,6 +3989,446 @@ class TestDeleteTeamBYOKModelGhost:
         mock_prisma.db.litellm_modeltable.find_many.assert_not_awaited()
         mock_prisma.db.litellm_modeltable.update.assert_not_awaited()
         mock_prisma.db.litellm_teamtable.update.assert_not_awaited()
+
+
+class _TeamModelStore:
+    """Team rows and proxy model rows in memory, behind the Prisma calls that team model writes and cleanup make."""
+
+    def __init__(self, teams: Mapping[str, tuple[str, ...]]) -> None:
+        self.teams = MappingProxyType(
+            {
+                team_id: LiteLLM_TeamTable(
+                    team_id=team_id, models=list(models), members_with_roles=[Member(user_id="admin", role="admin")]
+                )
+                for team_id, models in teams.items()
+            }
+        )
+        self.rows: tuple[LiteLLM_ProxyModelTable, ...] = ()
+        self.db = self
+        self.litellm_teamtable = SimpleNamespace(
+            find_unique=self._find_team, update=self._update_team, find_many=self._find_teams, create=self._create_team
+        )
+        self.litellm_proxymodeltable = SimpleNamespace(
+            create=self._create_row, find_many=self._find_rows, find_unique=self._find_row, update=self._update_row
+        )
+        self.litellm_modeltable = SimpleNamespace(find_many=self._find_aliases)
+        self.litellm_teammembership = SimpleNamespace(find_unique=self._find_membership)
+        self.writer_db = SimpleNamespace(litellm_uisettings=SimpleNamespace(find_unique=self._find_membership))
+
+    def _set_team_models(self, team_id: str, models: Iterable[str]) -> LiteLLM_TeamTable:
+        team: Final = self.teams[team_id].model_copy(update={"models": list(models)})
+        self.teams = MappingProxyType({**self.teams, team_id: team})
+        return team
+
+    async def _find_team(self, *, where: Mapping[str, str], include: object = None) -> LiteLLM_TeamTable | None:
+        return self.teams.get(where["team_id"])
+
+    async def _find_teams(self, **_: object) -> list[LiteLLM_TeamTable]:
+        return list(self.teams.values())
+
+    async def _create_team(self, **_: object) -> LiteLLM_TeamTable:
+        raise AssertionError("team model writes never create a team")
+
+    async def _update_team(
+        self, *, where: Mapping[str, str], data: Mapping[str, object], include: object = None
+    ) -> LiteLLM_TeamTable:
+        models: Final = data.get("models")
+        if isinstance(models, list):
+            return self._set_team_models(where["team_id"], models)
+        return self.teams[where["team_id"]]
+
+    async def execute_raw(self, query: str, models: list[str], team_id: str) -> int:
+        current: Final = self.teams[team_id].models or ["all-proxy-models"]
+        self._set_team_models(team_id, dict.fromkeys([*current, *models]))
+        return 1
+
+    async def _create_row(self, *, data: Mapping[str, str]) -> LiteLLM_ProxyModelTable:
+        row: Final = LiteLLM_ProxyModelTable(
+            model_id=data["model_id"],
+            model_name=data["model_name"],
+            litellm_params=json.loads(data["litellm_params"]),
+            model_info=json.loads(data["model_info"]),
+            created_by=data["created_by"],
+            updated_by=data["updated_by"],
+        )
+        self.rows = (*self.rows, row)
+        return row
+
+    async def _find_rows(self, *, where: Mapping[str, Mapping[str, str]]) -> list[LiteLLM_ProxyModelTable]:
+        prefix: Final = where["model_name"]["startswith"]
+        return [row for row in self.rows if row.model_name.startswith(prefix)]
+
+    async def _find_aliases(self, **_: object) -> list[LiteLLM_ModelTable]:
+        return []
+
+    async def _find_membership(self, **_: object) -> None:
+        return None
+
+    async def _find_row(self, *, where: Mapping[str, str], **_: object) -> LiteLLM_ProxyModelTable | None:
+        return next((row for row in self.rows if row.model_id == where["model_id"]), None)
+
+    async def _update_row(self, *, where: Mapping[str, str], data: Mapping[str, str]) -> LiteLLM_ProxyModelTable:
+        return await self.row_writer(where["model_id"])(data)
+
+    async def query_raw(self, query: str, *args: object) -> list[Mapping[str, object]]:
+        return []
+
+    @contextlib.asynccontextmanager
+    async def tx(self, **_: object) -> AsyncIterator["_TeamModelStore"]:
+        yield self
+
+    def deployment(self, model_id: str) -> Deployment:
+        row: Final = next(row for row in self.rows if row.model_id == model_id)
+        return Deployment(model_name=row.model_name, litellm_params=row.litellm_params, model_info=row.model_info)
+
+    def delete(self, model_id: str) -> Deployment:
+        deleted: Final = self.deployment(model_id)
+        self.rows = tuple(row for row in self.rows if row.model_id != model_id)
+        return deleted
+
+    def row_writer(self, model_id: str) -> Callable[[Mapping[str, str]], Awaitable[LiteLLM_ProxyModelTable]]:
+        async def write_row(update_data: Mapping[str, str]) -> LiteLLM_ProxyModelTable:
+            current: Final = next(row for row in self.rows if row.model_id == model_id)
+            written: Final = current.model_copy(
+                update={
+                    "model_name": update_data.get("model_name") or current.model_name,
+                    "model_info": json.loads(update_data["model_info"]),
+                }
+            )
+            self.rows = tuple(written if row.model_id == model_id else row for row in self.rows)
+            return written
+
+        return write_row
+
+
+_PROXY_ADMIN: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+
+_PROXY_DEPLOYMENT_IDS: Final = frozenset(("global-untagged-id", "admin-tagged-id"))
+
+
+def _proxy_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "global-untagged",
+                "litellm_params": {"model": "openai/gpt-4.1-mini"},
+                "model_info": {"id": "global-untagged-id"},
+            },
+            {
+                "model_name": "admin-tagged",
+                "litellm_params": {"model": "openai/gpt-4.1-nano"},
+                "model_info": {"id": "admin-tagged-id"},
+            },
+        ]
+    )
+
+
+async def _create_team_model(
+    store: _TeamModelStore | SimpleNamespace, team_id: str, name: str, **model_info: object
+) -> str:
+    from litellm.proxy.management_endpoints.model_management_endpoints import add_team_model_to_db
+
+    model_id: Final = str(uuid.uuid4())
+    await add_team_model_to_db(
+        model_params=Deployment(
+            model_name=name,
+            litellm_params=LiteLLM_Params(model="anthropic/claude-haiku-4-5"),
+            model_info=ModelInfo(id=model_id, team_id=team_id, **model_info),
+        ),
+        user_api_key_dict=_PROXY_ADMIN,
+        prisma_client=store,
+    )
+    return model_id
+
+
+async def _clean_up_after(store: _TeamModelStore | SimpleNamespace, removed: Deployment) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints.model_management_endpoints import _remove_unbacked_team_models
+
+    await _remove_unbacked_team_models(
+        model_params=removed,
+        prisma_client=store,
+        user_api_key_cache=proxy_server.user_api_key_cache,
+        proxy_logging_obj=proxy_server.proxy_logging_obj,
+        llm_router=_proxy_router(),
+    )
+
+
+async def _patch_team_model(store: _TeamModelStore, model_id: str, patch_data: updateDeployment) -> None:
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", store),  # test-quality-ok: team_model_add reads the proxy's prisma global with no injection seam
+        patch("litellm.proxy.proxy_server.premium_user", True),  # test-quality-ok: team model writes read the proxy license global with no injection seam
+    ):
+        await _update_team_model_in_db(
+            db_model=store.deployment(model_id),
+            patch_data=patch_data,
+            user_api_key_dict=_PROXY_ADMIN,
+            prisma_client=store,
+            write_row=store.row_writer(model_id),
+        )
+
+
+@pytest.fixture
+def salt_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", uuid.uuid4().hex)
+
+
+@pytest.mark.usefixtures("salt_key")
+class TestTeamModelNamedLikeAProxyModel:
+    """A team model may share its public name with a proxy model. Removing it must take back the team's grant to that
+    name when the team model is what put the name on the team's list, and leave a grant a proxy admin gave first."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("name", "team_models", "sent_model_info", "kept"),
+        [
+            ("admin-tagged", ("global-untagged",), {}, ["global-untagged"]),
+            ("admin-tagged", ("global-untagged",), {"team_model_added_public_name": False}, ["global-untagged"]),
+            ("global-untagged", ("global-untagged",), {}, ["global-untagged"]),
+            ("admin-tagged", ("global-untagged", "admin-tagged"), {}, ["global-untagged", "admin-tagged"]),
+            ("team-only", ("global-untagged", "team-only"), {}, ["global-untagged", "team-only"]),
+        ],
+        ids=[
+            "added-by-team-model",
+            "added-with-a-claimed-grant",
+            "granted-first",
+            "granted-first-other-name",
+            "granted-first-no-proxy-model",
+        ],
+    )
+    async def test_deleting_the_team_model_leaves_only_what_the_proxy_admin_granted(
+        self,
+        name: str,
+        team_models: tuple[str, ...],
+        sent_model_info: Mapping[str, object],
+        kept: list[str],
+    ) -> None:
+        store: Final = _TeamModelStore({"team-t": team_models})
+        model_id: Final = await _create_team_model(store, "team-t", name, **sent_model_info)
+        assert name in store.teams["team-t"].models
+
+        await _clean_up_after(store, store.delete(model_id))
+
+        assert store.teams["team-t"].models == kept
+
+    @pytest.mark.asyncio
+    async def test_the_name_goes_with_the_last_team_model_that_shares_it(self) -> None:
+        store: Final = _TeamModelStore({"team-t": ("global-untagged",)})
+        first: Final = await _create_team_model(store, "team-t", "admin-tagged")
+        second: Final = await _create_team_model(store, "team-t", "admin-tagged")
+
+        await _clean_up_after(store, store.delete(first))
+        assert "admin-tagged" in store.teams["team-t"].models
+
+        await _clean_up_after(store, store.delete(second))
+        assert store.teams["team-t"].models == ["global-untagged"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("destination_models", "kept"),
+        [
+            (("global-untagged",), ["global-untagged"]),
+            (("global-untagged", "admin-tagged"), ["global-untagged", "admin-tagged"]),
+        ],
+        ids=["destination-lacked-the-name", "destination-granted-the-name"],
+    )
+    async def test_a_moved_team_model_is_judged_by_its_new_teams_list(
+        self, destination_models: tuple[str, ...], kept: list[str]
+    ) -> None:
+        store: Final = _TeamModelStore({"team-src": ("global-untagged",), "team-dst": destination_models})
+        model_id: Final = await _create_team_model(store, "team-src", "admin-tagged")
+
+        await _patch_team_model(store, model_id, updateDeployment(model_info=ModelInfo(team_id="team-dst")))
+        await _clean_up_after(store, store.delete(model_id))
+
+        assert store.teams["team-dst"].models == kept
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("source_models", "source_kept"),
+        [
+            (("global-untagged",), ["global-untagged"]),
+            (("global-untagged", "admin-tagged"), ["global-untagged", "admin-tagged"]),
+            ((), ["all-proxy-models"]),
+        ],
+        ids=["source-lacked-the-name", "source-granted-the-name", "source-had-no-limit"],
+    )
+    async def test_moving_a_team_model_takes_its_name_off_the_team_it_left(
+        self, source_models: tuple[str, ...], source_kept: list[str]
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        store: Final = _TeamModelStore({"team-src": source_models, "team-dst": ("global-untagged",)})
+        model_id: Final = await _create_team_model(store, "team-src", "admin-tagged")
+        reload: Final = ReconcileOutcome(
+            still_desired=_PROXY_DEPLOYMENT_IDS | {model_id}, live_after=_PROXY_DEPLOYMENT_IDS | {model_id}
+        )
+
+        with (
+            patch.object(proxy_server, "prisma_client", store),  # test-quality-ok: [TQ008] endpoint storage singleton injection
+            patch.object(proxy_server, "llm_router", _proxy_router()),  # test-quality-ok: [TQ008] inject the real proxy model catalog
+            patch.object(proxy_server, "store_model_in_db", True),  # test-quality-ok: [TQ008] endpoint storage mode singleton
+            patch.object(proxy_server, "premium_user", True),  # test-quality-ok: [TQ008] inject licensed process state
+            patch(  # test-quality-ok: [TQ008] pubsub I/O boundary
+                "litellm.proxy.management_endpoints.model_management_endpoints.publish_config_change", new=AsyncMock()
+            ),
+            patch(  # test-quality-ok: [TQ008] audit database I/O boundary
+                "litellm.proxy.management_endpoints.model_management_endpoints.create_object_audit_log", new=AsyncMock()
+            ),
+            patch(  # test-quality-ok: [TQ008] model reload I/O boundary
+                "litellm.proxy.management_endpoints.model_management_endpoints.clear_cache",
+                new=AsyncMock(return_value=reload),
+            ),
+        ):
+            await patch_model(model_id, PatchModelRequest(model_info=ModelInfo(team_id="team-dst")), _PROXY_ADMIN)
+
+        assert store.teams["team-src"].models == source_kept
+        assert "admin-tagged" in store.teams["team-dst"].models
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("arrives_by", ["rename", "move"])
+    async def test_a_team_model_that_arrives_beside_an_older_one_keeps_a_granted_name(self, arrives_by: str) -> None:
+        store: Final = _TeamModelStore(
+            {"team-t": ("global-untagged", "admin-tagged"), "team-other": ("global-untagged",)}
+        )
+        older: Final = await _create_team_model(store, "team-t", "admin-tagged")
+        store.rows = tuple(
+            row.model_copy(
+                update={
+                    "model_info": {k: v for k, v in row.model_info.items() if k != "team_model_added_public_name"}
+                }
+            )
+            for row in store.rows
+        )
+        arriving: Final = (
+            await _create_team_model(store, "team-t", "own-name")
+            if arrives_by == "rename"
+            else await _create_team_model(store, "team-other", "admin-tagged")
+        )
+
+        await _patch_team_model(
+            store,
+            arriving,
+            updateDeployment(model_name="admin-tagged", model_info=ModelInfo(team_id="team-t"))
+            if arrives_by == "rename"
+            else updateDeployment(model_info=ModelInfo(team_id="team-t")),
+        )
+        await _clean_up_after(store, store.delete(older))
+        await _clean_up_after(store, store.delete(arriving))
+
+        assert "admin-tagged" in store.teams["team-t"].models
+
+    @pytest.mark.asyncio
+    async def test_a_stored_record_that_is_not_a_boolean_reads_as_none(self) -> None:
+        store: Final = _TeamModelStore({"team-t": ("global-untagged",)})
+        model_id: Final = await _create_team_model(store, "team-t", "admin-tagged")
+        store.rows = tuple(
+            row.model_copy(update={"model_info": {**row.model_info, "team_model_added_public_name": "not-a-flag"}})
+            for row in store.rows
+        )
+
+        await _clean_up_after(store, store.delete(model_id))
+
+        assert store.teams["team-t"].models == ["global-untagged", "admin-tagged"]
+
+    @pytest.mark.asyncio
+    async def test_a_cleanup_never_lifts_a_teams_model_limit(self) -> None:
+        store: Final = _TeamModelStore({"team-t": ("global-untagged",)})
+        model_id: Final = await _create_team_model(store, "team-t", "admin-tagged")
+        store._set_team_models("team-t", ["admin-tagged"])
+
+        await _clean_up_after(store, store.delete(model_id))
+
+        assert store.teams["team-t"].models == ["no-default-models"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "sent_model_info",
+        [{"team_model_added_public_name": False, "tpm": 1000}, {"team_public_model_name": "other-name"}],
+        ids=["claimed-grant", "public-name-without-team"],
+    )
+    async def test_an_edit_without_a_team_cannot_unhook_the_name_it_added(
+        self, sent_model_info: Mapping[str, object]
+    ) -> None:
+        store: Final = _TeamModelStore({"team-t": ("global-untagged",)})
+        model_id: Final = await _create_team_model(store, "team-t", "admin-tagged")
+
+        await _patch_team_model(store, model_id, updateDeployment(model_info=ModelInfo(**sent_model_info)))
+        await _clean_up_after(store, store.delete(model_id))
+
+        assert store.teams["team-t"].models == ["global-untagged"]
+
+    @pytest.mark.asyncio
+    async def test_a_team_model_without_a_name_cannot_hold_another_ones_name(self) -> None:
+        store: Final = _TeamModelStore({"team-t": ("global-untagged",)})
+        named: Final = await _create_team_model(store, "team-t", "admin-tagged")
+        unnamed: Final = await _create_team_model(store, "team-t", "", team_public_model_name="admin-tagged")
+
+        await _clean_up_after(store, store.delete(named))
+        await _clean_up_after(store, store.delete(unnamed))
+
+        assert store.teams["team-t"].models == ["global-untagged"]
+
+    @pytest.mark.asyncio
+    async def test_a_lagging_read_replica_does_not_decide_who_holds_the_name(self) -> None:
+        store: Final = _TeamModelStore({"team-t": ("global-untagged", "granted-later")})
+        replica: Final = _TeamModelStore({"team-t": ("global-untagged",)})
+        routed: Final = SimpleNamespace(db=RoutingPrismaWrapper(writer=store, reader=replica))
+        first: Final = await _create_team_model(routed, "team-t", "admin-tagged")
+        second: Final = await _create_team_model(routed, "team-t", "admin-tagged")
+
+        await _clean_up_after(routed, store.delete(first))
+        assert "admin-tagged" in store.teams["team-t"].models
+
+        await _clean_up_after(routed, store.delete(second))
+        assert store.teams["team-t"].models == ["global-untagged", "granted-later"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("team_models", "name", "kept"),
+        [
+            (("global-untagged", "admin-tagged"), "admin-tagged", ["global-untagged", "admin-tagged"]),
+            (("global-untagged",), "team-only", ["global-untagged"]),
+        ],
+        ids=["granted-name-a-proxy-model-serves", "name-the-older-model-added"],
+    )
+    async def test_a_team_model_saved_before_the_record_existed_keeps_the_old_delete_behavior(
+        self, team_models: tuple[str, ...], name: str, kept: list[str]
+    ) -> None:
+        store: Final = _TeamModelStore({"team-t": team_models})
+        older: Final = await _create_team_model(store, "team-t", name)
+        store.rows = tuple(
+            row.model_copy(
+                update={
+                    "model_info": {k: v for k, v in row.model_info.items() if k != "team_model_added_public_name"}
+                }
+            )
+            for row in store.rows
+        )
+        newer: Final = await _create_team_model(store, "team-t", name)
+
+        await _clean_up_after(store, store.delete(older))
+        await _clean_up_after(store, store.delete(newer))
+
+        assert store.teams["team-t"].models == kept
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("name", "kept"),
+        [
+            ("global-untagged", ["global-untagged", "renamed"]),
+            ("admin-tagged", ["global-untagged", "renamed"]),
+        ],
+        ids=["granted-first", "added-by-team-model"],
+    )
+    async def test_renaming_the_team_model_keeps_a_grant_the_proxy_admin_gave(self, name: str, kept: list[str]) -> None:
+        store: Final = _TeamModelStore({"team-t": ("global-untagged",)})
+        model_id: Final = await _create_team_model(store, "team-t", name)
+
+        await _patch_team_model(store, model_id, updateDeployment(model_name="renamed", model_info=ModelInfo(team_id="team-t")))
+
+        assert store.teams["team-t"].models == kept
 
 
 class TestDeleteModelTeamAuth:
@@ -8665,6 +9105,8 @@ class TestStrategyRouterWriteValidation:
             litellm_params=LiteLLM_Params(model="auto_router/complexity_router", complexity_router_config=self._V2),
             model_info=ModelInfo(id="row-1", team_id="team-1"),
         )
+        prisma_client = MagicMock()
+        prisma_client.db.litellm_teamtable.find_unique = AsyncMock(return_value=None)
         with (
             patch(  # test-quality-ok: params are encrypted with the proxy master key, which this test does not configure
                 "litellm.proxy.management_endpoints.model_management_endpoints.encrypt_value_helper",
@@ -8678,7 +9120,7 @@ class TestStrategyRouterWriteValidation:
             result = await add_team_model_to_db(
                 model_params=deployment,
                 user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
-                prisma_client=MagicMock(),
+                prisma_client=prisma_client,
                 slot=slot(),
             )
 
@@ -10367,6 +10809,7 @@ class TestTeamMemberAutoRouterWrites:
             litellm_teamtable=MagicMock(find_unique=AsyncMock(return_value=team)),
             litellm_teammembership=MagicMock(find_unique=AsyncMock(return_value=None)),
             litellm_proxymodeltable=table,
+            litellm_modeltable=MagicMock(find_many=AsyncMock(return_value=[])),
             tx=MagicMock(return_value=context),
         )
         return MagicMock(db=db, writer_db=MagicMock(litellm_uisettings=MagicMock(find_unique=AsyncMock(return_value=None))), transaction=transaction)

@@ -394,11 +394,13 @@ class TestTeamModelUpdateValidatesBeforeWriting:
         monkeypatch.setattr(mme, "_setup_new_team_model_assignment", _never)
         monkeypatch.setattr(mme, "_update_existing_team_model_assignment", _never)
         monkeypatch.setattr(mme.ModelManagementAuthChecks, "allow_team_model_action", AsyncMock(return_value=True))
+        prisma_client = MagicMock()
+        prisma_client.db.litellm_teamtable.find_unique = AsyncMock(return_value=None)
         result = await mme._update_team_model_in_db(
             db_model=db_model,
             patch_data=patch_data,
             user_api_key_dict=MagicMock(),
-            prisma_client=MagicMock(),
+            prisma_client=prisma_client,
             write_row=_passthrough_row,
         )
         return result, touched

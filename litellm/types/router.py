@@ -339,6 +339,10 @@ def _codex_priority_or_none(value: object) -> int | None:
 CodexPriority: TypeAlias = Annotated[int | None, BeforeValidator(_codex_priority_or_none)]
 
 
+def _bool_or_none(value: object) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
 def _reject_bool_keepalive_timeout(value: object) -> object:
     if isinstance(value, bool):
         raise ValueError(  # noqa: TRY004  # Pydantic BeforeValidator only converts ValueError to ValidationError
@@ -369,6 +373,9 @@ class ModelInfo(MirroredPricingParams):
 
     # the model_name that can be used by the team when making LLM calls
     team_public_model_name: str | None = None
+    # whether the team's access to team_public_model_name came from its team models rather than a proxy admin grant;
+    # set by the proxy on every team model write, None on rows written before it existed
+    team_model_added_public_name: Annotated[bool | None, BeforeValidator(_bool_or_none)] = None
     member_auto_router: bool = False
 
     # admin-toggled pause flag; mirrors LiteLLM_ProxyModelTable.blocked
