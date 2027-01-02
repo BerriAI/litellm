@@ -1,7 +1,6 @@
 from typing import List
 
 
-
 from litellm.llms.anthropic.messages.adapters.streaming_iterator import (
     AnthropicStreamWrapper,
 )
@@ -210,7 +209,7 @@ def test_anthropic_stream_wrapper_interleaved_tool_calls_and_text():
         *construct_split_tool_call("tooluse_foo", "get_weather", ['{"city":', '"NY"}']),
         construct_text_chunk("The weather is nice today."),
         *construct_split_tool_call("tooluse_bar", "get_weather", ['{"city":', '"SF"}']),
-        *construct_split_tool_call("tooluse_bar", "get_weather", ['{"city":', '"CHI"}']),
+        *construct_split_tool_call("tooluse_baz", "get_weather", ['{"city":', '"CHI"}']),
         construct_text_chunk("The weather is not so nice today."),
         ModelResponseStream(
             choices=[

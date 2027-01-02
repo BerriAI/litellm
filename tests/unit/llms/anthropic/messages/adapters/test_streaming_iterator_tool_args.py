@@ -716,3 +716,20 @@ def test_one_call_split_across_chunks_is_unchanged(use_async):
     assert json.loads(blocks[0]["json"]) == {"command": "ls -d /tmp"}
     deltas = [event for event in events if event.get("type") == "content_block_delta"]
     assert [delta["delta"]["partial_json"] for delta in deltas] == ['{"command": ', '"ls -d /tmp"}']
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_one_call_whose_every_chunk_repeats_its_id_and_name(use_async):
+    """Some OpenAI-compatible gateways repeat the call's id, type and name on every delta of one call."""
+    chunks = [
+        _stream_chunk(Delta(role="assistant", tool_calls=[_tool_call(0, "", call_id="call_a", name="Bash")])),
+        _stream_chunk(Delta(tool_calls=[_tool_call(0, '{"command": ', call_id="call_a", name="Bash")])),
+        _stream_chunk(Delta(tool_calls=[_tool_call(0, '"ls -d /tmp"}', call_id="call_a", name="Bash")])),
+        _stream_chunk(Delta(), finish_reason="tool_calls"),
+    ]
+
+    events = _drain(chunks, use_async)
+    blocks = _blocks(events)
+
+    assert [block["start"]["id"] for block in blocks] == ["call_a"]
+    assert json.loads(blocks[0]["json"]) == {"command": "ls -d /tmp"}
