@@ -1179,7 +1179,7 @@ class CliDependencies:
 
 
 def _decrypt_kms_env_vars(decrypt_env: Callable[[], Mapping[str, str | bool]]) -> None:
-    if os.getenv("USE_AWS_KMS") != "True":
+    if (os.getenv("USE_AWS_KMS") or "").strip().lower() != "true":
         return
 
     for key, value in decrypt_env().items():

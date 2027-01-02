@@ -5554,6 +5554,39 @@ def test_control_plane_cli_uses_decrypted_environment(
     assert TestClient(app).get("/healthz").status_code == 200
 
 
+@pytest.mark.parametrize("env_value", ["true", "True", "TRUE", " true "])
+def test_decrypt_kms_env_vars_enables_decryption_case_insensitively(
+    monkeypatch: pytest.MonkeyPatch, env_value: str
+) -> None:
+    monkeypatch.setenv("USE_AWS_KMS", env_value)
+    monkeypatch.delenv("KMS_TEST_SETTING", raising=False)
+
+    def decrypt_env() -> dict[str, str]:
+        return {"KMS_TEST_SETTING": "decrypted"}
+
+    proxy_cli._decrypt_kms_env_vars(decrypt_env)
+
+    assert os.environ["KMS_TEST_SETTING"] == "decrypted"
+
+
+@pytest.mark.parametrize("env_value", ["false", "False", "", None])
+def test_decrypt_kms_env_vars_skips_decryption_when_disabled_or_unset(
+    monkeypatch: pytest.MonkeyPatch, env_value: str | None
+) -> None:
+    if env_value is None:
+        monkeypatch.delenv("USE_AWS_KMS", raising=False)
+    else:
+        monkeypatch.setenv("USE_AWS_KMS", env_value)
+    monkeypatch.delenv("KMS_TEST_SETTING", raising=False)
+
+    def decrypt_env() -> dict[str, str]:
+        return {"KMS_TEST_SETTING": "decrypted"}
+
+    proxy_cli._decrypt_kms_env_vars(decrypt_env)
+
+    assert "KMS_TEST_SETTING" not in os.environ
+
+
 def test_control_plane_cli_serves_the_real_app_with_uvicorn_options(monkeypatch: pytest.MonkeyPatch) -> None:
     context: Final = run_server.make_context(
         "litellm",
