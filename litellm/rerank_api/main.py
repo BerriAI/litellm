@@ -133,7 +133,7 @@ async def arerank(
     query: str,
     documents: list[str | dict[str, object]],
     custom_llm_provider: (
-        Literal["cohere", "together_ai", "deepinfra", "fireworks_ai", "voyage", "watsonx"] | None
+        Literal["cohere", "together_ai", "deepinfra", "fireworks_ai", "voyage", "watsonx", "greenpt"] | None
     ) = None,
     top_n: int | None = None,
     rank_fields: list[str] | None = None,
@@ -213,6 +213,7 @@ def rerank(
             "fireworks_ai",
             "voyage",
             "watsonx",
+            "greenpt",
         ]
         | None
     ) = None,
