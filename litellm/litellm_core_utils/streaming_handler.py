@@ -1254,8 +1254,15 @@ class CustomStreamWrapper:
         optional_params: Final = as_str_mapping(getattr(self.logging_obj, "optional_params", None))
         requested: Final = optional_params.get("n") if optional_params is not None else None
         started: Final = {choice.index for choice in chain.from_iterable(chunk.choices for chunk in self.chunks)}
-        expected: Final = started.union(range(requested if isinstance(requested, int) else 0))
-        return expected <= {_CLOSING_CHOICE_INDEX, *self.received_finish_reasons}
+        expected: Final = started.union(
+            range(requested if isinstance(requested, int) and not isinstance(requested, bool) else 0)
+        )
+        finished: Final = (
+            frozenset(self.received_finish_reasons)
+            if self.received_finish_reasons
+            else frozenset((_CLOSING_CHOICE_INDEX,))
+        )
+        return expected <= finished
 
     def _warn_connection_lost_after_finish(self, e: Exception) -> None:
         verbose_logger.warning(
@@ -3613,7 +3620,7 @@ class CustomStreamWrapper:
                 await self.aclose()
             self._handle_stream_fallback_error(e)
         except (httpx.ReadError, httpx.RemoteProtocolError) as e:
-            if self.received_finish_reason is None:
+            if not self._every_expected_choice_finished():
                 await self.aclose()
                 await self._log_stream_failure_and_raise(e)
             self._warn_connection_lost_after_finish(e)
