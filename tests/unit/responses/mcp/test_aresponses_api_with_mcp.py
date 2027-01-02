@@ -1375,8 +1375,8 @@ def _round_cost(body: Mapping[str, object]) -> float:
 
 
 class _RoundRecorder(CustomLogger):
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, turn_off_message_logging: bool = False) -> None:
+        super().__init__(turn_off_message_logging=turn_off_message_logging)
         self.logged: tuple[StandardLoggingPayload, ...] = ()
         self.results: tuple[object, ...] = ()
         self.failed: tuple[StandardLoggingPayload, ...] = ()
@@ -3140,6 +3140,112 @@ async def test_stream_auto_execute_bills_both_rounds_with_one_fixed_margin_when_
     _assert_one_stream_row_bills_both_rounds_once(recorder.logged, _final_response(events, "response.incomplete"))
 
 
+_FAKED_STREAM_MODEL: Final = "faked-stream-responses-model"
+_TRUNCATED: Final = MappingProxyType({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "rounds"),
+    (
+        ("openai/gpt-5.6", (_streamed(_ROUND_ONE_BODY), _streamed(_ROUND_TWO_BODY, **_TRUNCATED))),
+        (
+            f"openai/{_FAKED_STREAM_MODEL}",
+            (
+                httpx.Response(200, content=json.dumps(_ROUND_ONE_BODY, default=dict)),
+                httpx.Response(200, content=json.dumps({**_ROUND_TWO_BODY, **_TRUNCATED}, default=dict)),
+            ),
+        ),
+    ),
+    ids=("native-stream", "faked-stream"),
+)
+async def test_stream_auto_execute_keeps_the_earlier_rounds_mcp_call_when_the_final_round_is_incomplete(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    rounds: tuple[httpx.Response, httpx.Response],
+):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        _FAKED_STREAM_MODEL,
+        {"litellm_provider": "openai", "mode": "responses", "supports_native_streaming": False},
+    )
+    _serve_responses(respx_mock, monkeypatch, rounds)
+
+    with _echo_tool_served("PING"):
+        events: Final = await _drain(
+            await litellm.aresponses(
+                model=model,
+                input="Call echo with PING",
+                tools=[dict(_ECHO_MCP_TOOL)],
+                api_key="<API_KEY>",
+                api_base="https://mcp-rounds.example.com/v1",
+                stream=True,
+            )
+        )
+
+    client: Final = _final_response(events, "response.incomplete")
+    assert _output_types(client.output) == ("mcp_call", "message")
+    assert client.incomplete_details is not None
+    assert client.incomplete_details.reason == "max_output_tokens"
+
+
+def _item_field(item: object, name: str) -> object:
+    return item.get(name) if isinstance(item, Mapping) else getattr(item, name, None)
+
+
+def _mcp_call_fields(output: Sequence[object]) -> tuple[object, object]:
+    (call,) = (item for item in output if _item_field(item, "type") == "mcp_call")
+    return _item_field(call, "arguments"), _item_field(call, "output")
+
+
+async def _stream_two_rounds_to(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, terminal: str, recorder: _RoundRecorder
+) -> tuple[object, ...]:
+    final_round: Final = (
+        _streamed(_ROUND_TWO_BODY) if terminal == "response.completed" else _streamed(_ROUND_TWO_BODY, **_TRUNCATED)
+    )
+    _serve_responses(respx_mock, monkeypatch, (_streamed(_ROUND_ONE_BODY), final_round))
+    events: Final = await _stream_auto_execute(_rounds_logging_obj(recorder, "mcp-stream-redacted-tool-data"))
+    await _settle(lambda: len(recorder.logged) > 0 and len(recorder.results) > 0)
+    return events
+
+
+_REDACTED_MCP_CALL: Final = ("redacted-by-litellm", "redacted-by-litellm")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", ["response.completed", "response.incomplete"])
+async def test_stream_auto_execute_keeps_mcp_tool_data_out_of_logs_when_message_logging_is_off(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, terminal: str
+):
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    recorder: Final = _RoundRecorder()
+
+    events: Final = await _stream_two_rounds_to(respx_mock, monkeypatch, terminal, recorder)
+
+    assert _mcp_call_fields(_final_response(events, terminal).output) == ('{"value": "PING"}', "PING")
+    assert _mcp_call_fields(recorder.logged[0]["response"]["output"]) == _REDACTED_MCP_CALL
+    logged_response: Final = recorder.results[0]
+    assert isinstance(logged_response, ResponsesAPIResponse)
+    assert _mcp_call_fields(logged_response.output) == _REDACTED_MCP_CALL
+    assert recorder.logged[0]["response_cost"] > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", ["response.completed", "response.incomplete"])
+async def test_stream_auto_execute_keeps_mcp_tool_data_out_of_an_opted_out_callbacks_logged_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, terminal: str
+):
+    recorder: Final = _RoundRecorder(turn_off_message_logging=True)
+
+    events: Final = await _stream_two_rounds_to(respx_mock, monkeypatch, terminal, recorder)
+
+    assert _mcp_call_fields(_final_response(events, terminal).output) == ('{"value": "PING"}', "PING")
+    assert _mcp_call_fields(recorder.logged[0]["response"]["output"]) == _REDACTED_MCP_CALL
+    assert recorder.logged[0]["response_cost"] > 0
+
+
 @pytest.mark.asyncio
 async def test_stream_auto_execute_bills_a_failed_follow_up_on_its_own_failure_row_with_no_second_fixed_margin(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
@@ -3499,6 +3605,7 @@ async def test_bridged_stream_auto_execute_bills_both_rounds_with_one_fixed_marg
         )
     await _settle(lambda: len(recorder.logged) > 0)
 
+    assert _output_types(_final_response(events, "response.incomplete").output) == ("mcp_call", "message")
     _assert_one_bridged_row_bills_both_rounds_once(recorder, _final_response(events, "response.incomplete"))
 
 

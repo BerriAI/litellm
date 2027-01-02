@@ -947,6 +947,10 @@ def _redact_prompt_derived_fields(response: object) -> None:
     redact_vertex_ai_metadata_from_logged_object(response)
 
 
+_MCP_CALL_CONTENT_FIELDS: Final = ("arguments", "output", "error")
+_GATEWAY_MCP_TOOL_RESULTS: Final = TypeAdapter(tuple[Mapping[str, JsonValue], ...])
+
+
 def _redact_responses_api_output(output_items: Iterable[object]) -> None:
     """Helper to redact ResponsesAPIResponse output items."""
     for output_item in output_items:
@@ -970,6 +974,11 @@ def _redact_responses_api_output(output_items: Iterable[object]) -> None:
             output_item.arguments = REDACTED_BY_LITELLM
         if output_type == "custom_tool_call" and has_attributes(output_item, _HasInput, "input"):
             output_item.input = REDACTED_BY_LITELLM
+        if output_type == "mcp_call":
+            for field in _MCP_CALL_CONTENT_FIELDS:
+                _redact_field_when_present(output_item, field)
+        if output_type == "mcp_approval_request":
+            _redact_field_when_present(output_item, "arguments")
         if (
             output_type == "web_search_call"
             and has_attributes(output_item, _HasAction, "action")
@@ -999,9 +1008,39 @@ def _redacted_output_part_value(key: str, value: object, fields: tuple[str, ...]
     return value
 
 
+def _redacted_gateway_mcp_tool_results_part(part: object, redacted_str: str) -> object:
+    if (part_mapping := _as_mapping(part)) is None or not isinstance(text := part_mapping.get("text"), str):
+        return part
+    try:
+        results: Final = _GATEWAY_MCP_TOOL_RESULTS.validate_json(text)
+    except ValidationError:
+        return {**part_mapping, "text": redacted_str}
+    return {
+        **part_mapping,
+        "text": json.dumps(
+            [{**result, **({"result": redacted_str} if result.get("result") is not None else {})} for result in results]
+        ),
+    }
+
+
+def _redacted_gateway_mcp_tool_results(item: Mapping[str, object], redacted_str: str) -> Mapping[str, object]:
+    content: Final = item.get("content")
+    if not isinstance(content, list):
+        return item
+    return {
+        **item,
+        "content": [
+            _redacted_gateway_mcp_tool_results_part(part, redacted_str)
+            for part in _RESPONSE_ITEMS.validate_python(content)
+        ],
+    }
+
+
 def _redacted_responses_api_output_item(item: object, redacted_str: str) -> object:
     if (item_mapping := _as_mapping(item)) is None:
         return item
+    if item_mapping.get("type") == "tool_execution_results":
+        return _redacted_gateway_mcp_tool_results(item_mapping, redacted_str)
     content: Final = item_mapping.get("content")
     summary: Final = item_mapping.get("summary")
     return {
@@ -1040,6 +1079,16 @@ def _redacted_responses_api_output_item(item: object, redacted_str: str) -> obje
         **(
             {"input": redacted_str}
             if item_mapping.get("type") == "custom_tool_call" and "input" in item_mapping
+            else {}
+        ),
+        **(
+            {field: redacted_str for field in _MCP_CALL_CONTENT_FIELDS if item_mapping.get(field) is not None}
+            if item_mapping.get("type") == "mcp_call"
+            else {}
+        ),
+        **(
+            {"arguments": redacted_str}
+            if item_mapping.get("type") == "mcp_approval_request" and item_mapping.get("arguments") is not None
             else {}
         ),
         **(
@@ -1640,15 +1689,25 @@ def perform_redaction(
         elif isinstance(_result, litellm.ResponsesAPIResponse):
             typed_result: Final = responses_api_response_typed_where_valid(_result)
             output: Final[object] = getattr(typed_result, "output", None)
-            if isinstance(output, list):
-                _redact_responses_api_output(output)
+            output_items: Final = _RESPONSE_ITEMS.validate_python(output) if isinstance(output, list) else None
+            if output_items is not None:
+                _redact_responses_api_output(output_items)
             # Redact reasoning field in ResponsesAPIResponse
             if typed_result.reasoning is not None:
                 typed_result.reasoning = None
             return typed_result.model_copy(
-                update={"instructions": REDACTED_BY_LITELLM}
-                if redact_streaming_responses and typed_result.instructions is not None
-                else {}
+                update={
+                    **(
+                        {"output": _redact_responses_api_output_dict(output_items, REDACTED_BY_LITELLM)}
+                        if output_items is not None
+                        else {}
+                    ),
+                    **(
+                        {"instructions": REDACTED_BY_LITELLM}
+                        if redact_streaming_responses and typed_result.instructions is not None
+                        else {}
+                    ),
+                }
             )
         elif isinstance(_result, litellm.EmbeddingResponse):
             if hasattr(_result, "data") and _result.data is not None:

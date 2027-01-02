@@ -58,6 +58,8 @@ from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,
 )
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRPageDimensions, OCRResponse, OCRUsageInfo
+from litellm.proxy.db.spend_log_tool_index import response_tool_call_names
+from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
 from litellm.llms.base_llm.search.transformation import SearchResponse, SearchResult
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
@@ -722,6 +724,81 @@ def test_redaction_hides_the_image_generation_result_in_responses_api_output(sha
     item: Final = redacted.output[0].model_dump() if shape == "object" else redacted["output"][0]
     assert (item["id"], item["status"], item["result"]) == ("ig_1", "completed", REDACTED_BY_LITELLM)
     assert response.output[0].result == SECRET
+
+
+@pytest.mark.parametrize("shape", ["object", "dict", "standard"])
+def test_redaction_hides_mcp_call_arguments_output_and_error_in_responses_api_output(shape: str) -> None:
+    response: Final = ResponsesAPIResponse(
+        id="resp_1",
+        created_at=1,
+        model="gpt-5.6",
+        object="response",
+        status="completed",
+        output=[
+            {
+                "id": "mcp_1",
+                "type": "mcp_call",
+                "server_label": "wiki",
+                "name": "lookup",
+                "arguments": SECRET,
+                "output": SECRET,
+            },
+            {
+                "id": "mcp_2",
+                "type": "mcp_call",
+                "server_label": "wiki",
+                "name": "lookup",
+                "arguments": SECRET,
+                "error": SECRET,
+            },
+            {
+                "id": "mcpr_1",
+                "type": "mcp_approval_request",
+                "server_label": "wiki",
+                "name": "lookup",
+                "arguments": SECRET,
+            },
+        ],
+    )
+
+    redacted: Final = (
+        redacted_standard_logging_payload({"response": response.model_dump()})["response"]
+        if shape == "standard"
+        else perform_redaction({}, response if shape == "object" else response.model_dump())
+    )
+
+    items: Final = (
+        [item.model_dump() for item in redacted.output] if shape == "object" else redacted["output"]
+    )
+    mcp_calls: Final = [item for item in items if item["type"] == "mcp_call"]
+    assert [(item["id"], item["name"], item["arguments"], item["output"], item["error"]) for item in mcp_calls] == [
+        ("mcp_1", "lookup", REDACTED_BY_LITELLM, REDACTED_BY_LITELLM, None),
+        ("mcp_2", "lookup", REDACTED_BY_LITELLM, None, REDACTED_BY_LITELLM),
+    ]
+    assert [
+        (item["id"], item["name"], item["arguments"]) for item in items if item["type"] == "mcp_approval_request"
+    ] == [("mcpr_1", "lookup", REDACTED_BY_LITELLM)]
+    assert (response.output[0].output, response.output[1].error, response.output[2].arguments) == (SECRET,) * 3
+
+
+@pytest.mark.parametrize("shape", ["object", "dict"])
+def test_redaction_keeps_the_gateway_mcp_tools_that_ran_for_tool_usage_but_hides_their_results(shape: str) -> None:
+    response: Final = LiteLLM_Proxy_MCP_Handler.add_mcp_output_elements_to_response(
+        ResponsesAPIResponse(
+            id="resp_1", created_at=1, model="gpt-5.6", object="response", status="completed", output=[]
+        ),
+        mcp_tools_fetched=[],
+        tool_results=[
+            {"tool_call_id": "call_1", "result": SECRET, "name": "city_facts-get_city_fact"},
+            {"tool_call_id": "call_2", "result": SECRET, "name": "wiki-lookup", "is_error": True},
+        ],
+    )
+
+    redacted: Final = perform_redaction({}, response if shape == "object" else response.model_dump())
+
+    assert response_tool_call_names(redacted) == ("city_facts-get_city_fact", "wiki-lookup")
+    assert SECRET not in json.dumps(_as_plain_data(redacted), default=str)
+    assert response_tool_call_names(response) == ("city_facts-get_city_fact", "wiki-lookup")
 
 
 _SECRET_URL: Final = f"https://example.com/?q={SECRET}"

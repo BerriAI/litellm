@@ -7,7 +7,7 @@
 //! [`REDACTED_BY_LITELLM`]. The glue hands both over as JSON, so only the dict paths of
 //! `perform_redaction` apply: a Python object that is not plain data is already a dict here.
 
-use litellm_python_compat::Value;
+use litellm_python_compat::{Value, json};
 
 use crate::RowConfig;
 use crate::consts::{
@@ -49,6 +49,7 @@ const DROPPED_PROVIDER_FIELDS: [&str; 21] = [
     "token_ids",
 ];
 const METADATA_BUCKETS: [&str; 2] = ["metadata", "litellm_metadata"];
+const MCP_CALL_CONTENT_FIELDS: [&str; 3] = ["arguments", "output", "error"];
 
 fn redaction_marker() -> Value {
     text(REDACTED_BY_LITELLM)
@@ -418,8 +419,49 @@ fn redacted_output_part(part: &Value, fields: &[&str]) -> Value {
     }
 }
 
+/// `_redacted_gateway_mcp_tool_results_part(part)`: each tool keeps its name, only its result goes.
+fn redacted_gateway_mcp_tool_results_part(part: &Value) -> Value {
+    edit_dict(part, |source, copy| {
+        let Value::Str(results_json) = get_or_none(source, "text") else {
+            return;
+        };
+        let redacted = match json::loads(results_json) {
+            Ok(Value::List(results)) if results.iter().all(is_mapping) => {
+                json::dumps(&Value::List(
+                    results
+                        .iter()
+                        .map(|result| {
+                            edit_dict(result, |entry, entry_copy| {
+                                if is_set(entry, "result") {
+                                    entry_copy.set("result", redaction_marker());
+                                }
+                            })
+                        })
+                        .collect(),
+                ))
+                .ok()
+            }
+            _ => None,
+        };
+        copy.set(
+            "text",
+            redacted.map_or_else(redaction_marker, |redacted_json| text(&redacted_json)),
+        );
+    })
+}
+
 /// `_redacted_responses_api_output_item(item)`.
 fn redacted_output_item(item: &Value) -> Value {
+    if matches!(get_or_none(item, "type"), Value::Str(kind) if kind == "tool_execution_results") {
+        return edit_dict(item, |source, copy| {
+            if let content @ Value::List(_) = get_or_none(source, "content") {
+                copy.set(
+                    "content",
+                    map_list(content, redacted_gateway_mcp_tool_results_part),
+                );
+            }
+        });
+    }
     edit_dict(item, |source, copy| {
         let kind = match get_or_none(source, "type") {
             Value::Str(kind) => kind.as_str(),
@@ -454,6 +496,16 @@ fn redacted_output_item(item: &Value) -> Value {
             && has(source, field)
         {
             copy.set(field, redaction_marker());
+        }
+        if kind == "mcp_call" {
+            for field in MCP_CALL_CONTENT_FIELDS {
+                if is_set(source, field) {
+                    copy.set(field, redaction_marker());
+                }
+            }
+        }
+        if kind == "mcp_approval_request" && is_set(source, "arguments") {
+            copy.set("arguments", redaction_marker());
         }
         if kind == "image_generation_call" && is_set(source, "result") {
             copy.set("result", redaction_marker());
@@ -741,6 +793,17 @@ mod tests {
         assert_eq!(
             json::dumps_compact(&redacted_response(&parsed("[1]"))).unwrap(),
             r#"{"text":"redacted-by-litellm"}"#
+        );
+    }
+
+    #[test]
+    fn mcp_tool_data_is_redacted_but_gateway_tool_names_stay() {
+        let response = parsed(
+            r#"{"output":[{"type":"mcp_call","name":"lookup","arguments":"{\"q\":\"s\"}","output":"s","error":null},{"type":"mcp_approval_request","name":"lookup","arguments":"{\"q\":\"s\"}"},{"type":"tool_execution_results","content":[{"type":"output_text","text":"[{\"tool_call_id\": \"call_1\", \"result\": \"s\", \"name\": \"city_facts-get_city_fact\", \"is_error\": true}]"},{"type":"output_text","text":"not json"}]}]}"#,
+        );
+        assert_eq!(
+            json::dumps_compact(&redacted_response(&response)).unwrap(),
+            r#"{"output":[{"type":"mcp_call","name":"lookup","arguments":"redacted-by-litellm","output":"redacted-by-litellm","error":null},{"type":"mcp_approval_request","name":"lookup","arguments":"redacted-by-litellm"},{"type":"tool_execution_results","content":[{"type":"output_text","text":"[{\"tool_call_id\": \"call_1\", \"result\": \"redacted-by-litellm\", \"name\": \"city_facts-get_city_fact\", \"is_error\": true}]"},{"type":"output_text","text":"redacted-by-litellm"}]}]}"#
         );
     }
 
