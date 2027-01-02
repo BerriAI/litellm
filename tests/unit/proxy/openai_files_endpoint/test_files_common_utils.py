@@ -1106,6 +1106,76 @@ async def test_the_team_key_only_goes_to_the_team_host_unless_the_request_brings
     assert (data.get("api_key"), data.get("api_base")) == (sent_api_key, sent_api_base)
 
 
+_TEAM_OAUTH_ROUTER_PARAMS: Final = {
+    "model": "openai/*",
+    "api_base": "https://team.example/v1",
+    "oauth_client_credentials": True,
+    "oauth_token_url": "https://idp.example/oauth2/token",
+    "oauth_client_id": "team-client",
+    "oauth_client_secret": "team-secret",
+}
+
+
+async def _apply_team_a_oauth_credentials(data: dict[str, object]) -> None:
+    await apply_team_provider_credentials(
+        data=data,
+        llm_router=Router(
+            model_list=[
+                {
+                    "model_name": "openai/*",
+                    "litellm_params": _TEAM_OAUTH_ROUTER_PARAMS,
+                    "model_info": {"id": "team-a-openai", "team_id": "team-a"},
+                }
+            ]
+        ),
+        user_api_key_dict=_team_a_caller(["gpt-4o"], ["openai/*"]),
+        custom_llm_provider="openai",
+    )
+
+
+@pytest.mark.parametrize(
+    "request_credentials",
+    [{}, {"api_base": "https://caller.example/v1"}, {"api_key": "   "}],
+    ids=["no-request-credentials", "host-without-key", "blank-key"],
+)
+@pytest.mark.asyncio
+async def test_a_team_oauth_deployment_mints_its_token_for_its_own_host(
+    request_credentials: dict[str, object], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    data: Final[dict[str, object]] = dict(request_credentials)
+    with respx.mock(assert_all_called=False) as upstream:
+        token_route: Final = upstream.post("https://idp.example/oauth2/token").mock(
+            return_value=httpx.Response(200, json={"access_token": "team-oauth-token"})
+        )
+        listed: Final = upstream.get(url__startswith="https://team.example/v1/files").mock(
+            return_value=httpx.Response(200, json={"object": "list", "data": [], "has_more": False})
+        )
+        await _apply_team_a_oauth_credentials(data)
+        await litellm.afile_list(custom_llm_provider="openai", **data)
+
+    assert listed.calls.last.request.headers.get("authorization") == "Bearer team-oauth-token"
+    assert token_route.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "request_credentials",
+    [
+        {"api_key": "caller-provider-key"},
+        {"api_key": "caller-provider-key", "api_base": "https://caller.example/v1"},
+    ],
+    ids=["own-key", "own-key-and-host"],
+)
+@pytest.mark.asyncio
+async def test_a_request_bringing_its_own_credentials_to_a_team_oauth_deployment_is_a_bad_request(
+    request_credentials: dict[str, object],
+):
+    with pytest.raises(litellm.BadRequestError, match="OAuth client credentials deployments") as refused:
+        await _apply_team_a_oauth_credentials(dict(request_credentials))
+
+    assert refused.value.status_code == 400
+
+
 @pytest.mark.parametrize("api_key", ["sk-forwarded\n", " sk-forwarded", "\u200b", "sk-forwarded\u00a0"])
 @pytest.mark.asyncio
 async def test_a_request_key_that_cannot_be_an_http_header_is_a_bad_request(api_key: str):

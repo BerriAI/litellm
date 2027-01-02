@@ -1074,12 +1074,222 @@ def with_named_credential(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     return {**kwargs, **_named_credential_values(kwargs)}
 
 
-def load_credentials_from_list(kwargs: dict[str, object], call_type: str | None = None) -> None:
+def load_credentials_from_list(
+    kwargs: dict[str, object], call_type: str | None = None, model: str | None = None
+) -> None:
     """
     Updates kwargs with the credentials if credential_name in kwarg, then swaps an admin-configured oidc/ api_key
-    reference for the secret it points to, read now so a rotated token is used on the next call
+    reference for the secret it points to, read now so a rotated token is used on the next call, then swaps in an
+    OpenAI OAuth client credentials bearer when the deployment asks for one
     """
-    kwargs.update(_credential_updates(kwargs, _named_credential_values(kwargs), call_type=call_type))
+    kwargs.update(_sync_named_credential_updates(kwargs, call_type))
+    kwargs.update(_openai_oauth_updates(kwargs, model))
+
+
+def load_named_call_credentials(
+    kwargs: dict[str, object],  # mutable-ok: filled in place, as load_credentials_from_list fills it
+    call_params: Mapping[str, object],
+    call_type: str | None = None,
+) -> Mapping[str, object]:
+    credentials: Final = {**kwargs, **call_params}
+    load_credentials_from_list(credentials, call_type)
+    kwargs.update({name: value for name, value in credentials.items() if name not in call_params})
+    return MappingProxyType({name: credentials[name] for name in call_params})
+
+
+def _sync_named_credential_updates(kwargs: Mapping[str, object], call_type: str | None) -> Mapping[str, object]:
+    return _credential_updates(kwargs, _named_credential_values(kwargs), call_type=call_type)
+
+
+def _sync_call_oauth_credential_updates(
+    function: Callable[..., object], args: tuple[object, ...], kwargs: Mapping[str, object], call_type: str
+) -> Mapping[str, object]:
+    view: Final = _call_oauth_view(function, args, kwargs, call_type)
+    return MappingProxyType({}) if view is None else _openai_oauth_updates(view, _call_model(function, args, kwargs))
+
+
+async def _call_oauth_credential_updates(
+    function: Callable[..., object], args: tuple[object, ...], kwargs: Mapping[str, object], call_type: str
+) -> Mapping[str, object]:
+    view: Final = _call_oauth_view(function, args, kwargs, call_type)
+    if view is None:
+        return MappingProxyType({})
+    return await _aopenai_oauth_updates(view, _call_model(function, args, kwargs))
+
+
+def _call_oauth_view(
+    function: Callable[..., object], args: tuple[object, ...], kwargs: Mapping[str, object], call_type: str
+) -> Mapping[str, object] | None:
+    if kwargs.get("oauth_client_credentials") is not True or _mints_in_a_later_call(function, kwargs, call_type):
+        return None
+    provider: Final = _call_argument(function, args, kwargs, "custom_llm_provider")
+    return kwargs if provider is None else {**kwargs, "custom_llm_provider": provider}
+
+
+def _mints_in_a_later_call(function: Callable[..., object], kwargs: Mapping[str, object], call_type: str) -> bool:
+    mock_rule: Final = _MOCK_SERVING_ROUTES.get(f"{function.__module__}.{function.__name__}")
+    return (mock_rule is not None and mock_rule(kwargs)) or (
+        call_type in _CALL_TYPES_WITH_FALLBACK_ATTEMPTS and uses_fallbacks(kwargs)
+    )
+
+
+def _mocks_a_completion(kwargs: Mapping[str, object]) -> bool:
+    return should_run_mock_completion(
+        kwargs.get("mock_response"), kwargs.get("mock_tool_calls"), kwargs.get("mock_timeout")
+    )
+
+
+def _carries_a_mock(kwargs: Mapping[str, object]) -> bool:
+    return kwargs.get("mock_response") is not None
+
+
+def _carries_a_text_mock(kwargs: Mapping[str, object]) -> bool:
+    mock_response: Final = kwargs.get("mock_response")
+    return isinstance(mock_response, str) and bool(mock_response)
+
+
+def _carries_a_mapping_mock(kwargs: Mapping[str, object]) -> bool:
+    mock_response: Final = kwargs.get("mock_response")
+    return isinstance(mock_response, dict) and mock_response != {}
+
+
+def _carries_a_search_mock(kwargs: Mapping[str, object]) -> bool:
+    mock_response: Final = kwargs.get("mock_response")
+    return (isinstance(mock_response, str) and mock_response != "") or (
+        isinstance(mock_response, list) and mock_response != []
+    )
+
+
+def _sync_and_async_routes(module: str, names: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(f"{module}.{prefix}{name}" for prefix, name in itertools.product(("", "a"), names))
+
+
+_MOCK_SERVING_ROUTES: Final[Mapping[str, Callable[[Mapping[str, object]], bool]]] = MappingProxyType(
+    {
+        **dict.fromkeys(
+            (
+                "litellm.main.completion",
+                "litellm.main.acompletion",
+                "litellm.main.text_completion",
+                "litellm.main.atext_completion",
+            ),
+            _mocks_a_completion,
+        ),
+        **dict.fromkeys(
+            (
+                "litellm.main.embedding",
+                "litellm.main.aembedding",
+                "litellm.images.main.image_generation",
+                "litellm.images.main.aimage_generation",
+                "litellm.containers.endpoint_factory.endpoint_func",
+                "litellm.containers.endpoint_factory.async_endpoint_func",
+                *_sync_and_async_routes(
+                    "litellm.videos.main",
+                    (
+                        "video_generation",
+                        "video_remix",
+                        "video_list",
+                        "video_status",
+                        "video_create_character",
+                        "video_get_character",
+                        "video_edit",
+                        "video_extension",
+                    ),
+                ),
+                *_sync_and_async_routes(
+                    "litellm.containers.main",
+                    (
+                        "create_container",
+                        "list_containers",
+                        "retrieve_container",
+                        "delete_container",
+                        "list_container_files",
+                        "upload_container_file",
+                    ),
+                ),
+            ),
+            _carries_a_mock,
+        ),
+        **dict.fromkeys(
+            (
+                "litellm.responses.main.responses",
+                "litellm.responses.main.aresponses",
+                "litellm.llms.anthropic.messages.native.handler.anthropic_messages",
+                "litellm.google_genai.main.generate_content",
+                "litellm.google_genai.main.agenerate_content",
+            ),
+            _carries_a_text_mock,
+        ),
+        **dict.fromkeys(
+            ("litellm.vector_stores.main.create", "litellm.vector_stores.main.acreate"), _carries_a_mapping_mock
+        ),
+        **dict.fromkeys(
+            ("litellm.vector_stores.main.search", "litellm.vector_stores.main.asearch"), _carries_a_search_mock
+        ),
+    }
+)
+_POSITIONAL_PARAMETER_KINDS: Final = frozenset(
+    {inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _CallSignature:
+    names: frozenset[str]
+    positions: Mapping[str, int]
+    defaults: Mapping[str, object]
+    takes_positional_varargs: bool
+
+
+def _parameter_default(parameter: inspect.Parameter) -> object:
+    default: Final[object] = parameter.default  # pyright: ignore[reportAny]  # inspect.Parameter.default is stubbed as Any
+    return default
+
+
+@lru_cache(maxsize=None)
+def _call_signature(function: Callable[..., object]) -> _CallSignature:
+    parameters: Final = tuple(inspect.signature(function).parameters.values())
+    return _CallSignature(
+        names=frozenset(parameter.name for parameter in parameters),
+        positions=MappingProxyType(
+            {
+                parameter.name: index
+                for index, parameter in enumerate(parameters)
+                if parameter.kind in _POSITIONAL_PARAMETER_KINDS
+            }
+        ),
+        defaults=MappingProxyType({parameter.name: _parameter_default(parameter) for parameter in parameters}),
+        takes_positional_varargs=any(parameter.kind is inspect.Parameter.VAR_POSITIONAL for parameter in parameters),
+    )
+
+
+def _call_argument(
+    function: Callable[..., object], args: tuple[object, ...], kwargs: Mapping[str, object], name: str
+) -> str | None:
+    signature: Final = _call_signature(function)
+    position: Final = signature.positions.get(name)
+    passed: Final = kwargs.get(name, args[position] if position is not None and position < len(args) else None)
+    resolved: Final = signature.defaults.get(name) if passed is None else passed
+    return resolved if isinstance(resolved, str) else None
+
+
+def _call_model(function: Callable[..., object], args: tuple[object, ...], kwargs: Mapping[str, object]) -> str | None:
+    signature: Final = _call_signature(function)
+    if "model" in signature.names or kwargs.get("model") is not None:
+        return _call_argument(function, args, kwargs, "model")
+    return args[0] if signature.takes_positional_varargs and args and isinstance(args[0], str) else None
+
+
+def _openai_oauth_updates(kwargs: Mapping[str, object], model: str | None) -> Mapping[str, object]:
+    from litellm.llms.openai.oauth_client_credentials import openai_oauth_credential_updates
+
+    return openai_oauth_credential_updates(kwargs, model)
+
+
+async def _aopenai_oauth_updates(kwargs: Mapping[str, object], model: str | None) -> Mapping[str, object]:
+    from litellm.llms.openai.oauth_client_credentials import aopenai_oauth_credential_updates
+
+    return await aopenai_oauth_credential_updates(kwargs, model)
 
 
 def resolved_api_key_update(kwargs: Mapping[str, object], call_type: str | None = None) -> Mapping[str, object]:
@@ -1105,7 +1315,15 @@ def _api_key_update(secret: str | None, credential_values: Mapping[str, object])
     return MappingProxyType({**checked_upstream, "api_key": secret})
 
 
-async def acredential_updates(kwargs: Mapping[str, object], call_type: str | None = None) -> Mapping[str, object]:
+async def acredential_updates(
+    kwargs: Mapping[str, object], call_type: str | None = None, model: str | None = None
+) -> Mapping[str, object]:
+    updates: Final = await _named_credential_updates(kwargs, call_type)
+    oauth_updates: Final = await _aopenai_oauth_updates({**kwargs, **updates} if updates else kwargs, model)
+    return MappingProxyType({**updates, **oauth_updates}) if oauth_updates else updates
+
+
+async def _named_credential_updates(kwargs: Mapping[str, object], call_type: str | None) -> Mapping[str, object]:
     credential_values: Final = _named_credential_values(kwargs)
     return await _resolved_off_the_event_loop(
         partial(_credential_updates, kwargs, credential_values, call_type=call_type),
@@ -2789,7 +3007,7 @@ def client(original_function):
                 kwargs["messages"] = signature_free_messages
 
             ## LOAD CREDENTIALS
-            load_credentials_from_list(kwargs, call_type)
+            kwargs.update(_sync_named_credential_updates(kwargs, call_type))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # kwargs is the untyped request dict
             from litellm.llms.github_copilot.per_user_auth import attach_github_copilot_user_session
 
             attach_github_copilot_user_session(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
@@ -2843,6 +3061,7 @@ def client(original_function):
             clamp_max_tokens(model, args, kwargs, call_type)
             # MODEL CALL
             try:
+                kwargs.update(_sync_call_oauth_credential_updates(original_function, args, kwargs, call_type))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # kwargs is the untyped request dict
                 with retrying_call(retries_itself=retries_itself):
                     result = original_function(*args, **kwargs)
                     open_fallback_attempt_stream(kwargs, result)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
@@ -3073,7 +3292,7 @@ def client(original_function):
 
             kwargs["litellm_logging_obj"] = logging_obj
             ## LOAD CREDENTIALS
-            kwargs.update(await acredential_updates(kwargs, call_type))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # kwargs is the untyped request dict
+            kwargs.update(await _named_credential_updates(kwargs, call_type))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # kwargs is the untyped request dict
             from litellm.llms.github_copilot.per_user_auth import (
                 aattach_github_copilot_user_session,
                 github_copilot_shared_login_api_base,
@@ -3144,9 +3363,12 @@ def client(original_function):
                 else kwargs
             )
             try:
+                oauth_updates: Final = await _call_oauth_credential_updates(original_function, args, kwargs, call_type)  # pyright: ignore[reportUnknownArgumentType]  # the wrapped function and its arguments are untyped
                 async with github_copilot_shared_login_api_base(kwargs, model, call_type):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
                     with retrying_call(retries_itself=retries_itself):
-                        result = await original_function(*args, **call_kwargs)
+                        result = await original_function(
+                            *args, **(call_kwargs if not oauth_updates else {**call_kwargs, **oauth_updates})
+                        )
                         await aopen_fallback_attempt_stream(call_kwargs, result)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
             except Exception as deployment_error:
                 _deployment_call_end_time = datetime.datetime.now()  # noqa: DTZ005  # matches the naive datetimes this whole function already times start_time/end_time with

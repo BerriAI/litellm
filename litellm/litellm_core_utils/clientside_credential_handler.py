@@ -300,6 +300,15 @@ def _uses_provider_oauth(params: Mapping[str, object]) -> bool:
     return credential is not None and credential.credential_values.get("oauth_client_credentials") is True
 
 
+def refuse_overrides_on_provider_oauth(params: Mapping[str, object], request_kwargs: Mapping[str, object]) -> None:
+    if is_clientside_credential(request_kwargs) and _uses_provider_oauth(params):
+        raise BadRequestError(
+            message="OAuth client credentials deployments do not accept client-side credential or endpoint overrides.",
+            llm_provider=None,
+            model=None,
+        )
+
+
 _ENDPOINT_PINS: Final[TypeAdapter[tuple[str | Mapping[str, str], ...] | None]] = TypeAdapter(
     tuple[str | Mapping[str, str], ...] | None
 )
@@ -360,12 +369,7 @@ def get_dynamic_litellm_params(litellm_params: dict, request_kwargs: Mapping[str
             llm_provider="anthropic",
             model=None,
         )
-    if is_clientside_credential(request_kwargs) and _uses_provider_oauth(app_params):
-        raise BadRequestError(
-            message="OAuth client credentials deployments do not accept client-side credential or endpoint overrides.",
-            llm_provider=None,
-            model=None,
-        )
+    refuse_overrides_on_provider_oauth(app_params, request_kwargs)
     if app_config(app_params) is not None and is_clientside_credential(request_kwargs):
         raise BadRequestError(
             message="GitHub App deployments do not accept client-side credential or endpoint overrides.",

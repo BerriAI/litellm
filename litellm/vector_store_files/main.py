@@ -7,6 +7,7 @@ from functools import partial
 from typing import Final
 
 import httpx
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.constants import request_timeout
@@ -23,10 +24,11 @@ from litellm.types.vector_store_files import (
     VectorStoreFileObject,
     VectorStoreFileUpdateRequest,
 )
-from litellm.utils import ProviderConfigManager, client, load_credentials_from_list
+from litellm.utils import ProviderConfigManager, client, load_named_call_credentials
 from litellm.vector_store_files.utils import VectorStoreFileRequestUtils
 
 base_llm_http_handler = BaseLLMHTTPHandler()
+_REQUEST_HEADERS: Final[TypeAdapter[Mapping[str, str] | None]] = TypeAdapter(Mapping[str, str] | None)
 
 VectorStoreFileAttributeValue = str | int | float | bool
 VectorStoreFileAttributes = dict[str, VectorStoreFileAttributeValue]
@@ -40,16 +42,21 @@ def _prepare_registry_credentials(
     *,
     vector_store_id: str,
     kwargs: dict[str, object],
-) -> None:
+    custom_llm_provider: str,
+    extra_headers: Mapping[str, str] | None,
+) -> Mapping[str, str] | None:
     if litellm.vector_store_registry is None:
-        return
+        return extra_headers
     try:
         registry_credentials: Final = litellm.vector_store_registry.get_credentials_for_vector_store(vector_store_id)
         if registry_credentials:
             kwargs.update(registry_credentials)
     except Exception:
         pass
-    load_credentials_from_list(kwargs)
+    call_params: Final = load_named_call_credentials(
+        kwargs, {"custom_llm_provider": custom_llm_provider, "extra_headers": extra_headers}
+    )
+    return _REQUEST_HEADERS.validate_python(call_params["extra_headers"])
 
 
 @client
@@ -126,7 +133,12 @@ def create(
 
         custom_llm_provider = _ensure_provider(custom_llm_provider)
 
-        _prepare_registry_credentials(vector_store_id=vector_store_id, kwargs=kwargs)
+        request_headers: Final = _prepare_registry_credentials(
+            vector_store_id=vector_store_id,
+            kwargs=kwargs,
+            custom_llm_provider=custom_llm_provider,
+            extra_headers=extra_headers,
+        )
 
         litellm_params: Final = GenericLiteLLMParams(vector_store_id=vector_store_id, **kwargs)
 
@@ -162,7 +174,7 @@ def create(
             custom_llm_provider=custom_llm_provider,
             litellm_params=litellm_params,
             logging_obj=logging_obj_of(litellm_logging_obj),
-            extra_headers=extra_headers,
+            extra_headers=None if request_headers is None else dict(request_headers),
             extra_body=extra_body,
             timeout=timeout or request_timeout,
             client=http_client_of(kwargs.get("client")),
@@ -255,7 +267,12 @@ def list(
 
         custom_llm_provider = _ensure_provider(custom_llm_provider)
 
-        _prepare_registry_credentials(vector_store_id=vector_store_id, kwargs=kwargs)
+        request_headers: Final = _prepare_registry_credentials(
+            vector_store_id=vector_store_id,
+            kwargs=kwargs,
+            custom_llm_provider=custom_llm_provider,
+            extra_headers=extra_headers,
+        )
 
         litellm_params: Final = GenericLiteLLMParams(vector_store_id=vector_store_id, **kwargs)
 
@@ -287,7 +304,7 @@ def list(
             custom_llm_provider=custom_llm_provider,
             litellm_params=litellm_params,
             logging_obj=logging_obj_of(litellm_logging_obj),
-            extra_headers=extra_headers,
+            extra_headers=None if request_headers is None else dict(request_headers),
             extra_query=extra_query,
             timeout=timeout or request_timeout,
             client=http_client_of(kwargs.get("client")),
@@ -365,7 +382,12 @@ def retrieve(
 
         custom_llm_provider = _ensure_provider(custom_llm_provider)
 
-        _prepare_registry_credentials(vector_store_id=vector_store_id, kwargs=kwargs)
+        request_headers: Final = _prepare_registry_credentials(
+            vector_store_id=vector_store_id,
+            kwargs=kwargs,
+            custom_llm_provider=custom_llm_provider,
+            extra_headers=extra_headers,
+        )
 
         litellm_params: Final = GenericLiteLLMParams(vector_store_id=vector_store_id, **kwargs)
 
@@ -397,7 +419,7 @@ def retrieve(
             custom_llm_provider=custom_llm_provider,
             litellm_params=litellm_params,
             logging_obj=logging_obj_of(litellm_logging_obj),
-            extra_headers=extra_headers,
+            extra_headers=None if request_headers is None else dict(request_headers),
             timeout=timeout or request_timeout,
             client=http_client_of(kwargs.get("client")),
             _is_async=_is_async,
@@ -473,7 +495,12 @@ def retrieve_content(
 
         custom_llm_provider = _ensure_provider(custom_llm_provider)
 
-        _prepare_registry_credentials(vector_store_id=vector_store_id, kwargs=kwargs)
+        request_headers: Final = _prepare_registry_credentials(
+            vector_store_id=vector_store_id,
+            kwargs=kwargs,
+            custom_llm_provider=custom_llm_provider,
+            extra_headers=extra_headers,
+        )
 
         litellm_params: Final = GenericLiteLLMParams(vector_store_id=vector_store_id, **kwargs)
 
@@ -505,7 +532,7 @@ def retrieve_content(
             custom_llm_provider=custom_llm_provider,
             litellm_params=litellm_params,
             logging_obj=logging_obj_of(litellm_logging_obj),
-            extra_headers=extra_headers,
+            extra_headers=None if request_headers is None else dict(request_headers),
             timeout=timeout or request_timeout,
             client=http_client_of(kwargs.get("client")),
             _is_async=_is_async,
@@ -587,7 +614,12 @@ def update(
 
         custom_llm_provider = _ensure_provider(custom_llm_provider)
 
-        _prepare_registry_credentials(vector_store_id=vector_store_id, kwargs=kwargs)
+        request_headers: Final = _prepare_registry_credentials(
+            vector_store_id=vector_store_id,
+            kwargs=kwargs,
+            custom_llm_provider=custom_llm_provider,
+            extra_headers=extra_headers,
+        )
 
         litellm_params: Final = GenericLiteLLMParams(vector_store_id=vector_store_id, **kwargs)
 
@@ -625,7 +657,7 @@ def update(
             custom_llm_provider=custom_llm_provider,
             litellm_params=litellm_params,
             logging_obj=logging_obj_of(litellm_logging_obj),
-            extra_headers=extra_headers,
+            extra_headers=None if request_headers is None else dict(request_headers),
             extra_body=extra_body,
             timeout=timeout or request_timeout,
             client=http_client_of(kwargs.get("client")),
@@ -702,7 +734,12 @@ def delete(
 
         custom_llm_provider = _ensure_provider(custom_llm_provider)
 
-        _prepare_registry_credentials(vector_store_id=vector_store_id, kwargs=kwargs)
+        request_headers: Final = _prepare_registry_credentials(
+            vector_store_id=vector_store_id,
+            kwargs=kwargs,
+            custom_llm_provider=custom_llm_provider,
+            extra_headers=extra_headers,
+        )
 
         litellm_params: Final = GenericLiteLLMParams(vector_store_id=vector_store_id, **kwargs)
 
@@ -734,7 +771,7 @@ def delete(
             custom_llm_provider=custom_llm_provider,
             litellm_params=litellm_params,
             logging_obj=logging_obj_of(litellm_logging_obj),
-            extra_headers=extra_headers,
+            extra_headers=None if request_headers is None else dict(request_headers),
             timeout=timeout or request_timeout,
             client=http_client_of(kwargs.get("client")),
             _is_async=_is_async,

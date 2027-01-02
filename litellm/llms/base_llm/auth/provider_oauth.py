@@ -44,6 +44,18 @@ def _new_token_cache() -> _TokenCache:
 _TOKENS: Final = _new_token_cache()
 
 
+class _MintedToken(str):
+    def __new__(cls, token: str, connection: str) -> "_MintedToken":
+        return super().__new__(cls, token)
+
+    def __init__(self, token: str, connection: str) -> None:
+        super().__init__()
+        self.connection: Final = connection
+
+    def __reduce__(self) -> tuple[type["_MintedToken"], tuple[str, str]]:
+        return type(self), (str(self), self.connection)
+
+
 class _TokenResponse(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -183,6 +195,9 @@ def provider_oauth_token(
     cache_key: Final = hashlib.sha256(
         json.dumps((token_url, client_id, client_secret, scope, api_base)).encode()
     ).hexdigest()
+    call_token: Final = params.get("api_key")
+    if isinstance(call_token, _MintedToken) and call_token.connection == cache_key:
+        return call_token
     with _LOCKS[int(cache_key[:2], 16) % len(_LOCKS)]:
         cached: Final = _TOKENS.get_cache(cache_key)
         if isinstance(cached, str):
@@ -191,7 +206,7 @@ def provider_oauth_token(
         token: Final = _require_token(_fetch_token(token_url, client_id, client_secret, scope), provider, model)
         lifetime: Final = token.expires_in
         if lifetime is None:
-            return token.access_token
+            return _MintedToken(token.access_token, cache_key)
         remaining: Final = lifetime - (monotonic() - started)
         ttl: Final = remaining - min(30.0, lifetime * 0.1)
         if ttl > 0:

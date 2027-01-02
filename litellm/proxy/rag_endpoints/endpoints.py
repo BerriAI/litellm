@@ -27,6 +27,7 @@ from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, LITELLM_PROXY_ADMIN_NAM
 from litellm.integrations.vector_store_integrations.vector_store_pre_call_hook import (
     LiteLLM_ManagedVectorStore,
 )
+from litellm.litellm_core_utils.clientside_credential_handler import refuse_overrides_on_provider_oauth
 from litellm.litellm_core_utils.core_helpers import require_attributes, require_get
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.proxy._types import *
@@ -60,6 +61,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     model_less_team_deployment,
     provider_file_id_from_managed_id,
     team_deployment_as_the_caller_reaches_it,
+    with_request_credentials,
 )
 from litellm.proxy.rag_endpoints.upload_security import (
     MAX_UPLOAD_SIZE_BYTES,
@@ -410,7 +412,17 @@ def _with_request_credentials(
 ) -> Mapping[str, object]:
     if not team_credentials:
         return team_credentials
-    return MappingProxyType({**team_credentials, **explicit_request_credentials(request_data)})
+    return with_request_credentials(team_credentials, request_data)
+
+
+def _team_credentials_under_forwarded(
+    team_credentials: Mapping[str, object], forwarded_credentials: Mapping[str, object]
+) -> Mapping[str, object]:
+    try:
+        refuse_overrides_on_provider_oauth(team_credentials, forwarded_credentials)
+    except litellm.BadRequestError as refused:
+        raise HTTPException(status_code=400, detail={"error": refused.message}) from refused
+    return MappingProxyType({**team_credentials, **forwarded_credentials})
 
 
 async def _team_provider_deployment(
@@ -997,8 +1009,7 @@ async def rag_ingest(
         )
         team_deployment: Final = await _team_provider_deployment(base, llm_router, user_api_key_dict)
         merged_vector_store_config: Final = {
-            **_team_provider_credentials(team_deployment),
-            **forwarded_credentials,
+            **_team_credentials_under_forwarded(_team_provider_credentials(team_deployment), forwarded_credentials),
             **base,
         }
         merged_ingest_options: Final = {

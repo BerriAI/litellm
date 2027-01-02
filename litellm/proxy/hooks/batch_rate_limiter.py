@@ -717,10 +717,10 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         """
         from litellm.proxy.openai_files_endpoints.common_utils import (
             decode_model_from_file_id,
-            explicit_request_credentials,
             get_credentials_for_model,
             get_original_file_id,
             model_less_provider_credentials,
+            with_request_credentials,
         )
         from litellm.proxy.proxy_server import llm_router
 
@@ -769,9 +769,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             if user_api_key_dict is not None
             else None
         )
-        fetch_kwargs.update(
-            extract_file_access_credentials({**(team_credentials or {}), **explicit_request_credentials(data)})
-        )
+        fetch_kwargs.update(extract_file_access_credentials(with_request_credentials(team_credentials or {}, data)))
         return file_id, fetch_kwargs
 
     async def _reserve_batch_enqueued_tokens(

@@ -217,6 +217,7 @@ from litellm.llms.openai.chat.gpt_reasoning_transformation import (
     OpenAIGPT5Config,
 )
 from litellm.llms.openai.common_utils import get_openai_credentials
+from litellm.llms.openai.oauth_client_credentials import openai_sdk_client_with_provider_bearer
 from litellm.llms.openai_like.common_utils import (
     accepts_openai_key,
     missing_json_provider_key_error,
@@ -2697,29 +2698,6 @@ def _missing_provider_key_error(ctx: CompletionDispatchContext) -> Authenticatio
     )
 
 
-def _openai_sdk_client_with_provider_bearer(
-    client: openai.OpenAI | openai.AsyncOpenAI,
-    api_base: str | None,
-    token: str,
-    model: str,
-) -> openai.OpenAI | openai.AsyncOpenAI:
-    if getattr(client, "workload_identity", None) is not None:
-        raise AuthenticationError(
-            message="OAuth client credentials cannot be combined with OpenAI SDK workload identity.",
-            llm_provider="openai",
-            model=model,
-        )
-    return client.with_options(
-        api_key=token,
-        base_url=api_base,
-        set_default_headers={
-            name: value
-            for name, value in oauth_credential_free_headers(client.default_headers).items()
-            if isinstance(value, str)
-        },
-    )
-
-
 def _complete_custom_openai(
     ctx: CompletionDispatchContext,
 ) -> _CompletionDispatchResult:
@@ -2733,7 +2711,7 @@ def _complete_custom_openai(
     )
     supplied_client: Final = _dispatch_client_http(ctx)
     client: Final = (
-        _openai_sdk_client_with_provider_bearer(supplied_client, api_base, oauth_token, ctx.model)
+        openai_sdk_client_with_provider_bearer(supplied_client, api_base, oauth_token, ctx.model)
         if oauth_token is not None and isinstance(supplied_client, (openai.OpenAI, openai.AsyncOpenAI))
         else supplied_client
     )

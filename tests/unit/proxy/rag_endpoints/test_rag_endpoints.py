@@ -499,6 +499,98 @@ def test_rag_ingest_uses_the_forwarded_provider_key_over_team_provider_credentia
     assert forwarded["api_base"] == _TEAM_OPENAI_BASE
 
 
+_TEAM_TOKEN_URL: Final = "https://idp.example/oauth2/token"
+_TEAM_OAUTH_BEARER: Final = "Bearer team-oauth-token"
+
+
+def _team_oauth_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "openai/team-provider",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": _TEAM_OPENAI_BASE,
+                    "oauth_client_credentials": True,
+                    "oauth_token_url": _TEAM_TOKEN_URL,
+                    "oauth_client_id": "team-client",
+                    "oauth_client_secret": "team-secret",
+                },
+                "model_info": {"team_id": _TEAM_ID},
+            },
+            _completion_deployment(),
+        ]
+    )
+
+
+@pytest.fixture
+def team_oauth_upstream(respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("OPENAI_API_KEY", _ENVIRONMENT_OPENAI_KEY)
+    respx_mock.post(_TEAM_TOKEN_URL, name="token").respond(json={"access_token": "team-oauth-token"})
+    respx_mock.post(f"{_TEAM_OPENAI_BASE}/vector_stores", name="create").respond(
+        json={"id": "vs_new", "object": "vector_store", "created_at": 1767323045, "name": "sample"}
+    )
+    respx_mock.post(f"{_TEAM_OPENAI_BASE}/files", name="upload").respond(
+        json={
+            "id": "file_123",
+            "object": "file",
+            "bytes": 12,
+            "created_at": 1767323045,
+            "filename": "sample.txt",
+            "purpose": "assistants",
+            "status": "processed",
+        }
+    )
+    respx_mock.post(f"{_TEAM_OPENAI_BASE}/vector_stores/vs_new/files", name="attach").respond(
+        json={
+            "id": "file_123",
+            "object": "vector_store.file",
+            "created_at": 1767323045,
+            "vector_store_id": "vs_new",
+            "status": "completed",
+            "usage_bytes": 12,
+        }
+    )
+    return respx_mock
+
+
+def _post_rag_ingest_through_team_oauth(client: TestClient, headers: Mapping[str, str]) -> httpx.Response:
+    with (
+        patch.object(  # test-quality-ok: seeds the managed-store registry the ingest path reads
+            litellm, "vector_store_registry", _registry_with(None)
+        ),
+        patch("litellm.proxy.proxy_server.llm_router", _team_oauth_router()),
+        patch.dict("litellm.proxy.proxy_server.general_settings", {"forward_llm_provider_auth_headers": True}),
+        _patched_prisma_client(None),
+        _installed_managed_files_hook(None),
+    ):
+        return client.post("/v1/rag/ingest", headers=dict(headers), **_ingest_form({"custom_llm_provider": "openai"}))
+
+
+def test_rag_ingest_through_a_team_oauth_deployment_sends_the_minted_token(
+    client_team_a: TestClient, team_oauth_upstream: respx.MockRouter
+) -> None:
+    response: Final = _post_rag_ingest_through_team_oauth(client_team_a, {})
+
+    assert response.status_code == 200, response.json()
+    assert [
+        team_oauth_upstream.routes[name].calls.last.request.headers.get("authorization")
+        for name in ("create", "upload", "attach")
+    ] == [_TEAM_OAUTH_BEARER] * 3
+
+
+def test_rag_ingest_with_a_forwarded_key_to_a_team_oauth_deployment_is_a_bad_request(
+    client_team_a: TestClient, team_oauth_upstream: respx.MockRouter
+) -> None:
+    response: Final = _post_rag_ingest_through_team_oauth(
+        client_team_a, {"Authorization": "Bearer sk-litellm-virtual-key", "x-api-key": "caller-provider-key"}
+    )
+
+    assert response.status_code == 400, response.json()
+    assert "OAuth client credentials deployments" in response.json()["detail"]["error"]
+    assert not any(route.called for route in team_oauth_upstream.routes)
+
+
 @pytest.mark.parametrize("ingest_request", [_ingest_form, _ingest_json])
 def test_rag_ingest_drop_params_drops_a_forwarded_key_that_cannot_be_an_http_header(client_team_a, ingest_request):
     aingest_patch, registry_patch = _patched_ingest_boundary(

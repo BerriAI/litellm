@@ -76,6 +76,7 @@ from ..llms.openai.live.handler import (
     LiveUpstream,
     OpenAILiveSessions,
 )
+from ..llms.openai.oauth_client_credentials import aopenai_oauth_credential_updates
 from ..llms.openai.realtime.handler import (
     OpenAIRealtime,
     confirm_gateway_session_started,
@@ -1551,14 +1552,23 @@ async def realtime_health_check(
     )
     url: str | None = None
     openai_api_base: Final = resolved_api_base or litellm.api_base or "https://api.openai.com/"
-    health_check_api_key: Final = (
-        await resolve_openai_bearer_token_async(
-            static_api_key=openai_static_api_key(resolved_api_key),
-            api_base=openai_api_base,
-            litellm_params=resolved_params,
+    oauth_token: Final = (
+        await aopenai_oauth_credential_updates(
+            {**resolved_params, "api_base": resolved_api_base, "custom_llm_provider": custom_llm_provider}, model
         )
-        if custom_llm_provider == LlmProviders.OPENAI.value
-        else resolved_api_key
+    ).get("api_key")
+    health_check_api_key: Final = (
+        oauth_token
+        if isinstance(oauth_token, str)
+        else (
+            await resolve_openai_bearer_token_async(
+                static_api_key=openai_static_api_key(resolved_api_key),
+                api_base=openai_api_base,
+                litellm_params=resolved_params,
+            )
+            if custom_llm_provider == LlmProviders.OPENAI.value
+            else resolved_api_key
+        )
     )
     auth_headers: Final = await _realtime_health_check_auth_headers(
         custom_llm_provider=custom_llm_provider,

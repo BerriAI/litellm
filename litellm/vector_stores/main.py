@@ -40,7 +40,7 @@ from litellm.types.vector_stores import (
     VectorStoreSearchResponse,
     VectorStoreSearchResult,
 )
-from litellm.utils import ProviderConfigManager, acredential_updates, client, load_credentials_from_list
+from litellm.utils import ProviderConfigManager, acredential_updates, client, load_named_call_credentials
 from litellm.vector_stores.fallbacks import (
     Attempt,
     Failed,
@@ -612,7 +612,13 @@ def search(
                 kwargs.update(registry_credentials)
             except Exception:
                 pass
-            load_credentials_from_list(kwargs)
+        request_headers: Final = _optional_search_mapping(
+            load_named_call_credentials(
+                kwargs, {"custom_llm_provider": custom_llm_provider or "openai", "extra_headers": extra_headers}
+            )["extra_headers"]
+            if litellm.vector_store_registry is not None
+            else extra_headers
+        )
 
         # get llm provider logic
         litellm_params: Final = GenericLiteLLMParams(vector_store_id=vector_store_id, **kwargs)
@@ -693,7 +699,7 @@ def search(
             litellm_params=litellm_params,
             logging_obj=logging_obj_of(litellm_logging_obj),
             embedding_executor=embedding_executor,
-            extra_headers=extra_headers,
+            extra_headers=None if request_headers is None else dict(request_headers),
             extra_body=extra_body
             if sent_extra_body is None
             else dict(_items_without_key(sent_extra_body, "query_image")),

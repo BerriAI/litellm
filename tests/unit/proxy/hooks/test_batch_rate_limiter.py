@@ -591,6 +591,81 @@ async def test_batch_input_without_a_model_is_read_through_the_team_deployment(
 _ROUTED_FILE_URL: Final = "https://routed.example/v1/files/file-abc123/content"
 
 
+def _team_oauth_router() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {
+                    "model": "openai/*",
+                    "api_base": "https://team.example/v1",
+                    "oauth_client_credentials": True,
+                    "oauth_token_url": "https://idp.example/oauth2/token",
+                    "oauth_client_id": "team-client",
+                    "oauth_client_secret": "team-secret",
+                },
+                "model_info": {"id": "team-openai", "team_id": "team-1"},
+            }
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_batch_input_on_a_team_oauth_deployment_is_read_with_its_minted_token(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "llm_router", _team_oauth_router())
+    _, _, batch_limiter = _make_limiters()
+    rows: Final = _batch_rows(("Hello",))
+    token_route: Final = openai_files.post("https://idp.example/oauth2/token").mock(
+        return_value=httpx.Response(200, json={"access_token": "team-oauth-token"})
+    )
+    team_route: Final = openai_files.get("https://team.example/v1/files/file-abc123/content").mock(
+        return_value=httpx.Response(200, content="\n".join(json.dumps(row) for row in rows).encode())
+    )
+
+    usage: Final = await batch_limiter.count_input_file_usage(
+        file_id="file-abc123",
+        custom_llm_provider="openai",
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="sk", team_id="team-1", team_models=["openai/*"], models=[_BATCH_MODEL]
+        ),
+        data={},
+    )
+
+    assert team_route.calls.last.request.headers["authorization"] == "Bearer team-oauth-token"
+    assert token_route.call_count == 1
+    assert usage.total_tokens == _token_counter_total(rows)
+
+
+@pytest.mark.asyncio
+async def test_a_forwarded_key_on_a_team_oauth_deployment_is_refused(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "llm_router", _team_oauth_router())
+    _, _, batch_limiter = _make_limiters()
+    team_route: Final = openai_files.get("https://team.example/v1/files/file-abc123/content").mock(
+        return_value=httpx.Response(200, content=json.dumps(_batch_rows(("Hello",))[0]).encode())
+    )
+
+    with pytest.raises(litellm.BadRequestError, match="OAuth client credentials deployments") as refused:
+        await batch_limiter.count_input_file_usage(
+            file_id="file-abc123",
+            custom_llm_provider="openai",
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key="sk", team_id="team-1", team_models=["openai/*"], models=[_BATCH_MODEL]
+            ),
+            data={"api_key": "caller-provider-key"},
+        )
+
+    assert refused.value.status_code == 400
+    assert not team_route.called
+
+
 def _serve_file_to_the_deployment_key(rows: Sequence[_BatchLine]) -> Callable[[httpx.Request], httpx.Response]:
     jsonl: Final = "\n".join(json.dumps(row) for row in rows).encode()
 

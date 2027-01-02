@@ -98,7 +98,6 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     canonical_provider_file_id,
     decode_model_from_file_id,
     ensure_batch_response_managed_file_ids,
-    explicit_request_credentials,
     get_batch_id_from_unified_batch_id,
     get_content_type_from_file_object,
     get_model_id_from_unified_batch_id,
@@ -111,6 +110,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     resolve_managed_output_file_model_name,
     validate_file_list_limit,
     validate_file_list_purpose,
+    with_request_credentials,
 )
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
     request_tags_from_metadata,
@@ -596,7 +596,7 @@ async def _provider_credentials(
     team_credentials: Final = (
         await model_less_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider) or {}
     )
-    return MappingProxyType({**data, **team_credentials, **explicit_request_credentials(data)})
+    return MappingProxyType({**data, **with_request_credentials(team_credentials, data)})
 
 
 def _request_settings(data: Mapping[str, object]) -> Mapping[str, object]:

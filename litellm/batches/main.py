@@ -57,7 +57,7 @@ from litellm.utils import (
     client,
     get_litellm_params,
     get_llm_provider,
-    load_credentials_from_list,
+    load_named_call_credentials,
     supports_httpx_timeout,
 )
 
@@ -68,6 +68,7 @@ vertex_ai_batches_instance: Final = VertexAIBatchPrediction(gcs_bucket_name="")
 anthropic_batches_instance: Final = AnthropicBatchesHandler()
 xai_batches_instance: Final = XAIBatchesHandler()
 _EXTRA_BODY: Final = TypeAdapter(object)
+_CANCEL_EXTRA_HEADERS: Final[TypeAdapter[Mapping[str, str] | None]] = TypeAdapter(Mapping[str, str] | None)
 base_llm_http_handler = BaseLLMHTTPHandler()
 #################################################
 
@@ -921,7 +922,11 @@ def cancel_batch(
     LiteLLM Equivalent of POST https://api.openai.com/v1/batches/{batch_id}/cancel
     """
     try:
-        load_credentials_from_list(kwargs, CallTypes.cancel_batch.value)  # pyright: ignore[reportUnknownArgumentType]  # **kwargs is untyped
+        call_params: Final = load_named_call_credentials(
+            kwargs,  # pyright: ignore[reportUnknownArgumentType]  # **kwargs is untyped
+            {"model": model, "custom_llm_provider": custom_llm_provider, "extra_headers": extra_headers},
+            CallTypes.cancel_batch.value,
+        )
         try:
             if model is not None:
                 _, custom_llm_provider, _, _ = get_llm_provider(
@@ -953,9 +958,10 @@ def cancel_batch(
         elif timeout is None:
             timeout = 600.0
 
+        request_headers: Final = _CANCEL_EXTRA_HEADERS.validate_python(call_params["extra_headers"])
         _cancel_batch_request: Final = CancelBatchRequest(
             batch_id=batch_id,
-            extra_headers=extra_headers,
+            extra_headers=None if request_headers is None else dict(request_headers),
             extra_body=extra_body,
         )
 
