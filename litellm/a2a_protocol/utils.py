@@ -196,6 +196,11 @@ def scope_session_to_principal(session_id: str, principal: str | None) -> str:
     return f"{principal_prefix}-{session_id}"
 
 
+def unscope_session_from_principal(session_id: str, principal: str | None) -> str:
+    """Undo ``scope_session_to_principal`` for ``principal``, leaving ids scoped to anyone else as they are."""
+    return session_id.removeprefix(scope_session_to_principal("", principal))
+
+
 # Backwards compatibility aliases
 def extract_text_from_a2a_message(message: object) -> str:
     return A2ARequestUtils.extract_text_from_message(message)
