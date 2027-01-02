@@ -1521,8 +1521,9 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
         if processed_chunk["type"] != "message_delta":
             return processed_chunk
         delta: Final = processed_chunk["delta"]
+        cleared_sequence: Final[MessageDelta] = {"stop_sequence": None} if "stop_sequence" in delta else {}
         if self._paused_turn:
-            paused_delta: Final[MessageDelta] = {**delta, "stop_reason": "pause_turn"}
+            paused_delta: Final[MessageDelta] = {**delta, **cleared_sequence, "stop_reason": "pause_turn"}
             paused_chunk: Final[MessageBlockDelta] = {**processed_chunk, "delta": paused_delta}
             return paused_chunk
         if delta.get("stop_reason") == "refusal" and self._claude_refusal_stop_details is not None:
@@ -1537,6 +1538,7 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
 
         refusal_delta: Final[MessageDelta] = {
             **delta,
+            **cleared_sequence,
             "stop_reason": "refusal",
             "stop_details": refusal_stop_details(self._refusal_text),
         }

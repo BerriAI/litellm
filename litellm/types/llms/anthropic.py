@@ -684,6 +684,7 @@ class SafeguardResult(TypedDict):
 
 class MessageDelta(TypedDict, total=False):
     stop_reason: str | None
+    stop_sequence: ReadOnly[str | None]
     stop_details: ReadOnly[AnthropicStopDetails]
     safeguard_results: ReadOnly[Sequence[SafeguardResult]]
 
