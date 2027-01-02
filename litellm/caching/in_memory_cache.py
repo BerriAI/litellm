@@ -341,7 +341,7 @@ class InMemoryCache(BaseCache):
             return True
         return False
 
-    def get_cache(self, key, **kwargs: object):
+    def get_cache(self, key: str, **kwargs: object):
         if key in self.cache_dict:
             if self.evict_element_if_expired(key):
                 return None
@@ -356,7 +356,7 @@ class InMemoryCache(BaseCache):
             return cached_response
         return None
 
-    def batch_get_cache(self, keys: Sequence[object], **kwargs: object):
+    def batch_get_cache(self, keys: Sequence[str], **kwargs: object):
         return_val: Final[list[object | None]] = []
         for k in keys:
             val = self.get_cache(key=k, **kwargs)
@@ -374,7 +374,7 @@ class InMemoryCache(BaseCache):
     async def async_get_cache(self, key, **kwargs: object):
         return self.get_cache(key=key, **kwargs)
 
-    async def async_batch_get_cache(self, keys: Sequence[object], **kwargs: object):
+    async def async_batch_get_cache(self, keys: Sequence[str], **kwargs: object):
         return_val: Final[list[object | None]] = []
         for k in keys:
             val = self.get_cache(key=k, **kwargs)

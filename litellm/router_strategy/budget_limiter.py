@@ -23,12 +23,14 @@ import builtins
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import groupby
 from types import MappingProxyType
 from typing import Any, Final, Protocol
 
 from pydantic import TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._internal_context import with_service_target
@@ -56,6 +58,7 @@ from litellm.router_strategy.tag_based_routing import get_tags_from_request_kwar
 from litellm.router_utils.cooldown_callbacks import (
     get_prometheus_logger_from_callbacks,
 )
+from litellm.types.caching import RedisWindow
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.router import LiteLLM_Params, RouterErrors
 from litellm.types.utils import BudgetConfig, FailureLoggedCost, GenericBudgetConfigType, StandardLoggingPayload
@@ -165,7 +168,46 @@ class _LiteLLMParamsDictView:
         return dict(self._params)
 
 
-def _sum_increments_by_key(operations: Sequence[RedisPipelineIncrementOperation]) -> Mapping[str, float]:
+@dataclass(frozen=True, slots=True)
+class BudgetWindow:
+    opened_at: float
+    closes_at: float
+
+    @staticmethod
+    def starting(opened_at: float, budget_duration: str) -> "BudgetWindow":
+        return BudgetWindow(opened_at, opened_at + budget_window_seconds(opened_at, budget_duration))
+
+    def is_open(self, now: float) -> bool:
+        return now < self.closes_at
+
+    def in_redis(self, now: float) -> RedisWindow:
+        return RedisWindow(
+            remaining_ms=max(1, int((self.closes_at - now) * 1000)),
+            length_ms=int((self.closes_at - self.opened_at) * 1000),
+        )
+
+
+class QueuedIncrement(TypedDict):
+    key: ReadOnly[str]
+    increment_value: ReadOnly[float]
+    window: ReadOnly[BudgetWindow]
+
+
+# Sets the window start unless another instance already replaced the one this caller saw end, and answers the start
+# every instance then shares.
+_OPEN_WINDOW_SCRIPT: Final = """
+local held = redis.call("GET", KEYS[1])
+if held and tonumber(held) and tonumber(held) ~= tonumber(ARGV[1]) then
+    return held
+end
+redis.call("SET", KEYS[1], ARGV[2], "PX", ARGV[3])
+return ARGV[2]
+"""
+_WINDOW_START: Final = TypeAdapter(float)
+_WINDOW_SPEND: Final = TypeAdapter(float)
+
+
+def _sum_increments_by_key(operations: Sequence[QueuedIncrement]) -> Mapping[str, float]:
     by_key: Final = groupby(
         sorted(operations, key=lambda operation: operation["key"]),
         key=lambda operation: operation["key"],
@@ -187,10 +229,10 @@ class RouterBudgetLimiting(CustomLogger):
     ):
         self.dual_cache = dual_cache
         self._clock = clock
-        self.redis_increment_operation_queue: list[RedisPipelineIncrementOperation] = []
+        self.redis_increment_operation_queue: list[QueuedIncrement] = []
         self._redis_increment_queue_lock = asyncio.Lock()
         self._redis_increment_flush_lock = asyncio.Lock()
-        self._detached_increment_operations: tuple[RedisPipelineIncrementOperation, ...] | None = None
+        self._detached_increment_operations: tuple[QueuedIncrement, ...] | None = None
         self._sync_task: asyncio.Task[None] = asyncio.create_task(self.periodic_sync_in_memory_spend_with_redis())
         self._retired = False
         self._provider_windows_to_reopen: frozenset[str] = frozenset()
@@ -467,61 +509,107 @@ class RouterBudgetLimiting(CustomLogger):
             return current_time
         return float(budget_start)
 
-    async def _handle_new_budget_window(
-        self,
-        spend_key: str,
-        start_time_key: str,
-        current_time: float,
-        response_cost: float,
-        ttl_seconds: int,
-    ) -> float:
+    async def _open_budget_window(
+        self, spend_key: str, start_time_key: str, current_time: float, budget_duration: str
+    ) -> BudgetWindow:
         """
-        Handle start of new budget window by resetting spend and start time
+        The budget window every instance is in, opening one at `current_time` if the last one ended.
 
-        Enters this when:
-        - The budget does not exist in cache, so we need to set it
-        - The budget window has expired, so we need to reset everything
-
-        Does 2 things:
-        - stores key: `provider_spend:{provider}:1d`, value: response_cost
-        - stores key: `provider_budget_start_time:{provider}`, value: current_time.
-            This stores the start time of the new budget window
+        Entering a window also resets this instance's spend to what the window already holds.
         """
-        await self.dual_cache.async_set_cache(key=spend_key, value=response_cost, ttl=ttl_seconds)
-        await self.dual_cache.async_set_cache(key=start_time_key, value=current_time, ttl=ttl_seconds)
-        return current_time
+        held: Final[object] = self.dual_cache.in_memory_cache.get_cache(start_time_key)
+        held_start: Final = None if held is None else _WINDOW_START.validate_python(held)
+        if held_start is not None:
+            held_window: Final = BudgetWindow.starting(held_start, budget_duration)
+            if held_window.is_open(current_time):
+                return held_window
+        window: Final = await self._open_shared_window(
+            start_time_key=start_time_key,
+            ended_start=held_start,
+            current_time=current_time,
+            budget_duration=budget_duration,
+        )
+        await self._enter_window(
+            spend_key=spend_key, start_time_key=start_time_key, window=window, current_time=current_time
+        )
+        return window
 
-    async def _increment_spend_in_current_window(self, spend_key: str, response_cost: float, ttl: int):
+    async def _open_shared_window(
+        self, start_time_key: str, ended_start: float | None, current_time: float, budget_duration: str
+    ) -> BudgetWindow:
+        own_window: Final = BudgetWindow.starting(current_time, budget_duration)
+        redis_cache: Final = self.dual_cache.redis_cache
+        if redis_cache is None:
+            return own_window
+        try:
+            shared_start: Final = _WINDOW_START.validate_python(
+                await redis_cache.async_register_script(_OPEN_WINDOW_SCRIPT)(
+                    keys=[start_time_key],
+                    args=[
+                        "" if ended_start is None else repr(ended_start),
+                        repr(current_time),
+                        own_window.in_redis(current_time)["remaining_ms"],
+                    ],
+                )
+            )
+        except Exception as e:  # noqa: BLE001  # without Redis this instance keeps enforcing the budget on its own
+            log_redis_failure(verbose_router_logger, logging.ERROR, "Error opening budget window in Redis", e)
+            return own_window
+        shared_window: Final = BudgetWindow.starting(shared_start, budget_duration)
+        if shared_start == current_time or shared_window.is_open(current_time):
+            return shared_window
+        return await self._open_shared_window(
+            start_time_key=start_time_key,
+            ended_start=shared_start,
+            current_time=current_time,
+            budget_duration=budget_duration,
+        )
+
+    async def _enter_window(
+        self, spend_key: str, start_time_key: str, window: BudgetWindow, current_time: float
+    ) -> None:
+        in_memory_cache: Final = self.dual_cache.in_memory_cache
+        redis_cache: Final = self.dual_cache.redis_cache
+        async with self._get_redis_increment_queue_lock():
+            if in_memory_cache.get_cache(start_time_key) == window.opened_at:
+                return
+            shared_spend: Final[object] = (
+                None
+                if redis_cache is None or window.opened_at == current_time
+                else await redis_cache.async_get_cache(spend_key)
+            )
+            for key, value in (
+                (spend_key, _WINDOW_SPEND.validate_python(shared_spend or 0.0)),
+                (start_time_key, window.opened_at),
+            ):
+                in_memory_cache.set_cache(key, value, ttl=window.closes_at - current_time, replace_ttl=True)
+
+    async def _increment_spend_in_window(self, spend_key: str, response_cost: float, window: BudgetWindow) -> None:
         """
-        Increment spend within existing budget window
-
-        Runs once the budget start time exists in Redis Cache (on the 2nd and subsequent requests to the same provider)
+        Increment spend within an open budget window
 
         - Increments the spend in memory cache (so spend instantly updated in memory)
         - Queues the increment for the batched Redis pipeline when Redis is configured, since only a multi instance
           deployment has anything to sync
         """
-        increment_op: Final = RedisPipelineIncrementOperation(
-            key=spend_key,
-            increment_value=response_cost,
-            ttl=ttl,
-        )
         async with self._get_redis_increment_queue_lock():
             await self.dual_cache.in_memory_cache.async_increment(
                 key=spend_key,
                 value=response_cost,
-                ttl=ttl,
+                ttl=window.closes_at - self._clock(),
             )
             if self.dual_cache.redis_cache is None:
                 return
-            self.redis_increment_operation_queue.append(increment_op)
+            self.redis_increment_operation_queue.append(
+                QueuedIncrement(key=spend_key, increment_value=response_cost, window=window)
+            )
             if self._retired:
                 self._schedule_flush_after_retire()
 
     def _get_redis_increment_queue_lock(self) -> asyncio.Lock:
         return self._redis_increment_queue_lock
 
-    async def _detach_queued_increment_operations(self) -> tuple[RedisPipelineIncrementOperation, ...]:
+    async def _detach_queued_increment_operations(self) -> tuple[QueuedIncrement, ...]:
         async with self._get_redis_increment_queue_lock():
             if self._detached_increment_operations is not None:
                 return self._detached_increment_operations
@@ -542,20 +630,18 @@ class RouterBudgetLimiting(CustomLogger):
             if detached_increment_operations is None:
                 return
             operations: Final = (*detached_increment_operations, *self.redis_increment_operation_queue)
-            grouped_operations: Final = (
-                (key, tuple(group))
-                for key, group in groupby(
-                    sorted(operations, key=lambda operation: operation["key"]),
-                    key=lambda operation: operation["key"],
-                )
-            )
+            windows: Final = tuple(dict.fromkeys((operation["key"], operation["window"]) for operation in operations))
             self.redis_increment_operation_queue = [
-                RedisPipelineIncrementOperation(
+                QueuedIncrement(
                     key=key,
-                    increment_value=sum(operation["increment_value"] for operation in group),
-                    ttl=group[-1]["ttl"],
+                    increment_value=sum(
+                        operation["increment_value"]
+                        for operation in operations
+                        if (operation["key"], operation["window"]) == (key, window)
+                    ),
+                    window=window,
                 )
-                for key, group in grouped_operations
+                for key, window in windows
             ]
             self._detached_increment_operations = None
 
@@ -586,7 +672,16 @@ class RouterBudgetLimiting(CustomLogger):
             "Pushing Redis Increment Pipeline for queue: %s",
             increment_operations_to_flush,
         )
-        increment_list: Final = list(increment_operations_to_flush)
+        now: Final = self._clock()
+        increment_list: Final = [
+            RedisPipelineIncrementOperation(
+                key=operation["key"],
+                increment_value=operation["increment_value"],
+                ttl=max(1, int(operation["window"].closes_at - now)),
+                window=operation["window"].in_redis(now),
+            )
+            for operation in increment_operations_to_flush
+        ]
         try:
             await redis_cache.async_increment_pipeline(increment_list=increment_list)
         except Exception as error:
@@ -698,27 +793,13 @@ class RouterBudgetLimiting(CustomLogger):
             return
 
         await self._reopen_provider_budget(start_time_key)
-        budget_start: Final = await self._get_or_set_budget_start_time(
+        window: Final = await self._open_budget_window(
+            spend_key=spend_key,
             start_time_key=start_time_key,
             current_time=current_time,
-            ttl_seconds=new_window_seconds,
+            budget_duration=budget_config.budget_duration,
         )
-        open_window_seconds: Final = budget_window_seconds(budget_start, budget_config.budget_duration)
-        elapsed: Final = current_time - budget_start
-
-        if elapsed > open_window_seconds:
-            verbose_router_logger.debug("Budget window expired - resetting everything")
-            await self._handle_new_budget_window(
-                spend_key=spend_key,
-                start_time_key=start_time_key,
-                current_time=current_time,
-                response_cost=response_cost,
-                ttl_seconds=new_window_seconds,
-            )
-        else:
-            await self._increment_spend_in_current_window(
-                spend_key=spend_key, response_cost=response_cost, ttl=int(open_window_seconds - elapsed)
-            )
+        await self._increment_spend_in_window(spend_key=spend_key, response_cost=response_cost, window=window)
 
         verbose_router_logger.debug("Incremented spend for %s by %s", spend_key, response_cost)
 
@@ -944,19 +1025,19 @@ class RouterBudgetLimiting(CustomLogger):
 
         spend_key: Final = f"provider_spend:{provider}:{budget_config.budget_duration}"
         start_time_key: Final = f"provider_budget_start_time:{provider}"
+        if budget_config.budget_duration is None:
+            return
         current_time: Final = self._clock()
-        ttl_seconds: Final = (
-            budget_window_seconds(current_time, budget_config.budget_duration)
-            if budget_config.budget_duration is not None
-            else None
+        window: Final = await self._open_budget_window(
+            spend_key=spend_key,
+            start_time_key=start_time_key,
+            current_time=current_time,
+            budget_duration=budget_config.budget_duration,
         )
-
-        if await self.dual_cache.async_get_cache(start_time_key) is None:
-            await self.dual_cache.async_set_cache(key=start_time_key, value=current_time, ttl=ttl_seconds)
-
-        _spend_key: Final = await self.dual_cache.async_get_cache(spend_key)
-        if _spend_key is None:
-            await self.dual_cache.async_set_cache(key=spend_key, value=0.0, ttl=ttl_seconds)
+        if self.dual_cache.redis_cache is not None:
+            await self.dual_cache.redis_cache.async_set_cache(
+                spend_key, 0.0, nx=True, ttl=max(1, int(window.closes_at - current_time))
+            )
 
     @staticmethod
     def should_init_router_budget_limiter(

@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
 from litellm.types.utils import BudgetConfig, CallTypes, ModelResponse, Usage
 from litellm.types.videos.utils import POLLED_VIDEO_STATUS_KWARG
+from tests.unit.router_strategy.fake_budget_windows import LualessRedisCache, SharedWindowRedis
 import sys, os, asyncio, time, random
 
 
@@ -152,7 +153,11 @@ _SERVED: Final = ModelResponse(model="gpt-4o-mini", usage=Usage(prompt_tokens=10
 
 
 def _openai_attempt(
-    limiter: RouterBudgetLimiting, *, stream: bool, call_id: str, request_params: Mapping[str, object] = MappingProxyType({})
+    limiter: RouterBudgetLimiting,
+    *,
+    stream: bool,
+    call_id: str,
+    request_params: Mapping[str, object] = MappingProxyType({}),
 ) -> LitellmLogging:
     logging_obj: Final = LitellmLogging(
         model="gpt-4o-mini",
@@ -543,23 +548,6 @@ async def test_budget_start_time_is_created_once() -> None:
 
 
 @pytest.mark.asyncio
-async def test_new_budget_window_sets_spend_and_start_time() -> None:
-    provider_budget: Final = RouterBudgetLimiting(dual_cache=DualCache(), provider_budget_config={})
-
-    start_time: Final = await provider_budget._handle_new_budget_window(
-        spend_key="provider_spend:openai:1d",
-        start_time_key="provider_budget_start_time:openai",
-        current_time=1000.0,
-        response_cost=0.5,
-        ttl_seconds=86400,
-    )
-
-    assert start_time == 1000.0
-    assert await provider_budget.dual_cache.async_get_cache("provider_spend:openai:1d") == 0.5
-    assert await provider_budget.dual_cache.async_get_cache("provider_budget_start_time:openai") == 1000.0
-
-
-@pytest.mark.asyncio
 async def test_redis_less_limiter_tracks_spend_without_queueing_redis_increments(disable_budget_sync) -> None:
     """With no Redis there is nothing to flush to, so queued increments would be retained for the life of the process."""
     limiter: Final = RouterBudgetLimiting(
@@ -820,12 +808,11 @@ async def test_batch_charge_is_shared_across_workers_and_requires_redis_confirma
     from fakeredis import FakeServer, FakeRedis as FakeSyncRedis
     from redis.exceptions import ConnectionError as RedisConnectionError
     from fakeredis.aioredis import FakeRedis
-    from litellm.caching.redis_cache import RedisCache
 
     server: Final = FakeServer()
     client: Final = FakeRedis(server=server)
     sync_client: Final = FakeSyncRedis(server=server)
-    redis_cache: Final = RedisCache(host="router-batch-fixture", connection_pool=sync_client.connection_pool)
+    redis_cache: Final = LualessRedisCache(host="router-batch-fixture", connection_pool=sync_client.connection_pool)
     litellm.in_memory_llm_clients_cache.set_cache(key=redis_cache._get_async_client_cache_key(), value=client)
     first: Final = RouterBudgetLimiting(
         dual_cache=DualCache(redis_cache=redis_cache),
@@ -858,7 +845,9 @@ async def test_batch_charge_is_shared_across_workers_and_requires_redis_confirma
 
 _IMAGE_USAGE: Final = {"promptTokenCount": 9, "candidatesTokenCount": 7, "totalTokenCount": 16}
 _SERVED_IMAGE: Final = {
-    "candidates": [{"finishReason": "STOP", "content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}],
+    "candidates": [
+        {"finishReason": "STOP", "content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}
+    ],
     "usageMetadata": _IMAGE_USAGE,
 }
 _BILLED_REFUSAL: Final = {
@@ -904,7 +893,9 @@ async def _billed_image_request(
     )
     with respx.mock(assert_all_called=False) as upstream:
         for group, answer in zip(_IMAGE_GROUPS, answers, strict=False):
-            upstream.post(url__startswith=f"https://{group}.invalid/").mock(side_effect=partial(_upstream_answer, answer))
+            upstream.post(url__startswith=f"https://{group}.invalid/").mock(
+                side_effect=partial(_upstream_answer, answer)
+            )
         try:
             await router.aimage_generation(**request, litellm_logging_obj=logging_obj)
         except litellm.ContentPolicyViolationError:
@@ -957,7 +948,9 @@ async def test_billed_image_refusals_count_toward_router_budgets_once_each(disab
 
 
 @pytest.mark.asyncio
-async def test_each_refusal_before_a_served_fallback_counts_once_toward_router_budgets(disable_budget_sync, monkeypatch):
+async def test_each_refusal_before_a_served_fallback_counts_once_toward_router_budgets(
+    disable_budget_sync, monkeypatch
+):
     router, served, limiter = _budgeted_image_router(monkeypatch, deployments=3)
 
     served_alone: Final = await _billed_image_request(router, served, "served", (_SERVED_IMAGE,) * 3)
@@ -1006,11 +999,9 @@ async def test_a_provider_window_opened_before_redis_was_attached_gives_way_to_t
     from fakeredis import FakeServer
     from fakeredis.aioredis import FakeRedis
 
-    from litellm.caching.redis_cache import RedisCache
-
     server: Final = FakeServer()
     client: Final = FakeRedis(server=server)
-    redis_cache: Final = RedisCache(
+    redis_cache: Final = LualessRedisCache(
         host="router-late-redis-fixture", connection_pool=FakeSyncRedis(server=server).connection_pool
     )
     litellm.in_memory_llm_clients_cache.set_cache(key=redis_cache._get_async_client_cache_key(), value=client)
@@ -1082,11 +1073,9 @@ async def test_a_provider_window_unreadable_at_attach_is_read_before_the_next_ch
     from fakeredis.aioredis import FakeRedis
     from redis.exceptions import ConnectionError as RedisConnectionError
 
-    from litellm.caching.redis_cache import RedisCache
-
     server: Final = FakeServer()
     client: Final = FakeRedis(server=server)
-    redis_cache: Final = RedisCache(
+    redis_cache: Final = LualessRedisCache(
         host="router-recovered-redis-fixture", connection_pool=FakeSyncRedis(server=server).connection_pool
     )
     litellm.in_memory_llm_clients_cache.set_cache(key=redis_cache._get_async_client_cache_key(), value=client)
@@ -1126,10 +1115,8 @@ def test_a_provider_window_attached_outside_an_event_loop_is_read_before_the_nex
     from fakeredis import FakeServer
     from fakeredis.aioredis import FakeRedis
 
-    from litellm.caching.redis_cache import RedisCache
-
     server: Final = FakeServer()
-    redis_cache: Final = RedisCache(
+    redis_cache: Final = LualessRedisCache(
         host="router-loopless-redis-fixture", connection_pool=FakeSyncRedis(server=server).connection_pool
     )
     cache: Final = DualCache()
@@ -1229,3 +1216,140 @@ async def test_billed_call_type_without_standard_logging_payload_raises_value_er
 
     with pytest.raises(ValueError, match="standard_logging_payload is required"):
         await _log_success(limiter, kwargs)
+
+
+_HOURLY: Final = {"budget_limit": 10.0, "time_period": "1h"}
+_HOURLY_DEPLOYMENT: Final = {
+    "model_name": "some-model",
+    "litellm_params": {"model": "openai/gpt-4o", "max_budget": 10.0, "budget_duration": "1h"},
+    "model_info": {"id": "deployment-1"},
+}
+_EVERY_BUDGET_SCOPE: Final = pytest.mark.parametrize(
+    "spend_key", ["provider_spend:openai:1h", "deployment_spend:deployment-1:1h", "tag_spend:release:1h"]
+)
+
+
+class _SharedBudgets:
+    """Limiters of several instances on one Redis and one clock the test moves."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(litellm, "tag_budget_config", {"release": _HOURLY})
+        monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+        self.now = 1_000_000.0
+        self.redis: Final = SharedWindowRedis(clock=self.clock, pause=partial(asyncio.sleep, 0))
+
+    def clock(self) -> float:
+        return self.now
+
+    async def instance(self) -> RouterBudgetLimiting:
+        limiter: Final = RouterBudgetLimiting(
+            dual_cache=DualCache(in_memory_cache=InMemoryCache(clock=self.clock), redis_cache=self.redis),
+            provider_budget_config={"openai": dict(_HOURLY)},
+            model_list=[_HOURLY_DEPLOYMENT],
+            clock=self.clock,
+        )
+        await asyncio.gather(*(task for task in asyncio.all_tasks() if task is not asyncio.current_task()))
+        return limiter
+
+
+async def _charge(limiter: RouterBudgetLimiting, cost: float) -> None:
+    await _log_success(
+        limiter,
+        {
+            **_success_kwargs(provider_in_litellm_params="openai", provider_in_payload="openai", response_cost=cost),
+            "metadata": {"tags": ["release"]},
+        },
+    )
+
+
+@pytest.mark.asyncio
+@_EVERY_BUDGET_SCOPE
+async def test_every_charge_that_races_to_open_a_window_is_counted(disable_budget_sync, monkeypatch, spend_key) -> None:
+    budgets: Final = _SharedBudgets(monkeypatch)
+    first: Final = await budgets.instance()
+    second: Final = await budgets.instance()
+    await asyncio.gather(_charge(first, 1.0), _charge(second, 1.0))
+    budgets.now += 3601
+
+    await asyncio.gather(_charge(first, 0.25), _charge(second, 0.5), _charge(second, 1.0))
+    await first._sync_in_memory_spend_with_redis()
+    await second._sync_in_memory_spend_with_redis()
+    await first._sync_in_memory_spend_with_redis()
+
+    assert budgets.redis.value(spend_key) == 1.75
+    assert await first.dual_cache.async_get_cache(spend_key) == 1.75
+    assert await second.dual_cache.async_get_cache(spend_key) == 1.75
+
+
+@pytest.mark.asyncio
+@_EVERY_BUDGET_SCOPE
+async def test_an_instance_enforces_every_charge_it_made_while_a_window_opened(
+    disable_budget_sync, monkeypatch, spend_key
+) -> None:
+    budgets: Final = _SharedBudgets(monkeypatch)
+    limiter: Final = await budgets.instance()
+    budgets.now += 3601
+
+    await asyncio.gather(*(_charge(limiter, 0.5) for _ in range(4)))
+
+    assert await limiter.dual_cache.in_memory_cache.async_get_cache(spend_key) == 2.0
+
+
+@pytest.mark.asyncio
+@_EVERY_BUDGET_SCOPE
+async def test_spend_sent_late_from_an_ended_window_leaves_the_new_one_alone(
+    disable_budget_sync, monkeypatch, spend_key
+) -> None:
+    budgets: Final = _SharedBudgets(monkeypatch)
+    slow: Final = await budgets.instance()
+    quick: Final = await budgets.instance()
+    await _charge(slow, 1.0)
+    budgets.now += 3590
+    await _charge(slow, 4.0)
+    budgets.now += 11
+    await _charge(quick, 0.5)
+    await quick._push_in_memory_increments_to_redis()
+
+    await slow._push_in_memory_increments_to_redis()
+
+    assert budgets.redis.value(spend_key) == 0.5
+    assert budgets.redis.remaining(spend_key) == pytest.approx(3600, abs=1)
+
+
+@pytest.mark.asyncio
+@_EVERY_BUDGET_SCOPE
+async def test_an_instance_joining_a_window_enforces_what_others_already_spent(
+    disable_budget_sync, monkeypatch, spend_key
+) -> None:
+    budgets: Final = _SharedBudgets(monkeypatch)
+    spender: Final = await budgets.instance()
+    idle: Final = await budgets.instance()
+    budgets.now += 3601
+    await _charge(spender, 9.0)
+    await spender._push_in_memory_increments_to_redis()
+    budgets.now += 60
+
+    await _charge(idle, 0.5)
+
+    assert await idle.dual_cache.in_memory_cache.async_get_cache(spend_key) == 9.5
+
+
+@pytest.mark.asyncio
+async def test_a_budget_is_still_enforced_when_its_window_cannot_be_opened_in_redis(
+    disable_budget_sync, monkeypatch
+) -> None:
+    budgets: Final = _SharedBudgets(monkeypatch)
+    limiter: Final = await budgets.instance()
+    budgets.now += 3601
+
+    def refuse(script: str) -> None:
+        raise ConnectionError("redis is down")
+
+    monkeypatch.setattr(budgets.redis, "async_register_script", refuse)
+    await _charge(limiter, 6.0)
+    await _charge(limiter, 5.0)
+
+    with pytest.raises(ValueError, match="budget"):
+        await limiter.async_filter_deployments(
+            model="some-model", healthy_deployments=[_HOURLY_DEPLOYMENT], messages=None, request_kwargs={}
+        )

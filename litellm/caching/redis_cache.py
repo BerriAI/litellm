@@ -624,6 +624,29 @@ def _redis_circuit_breaker_guard_sync(method: Callable[..., _RedisCallResult]) -
     )
 
 
+# A counter's expiry says which window it holds. Around a rollover one of the two windows is about to end and the other
+# has most of its length left. Then an increment for the new window replaces the old counter, and a late increment for
+# the old window is dropped. In every other case both are the same window, give or take clock skew, and it is added.
+INCREMENT_IN_WINDOW_SCRIPT: Final = """
+local remaining = tonumber(ARGV[2])
+local half = tonumber(ARGV[3]) / 2
+local held = redis.call("PTTL", KEYS[1])
+local ending = math.min(half, 5000)
+if held >= 0 and remaining < ending and held > remaining + half then
+    return redis.call("GET", KEYS[1])
+end
+if held == -2 or (held >= 0 and held < ending and remaining > held + half) then
+    redis.call("SET", KEYS[1], ARGV[1], "PX", remaining)
+    return ARGV[1]
+end
+local total = redis.call("INCRBYFLOAT", KEYS[1], ARGV[1])
+if held == -1 then
+    redis.call("PEXPIRE", KEYS[1], remaining)
+end
+return total
+"""
+
+
 class RedisCache(BaseCache):
     # if users don't provider one, use the default litellm cache
 
@@ -2115,6 +2138,17 @@ class RedisCache(BaseCache):
             print_verbose(
                 f"Increment ASYNC Redis Cache PIPELINE: key: {cache_key}\nValue {increment_op['increment_value']}\nttl={increment_op['ttl']}"
             )
+            window = increment_op.get("window")
+            if window is not None:
+                pipe.eval(
+                    INCREMENT_IN_WINDOW_SCRIPT,
+                    1,
+                    cache_key,
+                    increment_op["increment_value"],
+                    window["remaining_ms"],
+                    window["length_ms"],
+                )
+                continue
             pipe.incrbyfloat(cache_key, increment_op["increment_value"])
             if increment_op["ttl"] is not None:
                 _td = timedelta(seconds=increment_op["ttl"])

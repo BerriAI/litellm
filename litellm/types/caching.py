@@ -73,6 +73,11 @@ class CallerMessageCount(BaseModel):
     count: int = Field(ge=0)
 
 
+class RedisWindow(TypedDict):
+    remaining_ms: ReadOnly[int]
+    length_ms: ReadOnly[int]
+
+
 class RedisPipelineIncrementOperation(TypedDict):
     """
     TypeDict for 1 Redis Pipeline Increment Operation
@@ -81,6 +86,7 @@ class RedisPipelineIncrementOperation(TypedDict):
     key: str
     increment_value: float
     ttl: int | None
+    window: NotRequired[ReadOnly[RedisWindow]]
 
 
 class RedisPipelineRpushOperation(TypedDict):
