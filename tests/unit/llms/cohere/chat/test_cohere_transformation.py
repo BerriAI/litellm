@@ -3052,3 +3052,128 @@ def test_cohere_v1_tool_choice_without_tools_is_accepted_and_not_sent(
     )
 
     assert "tool_choice" not in mapped
+
+
+def test_translate_openai_tool_to_cohere_null_required_marks_params_optional() -> None:
+    config: Final = CohereChatConfig()
+    openai_tool: Final = {
+        "type": "function",
+        "function": {
+            "name": "get_current_weather",
+            "description": "Get the current weather",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "location": {
+                        "type": "string",
+                        "description": "The city and state",
+                    },
+                },
+                "required": None,
+            },
+        },
+    }
+
+    result: Final = config._translate_openai_tool_to_cohere(openai_tool)
+
+    assert result == {
+        "name": "get_current_weather",
+        "description": "Get the current weather",
+        "parameter_definitions": {
+            "location": {
+                "description": "The city and state",
+                "type": "string",
+                "required": False,
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "function_def",
+    [
+        {"name": "get_time", "description": "Get the current time", "parameters": None},
+        {"name": "get_time", "description": "Get the current time"},
+        {"name": "get_time", "description": "Get the current time", "parameters": {"type": "object"}},
+        {
+            "name": "get_time",
+            "description": "Get the current time",
+            "parameters": {"type": "object", "properties": None},
+        },
+    ],
+)
+def test_translate_openai_tool_to_cohere_missing_or_null_parameters_returns_empty_defs(
+    function_def: dict[str, object],
+) -> None:
+    config: Final = CohereChatConfig()
+
+    result: Final = config._translate_openai_tool_to_cohere({"type": "function", "function": function_def})
+
+    assert result == {
+        "name": "get_time",
+        "description": "Get the current time",
+        "parameter_definitions": {},
+    }
+
+
+def test_translate_openai_tool_to_cohere_missing_description_defaults_to_empty() -> None:
+    config: Final = CohereChatConfig()
+    openai_tool: Final = {
+        "type": "function",
+        "function": {
+            "name": "ping",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }
+
+    result: Final = config._translate_openai_tool_to_cohere(openai_tool)
+
+    assert result == {
+        "name": "ping",
+        "description": "",
+        "parameter_definitions": {},
+    }
+
+
+def test_translate_openai_tool_to_cohere_marks_required_and_optional_params() -> None:
+    config: Final = CohereChatConfig()
+    openai_tool: Final = {
+        "type": "function",
+        "function": {
+            "name": "get_current_weather",
+            "description": "Get the current weather in a given location",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "location": {
+                        "type": "string",
+                        "description": "The city and state, e.g. San Francisco, CA",
+                    },
+                    "unit": {
+                        "type": "string",
+                        "enum": ["celsius", "fahrenheit"],
+                    },
+                },
+                "required": ["location"],
+            },
+        },
+    }
+
+    result: Final = config._translate_openai_tool_to_cohere(openai_tool)
+
+    assert result == {
+        "name": "get_current_weather",
+        "description": "Get the current weather in a given location",
+        "parameter_definitions": {
+            "location": {
+                "description": "The city and state, e.g. San Francisco, CA",
+                "type": "string",
+                "required": True,
+            },
+            "unit": {
+                "description": "",
+                "type": "string",
+                "required": False,
+            },
+        },
+    }
