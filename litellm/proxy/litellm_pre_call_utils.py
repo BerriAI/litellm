@@ -1,8 +1,11 @@
 import asyncio
+import base64
 import copy
+import functools
 import hashlib
 import itertools
 import json
+import math
 import os
 import re
 import secrets
@@ -21,7 +24,7 @@ from typing import (
     TypeAlias,
     cast,  # noqa: TID251  # narrows untyped deployment and credential payloads
 )
-from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, unquote_plus, urlencode, urlsplit, urlunsplit
 from weakref import WeakSet
 
 from fastapi import HTTPException, Request, status
@@ -47,9 +50,11 @@ from litellm.constants import (
     EXACT_CACHE_PARTITION_METADATA_KEY,
     GOOGLE_DECISIONS_REQUEST_KWARG,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
+    LENGTH_OF_LITELLM_GENERATED_KEY,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
     LITELLM_TRACE_CONTROL_METADATA_FIELDS,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
+    MINIMUM_CUSTOM_KEY_LENGTH,
     OTEL_SERVICE_NAME_METADATA_KEYS,
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
     PREVIOUS_RESPONSE_IDS_METADATA_KEY,
@@ -2618,6 +2623,187 @@ def configured_proxy_key_header() -> str | None:
     return configured.lower() if isinstance(configured, str) else None
 
 
+_LOGGED_TOKEN_SEPARATORS: Final = r"""\s,;="':()\[\]{}<>|@+/.#?&*\\\-_$~"""
+_LOGGED_TOKEN_END: Final = "(?=$|[" + _LOGGED_TOKEN_SEPARATORS + "])"
+_VIRTUAL_KEY_BODY_LENGTH: Final = max(
+    1, min(MINIMUM_CUSTOM_KEY_LENGTH - len("sk-"), math.ceil(LENGTH_OF_LITELLM_GENERATED_KEY * 4 / 3))
+)
+_LOGGED_VALUE_SCAN_LIMIT: Final = 8192
+_JWT_CHECKS_PER_LOGGED_HEADERS: Final = 8
+_LOGGED_HEADERS_SCAN_BUDGET: Final = 65536
+
+
+def _token_start_pattern(literal: str, rest: str = "") -> re.Pattern[str]:
+    escaped: Final = re.escape(literal)
+    return re.compile(escaped + "(?<![^" + _LOGGED_TOKEN_SEPARATORS + "]" + escaped + ")" + rest, re.ASCII)
+
+
+_JWT_TOKEN: Final = _token_start_pattern("eyJ", r"(?:(?P<segments>[\w-]*\.[\w-]*\.[\w-]*)|[\w-]*)")
+
+
+@functools.cache
+def _litellm_credential_markers() -> tuple[tuple[str, re.Pattern[str]], ...]:
+    from litellm.proxy.auth.auth_checks import LITELLM_SESSION_TOKEN_PREFIX
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import V2_GCM_PREFIX
+    from litellm.proxy.mcp_server.mcp_server_manager import LITELLM_VIRTUAL_KEY_PREFIX
+    from litellm.proxy.mcp_server.outbound_credentials.envelope import ENVELOPE_PREFIX, REFRESH_ENVELOPE_PREFIX
+    from litellm.proxy.mcp_server.outbound_credentials.session_token import (
+        SESSION_REFRESH_PREFIX,
+        SESSION_TOKEN_PREFIX,
+    )
+
+    prefixes: Final = (
+        LITELLM_SESSION_TOKEN_PREFIX,
+        V2_GCM_PREFIX,
+        ENVELOPE_PREFIX,
+        REFRESH_ENVELOPE_PREFIX,
+        SESSION_TOKEN_PREFIX,
+        SESSION_REFRESH_PREFIX,
+    )
+    virtual_key: Final = _token_start_pattern(
+        LITELLM_VIRTUAL_KEY_PREFIX, "[^\\s,;\"'()\\[\\]{}<>]{" + str(_VIRTUAL_KEY_BODY_LENGTH) + ",}"
+    )
+    return ((LITELLM_VIRTUAL_KEY_PREFIX, virtual_key), *((prefix, _token_start_pattern(prefix)) for prefix in prefixes))
+
+
+@functools.lru_cache(maxsize=8)
+def _master_key_token(master_key: str) -> re.Pattern[str]:
+    return _token_start_pattern(master_key, _LOGGED_TOKEN_END)
+
+
+def _is_litellm_jwt(token: str, master_key: str | None) -> bool:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import jwt as proxy_jwt
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: PLC0415  # MCP auth imports this module
+        _signed_with,  # pyright: ignore[reportPrivateUsage]  # shared master-key JWT check
+    )
+    from litellm.proxy.mcp_server.bridge_token_flow import jwt_issuer_may_be_litellm
+
+    if master_key and _signed_with(token, master_key):
+        return True
+    if attribute_or_none(proxy_server, "premium_user") is not True or proxy_jwt.unverified_claims(token) is None:
+        return False
+    settings: Final = as_str_mapping(attribute_or_none(proxy_server, "general_settings")) or {}
+    return settings.get("enable_jwt_auth") is True and jwt_issuer_may_be_litellm(token)
+
+
+def _jwt_tokens(text: str) -> tuple[str, ...]:
+    if "eyJ" not in text:
+        return ()
+    jwts: Final = (match.group(0) for match in _JWT_TOKEN.finditer(text) if match.group("segments") is not None)
+    return tuple(itertools.islice(jwts, _JWT_CHECKS_PER_LOGGED_HEADERS + 1))
+
+
+def _shows_litellm_credential(
+    text: str, master_key: str | None, *, verify_jwts: bool, jwt_tokens: tuple[str, ...]
+) -> bool:
+    if any(marker in text and pattern.search(text) is not None for marker, pattern in _litellm_credential_markers()):
+        return True
+    if master_key and master_key in text and _master_key_token(master_key).search(text) is not None:
+        return True
+    if not jwt_tokens:
+        return False
+    return not verify_jwts or any(_is_litellm_jwt(token, master_key) for token in jwt_tokens)
+
+
+def _holds_credential_marker(text: str, master_key: str | None) -> bool:
+    if "eyJ" in text or any(marker in text for marker, _ in _litellm_credential_markers()):
+        return True
+    return bool(master_key) and master_key in text
+
+
+def _basic_encoded_part(value: str) -> str:
+    parts: Final = value.split(None, 1)
+    return parts[1] if len(parts) == 2 and parts[0].lower() == "basic" else ""
+
+
+def _basic_credential(value: str) -> str:
+    encoded: Final = _basic_encoded_part(value)
+    if encoded == "":
+        return ""
+    try:
+        return base64.b64decode(encoded.strip(), validate=True).decode()
+    except ValueError:
+        return ""
+
+
+def _decoded_forms(value: str) -> tuple[str, ...]:
+    decoded: Final = unquote(value) if "%" in value else ""
+    return tuple(form for form in (decoded, _basic_credential(decoded or value)) if form != "")
+
+
+def _logs_as_litellm_credential(
+    value: str,
+    master_key: str | None,
+    *,
+    verify_jwts: bool,
+    over_budget: bool,
+    decodes: bool,
+    jwt_tokens: tuple[str, ...],
+) -> bool:
+    """Whether a logged header value holds what may be a LiteLLM credential, as sent, URL-decoded, or inside its Basic
+    credential: a token shaped like a virtual key or a gateway bearer, the master key, or a JWT the master key signed
+    or JWT auth may accept, found without a key table lookup. A value too long to scan cheaply, or past the request's
+    scan budget, counts as one when any credential marker appears in any of those forms at all, or, once the
+    request's logged values pass the scan budget in total, when it holds `%` or starts with the word Basic. Any
+    JWT-shaped token counts as one once the headers hold more than are checked. So decoding and pattern matching stop
+    at a fixed number of bytes per request, and the rest of the headers cost only a substring search."""
+    if over_budget or len(value) > _LOGGED_VALUE_SCAN_LIMIT:
+        if not decodes and ("%" in value or _basic_encoded_part(value) != ""):
+            return True
+        return any(_holds_credential_marker(form, master_key) for form in (value, *_decoded_forms(value)))
+    if _shows_litellm_credential(value, master_key, verify_jwts=verify_jwts, jwt_tokens=jwt_tokens):
+        return True
+    return any(
+        _shows_litellm_credential(form, master_key, verify_jwts=False, jwt_tokens=_jwt_tokens(form))
+        for form in _decoded_forms(value)
+    )
+
+
+def _masked_by_name(header: str, custom: str | None) -> bool:
+    return _is_credential_header(header) or matches_proxy_key_header(header, custom)
+
+
+def _skips_scan(header: str, value: str, custom: str | None) -> bool:
+    return _masked_by_name(header, custom) or len(value) > _LOGGED_VALUE_SCAN_LIMIT
+
+
+def _logged_value(
+    value: str,
+    master_key: str | None,
+    *,
+    verify_jwts: bool,
+    over_budget: bool,
+    decodes: bool,
+    jwt_tokens: tuple[str, ...],
+) -> str:
+    shows_credential: Final = _logs_as_litellm_credential(
+        value,
+        master_key,
+        verify_jwts=verify_jwts,
+        over_budget=over_budget,
+        decodes=decodes,
+        jwt_tokens=jwt_tokens,
+    )
+    return REDACTED_HEADER_VALUE if shows_credential else value
+
+
+def mask_credential_header_names(headers: Mapping[str, str]) -> Mapping[str, str]:
+    """`headers` with credential-named headers masked and every other value kept, for code that reads request
+    controls such as tags from the headers before `redact_credential_headers` builds the logged copy."""
+    custom: Final = configured_proxy_key_header()
+    return {
+        header: (
+            REDACTED_HEADER_VALUE
+            if _masked_by_name(header, custom)
+            else _without_subprotocol_api_keys(value)
+            if header.lower() == "sec-websocket-protocol"
+            else value
+        )
+        for header, value in headers.items()
+    }
+
+
 def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     """Return a copy of `headers` with credential-bearing values masked.
 
@@ -2631,16 +2817,40 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     The returned object is a plain dict; guardrail hooks stamp their own headers onto
     the stored copy and the logging callbacks JSON-serialize it.
     """
+    from litellm.proxy import proxy_server
+
     custom: Final = configured_proxy_key_header()
+    configured_master_key: Final = attribute_or_none(proxy_server, "master_key")
+    master_key: Final = configured_master_key if isinstance(configured_master_key, str) else None
+    entries: Final = tuple(
+        (header, _without_subprotocol_api_keys(value) if header.lower() == "sec-websocket-protocol" else value)
+        for header, value in headers.items()
+    )
+    scanned_through: Final = tuple(
+        itertools.accumulate(0 if _skips_scan(header, value, custom) else len(value) for header, value in entries)
+    )
+    decoded_through: Final = tuple(
+        itertools.accumulate(0 if _masked_by_name(header, custom) else len(value) for header, value in entries)
+    )
+    jwt_tokens: Final = tuple(
+        () if scanned > _LOGGED_HEADERS_SCAN_BUDGET or _skips_scan(header, value, custom) else _jwt_tokens(value)
+        for (header, value), scanned in zip(entries, scanned_through)
+    )
+    verify_jwts: Final = sum(map(len, jwt_tokens)) <= _JWT_CHECKS_PER_LOGGED_HEADERS
     return {
         header: (
             REDACTED_HEADER_VALUE
-            if _is_credential_header(header) or matches_proxy_key_header(header, custom)
-            else _without_subprotocol_api_keys(value)
-            if header.lower() == "sec-websocket-protocol"
-            else value
+            if _masked_by_name(header, custom)
+            else _logged_value(
+                value,
+                master_key,
+                verify_jwts=verify_jwts,
+                over_budget=scanned > _LOGGED_HEADERS_SCAN_BUDGET,
+                decodes=decoded <= _LOGGED_HEADERS_SCAN_BUDGET,
+                jwt_tokens=tokens,
+            )
         )
-        for header, value in headers.items()
+        for (header, value), scanned, decoded, tokens in zip(entries, scanned_through, decoded_through, jwt_tokens)
     }
 
 

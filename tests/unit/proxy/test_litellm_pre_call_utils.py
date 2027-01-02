@@ -10220,6 +10220,289 @@ def test_redact_credential_headers_classifies_each_header(header, expected_redac
     assert headers[header] == "secret-value"
 
 
+def _litellm_credential(kind: str, master_key: str) -> str:
+    from litellm.proxy.auth.auth_checks import LITELLM_SESSION_TOKEN_PREFIX
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_bearer_token
+    from litellm.proxy.mcp_server.outbound_credentials.session_token import SESSION_TOKEN_PREFIX
+
+    virtual_key: Final = "-".join(("sk", uuid.uuid4().hex))
+    if kind == "dashboard-session-token":
+        return encrypt_bearer_token(json.dumps({"user_id": uuid.uuid4().hex}), prefix=LITELLM_SESSION_TOKEN_PREFIX)
+    if kind == "mcp-session-token":
+        return SESSION_TOKEN_PREFIX + jwt.encode({"sub": uuid.uuid4().hex}, uuid.uuid4().hex, algorithm="HS256")
+    return {
+        "virtual-key": virtual_key,
+        "shortest-custom-virtual-key": "-".join(("sk", "team", uuid.uuid4().hex[:8])),
+        "dotted-custom-virtual-key": "-".join(("sk", f"team.alpha.{uuid.uuid4().hex[:8]}")),
+        "bearer-virtual-key": f"Bearer {virtual_key}",
+        "token-scheme-virtual-key": f"Token {virtual_key}",
+        "named-virtual-key": f"key={virtual_key}",
+        "quoted-virtual-key": f'"{virtual_key}"',
+        "listed-virtual-key": f"trace-1, {virtual_key}",
+        "colon-prefixed-virtual-key": f"id:{virtual_key}",
+        "path-virtual-key": f"/keys/{virtual_key}",
+        "query-virtual-key": f"https://callback.example.com/hook?{virtual_key}",
+        "dash-joined-virtual-key": f"trace-{virtual_key}",
+        "underscore-joined-virtual-key": f"token_{virtual_key}",
+        "url-encoded-virtual-key": f"Bearer%20{virtual_key}%22",
+        "basic-encoded-virtual-key": f"Basic {base64.b64encode(f'user:{virtual_key}'.encode()).decode()}",
+        "url-encoded-basic-virtual-key": f"Basic%20{base64.b64encode(f'user:{virtual_key}'.encode()).decode()}",
+        "lowercase-basic-virtual-key": f"basic {base64.b64encode(f'user:{virtual_key}'.encode()).decode()}",
+        "tab-separated-basic-virtual-key": f"Basic\t{base64.b64encode(f'user:{virtual_key}'.encode()).decode()}",
+        "master-key": master_key,
+        "listed-master-key": f"trace-1, {master_key}",
+        "master-signed-jwt": jwt.encode({"sub": uuid.uuid4().hex}, master_key, algorithm="HS256"),
+    }[kind]
+
+
+_LITELLM_CREDENTIAL_KINDS: Final = (
+    "virtual-key",
+    "shortest-custom-virtual-key",
+    "dotted-custom-virtual-key",
+    "bearer-virtual-key",
+    "token-scheme-virtual-key",
+    "named-virtual-key",
+    "quoted-virtual-key",
+    "listed-virtual-key",
+    "colon-prefixed-virtual-key",
+    "path-virtual-key",
+    "query-virtual-key",
+    "dash-joined-virtual-key",
+    "underscore-joined-virtual-key",
+    "url-encoded-virtual-key",
+    "basic-encoded-virtual-key",
+    "url-encoded-basic-virtual-key",
+    "lowercase-basic-virtual-key",
+    "tab-separated-basic-virtual-key",
+    "master-key",
+    "listed-master-key",
+    "master-signed-jwt",
+    "dashboard-session-token",
+    "mcp-session-token",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", _LITELLM_CREDENTIAL_KINDS)
+@pytest.mark.parametrize(
+    "path, metadata_variable_name",
+    [
+        ("/v1/messages", "litellm_metadata"),
+        ("/v1/chat/completions", "metadata"),
+    ],
+)
+async def test_a_litellm_credential_under_any_header_name_is_masked_in_the_logged_headers(
+    kind: str, path: str, metadata_variable_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    master_key: Final = uuid.uuid4().hex + uuid.uuid4().hex
+    monkeypatch.setattr(proxy_server, "master_key", master_key)
+    sent: Final = _litellm_credential(kind, master_key)
+    request_mock: Final = _make_request_mock(
+        path,
+        {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {'-'.join(('sk', uuid.uuid4().hex))}",
+            "User-Agent": "OpenAI/Python 2.8.0",
+            "x-provider-control": sent,
+            "x-request-label": "kept-label",
+        },
+    )
+
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]},
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={"forward_client_headers_to_llm_api": True},
+        version="test-version",
+    )
+
+    logged: Final = updated["proxy_server_request"]["headers"]
+    assert logged["x-provider-control"] == "***REDACTED***"
+    assert logged["x-request-label"] == "kept-label"
+    assert logged["User-Agent"] == "OpenAI/Python 2.8.0"
+    assert sent not in json.dumps(updated["proxy_server_request"], default=repr)
+    for header_dict in _all_header_dicts(updated, metadata_variable_name):
+        assert sent not in json.dumps(header_dict)
+    assert updated["headers"]["x-provider-control"] == sent
+
+
+@pytest.mark.parametrize("jwt_auth", [True, False], ids=["jwt-auth-on", "jwt-auth-off"])
+def test_an_outside_jwt_in_a_logged_header_is_masked_only_while_jwt_auth_may_accept_it(
+    jwt_auth: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    monkeypatch.delenv("JWT_ISSUER", raising=False)
+    monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_jwt_auth": jwt_auth})
+    identity_token: Final = jwt.encode(
+        {"iss": "https://idp.example.com", "sub": uuid.uuid4().hex}, uuid.uuid4().hex, algorithm="HS256"
+    )
+    plain: Final = {
+        "User-Agent": "OpenAI/Python 2.33.0",
+        "x-sdk-version": "2.33.0",
+        "x-note": "eyes.and.ears",
+        "x-file": "heyJude.mp3.bak",
+        "x-files": " ".join(["heyJude.mp3.bak"] * 10),
+        "x-task": "risk-score",
+        "Accept-Language": "sk-SK,sk;q=0.9,en;q=0.8",
+        "x-cost-center": "sk-learn-team",
+        "x-trace": "eyJunk.part.two",
+        "x-auth-hint": "Basic not-base64!",
+        "x-title": "Basic Café Assistant",
+        "x-encoded-auth-hint": "Basic%20" + base64.b64encode(b"team:plain-words").decode(),
+    }
+
+    redacted: Final = redact_credential_headers({"x-id-token": f"Bearer {identity_token}", **plain})
+
+    assert redacted["x-id-token"] == ("***REDACTED***" if jwt_auth else f"Bearer {identity_token}")
+    assert {name: redacted[name] for name in plain} == plain
+
+
+def test_a_short_master_key_is_masked_only_as_a_whole_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    monkeypatch.setattr(proxy_server, "master_key", "admin")
+
+    redacted: Final = redact_credential_headers({"x-user-role": "admin", "x-team": "platform-admins"})
+
+    assert redacted == {"x-user-role": "***REDACTED***", "x-team": "platform-admins"}
+
+
+def test_jwts_in_headers_masked_by_name_leave_the_check_budget_for_the_rest(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
+    outside_token: Final = jwt.encode({"sub": uuid.uuid4().hex}, uuid.uuid4().hex, algorithm="HS256")
+    session_cookie: Final = "; ".join(
+        f"s{index}={jwt.encode({'sub': uuid.uuid4().hex}, uuid.uuid4().hex, algorithm='HS256')}" for index in range(12)
+    )
+
+    redacted: Final = redact_credential_headers({"Cookie": session_cookie, "x-id-token": outside_token})
+
+    assert redacted == {"Cookie": "***REDACTED***", "x-id-token": outside_token}
+
+
+def test_a_logged_value_too_long_to_scan_is_masked_only_when_it_holds_a_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
+    outside_tokens: Final = {
+        f"x-id-token-{index}": jwt.encode({"sub": uuid.uuid4().hex}, uuid.uuid4().hex, algorithm="HS256")
+        for index in range(20)
+    }
+
+    key_inside_oversized: Final = "a" * 100_000 + " " + "-".join(("sk", uuid.uuid4().hex))
+    basic_key: Final = "-".join(("sk", uuid.uuid4().hex))
+    encoded_key_inside_long: Final = "a" * 9000 + "%20" + "".join(
+        f"%{byte:02X}" for byte in "-".join(("sk", uuid.uuid4().hex)).encode()
+    )
+    long_values: Final = {
+        "x-big": "a" * 100_000,
+        "x-big-with-key": key_inside_oversized,
+        "x-long-with-encoded-key": encoded_key_inside_long,
+        "x-long-encoded-plain": "a" * 9000 + "%20done",
+        "x-long-basic-with-key": "Basic " + base64.b64encode(f"user:{'a' * 7000} {basic_key}".encode()).decode(),
+        "x-long-basic-plain": "Basic " + base64.b64encode(f"team:{'a' * 7000}".encode()).decode(),
+        "x-plain": "kept",
+    }
+    oversized: Final = {name: redact_credential_headers({name: value})[name] for name, value in long_values.items()}
+    many_jwts: Final = redact_credential_headers(outside_tokens)
+
+    assert oversized == {
+        "x-big": "a" * 100_000,
+        "x-big-with-key": "***REDACTED***",
+        "x-long-with-encoded-key": "***REDACTED***",
+        "x-long-encoded-plain": "a" * 9000 + "%20done",
+        "x-long-basic-with-key": "***REDACTED***",
+        "x-long-basic-plain": long_values["x-long-basic-plain"],
+        "x-plain": "kept",
+    }
+    assert set(many_jwts.values()) == {"***REDACTED***"}
+
+
+def test_logged_values_past_the_request_scan_budget_are_masked_only_when_they_hold_a_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
+    large_plain_values: Final = {f"x-note-{index}": "a" * 8000 for index in range(9)}
+    late_key: Final = "trace-" + "-".join(("sk", uuid.uuid4().hex))
+    late_basic: Final = "Basic " + base64.b64encode(f"user:{late_key}".encode()).decode()
+    late_encoded: Final = "".join(f"%{byte:02X}" for byte in late_key.encode())
+
+    redacted: Final = redact_credential_headers(
+        {
+            "x-first": "kept",
+            **large_plain_values,
+            "x-litellm-disable-callbacks": "langfuse",
+            "x-late-key": late_key,
+            "x-late-basic": late_basic,
+            "x-late-encoded": late_encoded,
+        }
+    )
+
+    assert redacted["x-first"] == "kept"
+    assert redacted["x-note-8"] == "a" * 8000
+    assert redacted["x-litellm-disable-callbacks"] == "langfuse"
+    assert redacted["x-late-key"] == "***REDACTED***"
+    assert redacted["x-late-basic"] == "***REDACTED***"
+    assert redacted["x-late-encoded"] == "***REDACTED***"
+
+
+def test_percent_encoded_and_basic_values_past_the_request_scan_budget_are_masked_without_decoding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
+    large_plain_values: Final = {f"x-note-{index}": "a" * 8000 for index in range(20)}
+
+    redacted: Final = redact_credential_headers(
+        {
+            **large_plain_values,
+            "x-litellm-disable-callbacks": "langfuse",
+            "x-progress": "100% done",
+            "x-auth-hint": "Basic " + base64.b64encode(b"team:plain-words").decode(),
+        }
+    )
+
+    assert redacted["x-note-19"] == "a" * 8000
+    assert redacted["x-litellm-disable-callbacks"] == "langfuse"
+    assert redacted["x-progress"] == "***REDACTED***"
+    assert redacted["x-auth-hint"] == "***REDACTED***"
+
+
+@pytest.mark.parametrize("past_budget, expected", [(0, "decoded and kept"), (1, "masked")])
+def test_a_long_percent_value_is_decoded_up_to_64_kb_of_headers_and_masked_past_it(
+    past_budget: int, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
+    long_percent_value: Final = "a" * 8995 + "%20done"
+    padding: Final = "a" * (65_536 - len(long_percent_value) + past_budget)
+
+    redacted: Final = redact_credential_headers({"x-pad": padding, "x-long": long_percent_value})
+
+    assert redacted["x-pad"] == padding
+    assert redacted["x-long"] == (long_percent_value if expected == "decoded and kept" else "***REDACTED***")
+
+
 @pytest.mark.parametrize(
     "protocols, expected",
     [
