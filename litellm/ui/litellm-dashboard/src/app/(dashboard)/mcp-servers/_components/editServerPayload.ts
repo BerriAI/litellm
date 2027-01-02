@@ -17,6 +17,19 @@ import {
 import { AUTH_TYPES_REQUIRING_CREDENTIALS, reduceStaticHeaders } from "./createServerPayload";
 import { TOOL_DISPLAY_NAME_PATTERN, normalizeEnvVars } from "./utils";
 
+const AUTH_TYPES_SHARING_TOKEN_EXCHANGE_COLUMNS: readonly string[] = [
+  AUTH_TYPE.OAUTH2_TOKEN_EXCHANGE,
+  AUTH_TYPE.OAUTH2_ID_JAG,
+];
+
+const sharedTokenExchangeColumns = (authType: string | null | undefined): boolean =>
+  AUTH_TYPES_SHARING_TOKEN_EXCHANGE_COLUMNS.includes(authType ?? "");
+
+const switchesBetweenTokenExchangeColumnSharers = (
+  saved: string | null | undefined,
+  submitted: string | null | undefined,
+): boolean => sharedTokenExchangeColumns(saved) && sharedTokenExchangeColumns(submitted) && saved !== submitted;
+
 export type MCPAccessGroupValue = string | { readonly name?: string };
 
 export interface EditServerFormValues {
@@ -376,9 +389,15 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
     ...(mcpServer.auth_type === AUTH_TYPE.OAUTH2 && restValues.auth_type !== AUTH_TYPE.OAUTH2
       ? { issuer: null, ...unmountedOauth2Endpoints(restValues.auth_type), registration_url: null }
       : {}),
+    ...(sharedTokenExchangeColumns(mcpServer.auth_type) && !sharedTokenExchangeColumns(restValues.auth_type)
+      ? { token_exchange_endpoint: null, audience: null, subject_token_type: null }
+      : {}),
+    ...(switchesBetweenTokenExchangeColumnSharers(mcpServer.auth_type, restValues.auth_type)
+      ? { preserve_explicit_oauth_settings: true }
+      : {}),
     ...(mcpServer.auth_type === AUTH_TYPE.OAUTH2_TOKEN_EXCHANGE &&
     restValues.auth_type !== AUTH_TYPE.OAUTH2_TOKEN_EXCHANGE
-      ? { token_exchange_endpoint: null, audience: null, subject_token_type: null, token_exchange_profile: null }
+      ? { token_exchange_profile: null }
       : {}),
     server_id: mcpServer.server_id,
     mcp_info: {
