@@ -65,7 +65,7 @@ from litellm.proxy.auth.auth_checks import (
     resolve_and_validate_end_user_id,
 )
 from litellm.proxy.auth.auth_object_prefetch import prefetch_identity_keys
-from litellm.proxy.auth.auth_utils import refusals_fail_authentication
+from litellm.proxy.auth.auth_utils import refusals_fail_authentication, refusals_name_caller
 from litellm.proxy.auth.host.facts import (
     AliasMissing,
     EndUserRow,
@@ -86,6 +86,7 @@ from litellm.proxy.auth.resolvers.grants import (
     GrantResolver,
     LookupDegraded,
     ResolvedGrants,
+    UserDeactivated,
     UserGone,
     UserLookup,
     raise_public,
@@ -200,6 +201,25 @@ _PER_MODEL_END_USER_LIMITS: Final = frozenset({"end_user_model_tpm_limit", "end_
 
 def _attributes(team: LiteLLM_TeamTableCachedObj) -> Mapping[str, object]:
     return vars(team)
+
+
+def _with_rows(
+    key: UserAPIKeyAuth,
+    user: LiteLLM_UserTable,
+    team: LiteLLM_TeamTable | None,
+    membership: LiteLLM_TeamMembership | None,
+) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth.model_validate(
+        MappingProxyType(
+            {
+                **key.model_dump(exclude_none=True),
+                **team_grants(team, membership, user.user_id),
+                "user_role": get_user_role(user),
+                "user_email": user.user_email,
+                "models": () if team is not None else user_models(user),
+            }
+        )
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,17 +380,7 @@ class PythonAuthHost:
         )
         match outcome:
             case ResolvedGrants(user_object=LiteLLM_UserTable() as user, team_object=team, team_membership=membership):
-                return UserAPIKeyAuth.model_validate(
-                    MappingProxyType(
-                        {
-                            **key.model_dump(exclude_none=True),
-                            **team_grants(team, membership, user.user_id),
-                            "user_role": get_user_role(user),
-                            "user_email": user.user_email,
-                            "models": () if team is not None else user_models(user),
-                        }
-                    )
-                )
+                return _with_rows(key, user, team, membership)
             case ResolvedGrants():
                 return key
             case LookupDegraded(error=error):
@@ -378,6 +388,10 @@ class PythonAuthHost:
                 return key
             case UserGone():
                 with refusals_fail_authentication():
+                    raise_public(outcome)
+            case UserDeactivated(user=user, team=team):
+                caller: Final = _with_rows(key, user, team, None).model_copy(update={"via_virtual_key": True})
+                with refusals_fail_authentication(), refusals_name_caller(caller):
                     raise_public(outcome)
             case _:
                 raise_public(outcome)

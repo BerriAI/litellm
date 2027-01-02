@@ -41,6 +41,7 @@ from starlette.datastructures import UploadFile
 
 import litellm
 import litellm.proxy.proxy_server
+from litellm.proxy.auth.auth_utils import is_authentication_failure
 from litellm.integrations.custom_logger import CustomLogger
 from litellm._internal_context import current_request_parent_otel_span
 from litellm.proxy import utils as proxy_utils
@@ -8733,7 +8734,16 @@ def _session_user_row(*, teams=(SESSION_TEAM_ID,), role=LitellmUserRoles.INTERNA
 
 
 async def _authenticate_session_token_against_db(
-    cli_token, *, user_row=None, team_row=None, membership_row=None, user_error=None, team_error=None
+    cli_token,
+    *,
+    user_row=None,
+    team_row=None,
+    membership_row=None,
+    user_error=None,
+    team_error=None,
+    membership_error: Exception | None = None,
+    route: str = "/chat/completions",
+    failure_hook: AsyncMock | None = None,
 ):
     """Drive the real builder for a session token with the DB row readers replaced by the given rows or
     errors. Returns the token the builder admits; a denial surfaces as the exception the builder raises."""
@@ -8742,8 +8752,12 @@ async def _authenticate_session_token_against_db(
     from starlette.datastructures import URL
 
     attrs = _proxy_attrs_for_db_lookup()
+    if failure_hook is not None:
+        attrs["proxy_logging_obj"].post_call_failure_hook = failure_hook
     memberships: Final = FakeTeamMembershipStore(
-        rows={}
+        rows={(SESSION_USER_ID, SESSION_TEAM_ID): membership_error}
+        if membership_error is not None
+        else {}
         if membership_row is None
         else {(membership_row.user_id, membership_row.team_id): membership_row.model_dump()}
     )
@@ -8753,7 +8767,7 @@ async def _authenticate_session_token_against_db(
         for k, v in attrs.items():
             setattr(_proxy_server_mod, k, v)
         request = Request(scope={"type": "http"})
-        request._url = URL(url="/chat/completions")
+        request._url = URL(url=route)
         with (
             patch(  # test-quality-ok: the builder reads its DB row loaders off module globals
                 "litellm.proxy.auth.host.python.get_user_object",
@@ -8857,6 +8871,123 @@ async def test_session_token_is_refused_once_the_user_is_deleted(monkeypatch):
 
     assert exc_info.value.code == str(status.HTTP_401_UNAUTHORIZED)
     assert exc_info.value.type == ProxyErrorTypes.auth_error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/chat/completions", "/user/update", "/scim/v2/Users/member-1"])
+@pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.PROXY_ADMIN])
+async def test_session_token_is_refused_once_the_user_is_scim_deactivated(
+    monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles, route: str
+) -> None:
+    cli_token: Final = _mint_session_token(monkeypatch, role=role)
+    deactivated_row: Final = _session_user_row(role=role).model_copy(update={"metadata": {"scim_active": False}})
+
+    with pytest.raises(ProxyException, match="deactivated via SCIM") as exc_info:
+        await _authenticate_session_token_against_db(
+            cli_token,
+            user_row=deactivated_row,
+            team_row=LiteLLM_TeamTableCachedObj(team_id=SESSION_TEAM_ID),
+            route=route,
+        )
+
+    assert exc_info.value.code == str(status.HTTP_401_UNAUTHORIZED)
+    assert exc_info.value.type == ProxyErrorTypes.auth_error
+    assert exc_info.value.param is None
+    assert is_authentication_failure(exc_info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.PROXY_ADMIN])
+async def test_a_refused_scim_deactivated_session_token_still_names_its_caller_in_logs_and_callbacks(
+    monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles
+) -> None:
+    from litellm.proxy.request_auth_context import RequestAuthSlot, capture_request_auth
+
+    cli_token: Final = _mint_session_token(monkeypatch, role=role)
+    deactivated_row: Final = _session_user_row(role=role).model_copy(
+        update={"metadata": {"scim_active": False}, "user_email": "current@example.com"}
+    )
+    team_metadata: Final = {
+        "cost_center": "cc-1",
+        "logging": [{"callback_name": "langfuse", "callback_vars": {"turn_off_message_logging": True}}],
+    }
+    hook: Final = AsyncMock(return_value=None)
+    slot: Final = RequestAuthSlot()
+
+    with capture_request_auth(slot), pytest.raises(ProxyException, match="deactivated via SCIM"):
+        await _authenticate_session_token_against_db(
+            cli_token,
+            user_row=deactivated_row,
+            team_row=LiteLLM_TeamTableCachedObj(
+                team_id=SESSION_TEAM_ID, team_alias="current-alias", metadata=team_metadata
+            ),
+            failure_hook=hook,
+        )
+
+    hook.assert_awaited_once()
+    for caller in (slot.auth, hook.await_args.kwargs["user_api_key_dict"]):
+        assert (caller.user_id, caller.user_email, caller.user_role) == (SESSION_USER_ID, "current@example.com", role)
+        assert (caller.team_id, caller.team_alias) == (SESSION_TEAM_ID, "current-alias")
+        assert caller.team_metadata == team_metadata
+
+
+@pytest.mark.asyncio
+async def test_a_scim_deactivated_session_token_is_refused_by_name_when_its_team_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cli_token: Final = _mint_session_token(monkeypatch, role=LitellmUserRoles.PROXY_ADMIN)
+    hook: Final = AsyncMock(return_value=None)
+
+    with pytest.raises(ProxyException, match="deactivated via SCIM") as exc_info:
+        await _authenticate_session_token_against_db(
+            cli_token,
+            user_row=_session_user_row(role=LitellmUserRoles.PROXY_ADMIN).model_copy(
+                update={"metadata": {"scim_active": False}}
+            ),
+            team_error=httpx.ConnectError("All connection attempts failed"),
+            failure_hook=hook,
+        )
+
+    assert exc_info.value.code == str(status.HTTP_401_UNAUTHORIZED)
+    caller: Final = hook.await_args.kwargs["user_api_key_dict"]
+    assert (caller.user_id, caller.team_id) == (SESSION_USER_ID, SESSION_TEAM_ID)
+
+
+@pytest.mark.asyncio
+async def test_session_token_of_a_scim_deactivated_admin_is_refused_when_the_membership_read_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cli_token: Final = _mint_session_token(monkeypatch, role=LitellmUserRoles.PROXY_ADMIN)
+    deactivated_row: Final = _session_user_row(role=LitellmUserRoles.PROXY_ADMIN).model_copy(
+        update={"metadata": {"scim_active": False}}
+    )
+
+    with pytest.raises(ProxyException, match="deactivated via SCIM") as exc_info:
+        await _authenticate_session_token_against_db(
+            cli_token,
+            user_row=deactivated_row,
+            team_row=LiteLLM_TeamTableCachedObj(team_id=SESSION_TEAM_ID),
+            membership_error=httpx.ConnectError("All connection attempts failed"),
+        )
+
+    assert exc_info.value.code == str(status.HTTP_401_UNAUTHORIZED)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scim_active", [True, None])
+async def test_session_token_of_a_scim_active_user_still_authenticates(
+    monkeypatch: pytest.MonkeyPatch, scim_active: bool | None
+) -> None:
+    cli_token: Final = _mint_session_token(monkeypatch)
+    metadata: Final[dict[str, bool]] = {} if scim_active is None else {"scim_active": scim_active}
+
+    token: Final = await _authenticate_session_token_against_db(
+        cli_token,
+        user_row=_session_user_row().model_copy(update={"metadata": metadata}),
+        team_row=LiteLLM_TeamTableCachedObj(team_id=SESSION_TEAM_ID),
+    )
+
+    assert token.user_id == SESSION_USER_ID
 
 
 @pytest.mark.asyncio

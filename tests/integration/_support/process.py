@@ -815,6 +815,10 @@ def worker_configuration(config: Path, directory: Path, inherited: Mapping[str, 
     return destination
 
 
+def proxy_salt_key(source: Mapping[str, str] = os.environ) -> str:
+    return source.get("LITELLM_SALT_KEY", "sk-integration-salt")
+
+
 def _proxy_environment(
     gateway: Gateway,
     overrides: Mapping[str, str],
@@ -839,11 +843,7 @@ def _proxy_environment(
         {
             **{name: value for name, value in inherited.items() if name not in removed},
             "LITELLM_MASTER_KEY": gateway.key,
-            **(
-                {}
-                if "LITELLM_SALT_KEY" in removed
-                else {"LITELLM_SALT_KEY": source.get("LITELLM_SALT_KEY", "sk-integration-salt")}
-            ),
+            **({} if "LITELLM_SALT_KEY" in removed else {"LITELLM_SALT_KEY": proxy_salt_key(source)}),
             "STORE_MODEL_IN_DB": "True",
             "PYTHON_DOTENV_DISABLED": "1",
             **overrides,

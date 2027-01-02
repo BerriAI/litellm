@@ -33,6 +33,7 @@ from litellm.proxy.auth.auth_checks import (
     get_team_object,
     get_user_object,
 )
+from litellm.proxy.auth.host.facts import deactivated
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 
@@ -112,6 +113,12 @@ class UserGone:
 
 
 @dataclass(frozen=True, slots=True)
+class UserDeactivated:
+    user: LiteLLM_UserTable
+    team: LiteLLM_TeamTableCachedObj | None
+
+
+@dataclass(frozen=True, slots=True)
 class TeamGone:
     team_id: str
 
@@ -130,7 +137,7 @@ class LookupDegraded:
     error: Exception
 
 
-GrantDenial: TypeAlias = UserGone | TeamGone | NotAMember
+GrantDenial: TypeAlias = UserGone | UserDeactivated | TeamGone | NotAMember
 GrantOutcome: TypeAlias = ResolvedGrants | GrantDenial | LookupDegraded
 
 
@@ -198,6 +205,16 @@ def raise_public(denial: GrantDenial) -> NoReturn:
                 param="user_id",
                 code=status.HTTP_401_UNAUTHORIZED,
             )
+        case UserDeactivated(user=user):
+            raise ProxyException(
+                message=(
+                    f"Authentication Error, User={user.user_id} has been deactivated via SCIM. "
+                    "Keys owned by this user cannot be used."
+                ),
+                type=ProxyErrorTypes.auth_error,
+                param=None,
+                code=status.HTTP_401_UNAUTHORIZED,
+            )
         case TeamGone(team_id=team_id):
             raise TeamNotFoundError(team_id=team_id)
         case NotAMember(team_id=team_id):
@@ -207,6 +224,17 @@ def raise_public(denial: GrantDenial) -> NoReturn:
             )
         case _:
             assert_never(denial)
+
+
+def _effective_user_id(lookup: UserLookup, user_object: LiteLLM_UserTable | None) -> str | None:
+    effective_user_id: Final = canonical_user_id(lookup.user_id, user_object)
+    if effective_user_id != lookup.user_id:
+        verbose_proxy_logger.debug(
+            "Auth: rebinding user_id %r -> DB user_id %r (email/sso match)",
+            lookup.user_id,
+            effective_user_id,
+        )
+    return effective_user_id
 
 
 class GrantResolver:
@@ -242,25 +270,19 @@ class GrantResolver:
         self, lookup: UserLookup, team_id: str | None
     ) -> tuple[LiteLLM_UserTable | None, LiteLLM_TeamMembership | None, str | None]:
         user_object: Final = await self._user(lookup) if lookup.user_id else None
-        effective_user_id: Final = canonical_user_id(lookup.user_id, user_object)
-        if effective_user_id != lookup.user_id:
-            verbose_proxy_logger.debug(
-                "Auth: rebinding user_id %r -> DB user_id %r (email/sso match)",
-                lookup.user_id,
-                effective_user_id,
-            )
-        membership: Final = (
-            await self._membership(user_id=effective_user_id, team_id=team_id)
-            if effective_user_id and team_id
-            else None
-        )
+        effective_user_id: Final = _effective_user_id(lookup, user_object)
+        membership: Final = await self._membership(user_id=effective_user_id, team_id=team_id)
         return user_object, membership, effective_user_id
 
     async def resolve(self, lookup: UserLookup, team_id: str | None) -> GrantOutcome:
         if lookup.user_id is not None:
             forget_missing_user(lookup.user_id)
         try:
-            user_object, membership, effective_user_id = await self.resolve_identity(lookup, team_id)
+            user_object: Final = await self._user(lookup) if lookup.user_id else None
+            if user_object is not None and deactivated(user_object):
+                return UserDeactivated(user=user_object, team=await self._team_or_none(team_id))
+            effective_user_id: Final = _effective_user_id(lookup, user_object)
+            membership: Final = await self._membership(user_id=effective_user_id, team_id=team_id)
         except UserNotFoundError:
             return UserGone(user_id=lookup.user_id or "")
         except Exception as error:
@@ -269,8 +291,14 @@ class GrantResolver:
             return ResolvedGrants(user_object, None, membership, effective_user_id)
         if user_object is not None and team_id not in user_object.teams:
             return NotAMember(user_id=user_object.user_id, team_id=team_id)
+        team_object: Final = await self._team(team_id)
+        if isinstance(team_object, TeamGone | LookupDegraded):
+            return team_object
+        return ResolvedGrants(user_object, team_object, membership, effective_user_id)
+
+    async def _team(self, team_id: str) -> LiteLLM_TeamTableCachedObj | TeamGone | LookupDegraded:
         try:
-            team_object: Final = await self._load_team(
+            return await self._load_team(
                 team_id=team_id,
                 prisma_client=self._prisma,
                 user_api_key_cache=self._cache,
@@ -281,7 +309,15 @@ class GrantResolver:
             return TeamGone(team_id=team_id)
         except Exception as error:
             return LookupDegraded(error=error)
-        return ResolvedGrants(user_object, team_object, membership, effective_user_id)
+
+    async def _team_or_none(self, team_id: str | None) -> LiteLLM_TeamTableCachedObj | None:
+        if team_id is None:
+            return None
+        team_object: Final = await self._team(team_id)
+        if isinstance(team_object, TeamGone | LookupDegraded):
+            verbose_proxy_logger.debug("No team row for a refused deactivated user: %r", team_object)
+            return None
+        return team_object
 
     async def _user(self, lookup: UserLookup) -> LiteLLM_UserTable | None:
         return await self._load_user(
@@ -296,7 +332,9 @@ class GrantResolver:
             email_verified=lookup.email_verified,
         )
 
-    async def _membership(self, user_id: str, team_id: str) -> LiteLLM_TeamMembership | None:
+    async def _membership(self, user_id: str | None, team_id: str | None) -> LiteLLM_TeamMembership | None:
+        if not user_id or not team_id:
+            return None
         return await self._load_membership(
             user_id=user_id,
             team_id=team_id,

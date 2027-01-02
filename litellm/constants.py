@@ -1949,6 +1949,7 @@ INVALID_API_KEY_ERROR_MESSAGE: Final = "Authentication Error, Invalid API key pr
 # be used to classify.
 INVALID_VIRTUAL_KEY_ERROR_MARKER: Final = "_litellm_invalid_virtual_key_error"
 AUTHENTICATION_FAILURE_MARKER: Final = "_litellm_authentication_failure"
+REFUSED_CALLER_MARKER: Final = "_litellm_refused_caller"
 
 # Python garbage collection threshold configuration
 # Format: "gen0,gen1,gen2" e.g., "1000,50,50"
