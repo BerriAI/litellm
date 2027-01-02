@@ -7598,6 +7598,226 @@ async def test_chat_file_references_use_managed_file_access(
         assert denied.value.status_code == 403
 
 
+_OWNER_PDF_ID: Final = (
+    base64.urlsafe_b64encode(
+        b"litellm_proxy:application/pdf;unified_id,owner-pdf;target_model_names,gpt-model;"
+        b"llm_output_file_id,file-owner-pdf;llm_output_file_model_id,model-a"
+    )
+    .decode()
+    .rstrip("=")
+)
+
+
+def _generate_content_request(file_ref: str) -> dict[str, object]:
+    return {
+        "model": "gpt-model",
+        "contents": [
+            {"role": "user", "parts": [{"text": "Summarize."}, {"fileData": {"mimeType": "application/pdf", "fileUri": file_ref}}]}
+        ],
+    }
+
+
+def _interaction_request(input_value: object) -> dict[str, object]:
+    return {"model": "gpt-model", "custom_llm_provider": "gemini", "input": input_value}
+
+
+def _messages_request(content: list[object]) -> dict[str, object]:
+    return {"model": "gemini-model", "max_tokens": 64, "messages": [{"role": "user", "content": content}]}
+
+
+_FILE_REFERENCE_REQUESTS: Final[Mapping[str, tuple[str, Callable[[str], dict[str, object]]]]] = MappingProxyType(
+    {
+        "generate-content": ("agenerate_content", _generate_content_request),
+        "stream-generate-content-snake-case": (
+            "agenerate_content_stream",
+            lambda ref: {
+                "model": "gpt-model",
+                "contents": {"parts": [{"file_data": {"mime_type": "application/pdf", "file_uri": ref}}]},
+            },
+        ),
+        "generate-content-function-response": (
+            "agenerate_content",
+            lambda ref: {
+                "model": "gpt-model",
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "functionResponse": {
+                                    "name": "read",
+                                    "response": {},
+                                    "parts": [{"fileData": {"mimeType": "image/png", "fileUri": ref}}],
+                                }
+                            }
+                        ],
+                    }
+                ],
+            },
+        ),
+        "generate-content-system-instruction": (
+            "agenerate_content",
+            lambda ref: {
+                "model": "gemini-model",
+                "systemInstruction": {"parts": [{"fileData": {"mimeType": "application/pdf", "fileUri": ref}}]},
+                "contents": [{"role": "user", "parts": [{"text": "Summarize."}]}],
+            },
+        ),
+        "interaction-input-file": (
+            "acreate_interaction",
+            lambda ref: _interaction_request([{"type": "text", "text": "Summarize."}, {"type": "input_file", "file_id": ref}]),
+        ),
+        "interaction-turn-document-uri": (
+            "acreate_interaction",
+            lambda ref: _interaction_request(
+                [{"role": "user", "content": [{"type": "document", "uri": ref, "mime_type": "application/pdf"}]}]
+            ),
+        ),
+        "interaction-function-result-image-uri": (
+            "acreate_interaction",
+            lambda ref: _interaction_request(
+                [
+                    {
+                        "type": "function_result",
+                        "call_id": "call_1",
+                        "name": "read",
+                        "result": {"items": [{"type": "image", "uri": ref, "mime_type": "image/png"}]},
+                    }
+                ]
+            ),
+        ),
+        "interaction-single-input-file-url": (
+            "acreate_interaction",
+            lambda ref: _interaction_request({"type": "input_file", "file_url": ref}),
+        ),
+        "responses-input-file-url": (
+            "aresponses",
+            lambda ref: {
+                "model": "gpt-model",
+                "input": [{"role": "user", "content": [{"type": "input_file", "file_url": ref}]}],
+            },
+        ),
+        "messages-document-url": (
+            "anthropic_messages",
+            lambda ref: _messages_request([{"type": "document", "source": {"type": "url", "url": ref}}]),
+        ),
+        "messages-tool-result-image-url": (
+            "anthropic_messages",
+            lambda ref: _messages_request(
+                [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": [{"type": "image", "source": {"type": "url", "url": ref}}],
+                    }
+                ]
+            ),
+        ),
+    }
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", tuple(_FILE_REFERENCE_REQUESTS))
+@pytest.mark.parametrize(
+    "file_ref",
+    [_OWNER_PDF_ID, "https://generativelanguage.googleapis.com/v1beta/files/batch-out1"],
+    ids=["managed-id", "gemini-files-uri"],
+)
+@pytest.mark.parametrize("has_access", [True, False], ids=["owner", "different-key"])
+async def test_non_chat_routes_check_managed_file_access_like_chat(shape: str, file_ref: str, has_access: bool) -> None:
+    managed_files, _ = _managed_files_with_fake_prisma(
+        _managed_file_row(_OWNER_PDF_ID, "file-owner-pdf", "owner"), _gemini_batch_output_row()
+    )
+    caller: Final = (
+        UserAPIKeyAuth(user_id="owner", team_id="team-owner")
+        if has_access
+        else UserAPIKeyAuth(user_id="other", team_id="team-other")
+    )
+    call_type, build_request = _FILE_REFERENCE_REQUESTS[shape]
+    request: Final = build_request(file_ref)
+
+    if has_access:
+        assert await managed_files.async_pre_call_hook(caller, DualCache(), request, call_type) == request
+        return
+    with pytest.raises(HTTPException) as denied:
+        await managed_files.async_pre_call_hook(caller, DualCache(), request, call_type)
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "request_body"),
+    [
+        (
+            "agenerate_content",
+            {
+                "model": "gpt-model",
+                "contents": [
+                    {"role": "user", "parts": [{"text": "Hi"}, {"inlineData": {"mimeType": "image/png", "data": "AAAA"}}]}
+                ],
+            },
+        ),
+        ("acreate_interaction", _interaction_request("Hi")),
+        (
+            "acreate_interaction",
+            _interaction_request(
+                [
+                    {
+                        "type": "function_result",
+                        "call_id": "call_1",
+                        "name": "lookup",
+                        "result": {"file_id": _OWNER_PDF_ID, "details": {"uri": _OWNER_PDF_ID}},
+                    }
+                ]
+            ),
+        ),
+        (
+            "anthropic_messages",
+            _messages_request(
+                [
+                    {"type": "text", "text": "Hi"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+                    {"type": "image", "source": {"type": "url", "url": "https://example.com/cat.png"}},
+                ]
+            ),
+        ),
+    ],
+    ids=["generate-content", "interaction", "interaction-tool-result-data", "messages"],
+)
+async def test_non_chat_routes_pass_a_request_that_names_no_managed_file(
+    call_type: str, request_body: dict[str, object]
+) -> None:
+    managed_files, _ = _managed_files_with_fake_prisma(_managed_file_row(_OWNER_PDF_ID, "file-owner-pdf", "owner"))
+    stranger: Final = UserAPIKeyAuth(user_id="other", team_id="team-other")
+
+    assert await managed_files.async_pre_call_hook(stranger, DualCache(), request_body, call_type) == request_body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_access", [True, False], ids=["owner", "different-key"])
+async def test_interactions_check_a_gemini_file_link_in_an_input_image_part(has_access: bool) -> None:
+    managed_files, _ = _managed_files_with_fake_prisma(_gemini_batch_output_row())
+    caller: Final = (
+        UserAPIKeyAuth(user_id="owner", team_id="team-owner")
+        if has_access
+        else UserAPIKeyAuth(user_id="other", team_id="team-other")
+    )
+    request: Final = _interaction_request(
+        [
+            {"type": "text", "text": "Describe it."},
+            {"type": "input_image", "image_url": "https://generativelanguage.googleapis.com/v1beta/files/batch-out1"},
+        ]
+    )
+
+    if has_access:
+        assert await managed_files.async_pre_call_hook(caller, DualCache(), request, "acreate_interaction") == request
+        return
+    with pytest.raises(HTTPException) as denied:
+        await managed_files.async_pre_call_hook(caller, DualCache(), request, "acreate_interaction")
+    assert denied.value.status_code == 403
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("nested", [False, True], ids=["direct", "message-content"])
 async def test_responses_input_checks_managed_file_access(nested: bool) -> None:
