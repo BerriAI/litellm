@@ -263,6 +263,7 @@ pub(crate) enum HostCall {
         provider_refused_window: bool,
         failover_excluded: Arc<[String]>,
         attempted_targets: Vec<FallbackTarget>,
+        deferred_targets: Vec<FallbackTarget>,
     },
     Sleep {
         seconds: f64,
@@ -900,6 +901,7 @@ impl RouterHost for PythonRouterHost {
             provider_refused_window: attempt.provider_refused_window,
             failover_excluded: attempt.failover_excluded.clone(),
             attempted_targets: attempt.attempted_targets.clone(),
+            deferred_targets: attempt.deferred_targets.clone(),
         };
         let (result, cached_tokens, blocked, deferred, tracks_usage) = match call_host(call).await {
             HostCallResponse::Attempt(result) => (result, 0, None, false, None),

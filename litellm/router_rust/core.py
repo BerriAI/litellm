@@ -5735,6 +5735,7 @@ class _Driver:
             provider_refused_window=step.get("provider_refused_window") is True,
             failover_excluded=_strings(step.get("failover_excluded")),
             attempted_targets=tuple(as_object_list(step.get("attempted_targets")) or ()),
+            deferred_targets=tuple(as_object_list(step.get("deferred_targets")) or ()),
             params=as_str_mapping(step.get("params")),
             slot=slot,
             pod_lease=pod_lease,

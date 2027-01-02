@@ -102,6 +102,7 @@ struct FallbackHop {
 #[derive(Debug, Default)]
 struct FallbackChain {
     attempted: Vec<Tried>,
+    deferred_targets: Vec<FallbackTarget>,
     scopes: u32,
     provider_refused_window: bool,
     reached_a_deployment: bool,
@@ -863,7 +864,7 @@ impl<H: RouterHost> Call<'_, H> {
     fn run_fallbacks<'a>(
         &'a self,
         level: &'a mut Level<'_>,
-        targets: Vec<Next>,
+        mut targets: Vec<Next>,
     ) -> BoxFuture<'a, Result<RouterResponse<H::Response>, Option<Error>>> {
         Box::pin(async move {
             let (snapshot, op, request, at) = (level.snapshot, level.op, level.request, level.at);
@@ -902,6 +903,11 @@ impl<H: RouterHost> Call<'_, H> {
             // `kwargs["model"]` as a dict target's non-string `model` left it: later targets
             // without a `model` keep it.
             let mut unroutable: Option<Value> = None;
+            if !chain.deferred_targets.is_empty() {
+                targets.sort_by_key(|next| {
+                    matches!(next, Next::Fallback(target, _) if chain.deferred_targets.contains(&target.identity()))
+                });
+            }
             for next in targets {
                 let (tried, group, order) = match &next {
                     Next::Order(group, order) | Next::OrderPeers(group, order, _) => {
@@ -1846,6 +1852,7 @@ impl<H: RouterHost> Call<'_, H> {
                 routed_name(target, &candidates).as_deref(),
             ),
             attempted_targets: level.chain.attempted_targets(),
+            deferred_targets: level.chain.deferred_targets.clone(),
         };
         // Every attempt runs through the host; the core records its outcome itself, as far as the
         // request's `OutcomeCallbacks` reach, except a deferred stream's: its request counts now
@@ -2133,6 +2140,7 @@ impl<H: RouterHost> Call<'_, H> {
             provider_refused_window: level.chain.provider_refused_window,
             failover_excluded: target.failover_excluded.clone(),
             attempted_targets: level.chain.attempted_targets(),
+            deferred_targets: level.chain.deferred_targets.clone(),
         };
         match self.host.attempt(&attempt).await {
             Ok(output) => Ok(RouterResponse {

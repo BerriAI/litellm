@@ -1838,6 +1838,7 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
             provider_refused_window,
             failover_excluded,
             attempted_targets,
+            deferred_targets,
         } => {
             dict.set_item("shape", AttemptShape::from(shape))?;
             dict.set_item("refused_ids", PyList::new(py, refused_ids)?)?;
@@ -1847,6 +1848,7 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
                 PyList::new(py, failover_excluded.iter())?,
             )?;
             dict.set_item("attempted_targets", to_py(py, &attempted_targets)?)?;
+            dict.set_item("deferred_targets", to_py(py, &deferred_targets)?)?;
             dict.set_item("routed", routed)?;
             dict.set_item("scope", scope)?;
             dict.set_item("max_retries", max_retries)?;

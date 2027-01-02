@@ -331,6 +331,8 @@ pub struct Attempt {
     pub failover_excluded: Arc<[String]>,
     /// The targets the fallback chain tried on the way here, this attempt's own included.
     pub attempted_targets: Vec<FallbackTarget>,
+    /// Earlier fallback attempts that can be retried after untried targets.
+    pub deferred_targets: Vec<FallbackTarget>,
 }
 
 /// What a successful attempt returns: the host's own response, which the core hands back

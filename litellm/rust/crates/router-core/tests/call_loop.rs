@@ -4451,6 +4451,43 @@ async fn stream_after(
 }
 
 #[rstest]
+#[case::names(json!(["backup", "context", "other"]))]
+#[case::a_dict_target(json!([{"model": "backup", "max_tokens": 16}, "context", "other"]))]
+#[tokio::test]
+async fn a_stream_origin_keeps_attempted_fallback_targets(#[case] targets: Value) {
+    let host = Arc::new(ScriptedHost::failing("primary", vec![server_error()]));
+    let hosted = router(
+        with_other_group(tiers(false)),
+        json!({"num_retries": 0, "max_fallbacks": 5, "fallbacks": [{"primary": targets}]}),
+        host.clone(),
+    );
+    let backup = hosted
+        .call(Op::ANTHROPIC_MESSAGES, request())
+        .await
+        .unwrap();
+    let context = taken_response(
+        hosted
+            .take_over(request(), backup.origin, server_error())
+            .await,
+    );
+    let other = taken_response(
+        hosted
+            .take_over(request(), context.origin, server_error())
+            .await,
+    );
+
+    assert_eq!(other.output.response, "o1");
+    assert_eq!(host.selected(), ["p1", "b1", "c1", "o1"]);
+
+    let retried = taken_response(
+        hosted
+            .take_over(request(), other.origin, server_error())
+            .await,
+    );
+    assert_eq!(retried.output.response, "b1");
+}
+
+#[rstest]
 #[case::a_fallback_list(json!({"fallbacks": [{"primary": ["backup", "other"]}]}))]
 #[case::a_context_window_list_too(json!({
     "context_window_fallbacks": [{"primary": ["backup", "other"]}],

@@ -46,6 +46,7 @@ pub struct StreamOrigin {
     provider_refused_window: bool,
     /// The targets the fallback chain tried on the way to the stream, its own included.
     attempted_targets: Vec<FallbackTarget>,
+    deferred_targets: Vec<FallbackTarget>,
     /// The request continues an answer the stream already sent part of.
     resumes_output: bool,
 }
@@ -72,6 +73,7 @@ struct Document {
     provider_refused_window: bool,
     failover_excluded: Vec<String>,
     attempted_targets: Vec<FallbackTarget>,
+    deferred_targets: Vec<FallbackTarget>,
     resumes_output: bool,
 }
 
@@ -94,6 +96,7 @@ impl From<Document> for StreamOrigin {
             refused_ids: document.refused_ids,
             provider_refused_window: document.provider_refused_window,
             attempted_targets: document.attempted_targets,
+            deferred_targets: document.deferred_targets,
             resumes_output: document.resumes_output,
         }
     }
@@ -171,6 +174,7 @@ impl StreamOrigin {
             refused_ids: attempt.refused_ids.clone(),
             provider_refused_window: attempt.provider_refused_window,
             attempted_targets: attempt.attempted_targets.clone(),
+            deferred_targets: attempt.deferred_targets.clone(),
             resumes_output: false,
         }
     }
@@ -408,7 +412,7 @@ impl<H: RouterHost> Call<'_, H> {
         provider_refused_window: bool,
     ) -> Result<super::RouterResponse<H::Response>, Error> {
         // A prompt too long for a model stays too long for it, so the walk goes on from what the
-        // chain tried. Any other failure may have cleared, so the walk starts over.
+        // chain tried. Other failures may have cleared, but untried targets go first.
         let window_refused = refused_by_provider(&failed.error);
         let mut chain = FallbackChain {
             attempted: if window_refused {
@@ -431,6 +435,16 @@ impl<H: RouterHost> Call<'_, H> {
                 .map(|failed| FallbackTarget::Name(failed.clone())),
             ..FallbackChain::default()
         };
+        let at = origin.at();
+        let failures = origin.failures();
+        chain.deferred_targets = origin.deferred_targets;
+        if !window_refused {
+            for target in origin.attempted_targets {
+                if !chain.deferred_targets.contains(&target) {
+                    chain.deferred_targets.push(target);
+                }
+            }
+        }
         let requested = Tried::Target(FallbackTarget::Name(request.model.clone()));
         if request.model != origin.target.group && !chain.attempted.contains(&requested) {
             chain.attempted.push(requested);
@@ -439,9 +453,9 @@ impl<H: RouterHost> Call<'_, H> {
             snapshot,
             op,
             request,
-            at: origin.at(),
+            at,
             chain: &mut chain,
-            failures: origin.failures(),
+            failures,
             target: origin.target,
         };
         self.fall_back(level, failed).await
@@ -460,6 +474,7 @@ impl<H: RouterHost> Call<'_, H> {
     ) -> Result<super::RouterResponse<H::Response>, Spent> {
         let mut chain = FallbackChain {
             attempted: origin.tried_targets(),
+            deferred_targets: origin.deferred_targets.clone(),
             provider_refused_window: origin.provider_refused_window
                 || failure.is_a("ContextWindowExceededError"),
             ..FallbackChain::default()

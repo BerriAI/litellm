@@ -186,6 +186,7 @@ class StreamAttempt:
     failover_excluded: tuple[str, ...] = ()
     # The fallback targets tried on the way to this stream. A dict target can carry an api key.
     attempted_targets: tuple[object, ...] = dataclasses.field(default=(), repr=False)
+    deferred_targets: tuple[object, ...] = dataclasses.field(default=(), repr=False)
     # The params the dict targets on the way to this stream merged into the request.
     params: Mapping[str, object] | None = dataclasses.field(default=None, repr=False)
     slot: contextlib.ExitStack | None = None
@@ -259,6 +260,7 @@ class StreamAttempt:
             "provider_refused_window": self.provider_refused_window,
             "failover_excluded": list(self.failover_excluded),
             "attempted_targets": list(self.attempted_targets),
+            "deferred_targets": list(self.deferred_targets),
             "params": self.params,
         }
 
