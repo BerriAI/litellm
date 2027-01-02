@@ -897,6 +897,38 @@ class TestOllamaReasoningContentStreaming:
 
 
 class TestOllamaToolCallTransformation:
+    def test_transform_request_preserves_logged_tool_schema(self):
+        config: Final = OllamaChatConfig()
+        tools: Final = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather for a location",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"location": {"type": "string"}},
+                        "required": ["location"],
+                    },
+                },
+            }
+        ]
+        optional_params: Final[dict[str, object]] = {"tools": tools, "stream": False, "num_ctx": 262144}
+
+        result: Final = config.transform_request(
+            model="gemma4:27b",
+            messages=cast(
+                list[AllMessageValues],
+                [{"role": "user", "content": "Weather in London?"}],
+            ),
+            optional_params=optional_params,
+            litellm_params={},
+            headers={},
+        )
+
+        assert result["tools"] == tools
+        assert optional_params == {"tools": tools, "stream": False, "num_ctx": 262144}
+
     @pytest.mark.parametrize("stream", [False, True])
     def test_transform_request_keeps_parallel_call_ids_paired_with_results(self, stream: bool):
         config: Final = OllamaChatConfig()
