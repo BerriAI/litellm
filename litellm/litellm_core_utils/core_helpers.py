@@ -26,7 +26,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import AGENT_ATTRIBUTION_METADATA_KEYS, KUBERNETES_POD_ROUTING_KEY
+from litellm.constants import KUBERNETES_POD_ROUTING_KEY
 from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_attributes
 from litellm.litellm_core_utils.hidden_params import set_extra_attribute
 from litellm.litellm_core_utils.llm_response_utils.get_headers import get_provider_request_id
@@ -693,35 +693,36 @@ def remove_items_at_indices(items: _PoppableByIndex | None, indices: Iterable[in
 
 def add_missing_spend_metadata_to_litellm_metadata(
     litellm_metadata: _MetadataBucket, metadata: Mapping[str, object]
-) -> _MetadataBucket:
+) -> _MetadataBucket | Mapping[str, object]:
     """
     Helper to get litellm metadata for spend tracking
 
-    PATCH for issue where both `litellm_metadata` and `metadata` are present in the kwargs
-    and user_api_key values are in 'metadata'. The proxy receive stamp and agent attribution ride
-    along for the same reason: a guardrail hook can plant `litellm_metadata` on a chat request after
-    the proxy stamped `metadata`, and the response timing headers and agent spend read those stamps.
+    A guardrail hook can plant `litellm_metadata` on a chat request whose proxy and router fields are in `metadata`.
+    Fields the planted bucket lacks are read from a `metadata` the proxy stamped, as they are without the hook. One
+    without the stamp is the caller's own and gives only `user_api_key` fields and the receive stamp.
+
+    The stamped fields go into a copy, since a fallback attempt rewrites them in `metadata`.
     """
-    potential_spend_tracking_metadata_substring: Final = "user_api_key"
-    carried_agent_keys: Final = _agent_attribution_keys_to_carry(litellm_metadata, metadata)
-    for key, value in dict(metadata).items():
-        carry_receive_stamp = key == "litellm_received_at" and key not in litellm_metadata
-        if potential_spend_tracking_metadata_substring in key or carry_receive_stamp or key in carried_agent_keys:
+    request_metadata: Final = dict(metadata)
+    for key, value in request_metadata.items():
+        if "user_api_key" in key or (key == "litellm_received_at" and key not in litellm_metadata):
             litellm_metadata[key] = value
-    return litellm_metadata
+    missing: Final = _stamped_fields_missing_from(litellm_metadata, request_metadata)
+    return {**missing, **litellm_metadata} if missing else litellm_metadata
 
 
-def _agent_attribution_keys_to_carry(
+def _stamped_fields_missing_from(
     litellm_metadata: Mapping[str, object], metadata: Mapping[str, object]
-) -> frozenset[str]:
+) -> Mapping[str, object]:
     stamped_by_proxy: Final = "user_api_key_auth" in metadata
     if not stamped_by_proxy:
-        return frozenset()
-    agent_id_is_not_a_caller_label: Final = metadata.get("billing_agent_id") is not None
-    trusted_keys: Final = (
-        key for key in AGENT_ATTRIBUTION_METADATA_KEYS if key != "agent_id" or agent_id_is_not_a_caller_label
-    )
-    return frozenset(key for key in trusted_keys if key not in litellm_metadata)
+        return {}
+    agent_id_is_a_caller_label: Final = metadata.get("billing_agent_id") is None
+    return {
+        key: value
+        for key, value in metadata.items()
+        if key not in litellm_metadata and not (key == "agent_id" and agent_id_is_a_caller_label)
+    }
 
 
 def get_metadata_variable_name_from_kwargs(
