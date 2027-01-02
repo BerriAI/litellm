@@ -85,7 +85,7 @@ def _default_under_request(key: str, default: object, requested: object) -> obje
     if _PRIVATE_SETTING_BY_FLAG.get(key) is _is_flag_on(default):
         return default
     if key in _JOINED_LIST_METADATA_KEYS:
-        return _request_items_then_default_items(default=default, requested=requested)
+        return request_items_then_default_items(default=default, requested=requested)
     return _request_value_over_default(default=default, requested=requested)
 
 
@@ -94,7 +94,7 @@ def _is_flag_on(value: object) -> bool:
     return bool(value) if parsed is None else parsed
 
 
-def _request_items_then_default_items(default: object, requested: object) -> object:
+def request_items_then_default_items(default: object, requested: object) -> object:
     default_items: Final = as_object_list(default)
     if default_items is None:
         return _request_value_over_default(default=default, requested=requested)
