@@ -1214,6 +1214,89 @@ def test_anthropic_chat_headers_add_context_management_beta():
     assert headers["anthropic-beta"] == "context-management-2025-06-27"
 
 
+RESUMPTION_BETA: Final = "resumption-2026-10-08"
+RESUMPTION_FIELDS: Final = (
+    {"resumption": {"type": "enabled"}},
+    {"server_timeout_minutes": 30},
+    {"resumption": {"type": "enabled"}, "server_timeout_minutes": 30},
+)
+RESUMPTION_FIELD_IDS: Final = ("resumption", "server_timeout_minutes", "both")
+
+
+def _chat_request_with(
+    config: AnthropicConfig, model: str, fields: Mapping[str, object]
+) -> tuple[dict[str, object], dict[str, object]]:
+    headers: Final[dict[str, object]] = {}
+    body: Final = config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "keep going"}],
+        optional_params={"max_tokens": 64, **fields},
+        litellm_params={},
+        headers=headers,
+    )
+    return body, headers
+
+
+@pytest.mark.parametrize("config", (AnthropicConfig(), AzureAnthropicConfig()), ids=("anthropic", "azure_ai"))
+@pytest.mark.parametrize("fields", RESUMPTION_FIELDS, ids=RESUMPTION_FIELD_IDS)
+def test_chat_resumption_fields_send_the_resumption_beta_header(
+    local_beta_headers_config: None, config: AnthropicConfig, fields: dict[str, object]
+) -> None:
+    body, headers = _chat_request_with(config, "claude-opus-4-8", fields)
+    assert {key: body[key] for key in fields} == fields
+    assert headers["anthropic-beta"] == RESUMPTION_BETA
+    assert "anthropic_beta" not in body
+
+
+@pytest.mark.parametrize("fields", RESUMPTION_FIELDS, ids=RESUMPTION_FIELD_IDS)
+def test_vertex_chat_resumption_fields_send_the_resumption_beta_in_the_header_only(
+    local_beta_headers_config: None, fields: dict[str, object]
+) -> None:
+    body, headers = _chat_request_with(VertexAIAnthropicConfig(), "claude-opus-4-8", fields)
+    assert {key: body[key] for key in fields} == fields
+    assert headers["anthropic-beta"] == RESUMPTION_BETA
+    assert "anthropic_beta" not in body
+
+
+@pytest.mark.parametrize("fields", RESUMPTION_FIELDS, ids=RESUMPTION_FIELD_IDS)
+def test_bedrock_invoke_chat_resumption_fields_send_the_resumption_beta_in_the_body(
+    local_beta_headers_config: None, fields: dict[str, object]
+) -> None:
+    body, _ = _chat_request_with(AmazonAnthropicClaudeConfig(), "anthropic.claude-opus-4-8", fields)
+    assert {key: body[key] for key in fields} == fields
+    assert body["anthropic_beta"] == [RESUMPTION_BETA]
+
+
+@pytest.mark.parametrize("fields", RESUMPTION_FIELDS, ids=RESUMPTION_FIELD_IDS)
+def test_vertex_chat_resumption_fields_in_extra_body_send_the_resumption_beta_header(
+    local_beta_headers_config: None, fields: dict[str, object]
+) -> None:
+    body, headers = _chat_request_with(
+        VertexAIAnthropicConfig(), "claude-opus-4-8", {"is_vertex_request": True, "extra_body": fields}
+    )
+    assert {key: body[key] for key in fields} == fields
+    assert headers["anthropic-beta"] == RESUMPTION_BETA
+    assert "anthropic_beta" not in body
+
+
+@pytest.mark.parametrize(
+    ("config", "model"),
+    (
+        (AnthropicConfig(), "claude-opus-4-8"),
+        (AzureAnthropicConfig(), "claude-opus-4-8"),
+        (VertexAIAnthropicConfig(), "claude-opus-4-8"),
+        (AmazonAnthropicClaudeConfig(), "anthropic.claude-opus-4-8"),
+    ),
+    ids=("anthropic", "azure_ai", "vertex_ai", "bedrock_invoke"),
+)
+def test_chat_request_without_resumption_fields_sends_no_resumption_beta(
+    local_beta_headers_config: None, config: AnthropicConfig, model: str
+) -> None:
+    body, headers = _chat_request_with(config, model, {})
+    assert RESUMPTION_BETA not in str(headers.get("anthropic-beta", ""))
+    assert RESUMPTION_BETA not in cast(list[str], body.get("anthropic_beta", []))  # cast-ok: untyped request body
+
+
 def test_anthropic_beta_header_merging_with_output_format():
     """
     Test that anthropic-beta headers from extra_headers are merged with
@@ -12230,6 +12313,54 @@ def _transform_message_body(body: dict) -> litellm.ModelResponse:
         json_mode=False,
         prefix_prompt=None,
     )
+
+
+def _resumable_message_body(
+    stop_reason: str,
+    content: Sequence[Mapping[str, object]],
+    incomplete_content: Sequence[Mapping[str, object]],
+) -> dict[str, object]:
+    return {
+        **ANTHROPIC_DOCS_REFUSAL_MESSAGE,
+        "stop_reason": stop_reason,
+        "stop_details": {"type": stop_reason, "resumption": {"type": "unavailable"}},
+        "content": content,
+        "incomplete_content": incomplete_content,
+    }
+
+
+@pytest.mark.parametrize("stop_reason", ["max_tokens", "server_timeout"])
+def test_resumable_response_keeps_the_text_it_stopped_inside(stop_reason: str):
+    incomplete: Final = [{"type": "incomplete_text", "text": " the cut off part", "citations": None}]
+    result: Final = _transform_message_body(
+        _resumable_message_body(stop_reason, [{"type": "text", "text": "A finished block and"}], incomplete)
+    )
+
+    message: Final = result.choices[0].message
+    assert result.choices[0].finish_reason == "length"
+    assert message.content == "A finished block and the cut off part"
+    assert "the cut off part" not in json.dumps(message.provider_specific_fields)
+
+
+def test_resumable_response_that_stopped_between_blocks_adds_nothing():
+    result: Final = _transform_message_body(
+        _resumable_message_body("max_tokens", [{"type": "text", "text": "A finished block"}], [])
+    )
+
+    message: Final = result.choices[0].message
+    assert message.content == "A finished block"
+
+
+def test_resumable_response_does_not_turn_a_cut_off_tool_call_into_a_tool_call():
+    incomplete: Final = [
+        {"type": "incomplete_tool_use", "tool_use_id": "toolu_1", "name": "get_weather", "partial_json": '{"ci'}
+    ]
+    result: Final = _transform_message_body(_resumable_message_body("max_tokens", [], incomplete))
+
+    message: Final = result.choices[0].message
+    assert message.content is None
+    assert not message.tool_calls
+    assert "get_weather" not in json.dumps(message.provider_specific_fields)
 
 
 def test_refusal_stop_details_kept_in_provider_specific_fields():

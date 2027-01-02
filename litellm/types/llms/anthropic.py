@@ -849,6 +849,7 @@ AnthropicFinishReason = Literal[
     "tool_use",
     "refusal",
     "pause_turn",
+    "server_timeout",
     "compaction",
     "schema_enforcement_failed",
 ]

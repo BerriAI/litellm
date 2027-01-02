@@ -1410,6 +1410,27 @@ def test_bedrock_messages_keeps_compaction_param_and_adds_beta():
 
 
 @pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize(
+    "fields",
+    ({"resumption": {"type": "enabled"}}, {"server_timeout_minutes": 30}),
+    ids=("resumption", "server_timeout_minutes"),
+)
+def test_bedrock_messages_forwards_the_resumption_fields_with_the_resumption_beta(fields: dict[str, object]) -> None:
+    from litellm.types.router import GenericLiteLLMParams
+
+    result = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model="us.anthropic.claude-opus-4-8",
+        messages=[{"role": "user", "content": [{"type": "text", "text": "keep going"}]}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, **fields},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    assert {key: result[key] for key in fields} == fields
+    assert result["anthropic_beta"] == ["resumption-2026-10-08"]
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
 def test_bedrock_messages_keeps_compact_2026_09_04_beta_for_adopting_request():
     """
     A request that adopts the signed block sends it first in ``messages`` and must

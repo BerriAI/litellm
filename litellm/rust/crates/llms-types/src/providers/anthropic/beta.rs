@@ -315,10 +315,12 @@ impl AnthropicBeta {
 
     fn rejected_by(&self) -> &'static [BetaProvider] {
         match self {
-            Self::AdvancedToolUse20251120 | Self::ToolSearchTool20251019 => {
+            Self::AdvancedToolUse20251120
+            | Self::ToolSearchTool20251019
+            | Self::Resumption20261008 => {
                 &[BetaProvider::BedrockConverse, BetaProvider::Databricks]
             }
-            Self::AdvisorTool20260301 | Self::Resumption20261008 => &[
+            Self::AdvisorTool20260301 => &[
                 BetaProvider::AzureAi,
                 BetaProvider::BedrockConverse,
                 BetaProvider::Bedrock,

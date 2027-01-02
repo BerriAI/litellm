@@ -22,7 +22,11 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._internal_context import in_unsent_transform
-from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers, resolve_beta_provider
+from litellm.anthropic_beta_headers_manager import (
+    filter_and_transform_beta_headers,
+    is_beta_header_supported_by_bundled_config,
+    resolve_beta_provider,
+)
 from litellm.constants import (
     ADVISOR_NATIVE_PROVIDERS,
     ANTHROPIC_BILLING_METADATA_PREFIX,
@@ -503,6 +507,18 @@ def requires_native_compaction_beta(
     return custom_llm_provider in NATIVE_COMPACTION_PROVIDERS and (
         optional_params.get("compaction") is not None or carries_signed_compaction_block(messages)
     )
+
+
+def resumption_betas(beta_provider: str, optional_params: Mapping[str, object]) -> tuple[str, ...]:
+    """``resumption`` and ``server_timeout_minutes`` are rejected as extra inputs without their beta."""
+    beta: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
+    extra_body: Final = optional_params.get("extra_body")
+    fields: Final = {
+        **(OBJECT_MAPPING_ADAPTER.validate_python(extra_body) if isinstance(extra_body, Mapping) else {}),
+        **optional_params,
+    }
+    requested: Final = fields.get("resumption") is not None or fields.get("server_timeout_minutes") is not None
+    return (beta,) if requested and is_beta_header_supported_by_bundled_config(beta, beta_provider) else ()
 
 
 def anthropic_context_management(context_management: JsonValue) -> JsonValue:
@@ -1879,7 +1895,13 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         tool_change_betas: Final = (
             (ANTHROPIC_MID_CONVERSATION_TOOL_CHANGES_BETA_HEADER,) if is_mid_conversation_tool_change_used else ()
         )
-        return list(set(betas).union(self.thinking_betas(thinking), tool_change_betas))
+        return list(
+            set(betas).union(
+                self.thinking_betas(thinking),
+                tool_change_betas,
+                resumption_betas(custom_llm_provider, optional_params or {}),
+            )
+        )
 
     @staticmethod
     def _make_api_key_auth_header(

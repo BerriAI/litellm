@@ -176,6 +176,7 @@ from ..common_utils import (
     refusal_params,
     requests_thinking,
     requires_native_compaction_beta,
+    resumption_betas,
     stop_reason_provider_specific_fields,
     strip_advisor_blocks_from_messages,
     tool_search_result_renamed,
@@ -241,6 +242,15 @@ STRICT_TOOLS_MAX_PER_REQUEST: Final = 20
 def _text_length_through(written: int, block: Mapping[str, object]) -> int:
     text: Final = block.get("text")
     return written + len(text) if block.get("type") == "text" and isinstance(text, str) else written
+
+
+def _incomplete_text(completion_response: Mapping[str, object]) -> str:
+    """A resumable response moves the text block it stopped inside out of ``content`` into ``incomplete_content``."""
+    blocks: Final = filter(
+        None, map(as_str_mapping, as_object_list(completion_response.get("incomplete_content")) or ())
+    )
+    texts: Final = (block.get("text") for block in blocks if block.get("type") == "incomplete_text")
+    return "".join(text for text in texts if isinstance(text, str))
 
 
 def _written_after_text(
@@ -2981,6 +2991,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.STRUCTURED_OUTPUT_2025_09_25.value)
         if optional_params.get("speed") == "fast":
             self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.FAST_MODE_2026_02_01.value)
+        for beta in resumption_betas(self._resolved_provider, optional_params):
+            self._ensure_beta_header(headers, beta)
         for raw_tool in iter_items(_tools):
             if require_get(raw_tool).get("type") == ANTHROPIC_ADVISOR_TOOL_TYPE:
                 self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.ADVISOR_TOOL_2026_03_01.value)
@@ -4087,7 +4099,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             tool_calls=client_tool_calls,
             response_format_schema=response_format_schema,
         )
-        merged_text = text_content or ""
+        merged_text = text_content + _incomplete_text(_RESPONSE_BODY_ADAPTER.validate_python(completion_response))
         if json_extra_content:
             merged_text = merged_text + json_extra_content if merged_text else json_extra_content
 

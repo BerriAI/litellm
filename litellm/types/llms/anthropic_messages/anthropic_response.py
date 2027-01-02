@@ -135,6 +135,7 @@ class AnthropicMessagesResponse(TypedDict, total=False):
             "refusal",
             "compaction",
             "pause_turn",
+            "server_timeout",
             "schema_enforcement_failed",
         ]
         | None

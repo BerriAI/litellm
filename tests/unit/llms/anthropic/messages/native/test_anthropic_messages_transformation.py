@@ -725,9 +725,15 @@ RESUMPTION_FIELDS: Final = (
 )
 
 
+@pytest.mark.parametrize(
+    "config",
+    (AnthropicMessagesConfig(), VertexAIPartnerModelsAnthropicMessagesConfig(), AzureAnthropicMessagesConfig()),  # pyright: ignore[reportUnknownArgumentType]  # the Vertex config module is untyped
+    ids=("anthropic", "vertex_ai", "azure_ai"),
+)
 @pytest.mark.parametrize("fields", RESUMPTION_FIELDS, ids=("resumption", "server_timeout_minutes", "both"))
-def test_messages_request_forwards_the_resumption_fields_to_anthropic(fields: dict[str, object]) -> None:
-    config: Final = AnthropicMessagesConfig()
+def test_messages_request_forwards_the_resumption_fields_where_the_beta_map_has_a_cell(
+    config: AnthropicMessagesConfig, fields: dict[str, object]
+) -> None:
     assert set(fields) <= set(config.get_supported_anthropic_messages_params("claude-opus-4-8"))
     request: Final = config.transform_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
         model="claude-opus-4-8",
@@ -739,15 +745,8 @@ def test_messages_request_forwards_the_resumption_fields_to_anthropic(fields: di
     assert {key: request[key] for key in fields} == fields  # pyright: ignore[reportUnknownVariableType]  # bare-dict result
 
 
-@pytest.mark.parametrize(
-    "config",
-    (VertexAIPartnerModelsAnthropicMessagesConfig(), AzureAnthropicMessagesConfig(), DeepSeekAnthropicMessagesConfig()),  # pyright: ignore[reportUnknownArgumentType]  # the Vertex config module is untyped
-    ids=("vertex_ai", "azure_ai", "deepseek"),
-)
-def test_messages_request_drops_the_resumption_fields_where_the_beta_map_has_no_cell(
-    config: AnthropicMessagesConfig,
-) -> None:
-    request: Final = config.transform_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
+def test_messages_request_drops_the_resumption_fields_where_the_beta_map_has_no_cell() -> None:
+    request: Final = DeepSeekAnthropicMessagesConfig().transform_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
         model="claude-opus-4-8",
         messages=[{"role": "user", "content": "keep going"}],
         anthropic_messages_optional_request_params={
@@ -785,7 +784,18 @@ def test_messages_headers_add_no_resumption_beta_without_the_resumption_fields()
     assert RESUMPTION_BETA not in headers.get("anthropic-beta", "")  # pyright: ignore[reportUnknownMemberType]  # bare-dict result
 
 
-@pytest.mark.parametrize("provider", ("bedrock", "vertex_ai", "azure_ai", "databricks"))
+@pytest.mark.parametrize("provider", ("bedrock", "bedrock_mantle", "vertex_ai", "azure_ai"))
+@pytest.mark.parametrize("fields", RESUMPTION_FIELDS, ids=("resumption", "server_timeout_minutes", "both"))
+def test_messages_headers_add_the_resumption_beta_on_each_host_that_serves_it(
+    provider: str, fields: dict[str, object]
+) -> None:
+    headers: Final = AnthropicMessagesConfig()._update_headers_with_anthropic_beta(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
+        headers={}, optional_params=dict(fields), custom_llm_provider=provider, messages=[]
+    )
+    assert headers["anthropic-beta"] == RESUMPTION_BETA
+
+
+@pytest.mark.parametrize("provider", ("bedrock_converse", "databricks"))
 def test_messages_headers_add_no_resumption_beta_where_the_beta_map_has_no_cell(provider: str) -> None:
     headers: Final = AnthropicMessagesConfig()._update_headers_with_anthropic_beta(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
         headers={},

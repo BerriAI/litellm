@@ -377,8 +377,13 @@ def filter_and_transform_beta_headers(
 def is_beta_header_supported_by_bundled_config(beta_header: str, provider: str) -> bool:
     config: Final = _bundled_beta_headers_config()
     canonical_provider: Final = _beta_provider_name(provider, config.get("provider_aliases"))
-    provider_mapping: Final = config.get(canonical_provider, {})
-    return isinstance(provider_mapping, Mapping) and provider_mapping.get(beta_header) is not None
+    return any(
+        isinstance(column, Mapping) and column.get(beta_header) is not None
+        for column in (
+            config.get(canonical_provider),
+            config.get(f"{canonical_provider}{_HEADER_ONLY_COLUMN_SUFFIX}"),
+        )
+    )
 
 
 FOUNDRY_API_BASE_HOST_SUFFIXES: Final[tuple[str, ...]] = (

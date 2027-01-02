@@ -21,6 +21,8 @@ const SERVER_SIDE_FALLBACK: &str = "server-side-fallback-2026-06-01";
 const FALLBACK_CREDIT_2026_06_01: &str = "fallback-credit-2026-06-01";
 const FALLBACK_CREDIT_2026_07_01: &str = "fallback-credit-2026-07-01";
 const DANGEROUS_TOOL_USE: &str = "dangerous-tool-use-2026-09-03";
+const RESUMPTION: &str = "resumption-2026-10-08";
+const RESUMPTION_FIELDS: [&str; 2] = ["resumption", "server_timeout_minutes"];
 const TASK_BUDGETS: &str = "task-budgets-2026-03-13";
 const TOOL_SEARCH_TOOL: &str = "tool-search-tool-2025-10-19";
 const ADVANCED_TOOL_USE: &str = "advanced-tool-use-2025-11-20";
@@ -410,6 +412,12 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
     } else if settings.drops_dangerous_tool_use_beta_without_safeguards {
         betas.remove(DANGEROUS_TOOL_USE);
     }
+    if RESUMPTION_FIELDS
+        .iter()
+        .any(|field| params.get(*field).is_some_and(|value| !value.is_null()))
+    {
+        betas.insert(RESUMPTION.into());
+    }
     filter_context_management_for_bedrock_invoke(
         body,
         &mut betas,
@@ -622,6 +630,30 @@ mod tests {
                 .contains(&json!("inline-tools-2026-09-15"))
         );
         assert_eq!(body["messages"][2]["content"][0], tool_definition);
+    }
+
+    #[rstest]
+    #[case::resumption(json!({"resumption": {"type": "enabled"}}))]
+    #[case::server_timeout_minutes(json!({"server_timeout_minutes": 30}))]
+    fn resumption_fields_reach_bedrock_with_the_resumption_beta(#[case] fields: Value) {
+        let (body, _) = sent(
+            fields.clone(),
+            MessagesModelCapabilities::default(),
+            None,
+            false,
+        );
+        assert_eq!(body["anthropic_beta"], json!(["resumption-2026-10-08"]));
+        assert_eq!(
+            Value::Object(
+                body.as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(key, _)| RESUMPTION_FIELDS.contains(&key.as_str()))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect()
+            ),
+            fields
+        );
     }
 
     #[rstest]
