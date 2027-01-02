@@ -203,6 +203,7 @@ fn classify_key_fields(key: &KeyEntry) -> Held {
         team_alias: _,
         team_tpm_limit: _,
         team_rpm_limit: _,
+        team_max_parallel_requests: _,
         team_tpd_limit: _,
         team_max_budget: _,
         team_soft_budget: _,

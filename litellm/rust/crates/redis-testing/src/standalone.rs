@@ -6,7 +6,7 @@ use testcontainers_modules::{
 
 use crate::{
     ClientConnection, Error,
-    deployment::parse_client_list,
+    deployment::{eventually, parse_client_list},
     ports::{HOST, start_on_free_ports, wait_for_pong},
 };
 
@@ -24,17 +24,38 @@ pub struct RedisServer {
 
 impl RedisServer {
     pub async fn start() -> Result<Self, Error> {
-        start_on_free_ports(|ports| Self::start_on(REDIS_TAG, ports)).await
+        start_on_free_ports(|ports| Self::start_on(REDIS_TAG, ports, &[])).await
     }
 
     /// A server on Redis 6.2, for what the clients send a server older than 7.
     pub async fn start_before_seven() -> Result<Self, Error> {
-        start_on_free_ports(|ports| Self::start_on(BEFORE_SEVEN_TAG, ports)).await
+        start_on_free_ports(|ports| Self::start_on(BEFORE_SEVEN_TAG, ports, &[])).await
     }
 
-    async fn start_on(tag: &str, [host_port]: [u16; 1]) -> Result<Self, Error> {
+    pub async fn start_owning_every_cluster_slot() -> Result<Self, Error> {
+        let server = start_on_free_ports(|ports| {
+            Self::start_on(REDIS_TAG, ports, &["--cluster-enabled", "yes"])
+        })
+        .await?;
+        server
+            .cli(&["CLUSTER", "ADDSLOTSRANGE", "0", "16383"])
+            .await?;
+        eventually(async || {
+            server
+                .cli(&["CLUSTER", "INFO"])
+                .await
+                .ok()?
+                .contains("cluster_state:ok")
+                .then_some(())
+        })
+        .await;
+        Ok(server)
+    }
+
+    async fn start_on(tag: &str, [host_port]: [u16; 1], args: &[&str]) -> Result<Self, Error> {
         let container = Redis::default()
             .with_tag(tag)
+            .with_cmd(std::iter::once("redis-server").chain(args.iter().copied()))
             .with_mapped_port(host_port, REDIS_PORT.tcp())
             .start()
             .await?;

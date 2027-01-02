@@ -9,9 +9,9 @@ use std::{
 use litellm_callbacks::Abort;
 use litellm_callbacks_parallel_request_limiter::{
     Backend, Candidate, Ceiling, Code, Ctx, Descriptor, Engine, FailureFacts, GuardedOp,
-    LimiterState, LoggedCall, ModelFacts, Op, ParallelRequestLimiter, Policy, PostCallFailureFacts,
-    PreCallFacts, PriorResponse, RateLimitedModel, Resolved, Settings, SocketClose, SuccessFacts,
-    TargetFacts, TokenRateLimitType,
+    LimiterState, LoggedCall, ModelFacts, Op, ParallelRequestLimiter, Policy, PolicyFacts,
+    PostCallFailureFacts, PreCallFacts, PriorResponse, RateLimitedModel, Resolved, Settings,
+    SocketClose, SuccessFacts, TargetFacts, TokenRateLimitType,
 };
 use litellm_redis_client::{
     Credentials, Namespace, RedisClient, RedisConfig, RedisUrl, Script, Target, Timeouts, commands,
@@ -186,6 +186,73 @@ async fn a_parallel_slot_is_held_until_post_call_success_releases_it() {
             .await,
         None
     );
+}
+
+#[rstest]
+#[case::in_memory(false)]
+#[case::on_redis(true)]
+#[tokio::test]
+async fn a_call_a_full_team_refuses_leaves_the_key_rpm_unused(#[case] on_redis: bool) {
+    let server = if on_redis {
+        Some(RedisServer::start().await.unwrap())
+    } else {
+        None
+    };
+    let (limiter, _, _) = limiter_over(false, |_| {
+        RateLimits::new(
+            server.as_ref().map(|server| Remote {
+                client: client_of(server.url()),
+                default_ttl: Duration::from_secs(60),
+            }),
+            None,
+        )
+    });
+    let team = json!({"key": "team", "value": "t", "rate_limit": {"max_parallel_requests": 1}});
+    let holder = LimiterState::default();
+    assert_eq!(
+        limiter
+            .pre_call(
+                &holder,
+                facts(descriptors(json!([team.clone()])), None),
+                None
+            )
+            .await,
+        None
+    );
+    let key_with_rpm = descriptors(json!([
+        {"key": "api_key", "value": "k", "rate_limit": {"requests_per_unit": 2}},
+        team,
+    ]));
+    for _ in 0..3 {
+        let refused = limiter
+            .pre_call(
+                &LimiterState::default(),
+                facts(key_with_rpm.clone(), None),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused.headers["rate_limit_type"], "max_parallel_requests");
+    }
+    limiter.post_call_success(&holder, Default::default()).await;
+
+    for _ in 0..2 {
+        let admitted = LimiterState::default();
+        assert_eq!(
+            limiter
+                .pre_call(&admitted, facts(key_with_rpm.clone(), None), None)
+                .await,
+            None
+        );
+        limiter
+            .post_call_success(&admitted, Default::default())
+            .await;
+    }
+    let refused = limiter
+        .pre_call(&LimiterState::default(), facts(key_with_rpm, None), None)
+        .await
+        .unwrap();
+    assert_eq!(refused.headers["rate_limit_type"], "requests");
 }
 
 #[rstest]
@@ -1052,6 +1119,71 @@ fn tokens_of(descriptor: &str, value: &str, amount: i64) -> Increment {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Release {
+    PostCallSuccess,
+    PostCallFailure,
+    Disconnect,
+    Settlement,
+}
+
+#[rstest]
+#[case::post_call_success(Release::PostCallSuccess)]
+#[case::post_call_failure(Release::PostCallFailure)]
+#[case::disconnect(Release::Disconnect)]
+#[case::settlement(Release::Settlement)]
+#[tokio::test]
+async fn a_release_under_forced_grouping_frees_the_team_slot_on_a_server_that_refuses_cross_slot_scripts(
+    #[case] release: Release,
+) {
+    let server = RedisServer::start_owning_every_cluster_slot()
+        .await
+        .unwrap();
+    let remote = Remote {
+        client: client_of(server.url()),
+        default_ttl: Duration::from_secs(60),
+    };
+    let (limiter, store, _) = limiter_over(false, |_| RateLimits::new(Some(remote), None));
+    let key_and_team = descriptors(json!([
+        {"key": "api_key", "value": "k", "rate_limit": {"max_parallel_requests": 5}},
+        {"key": "team", "value": "t", "rate_limit": {"max_parallel_requests": 1}},
+    ]));
+    let gauges: Vec<Scope> = key_and_team.iter().map(Descriptor::scope).collect();
+    assert_eq!(store.slot_groups(&gauges, true).len(), 2);
+    let forced = |descriptors: Vec<Descriptor>| PreCallFacts {
+        policy: PolicyFacts {
+            force_grouping: true,
+            ..PolicyFacts::default()
+        },
+        ..facts(descriptors, None)
+    };
+    let first = LimiterState::default();
+    assert_eq!(
+        limiter
+            .pre_call(&first, forced(key_and_team.clone()), None)
+            .await,
+        None
+    );
+
+    match release {
+        Release::PostCallSuccess => limiter.post_call_success(&first, Default::default()).await,
+        Release::PostCallFailure => limiter.post_call_failure(&first, Default::default()).await,
+        Release::Disconnect => limiter.release_on_disconnect(&first).await,
+        Release::Settlement => {
+            limiter
+                .release_for_settlement(&first, Some("call"), None)
+                .await
+        }
+    }
+
+    assert_eq!(
+        limiter
+            .pre_call(&LimiterState::default(), forced(key_and_team), None)
+            .await,
+        None
+    );
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_slot_group_whose_script_fails_does_not_charge_the_groups_before_it_again() {
@@ -1106,6 +1238,104 @@ async fn a_slot_group_whose_script_fails_does_not_charge_the_groups_before_it_ag
             .unwrap(),
         Some("100".to_owned())
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_failing_team_slot_group_leaves_the_key_slot_held_in_redis_for_other_pods() {
+    let server = RedisServer::start().await.unwrap();
+    let client = client_of(server.url());
+    client
+        .send(commands::eval::<i64>(
+            &Script::new("return redis.call('RPUSH', KEYS[1], 'not a sorted set')"),
+            &["{team:t}:max_parallel_requests"],
+            Vec::<String>::new(),
+        ))
+        .await
+        .unwrap();
+    let pod = || {
+        let remote = Remote {
+            client: client.clone(),
+            default_ttl: Duration::from_secs(60),
+        };
+        limiter_over(false, |_| RateLimits::new(Some(remote), None))
+    };
+    let ((first, store, _), (second, _, _)) = (pod(), pod());
+    let key_and_team = descriptors(json!([
+        {"key": "api_key", "value": "k", "rate_limit": {"max_parallel_requests": 1}},
+        {"key": "team", "value": "t", "rate_limit": {"max_parallel_requests": 5}},
+    ]));
+    let gauges: Vec<Scope> = key_and_team.iter().map(Descriptor::scope).collect();
+    assert_eq!(store.slot_groups(&gauges, true).len(), 2);
+    let forced = || PreCallFacts {
+        policy: PolicyFacts {
+            force_grouping: true,
+            ..PolicyFacts::default()
+        },
+        ..facts(key_and_team.clone(), None)
+    };
+
+    assert_eq!(
+        first
+            .pre_call(&LimiterState::default(), forced(), None)
+            .await,
+        None
+    );
+    let refused: Abort = second
+        .pre_call(&LimiterState::default(), forced(), None)
+        .await
+        .expect("the key's one slot is held in Redis by the first pod");
+
+    assert_eq!(refused.status, 429);
+    assert!(refused.message.contains("api_key"), "{}", refused.message);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_failing_team_slot_group_leaves_the_read_only_check_counting_the_key_slot_in_redis() {
+    let server = RedisServer::start().await.unwrap();
+    let client = client_of(server.url());
+    client
+        .send(commands::eval::<i64>(
+            &Script::new("return redis.call('RPUSH', KEYS[1], 'not a sorted set')"),
+            &["{team:t}:max_parallel_requests"],
+            Vec::<String>::new(),
+        ))
+        .await
+        .unwrap();
+    let pod = || {
+        let remote = Remote {
+            client: client.clone(),
+            default_ttl: Duration::from_secs(60),
+        };
+        limiter_over(false, |_| RateLimits::new(Some(remote), None))
+    };
+    let ((first, _, _), (second, _, _)) = (pod(), pod());
+    let key_and_team = descriptors(json!([
+        {"key": "api_key", "value": "k", "rate_limit": {"max_parallel_requests": 1}},
+        {"key": "team", "value": "t", "rate_limit": {"max_parallel_requests": 5}},
+    ]));
+    let forced = || Ctx {
+        policy: Policy {
+            fail_closed: false,
+            force_grouping: true,
+        },
+        request: None,
+    };
+    let taken = first
+        .engine()
+        .should_rate_limit(&key_and_team, false, true, Some("slot-1"), false, forced())
+        .await
+        .unwrap();
+    assert_eq!(taken.overall, Code::Ok);
+
+    let checked = second
+        .engine()
+        .should_rate_limit(&key_and_team, true, true, None, false, forced())
+        .await
+        .unwrap();
+
+    assert_eq!(checked.overall, Code::OverLimit);
 }
 
 #[derive(Clone, Copy, Debug)]
