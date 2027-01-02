@@ -668,16 +668,6 @@ async def _spend_update_tx(
         yield transaction
 
 
-@asynccontextmanager
-async def _claimed_spend_update_tx(
-    prisma_client: PrismaClient, table: str, claim: SpendClaim | None, row_keys: Collection[str]
-) -> AsyncGenerator[_SpendTransaction]:
-    async with _spend_update_tx(prisma_client, table, "upsert_daily_spend") as transaction:
-        if claim is not None:
-            await claim.record_transaction(transaction, row_keys)
-        yield transaction
-
-
 async def _record_dropped_rows(claim: SpendClaim | None, row_keys: Collection[str]) -> None:
     if claim is not None:
         await claim.record_dropped(row_keys)
@@ -3422,9 +3412,9 @@ class DBSpendUpdateWriter:
                                 batch=merged_batch,
                                 defaulted_key_columns=defaulted_key_columns,
                             )
-                            async with _claimed_spend_update_tx(
-                                prisma_client, table.name, claim, transactions_to_process
-                            ) as transaction:
+                            async with _spend_update_tx(prisma_client, table.name, "upsert_daily_spend") as transaction:
+                                if claim is not None:
+                                    await claim.record_transaction(transaction, transactions_to_process)
                                 await transaction.execute_raw(sql, *params)
                                 _mark_daily_spend_commit_started()
                             _mark_daily_spend_commit_finished()
