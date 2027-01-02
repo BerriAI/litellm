@@ -23,10 +23,29 @@ pub struct ConnectOptions {
     pub ssl_root_cert: Option<PathBuf>,
     pub ssl_client: Option<ClientIdentity>,
     pub application_name: Option<String>,
-    pub schema: Option<String>,
+    pub schema: Schema,
     pub options: Vec<(String, String)>,
     pub statement_cache_capacity: usize,
     pub pool: PoolLimits,
+}
+
+/// Whether the endpoint pins the schema its operations run in. `litellm-db-resolve` decides it from the URL.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Schema {
+    /// Nothing is pinned: Prisma model operations use [`Schema::DEFAULT`] and unqualified raw queries keep the
+    /// search path the connection already has.
+    #[default]
+    Unpinned,
+    /// Every operation, model or raw, runs with this schema as its search path.
+    Pinned(String),
+    /// Prisma qualifies models with this name and sets the raw search path once per session.
+    Session(String),
+}
+
+impl Schema {
+    /// The schema Prisma qualifies model operations with when the URL names none.
+    pub const DEFAULT: &str = "public";
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -160,7 +179,7 @@ mod tests {
     };
     use tokio::{io::AsyncReadExt, net::TcpListener};
 
-    use super::{ConnectOptions, PoolLimits, SslMode, WAIT_FOREVER};
+    use super::{ConnectOptions, PoolLimits, Schema, SslMode, WAIT_FOREVER};
     use crate::{Error, test_support::database_connect_options};
 
     const LIMITS: PoolLimits = PoolLimits {
@@ -183,7 +202,7 @@ mod tests {
             ssl_root_cert: None,
             ssl_client: None,
             application_name: Some("litellm-native".to_owned()),
-            schema: None,
+            schema: Schema::Unpinned,
             options: vec![("statement_timeout".to_owned(), "30000".to_owned())],
             statement_cache_capacity: 100,
             pool: LIMITS,
@@ -244,14 +263,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::no_session_settings(None)]
-    #[case::custom_schema(Some("tenant"))]
+    #[case::no_session_settings(Schema::Unpinned)]
+    #[case::custom_schema(Schema::Pinned("tenant".to_owned()))]
+    #[case::pooled_schema(Schema::Session("tenant".to_owned()))]
     #[tokio::test]
     async fn sends_only_startup_parameters_pgbouncer_accepts(
-        #[case] search_path: Option<&str>,
+        #[case] schema: Schema,
     ) -> Result<(), Box<dyn StdError>> {
         let names = startup_parameter_names(ConnectOptions {
-            schema: search_path.map(str::to_owned),
+            schema,
             options: Vec::new(),
             ..endpoint()
         })
@@ -366,7 +386,7 @@ mod tests {
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn applies_session_options() -> Result<(), Box<dyn StdError>> {
         let pool = ConnectOptions {
-            schema: Some("Other Schema".to_owned()),
+            schema: Schema::Pinned("Other Schema".to_owned()),
             options: vec![
                 ("statement_timeout".to_owned(), "1234".to_owned()),
                 ("search_path".to_owned(), "overridden".to_owned()),

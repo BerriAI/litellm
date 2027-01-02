@@ -1,6 +1,6 @@
 use std::{iter, path::PathBuf};
 
-use litellm_db::{ClientIdentity, ConnectOptions, PoolLimits, SslMode};
+use litellm_db::{ClientIdentity, ConnectOptions, PoolLimits, Schema, SslMode};
 use litellm_python_compat::number;
 
 use crate::{
@@ -113,7 +113,10 @@ pub(crate) fn endpoint(
             .ok_or_else(|| invalid(location, Key::ConnectionLimit, Expected::PositiveInteger))?,
         (Rule::OverUrl(limit) | Rule::UnderUrl(limit), _) => limit,
     };
-    let unnamed = overlay.unnamed_statements || query.get(Key::Pgbouncer) == Some(ENABLED);
+    let pgbouncer = query
+        .get(Key::Pgbouncer)
+        .map_or(overlay.unnamed_statements, |value| value == ENABLED);
+    let unnamed = overlay.unnamed_statements || pgbouncer;
     let statement_cache_capacity = match (unnamed, query.get(Key::StatementCacheSize)) {
         (true, _) => 0,
         (false, Some(text)) => text.parse::<usize>().map_err(|_| {
@@ -154,7 +157,11 @@ pub(crate) fn endpoint(
             Some(name) if name != PRISMA_APPLICATION_NAME => name.to_owned(),
             _ => NATIVE_APPLICATION_NAME.to_owned(),
         }),
-        schema: query.get(Key::Schema).map(str::to_owned),
+        schema: match query.get(Key::Schema) {
+            None => Schema::Unpinned,
+            Some(name) if pgbouncer => Schema::Session(name.to_owned()),
+            Some(name) => Schema::Pinned(name.to_owned()),
+        },
         options,
         statement_cache_capacity,
         pool: PoolLimits {
