@@ -932,13 +932,22 @@ async def test_pre_call_block_names_the_blocking_guardrail_in_applied_guardrails
     assert data["metadata"]["applied_guardrails"] == ["blocker"]
 
 
+def _declared_post_call_guardrail() -> CustomGuardrail:
+    return CustomGuardrail(
+        guardrail_name="declared-post-call", event_hook=GuardrailEventHooks.post_call, default_on=False
+    )
+
+
 @pytest.mark.asyncio
 async def test_pre_call_block_keeps_request_declared_guardrail_in_applied_guardrails(
     proxy_logging, make_user_api_key_auth, monkeypatch
 ):
-    monkeypatch.setattr(litellm, "callbacks", [_BlockOnSecretGuardrail(default_on=False)])
+    monkeypatch.setattr(litellm, "callbacks", [_BlockOnSecretGuardrail(default_on=False), _declared_post_call_guardrail()])
     proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
-    data = {**_secret_request(), "metadata": {"guardrails": ["blocker", "declared-post-call"]}}
+    data = {
+        **_secret_request(),
+        "metadata": {"guardrails": ["blocker", "declared-post-call", "no-such-guardrail"]},
+    }
     with pytest.raises(HTTPException, match="blocked"):
         await proxy_logging.pre_call_hook(
             user_api_key_dict=make_user_api_key_auth(),
@@ -946,6 +955,37 @@ async def test_pre_call_block_keeps_request_declared_guardrail_in_applied_guardr
             call_type="completion",
         )
     assert data["metadata"]["applied_guardrails"] == ["blocker", "declared-post-call"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("callbacks", "expected_applied"),
+    [
+        pytest.param(
+            lambda: [_BlockOnSecretGuardrail(default_on=False), _declared_post_call_guardrail()],
+            ["blocker", "declared-post-call"],
+            id="guardrails_configured",
+        ),
+        pytest.param(lambda: [], None, id="no_guardrail_configured"),
+    ],
+)
+async def test_pre_call_never_records_a_request_named_guardrail_that_is_not_configured(
+    proxy_logging, make_user_api_key_auth, monkeypatch, callbacks, expected_applied
+):
+    monkeypatch.setattr(litellm, "callbacks", callbacks())
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    data = {
+        "messages": [{"role": "user", "content": "hello"}],
+        "model": "m",
+        "metadata": {"guardrails": ["no-such-guardrail", "blocker", "declared-post-call"]},
+    }
+    out = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(),
+        data=data,
+        call_type="completion",
+    )
+    assert out is not None
+    assert out["metadata"].get("applied_guardrails") == expected_applied
 
 
 @pytest.mark.asyncio

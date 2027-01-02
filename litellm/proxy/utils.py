@@ -2651,6 +2651,7 @@ class _CallbackCapabilities:
     hook_callbacks: tuple[object, ...] = field(default_factory=tuple)
     has_v2: bool = False
     listed_models_filters: tuple[CustomLogger, ...] = field(default_factory=tuple)
+    guardrail_names: frozenset[str] = frozenset()
 
 
 def _may_read_mcp_tool_definitions(callback: object) -> bool:
@@ -4074,9 +4075,9 @@ class ProxyLogging:
 
     def _process_guardrail_metadata(self, data: dict, *, skip_guardrails: bool = False) -> None:
         """
-        Process guardrails from metadata and add to applied_guardrails, leaving out the pre_call
-        policy pipeline steps that have not run. With ``skip_guardrails`` the pipelines run on
-        another request, so every step is added.
+        Process guardrails from metadata and add to applied_guardrails, leaving out names that match
+        no configured guardrail and the pre_call policy pipeline steps that have not run. With
+        ``skip_guardrails`` the pipelines run on another request, so every step is added.
         """
         from litellm.proxy.common_utils.callback_utils import (
             add_guardrail_to_applied_guardrails_header,
@@ -4106,12 +4107,12 @@ class ProxyLogging:
                 if skip_guardrails
                 else _request_steps_that_have_not_run(cast(dict[str, object], data))  # cast-ok: request payload
             )
-            for guardrail_name in guardrails_in_metadata:
-                if (
-                    isinstance(guardrail_name, str)
-                    and guardrail_name not in applied_guardrails
-                    and guardrail_name not in not_run
-                ):
+            configured: Final = ProxyLogging.callback_capabilities().guardrail_names
+            declared: Final = tuple(
+                name for name in guardrails_in_metadata if isinstance(name, str) and name in configured
+            )
+            for guardrail_name in declared:
+                if guardrail_name not in applied_guardrails and guardrail_name not in not_run:
                     add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=guardrail_name)
 
     async def _maybe_execute_pipelines(
@@ -5124,6 +5125,11 @@ class ProxyLogging:
             has_v2=len(hook_callbacks) > len(resolved_callbacks),
             listed_models_filters=tuple(
                 callback for callback in resolved_callbacks if _overrides_hook(callback, "async_filter_listed_models")
+            ),
+            guardrail_names=frozenset(
+                callback.guardrail_name
+                for callback in resolved_callbacks
+                if isinstance(callback, CustomGuardrail) and callback.guardrail_name
             ),
         )
         # Limit cache to handle test churn without leaking; production
