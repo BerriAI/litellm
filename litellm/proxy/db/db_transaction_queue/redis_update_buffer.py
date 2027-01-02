@@ -15,6 +15,7 @@ from pydantic import TypeAdapter
 
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_db_logger
+from litellm.caching.redis_cache import RedisCache
 from litellm.constants import (
     MAX_REDIS_BUFFER_DEQUEUE_COUNT,
     REDIS_DAILY_AGENT_SPEND_UPDATE_BUFFER_KEY,
@@ -53,6 +54,7 @@ from litellm.proxy.db.db_transaction_queue.base_update_queue import service_logg
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import (
     DailySpendUpdateQueue,
 )
+from litellm.proxy.db.db_transaction_queue.spend_claim import SpendClaim, take_spend_claim
 from litellm.proxy.db.db_transaction_queue.spend_update_queue import ReadTagCreationTimes, SpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.tool_discovery_queue import (
     ToolDiscoveryQueue,
@@ -659,7 +661,6 @@ class RedisUpdateBuffer:
         daily_end_user_spend_update_transactions: Mapping[str, BaseDailySpendTransaction] | None = None,
         daily_agent_spend_update_transactions: Mapping[str, BaseDailySpendTransaction] | None = None,
         daily_customer_member_spend_update_transactions: Mapping[str, BaseDailySpendTransaction] | None = None,
-        daily_tag_spend_update_transactions: Mapping[str, BaseDailySpendTransaction] | None = None,
         window_spend_update_transactions: Sequence[WindowSpendTransaction] | None = None,
     ) -> None:
         """
@@ -709,11 +710,6 @@ class RedisUpdateBuffer:
                 daily_customer_member_spend_update_transactions,
                 REDIS_DAILY_CUSTOMER_MEMBER_SPEND_UPDATE_BUFFER_KEY,
                 ServiceTypes.REDIS_DAILY_CUSTOMER_MEMBER_SPEND_UPDATE_QUEUE,
-            ),
-            (
-                daily_tag_spend_update_transactions,
-                REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY,
-                ServiceTypes.REDIS_DAILY_TAG_SPEND_UPDATE_QUEUE,
             ),
             (
                 None
@@ -1085,58 +1081,24 @@ class RedisUpdateBuffer:
         )
 
     @with_service_target(SPEND_QUEUE_TARGET)
-    async def _lpop_daily_spend_transactions(
-        self,
-        redis_key: str,
-    ) -> list[dict[str, BaseDailySpendTransaction]] | None:
-        """
-        Drains a daily spend buffer key and parses each popped item as JSON.
-        """
-        if self.buffer is None:
-            return None
-        service_by_key: Final = {
-            REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY: ServiceTypes.REDIS_DAILY_SPEND_UPDATE_QUEUE,
-            REDIS_DAILY_TEAM_SPEND_UPDATE_BUFFER_KEY: ServiceTypes.REDIS_DAILY_TEAM_SPEND_UPDATE_QUEUE,
-            REDIS_DAILY_ORG_SPEND_UPDATE_BUFFER_KEY: ServiceTypes.REDIS_DAILY_ORG_SPEND_UPDATE_QUEUE,
-            REDIS_DAILY_END_USER_SPEND_UPDATE_BUFFER_KEY: ServiceTypes.REDIS_DAILY_END_USER_SPEND_UPDATE_QUEUE,
-            REDIS_DAILY_AGENT_SPEND_UPDATE_BUFFER_KEY: ServiceTypes.REDIS_DAILY_AGENT_SPEND_UPDATE_QUEUE,
-            REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY: ServiceTypes.REDIS_DAILY_TAG_SPEND_UPDATE_QUEUE,
-            REDIS_DAILY_CUSTOMER_MEMBER_SPEND_UPDATE_BUFFER_KEY: ServiceTypes.REDIS_DAILY_CUSTOMER_MEMBER_SPEND_UPDATE_QUEUE,
-        }
-        service_type: Final = service_by_key.get(redis_key)
-        list_of_transactions: Final = await self.buffer.pop(redis_key, MAX_REDIS_BUFFER_DEQUEUE_COUNT)
-        if not list_of_transactions:
-            if service_type is not None:
-                await self._emit_new_item_added_to_redis_buffer_event(
-                    queue_size=0,
-                    service=service_type,
-                )
-            return None
-        parsed: Final = [_load_buffered_transaction(transaction) for transaction in list_of_transactions]
-        if service_type is not None and len(parsed) < MAX_REDIS_BUFFER_DEQUEUE_COUNT:
+    async def claim_daily_tag_spend(self, redis_cache: RedisCache) -> SpendClaim | None:
+        """Takes a batch of daily tag spend out of its queue. It stays in Redis until the claim is released."""
+        claim: Final = await take_spend_claim(
+            redis_cache, REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY, MAX_REDIS_BUFFER_DEQUEUE_COUNT
+        )
+        if claim is None or len(claim.entries) < MAX_REDIS_BUFFER_DEQUEUE_COUNT:
             await self._emit_new_item_added_to_redis_buffer_event(
                 queue_size=0,
-                service=service_type,
+                service=ServiceTypes.REDIS_DAILY_TAG_SPEND_UPDATE_QUEUE,
             )
-        return parsed
+        return claim
 
-    async def get_all_daily_tag_spend_update_transactions_from_redis_buffer(
-        self,
-    ) -> dict[str, DailyTagSpendTransaction] | None:
-        """
-        Gets all the daily tag spend update transactions from Redis
-        """
-        if self.buffer is None:
-            return None
-        list_of_daily_spend_update_transactions: Final = await self._lpop_daily_spend_transactions(
-            REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY
-        )
-        if list_of_daily_spend_update_transactions is None:
-            return None
+    @staticmethod
+    def claimed_daily_tag_spend(claim: SpendClaim) -> dict[str, DailyTagSpendTransaction]:
         return cast(
             dict[str, DailyTagSpendTransaction],
             DailySpendUpdateQueue.get_aggregated_daily_spend_update_transactions(
-                list_of_daily_spend_update_transactions
+                [_load_buffered_transaction(entry) for entry in claim.entries]
             ),
         )
 

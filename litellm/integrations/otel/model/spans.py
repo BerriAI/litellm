@@ -456,6 +456,7 @@ _POSTGRES_OPERATION_BY_CALL_TYPE: Final[Mapping[str, PostgresOperation]] = Mappi
         "commit_spend_updates": PostgresOperation("update", None),
         "update_end_user_spend": PostgresOperation("upsert", None),
         "upsert_daily_spend": PostgresOperation("upsert", None),
+        "settle_daily_tag_spend": PostgresOperation("select", "LiteLLM_DailyTagSpend"),
         "insert_spend_logs": PostgresOperation("insert", None),
         "migrate_config_credentials": PostgresOperation("update", None),
         "migrate_sso_credentials": PostgresOperation("update", None),

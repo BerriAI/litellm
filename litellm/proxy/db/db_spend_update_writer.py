@@ -13,7 +13,7 @@ import os
 import random
 import time
 import uuid
-from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Collection, Coroutine, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
@@ -75,6 +75,7 @@ from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import (
 )
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
+from litellm.proxy.db.db_transaction_queue.spend_claim import SpendClaim
 from litellm.proxy.db.db_transaction_queue.spend_update_queue import ReadTagCreationTimes, SpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.tool_discovery_queue import (
     ToolDiscoveryQueue,
@@ -667,6 +668,18 @@ async def _spend_update_tx(
         yield transaction
 
 
+async def _record_dropped_rows(claim: SpendClaim | None, row_keys: Collection[str]) -> None:
+    if claim is not None:
+        await claim.record_dropped(row_keys)
+
+
+async def _settled_rows(prisma_client: PrismaClient, claim: SpendClaim) -> frozenset[str] | None:
+    if not claim.has_transactions:
+        return claim.dropped_rows
+    async with _spend_update_tx(prisma_client, "LiteLLM_DailyTagSpend", "settle_daily_tag_spend") as transaction:
+        return await claim.settled_rows(transaction)
+
+
 _daily_spend_commit_started: Final[ContextVar[asyncio.Event | None]] = ContextVar(
     "_daily_spend_commit_started", default=None
 )
@@ -705,17 +718,10 @@ async def _settle_interrupted_commits(commits: set[asyncio.Task[None]]) -> None:
         await asyncio.wait(tuple(commits))
 
 
-async def _restore_tag_spend_the_commit_left_behind(
-    commit_task: "asyncio.Task[None]",
-    redis_update_buffer: RedisUpdateBuffer,
-    transactions: dict[str, DailyTagSpendTransaction],
-) -> None:
+async def _release_claim_the_commit_settled(commit_task: "asyncio.Task[None]", claim: SpendClaim) -> None:
     await asyncio.wait({commit_task})
-    if commit_task.cancelled() or commit_task.exception() is None:
-        return
-    await redis_update_buffer.restore_transactions_to_redis(
-        daily_tag_spend_update_transactions=transactions,
-    )
+    if not commit_task.cancelled() and commit_task.exception() is None:
+        await claim.release()
 
 
 async def _requeue_daily_spend_the_commit_left_behind(
@@ -2607,7 +2613,7 @@ class DBSpendUpdateWriter:
             except Exception as e:
                 spend_db_error(
                     "Spend tracking - failed to commit daily tag spend updates from Redis to DB. "
-                    "Re-queuing to Redis for retry on next tick. Error: %s",
+                    "Redis keeps them for the next tick. Error: %s",
                     str(e),
                     exc=e,
                 )
@@ -2653,17 +2659,26 @@ class DBSpendUpdateWriter:
         proxy_logging_obj: ProxyLogging,
     ) -> None:
         """
-        Drain the Redis tag spend buffer and commit it, restoring the drained transactions if the commit fails.
+        Commit one claimed batch of daily tag spend.
 
-        The drain is destructive, so a failed commit must push the transactions back for the next tick
-        or their spend is lost permanently.
+        Redis keeps the batch until all of it is settled, so a failed commit, a shutdown, or a killed worker leaves it
+        for the next tick of whichever worker leads.
         """
         await _settle_interrupted_commits(self.interrupted_tag_commits)
-        daily_tag_spend_update_transactions: Final = (
-            await self.redis_update_buffer.get_all_daily_tag_spend_update_transactions_from_redis_buffer()
+        redis_cache: Final = self.pod_lock_manager.redis_cache
+        claim: Final = (
+            None if redis_cache is None else await self.redis_update_buffer.claim_daily_tag_spend(redis_cache)
         )
-        if not daily_tag_spend_update_transactions:
+        if claim is None:
             return
+        settled_rows: Final = await _settled_rows(prisma_client, claim)
+        if settled_rows is None:
+            return
+        daily_tag_spend_update_transactions: Final = {
+            row_key: transaction
+            for row_key, transaction in self.redis_update_buffer.claimed_daily_tag_spend(claim).items()
+            if row_key not in settled_rows
+        }
 
         commit_started: Final = asyncio.Event()
         commit_task: Final = _start_daily_spend_commit(
@@ -2673,26 +2688,20 @@ class DBSpendUpdateWriter:
                 prisma_client=prisma_client,
                 proxy_logging_obj=proxy_logging_obj,
                 daily_spend_transactions=daily_tag_spend_update_transactions,
+                claim=claim,
             ),
         )
         try:
             await asyncio.shield(commit_task)
-        except BaseException:  # noqa: BLE001  # a cancel must restore the drained rows before its rollback returns
+        except asyncio.CancelledError:
             if commit_started.is_set():
                 _track_interrupted_commit(
-                    self.interrupted_tag_commits,
-                    _restore_tag_spend_the_commit_left_behind(
-                        commit_task,
-                        self.redis_update_buffer,
-                        daily_tag_spend_update_transactions,
-                    ),
+                    self.interrupted_tag_commits, _release_claim_the_commit_settled(commit_task, claim)
                 )
-                raise
-            commit_task.cancel()
-            await self.redis_update_buffer.restore_transactions_to_redis(
-                daily_tag_spend_update_transactions=daily_tag_spend_update_transactions,
-            )
+            else:
+                commit_task.cancel()
             raise
+        await claim.release()
 
     @staticmethod
     async def handle_spend_update_failure(
@@ -3327,6 +3336,7 @@ class DBSpendUpdateWriter:
         daily_spend_transactions: dict[str, DailyTagSpendTransaction],
         entity_type: Literal["tag"],
         entity_id_field: str,
+        claim: SpendClaim | None = None,
     ) -> None: 
         ...
     # fmt: on
@@ -3345,6 +3355,7 @@ class DBSpendUpdateWriter:
         | dict[str, DailyCustomerMemberSpendTransaction],
         entity_type: Literal["user", "team", "org", "tag", "end_user", "agent", "customer_member"],
         entity_id_field: str,
+        claim: SpendClaim | None = None,
     ) -> None:
         """
         Generic function to update daily spend for any entity type (user, team, org, tag, end_user, agent)
@@ -3402,6 +3413,8 @@ class DBSpendUpdateWriter:
                                 defaulted_key_columns=defaulted_key_columns,
                             )
                             async with _spend_update_tx(prisma_client, table.name, "upsert_daily_spend") as transaction:
+                                if claim is not None:
+                                    await claim.record_transaction(transaction, transactions_to_process)
                                 await transaction.execute_raw(sql, *params)
                                 _mark_daily_spend_commit_started()
                             _mark_daily_spend_commit_finished()
@@ -3422,6 +3435,7 @@ class DBSpendUpdateWriter:
                                     exc=batch_error,
                                 )
                                 raise
+                            await _record_dropped_rows(claim, transactions_to_process)
                             for key in transactions_to_process:
                                 daily_spend_transactions.pop(key, None)
                             spend_db_error(
@@ -3595,6 +3609,7 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient,
         proxy_logging_obj: ProxyLogging,
         daily_spend_transactions: dict[str, DailyTagSpendTransaction],
+        claim: SpendClaim | None = None,
     ):
         """
         Batch job to update LiteLLM_DailyTagSpend table using in-memory daily_spend_transactions
@@ -3606,6 +3621,7 @@ class DBSpendUpdateWriter:
             daily_spend_transactions=daily_spend_transactions,
             entity_type="tag",
             entity_id_field="tag",
+            claim=claim,
         )
 
     def _record_request_error_safely(self, *, payload: SpendLogsPayload, prisma_client: PrismaClient | None) -> None:
