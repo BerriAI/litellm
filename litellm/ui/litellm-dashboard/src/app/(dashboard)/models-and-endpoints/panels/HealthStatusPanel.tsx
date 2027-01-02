@@ -4,7 +4,7 @@ import { useCallback, useMemo, useState } from "react";
 import type { PaginationState } from "@tanstack/react-table";
 import HealthCheckComponent from "@/components/model_dashboard/HealthCheckComponent";
 import { getDisplayModelName } from "@/components/view_model/model_name_display";
-import { useModelsInfo } from "@/app/(dashboard)/hooks/models/useModels";
+import { fetchAllModelDeployments, useModelsInfo } from "@/app/(dashboard)/hooks/models/useModels";
 import { useModelCostMap } from "@/app/(dashboard)/hooks/models/useModelCostMap";
 import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
@@ -12,9 +12,10 @@ import { transformModelData } from "@/app/(dashboard)/models-and-endpoints/utils
 import { useModelDetailRouting } from "@/app/(dashboard)/models-and-endpoints/detailNavigation";
 
 const HEALTH_PAGE_SIZE = 50;
+const LIST_MODELS_TIMEOUT_MS = 60_000;
 
 export default function HealthStatusPanel() {
-  const { accessToken } = useAuthorized();
+  const { accessToken, userId, userRole } = useAuthorized();
   const { data: teams } = useTeams();
   const { data: modelCostMapData } = useModelCostMap();
   const { openModel } = useModelDetailRouting();
@@ -38,7 +39,7 @@ export default function HealthStatusPanel() {
     return transformModelData(healthModelDataResponse, getProviderFromModel);
   }, [healthModelDataResponse, getProviderFromModel]);
 
-  const healthModelIdsOnProxy = useMemo<string[]>(
+  const healthModelIdsOnPage = useMemo<string[]>(
     () =>
       healthModelDataResponse?.data
         ?.map((model: any) => model.model_info?.id)
@@ -46,11 +47,21 @@ export default function HealthStatusPanel() {
     [healthModelDataResponse?.data],
   );
 
+  const fetchAllModelIds = async (): Promise<string[]> => {
+    if (!accessToken || !userId || !userRole) return [];
+    const deployments = await fetchAllModelDeployments(accessToken, userId, userRole, {
+      suppressToast: true,
+      signal: AbortSignal.timeout(LIST_MODELS_TIMEOUT_MS),
+    });
+    return deployments.map(({ model_info }) => model_info?.id).filter((id): id is string => Boolean(id));
+  };
+
   return (
     <HealthCheckComponent
       accessToken={accessToken}
       modelData={processedHealthModelData}
-      all_models_on_proxy={healthModelIdsOnProxy}
+      pageModelIds={healthModelIdsOnPage}
+      fetchAllModelIds={fetchAllModelIds}
       getDisplayModelName={getDisplayModelName}
       setSelectedModelId={openModel}
       teams={teams ?? null}

@@ -21868,6 +21868,7 @@
       "runSelectedChecks": "Run Selected Checks",
       "runAllChecks": "Run All Checks",
       "healthCheckFailed": "Health check failed",
+      "otherPagesNotChecked": "The full model list could not be loaded, so this run did not check models on other pages",
       "errorDialog": {
         "titleWithModel": "Health Check Error - {{modelName}}",
         "title": "Error Details",

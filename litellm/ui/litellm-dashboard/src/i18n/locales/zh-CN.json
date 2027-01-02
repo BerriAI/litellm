@@ -21452,6 +21452,7 @@
       "runSelectedChecks": "运行所选检查",
       "runAllChecks": "运行全部检查",
       "healthCheckFailed": "健康检查失败",
+      "otherPagesNotChecked": "无法加载完整的模型列表，因此本次运行未检查其他页面上的模型",
       "errorDialog": {
         "titleWithModel": "健康检查错误 - {{modelName}}",
         "title": "错误详情",
