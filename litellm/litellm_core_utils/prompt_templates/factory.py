@@ -6588,6 +6588,7 @@ class BedrockConverseMessagesProcessor:
             bedrock_converse_reasoning_target,
             bedrock_converse_rejects_assistant_prefill,
             bedrock_converse_rejects_signed_thinking,
+            bedrock_converse_replays_unsigned_reasoning,
         )
 
         contents: list[BedrockMessageBlock] = []
@@ -6595,6 +6596,7 @@ class BedrockConverseMessagesProcessor:
         msg_i = 0
         reasoning_target: Final = bedrock_converse_reasoning_target(model, base_model, model_info)
         drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
+        replay_unsigned: Final = bedrock_converse_replays_unsigned_reasoning(model, base_model)
 
         messages = BedrockConverseMessagesProcessor._initial_message_setup(
             messages, model, llm_provider, user_continue_message
@@ -6796,6 +6798,7 @@ class BedrockConverseMessagesProcessor:
                 assistant_content = BedrockConverseMessagesProcessor.add_thinking_blocks_to_assistant_content(
                     thinking_blocks=converted_thinking_blocks,
                     assistant_parts=assistant_content,
+                    replay_unsigned=replay_unsigned,
                 )
 
                 if _assistant_content is not None and isinstance(_assistant_content, list):
@@ -6813,6 +6816,7 @@ class BedrockConverseMessagesProcessor:
                                         drop_signed=drop_signed_thinking,
                                     ),
                                     assistant_parts=assistants_parts,
+                                    replay_unsigned=replay_unsigned,
                                 )
                             elif element["type"] == "text":
                                 # Skip completely empty strings to avoid blank content blocks
@@ -7102,24 +7106,36 @@ class BedrockConverseMessagesProcessor:
     def add_thinking_blocks_to_assistant_content(
         thinking_blocks: list[BedrockContentBlock],
         assistant_parts: list[BedrockContentBlock],
+        *,
+        replay_unsigned: bool = False,
     ) -> list[BedrockContentBlock]:
         """
         If contains 'signature', it is a thinking block.
-        If missing 'signature', it is a text block - e.g. when using a non-anthropic model.
+        If missing 'signature', it is a text block - e.g. when using a non-anthropic model -
+        unless ``replay_unsigned`` is set, which keeps it as unsigned ``reasoningContent``.
 
         Handle error raised by bedrock if thinking blocks are provided for a non-thinking model (e.g. nova with tool use)
 
         Relevant Issue: https://github.com/BerriAI/litellm/issues/9063
         """
-        filtered_thinking_blocks: Final = []
+        filtered_thinking_blocks: Final[list[BedrockContentBlock]] = []  # mutable-ok: built in the loop below
         for block in thinking_blocks:
             reasoning_content = block.get("reasoningContent", None)
             reasoning_text = reasoning_content.get("reasoningText", None) if reasoning_content is not None else None
             if reasoning_text and not reasoning_text.get("signature"):
                 reasoning_text_text = reasoning_text["text"]
-                if reasoning_text_text.strip():
-                    assistants_part = BedrockContentBlock(text=reasoning_text_text)
-                    assistant_parts.append(assistants_part)
+                if not reasoning_text_text.strip():
+                    continue
+                if replay_unsigned:
+                    filtered_thinking_blocks.append(
+                        BedrockContentBlock(
+                            reasoningContent=BedrockConverseReasoningContentBlock(
+                                reasoningText=BedrockConverseReasoningTextBlock(text=reasoning_text_text)
+                            )
+                        )
+                    )
+                else:
+                    assistant_parts.append(BedrockContentBlock(text=reasoning_text_text))
             else:
                 filtered_thinking_blocks.append(block)
         if len(filtered_thinking_blocks) > 0:
@@ -7149,6 +7165,7 @@ def _bedrock_converse_messages_pt(
         bedrock_converse_reasoning_target,
         bedrock_converse_rejects_assistant_prefill,
         bedrock_converse_rejects_signed_thinking,
+        bedrock_converse_replays_unsigned_reasoning,
     )
 
     contents: list[BedrockMessageBlock] = []
@@ -7156,6 +7173,7 @@ def _bedrock_converse_messages_pt(
     msg_i = 0
     reasoning_target: Final = bedrock_converse_reasoning_target(model, base_model, model_info)
     drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
+    replay_unsigned: Final = bedrock_converse_replays_unsigned_reasoning(model, base_model)
 
     messages = BedrockConverseMessagesProcessor._initial_message_setup(
         messages, model, llm_provider, user_continue_message
@@ -7357,6 +7375,7 @@ def _bedrock_converse_messages_pt(
             assistant_content = BedrockConverseMessagesProcessor.add_thinking_blocks_to_assistant_content(
                 thinking_blocks=converted_thinking_blocks,
                 assistant_parts=assistant_content,
+                replay_unsigned=replay_unsigned,
             )
 
             if _assistant_content is not None and isinstance(_assistant_content, list):
@@ -7374,6 +7393,7 @@ def _bedrock_converse_messages_pt(
                                     drop_signed=drop_signed_thinking,
                                 ),
                                 assistant_parts=assistants_parts,
+                                replay_unsigned=replay_unsigned,
                             )
                         elif element["type"] == "text":
                             # AWS Bedrock doesn't allow empty or whitespace-only text content
