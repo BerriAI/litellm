@@ -3890,7 +3890,7 @@ async def test_bucket_config_reload_turns_jwt_auth_off_at_once_for_every_value_t
     assert not any("general_settings.enable_jwt_auth" in line for line in _reload_warnings(caplog, "proxy restart"))
 
 
-def _jwt_config_set_by_a_variable(variable: str, domain: str = "luna.example") -> Mapping[str, object]:
+def _jwt_config_set_by_a_variable(variable: str, domain: str | list[str] = "luna.example") -> Mapping[str, object]:
     return {
         **_LUNA_V1,
         "general_settings": {
@@ -3916,11 +3916,17 @@ async def _jwt_auth_after_uploads(monkeypatch: pytest.MonkeyPatch, uploads: Sequ
 
 @pytest.mark.parametrize(
     ("at_start", "domain_after", "jwt_auth_after"),
-    [("false", "luna.example", True), ("1", "luna.example", True), ("false", "sol.example", False)],
+    [
+        ("false", "luna.example", True),
+        ("1", "luna.example", True),
+        ("false", "sol.example", False),
+        ("false", ["luna.example", "sol.example"], False),
+    ],
     ids=[
         "started off, same restrictions",
         "started on a value that is not true, same restrictions",
         "started off, restrictions the running proxy has not loaded",
+        "started off, list restrictions the running proxy has not loaded",
     ],
 )
 @pytest.mark.asyncio
