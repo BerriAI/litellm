@@ -4566,6 +4566,217 @@ def test_every_earlier_timed_out_attempt_is_billed_at_its_own_deployment_rate(mo
     assert all(a.usage is usage for a in attempts)
 
 
+@pytest.mark.parametrize(
+    ("cause", "expected_attempts"),
+    (
+        pytest.param(httpx.ConnectTimeout("connection timed out"), 0, id="connect-timeout"),
+        pytest.param(httpx.PoolTimeout("no connection free"), 0, id="pool-timeout"),
+        pytest.param(httpx.WriteTimeout("prompt not fully sent"), 0, id="write-timeout"),
+        pytest.param(httpx.ReadTimeout("read timed out"), 1, id="read-timeout"),
+        pytest.param(httpx.TimeoutException("timed out"), 1, id="transport-timeout-with-no-phase"),
+        pytest.param(RuntimeError("provider answered 504"), 1, id="provider-status-timeout"),
+    ),
+)
+def test_an_earlier_timeout_is_billed_unless_it_never_reached_the_provider(
+    monkeypatch, cause: Exception, expected_attempts: int
+) -> None:
+    from litellm.proxy.utils import _billed_earlier_attempts
+    from litellm.router_rust.invoke.walk import log_retry_into
+
+    deployment_id: Final = "dep-timeout-billing"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        deployment_id,
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.25, "output_cost_per_token": 1.0},
+    )
+    try:
+        try:
+            raise cause
+        except Exception as inner:
+            raise litellm.Timeout("Request timed out.", model=FAILURE_USAGE_MODEL, llm_provider="openai") from inner
+    except litellm.Timeout as timeout:
+        timed_out: Final = timeout
+    retry_kwargs: Final[dict[str, object]] = {
+        "model": "primary",
+        "metadata": {"model_info": {"id": deployment_id}, "attempted_retries": 0},
+    }
+    log_retry_into(retry_kwargs, timed_out, lambda _model_id: None)
+    metadata: Final = retry_kwargs["metadata"]
+    assert isinstance(metadata, dict)
+    (record,) = metadata["previous_models"]
+
+    attempts: Final = _billed_earlier_attempts(
+        model_call_details={"model": FAILURE_USAGE_MODEL, "custom_llm_provider": "openai"},
+        litellm_params={
+            "metadata": {
+                "attempted_retries": 1,
+                "model_info": {"id": "dep-final"},
+                "previous_models": (record,),
+            }
+        },
+        estimated_usage=litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24),
+        base_model=None,
+        deployment_id="dep-final",
+    )
+
+    assert len(attempts) == expected_attempts
+    if expected_attempts:
+        assert attempts[0].attempted_retries == 0
+        assert attempts[0].response_cost == pytest.approx(24 * 0.25)
+
+
+@pytest.mark.parametrize(
+    ("provider", "deployment_model", "sent_to_a_compatible_backend", "expected_attempts"),
+    (
+        pytest.param("openai", "openai/gpt-6.2-sol", False, 0, id="openai-does-not-bill-a-stream-closed-before-output"),
+        pytest.param("openai", "openai/claude-opus-5-6", True, 1, id="an-openai-compatible-host-keeps-the-charge"),
+        pytest.param("openai", "openai/gpt-6.2-sol", None, 1, id="an-openai-record-without-its-host-keeps-the-charge"),
+        pytest.param(
+            "bedrock",
+            "bedrock/global.anthropic.claude-opus-5-6",
+            None,
+            0,
+            id="bedrock-does-not-bill-a-stream-closed-before-output",
+        ),
+        pytest.param(
+            "bedrock", "bedrock/invoke/anthropic.claude-opus-5-6", None, 0, id="bedrock-invoke-does-not-bill-it"
+        ),
+        pytest.param(
+            "bedrock",
+            "bedrock/us.meta.llama4-maverick-17b-instruct-v1:0",
+            None,
+            1,
+            id="an-unmeasured-bedrock-model-keeps-the-charge",
+        ),
+        pytest.param(
+            "bedrock",
+            "bedrock/global.openai.gpt-6.2-sol",
+            None,
+            1,
+            id="bedrock-chat-completions-keeps-the-charge",
+        ),
+        pytest.param(
+            "bedrock",
+            "bedrock/claude_platform/claude-opus-5-6",
+            None,
+            1,
+            id="claude-platform-on-aws-bills-it-like-anthropic",
+        ),
+        pytest.param(
+            "bedrock", "bedrock/mantle/anthropic.claude-opus-5-6", None, 1, id="bedrock-mantle-keeps-the-charge"
+        ),
+        pytest.param("bedrock", "bedrock/converse_like/my-model", None, 1, id="a-converse-like-host-keeps-the-charge"),
+        pytest.param(
+            "anthropic", "anthropic/claude-opus-5-6", None, 1, id="anthropic-bills-a-stream-closed-before-output"
+        ),
+        pytest.param("vertex_ai", "vertex_ai/claude-opus-5-6", None, 1, id="an-unmeasured-provider-keeps-the-charge"),
+    ),
+)
+def test_an_earlier_stream_ttft_timeout_expiry_is_billed_only_where_the_provider_bills_it(
+    monkeypatch, provider: str, deployment_model: str, sent_to_a_compatible_backend: bool | None, expected_attempts: int
+) -> None:
+    from litellm.exceptions import MidStreamFallbackError
+    from litellm.proxy.utils import _billed_earlier_attempts
+    from litellm.router_rust.invoke.walk import log_retry_into
+
+    deployment_id: Final = "dep-ttft-billing"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        deployment_id,
+        {"litellm_provider": provider, "mode": "chat", "input_cost_per_token": 0.25, "output_cost_per_token": 1.0},
+    )
+    expiry: Final = litellm.Timeout(
+        message="No model output within stream_ttft_timeout=1.0s", model=FAILURE_USAGE_MODEL, llm_provider=provider
+    )
+    expiry.stream_ttft_expired = True  # pyright: ignore[reportAttributeAccessIssue]  # the router's own expiry marker
+    if sent_to_a_compatible_backend is not None:
+        expiry.openai_compatible_backend = sent_to_a_compatible_backend  # pyright: ignore[reportAttributeAccessIssue]  # the router's mark of where the attempt went
+    retry_kwargs: Final[dict[str, object]] = {
+        "model": "primary",
+        "metadata": {"model_info": {"id": deployment_id}, "attempted_retries": 0, "deployment": deployment_model},
+    }
+    log_retry_into(
+        retry_kwargs,
+        MidStreamFallbackError(
+            message=str(expiry),
+            model=FAILURE_USAGE_MODEL,
+            llm_provider=provider,
+            original_exception=expiry,
+            is_pre_first_chunk=True,
+        ),
+        lambda _model_id: None,
+    )
+    metadata: Final = retry_kwargs["metadata"]
+    assert isinstance(metadata, dict)
+    (record,) = metadata["previous_models"]
+
+    attempts: Final = _billed_earlier_attempts(
+        model_call_details={"model": FAILURE_USAGE_MODEL, "custom_llm_provider": provider},
+        litellm_params={
+            "metadata": {
+                "attempted_retries": 1,
+                "model_info": {"id": "dep-final"},
+                "previous_models": (record,),
+            }
+        },
+        estimated_usage=litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24),
+        base_model=None,
+        deployment_id="dep-final",
+    )
+
+    assert len(attempts) == expected_attempts
+    if expected_attempts:
+        assert attempts[0].attempted_retries == 0
+        assert attempts[0].response_cost == pytest.approx(24 * 0.25)
+
+
+def test_an_earlier_ttft_expiry_keeps_its_own_provider_after_a_fallback_to_another_model() -> None:
+    from litellm.exceptions import MidStreamFallbackError
+    from litellm.proxy.utils import _billed_earlier_attempts
+    from litellm.router_rust.invoke.walk import log_retry_into
+
+    unlisted_model: Final = "unlisted-openai-compatible-model"
+    expiry: Final = litellm.Timeout(
+        message="No model output within stream_ttft_timeout=1.0s", model=unlisted_model, llm_provider="openai"
+    )
+    expiry.stream_ttft_expired = True  # pyright: ignore[reportAttributeAccessIssue]  # the router's own expiry marker
+    expiry.openai_compatible_backend = False  # pyright: ignore[reportAttributeAccessIssue]  # the router's mark of where the attempt went
+    retry_kwargs: Final[dict[str, object]] = {
+        "model": "primary",
+        "metadata": {"model_info": {"id": "dep-unlisted-openai"}, "attempted_retries": 0, "deployment": unlisted_model},
+    }
+    log_retry_into(
+        retry_kwargs,
+        MidStreamFallbackError(
+            message=str(expiry),
+            model=unlisted_model,
+            llm_provider="openai",
+            original_exception=expiry,
+            is_pre_first_chunk=True,
+        ),
+        lambda _model_id: None,
+    )
+    metadata: Final = retry_kwargs["metadata"]
+    assert isinstance(metadata, dict)
+    (record,) = metadata["previous_models"]
+
+    attempts: Final = _billed_earlier_attempts(
+        model_call_details={"model": "claude-haiku-4-5", "custom_llm_provider": "anthropic"},
+        litellm_params={
+            "metadata": {
+                "attempted_retries": 0,
+                "model_info": {"id": "dep-anthropic-fallback"},
+                "previous_models": (record,),
+            }
+        },
+        estimated_usage=litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24),
+        base_model=None,
+        deployment_id="dep-anthropic-fallback",
+    )
+
+    assert attempts == ()
+
+
 def _failed_fallback_metadata() -> dict[str, object]:  # mutable-ok: the router's metadata dict
     """What the router leaves when group ``lit45-primary`` timed out twice and its fallback
     ``lit45-fallback`` then timed out twice: the client gets the primary's last error, which the

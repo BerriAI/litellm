@@ -33,7 +33,7 @@ from datetime import date, datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formatdate
-from functools import partial, reduce
+from functools import partial
 from itertools import accumulate, chain, takewhile
 from operator import attrgetter
 from types import MappingProxyType
@@ -239,6 +239,7 @@ from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
     attribute_or_none,
     coerce_token_limit,
+    exception_chain,
     get_or_create_metadata_bucket,
     has_attributes,
     independent_snapshot,
@@ -251,7 +252,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.deployment_pricing import pricing_models
 from litellm.litellm_core_utils.duration_parser import get_budget_window_start
 from litellm.litellm_core_utils.env_utils import get_env_float, get_env_int
-from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider, resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
 from litellm.litellm_core_utils.internal_call_metadata import is_background_response
 from litellm.litellm_core_utils.litellm_logging import (
@@ -1747,15 +1748,63 @@ def _attempt_identity(record: Mapping[str, object]) -> tuple[str | None, int | N
 
 
 def _timed_out_earlier_records(
-    litellm_params: Mapping[str, object] | None, final_identity: tuple[str | None, int | None]
+    litellm_params: Mapping[str, object] | None,
+    final_identity: tuple[str | None, int | None],
+    model_call_details: Mapping[str, object],
 ) -> tuple[Mapping[str, object], ...]:
-    """The ``Timeout`` breadcrumbs for calls other than the final attempt, one per provider call."""
+    """The provider-billed ``Timeout`` breadcrumbs for calls other than the final attempt, one per provider
+    call. A connect, pool, or write timeout never reached the provider and is skipped; a record written before
+    the cause was stored keeps the historical billed treatment."""
     by_identity: Final = {
         _attempt_identity(record): record
         for record in _retry_attempt_records(litellm_params)
-        if record.get("exception_type") == litellm.Timeout.__name__
+        if _record_is_billed_timeout(record, _record_provider(model_call_details, record))
     }
     return tuple(record for identity, record in by_identity.items() if identity != final_identity)
+
+
+_UNBILLED_BEDROCK_RUNTIME_ROUTES: Final = frozenset({"converse", "invoke"})
+_TIMEOUT_CAUSES_THAT_NEVER_REACHED_THE_PROVIDER: Final = frozenset(
+    {httpx.ConnectTimeout.__name__, httpx.PoolTimeout.__name__, httpx.WriteTimeout.__name__}
+)
+
+
+def _record_provider(model_call_details: Mapping[str, object], record: Mapping[str, object]) -> str | None:
+    recorded: Final = record.get("llm_provider")
+    if isinstance(recorded, str) and recorded:
+        return recorded
+    pricing_details, _ = _record_pricing(model_call_details, record, None)
+    declared: Final = pricing_details.get("custom_llm_provider")
+    if isinstance(declared, str) and declared:
+        return declared
+    model: Final = pricing_details.get("model")
+    return inferred_provider(model) if isinstance(model, str) else None
+
+
+def _bills_nothing_for_a_stream_closed_before_output(provider: str | None, record: Mapping[str, object]) -> bool:
+    """OpenAI's own API and Anthropic's models on Bedrock's Converse and Invoke routes bill nothing for a stream
+    closed before its first output, while Anthropic's API bills the prompt and the tokens generated so far, Claude
+    Platform on AWS included. Every other host, route, and model keeps the charge, since none was measured."""
+    if provider == "openai":
+        return record.get("openai_compatible_backend") is False
+    model: Final = record.get("model")
+    if provider != "bedrock" or not isinstance(model, str):
+        return False
+    from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+    from litellm.llms.bedrock.common_utils import BedrockModelInfo
+
+    return (
+        BedrockModelInfo.get_bedrock_route(model) in _UNBILLED_BEDROCK_RUNTIME_ROUTES
+        and BaseAWSLLM.get_bedrock_invoke_provider(model) == "anthropic"
+    )
+
+
+def _record_is_billed_timeout(record: Mapping[str, object], provider: str | None) -> bool:
+    if record.get("exception_type") != litellm.Timeout.__name__:
+        return False
+    if record.get("stream_ttft_expired") is True:
+        return not _bills_nothing_for_a_stream_closed_before_output(provider, record)
+    return record.get("exception_cause_type") not in _TIMEOUT_CAUSES_THAT_NEVER_REACHED_THE_PROVIDER
 
 
 def _record_pricing(
@@ -1848,12 +1897,13 @@ def _billed_earlier_attempts(
     cannot tell the groups apart). Another attempt that ended in a ``Timeout`` had the same prompt
     accepted by its deployment, so it is billed like the failure row's attempt, at that deployment's
     input rate (else the cost map's rate for the record's own ``base_model`` or model, which a
-    fallback hop can make a different model). Only the exception class survives on the record, so a
-    connect timeout is billed too; any other failure class is not."""
+    fallback hop can make a different model). A connect, pool, or write timeout never reached the provider and
+    is not billed, like any other failure class, and a ``stream_ttft_timeout`` expiry is not billed on a
+    provider that bills nothing for a stream closed before its first output."""
     final_identity: Final = _final_attempt_identity(litellm_params, deployment_id)
     return tuple(
         _billed_earlier_attempt(model_call_details, record, index, estimated_usage, base_model)
-        for index, record in enumerate(_timed_out_earlier_records(litellm_params, final_identity))
+        for index, record in enumerate(_timed_out_earlier_records(litellm_params, final_identity, model_call_details))
     )
 
 
@@ -2405,27 +2455,11 @@ def _log_rejected_caller_input(
     return None
 
 
-_EXCEPTION_CHAIN_MAX_DEPTH: Final = 16
-
-
-def _extended_exception_chain(chain: tuple[BaseException, ...], iteration: int) -> tuple[BaseException, ...]:
-    if len(chain) != iteration + 1:
-        return chain
-    following: Final = chain[-1].__cause__ or chain[-1].__context__
-    if following is None or following in chain:
-        return chain
-    return (*chain, following)
-
-
-def _exception_chain(exception: BaseException) -> tuple[BaseException, ...]:
-    return reduce(_extended_exception_chain, range(_EXCEPTION_CHAIN_MAX_DEPTH), (exception,))
-
-
 def _timed_out_reading_from_provider(exception: Exception) -> bool:
     """A read timeout means the request was sent and the provider was working on it; a connect
     timeout (``httpx.ConnectTimeout``) never reached the provider, so it is not billed."""
     return isinstance(exception, litellm.Timeout) and any(
-        isinstance(cause, httpx.ReadTimeout) for cause in _exception_chain(exception)
+        isinstance(cause, httpx.ReadTimeout) for cause in exception_chain(exception)
     )
 
 
@@ -2437,7 +2471,7 @@ def _client_disconnected(exception: Exception) -> bool:
 
 def _ran_out_of_total_timeout(exception: Exception) -> bool:
     """The request's ``total_timeout`` ran out while the provider was working on it, like a disconnect."""
-    return any(isinstance(cause, TotalTimeoutExpired) for cause in _exception_chain(exception))
+    return any(isinstance(cause, TotalTimeoutExpired) for cause in exception_chain(exception))
 
 
 def _provider_billed_the_failure(exception: Exception) -> bool:

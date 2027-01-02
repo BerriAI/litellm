@@ -17,8 +17,10 @@ from collections.abc import Callable, Coroutine, Mapping, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Final, NamedTuple, TypeAlias
 
-from litellm.exceptions import logged_class_name
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+import httpx
+
+from litellm.exceptions import Timeout, is_stream_ttft_expiry, logged_class_name
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, exception_chain
 from litellm.router_rust.invoke.streaming import StreamAttempt, provider_error
 
 if TYPE_CHECKING:
@@ -81,6 +83,14 @@ class _Crumb(NamedTuple):
     record: Mapping[str, object]
 
 
+def _timeout_cause_type(error: BaseException) -> str | None:
+    chain: Final = exception_chain(error)
+    if any(isinstance(cause, httpx.ReadTimeout) for cause in chain):
+        return httpx.ReadTimeout.__name__
+    timeout_cause: Final = next((cause for cause in chain if isinstance(cause, httpx.TimeoutException)), None)
+    return type(timeout_cause).__name__ if timeout_cause is not None else None
+
+
 def _breadcrumb(
     metadata: Mapping[str, object], model: str, error: BaseException, params_base_model: Callable[[str], str | None]
 ) -> dict[str, object]:  # mutable-ok: a fresh RetryAttemptRecord
@@ -95,15 +105,31 @@ def _breadcrumb(
     )
     deployment: Final = metadata.get("deployment")
     attempted: Final = metadata.get("attempted_retries")
+    provider_failure: Final = provider_error(error)
     return {
         "model_group": model,
         "deployment_id": known_id,
         "model": deployment if isinstance(deployment, str) else None,
         "base_model": base_model,
-        "exception_type": logged_class_name(provider_error(error)),
+        "exception_type": logged_class_name(provider_failure),
+        **(
+            {
+                "exception_cause_type": _timeout_cause_type(provider_failure),
+                "stream_ttft_expired": is_stream_ttft_expiry(provider_failure),
+                "llm_provider": provider_failure.llm_provider or None,
+                "openai_compatible_backend": _sent_to_an_openai_compatible_backend(provider_failure),
+            }
+            if isinstance(provider_failure, Timeout)
+            else {}
+        ),
         "exception_string": str(error),
         "attempted_retries": attempted if type(attempted) is int else None,
     }
+
+
+def _sent_to_an_openai_compatible_backend(timeout: Timeout) -> bool | None:
+    marked: Final[object] = getattr(timeout, "openai_compatible_backend", None)
+    return marked if isinstance(marked, bool) else None
 
 
 def _kept_breadcrumbs(earlier: object) -> tuple[object, ...]:

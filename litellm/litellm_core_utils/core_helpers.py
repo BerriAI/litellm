@@ -7,6 +7,7 @@ import math
 import re
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
+from functools import reduce
 from http import HTTPStatus
 from types import MappingProxyType
 from typing import (
@@ -485,6 +486,22 @@ def env_flag(environ: Mapping[str, str], name: str, logger: logging.Logger) -> b
 def drop_params_env_flag(environ: Mapping[str, str], logger: logging.Logger) -> bool:
     name: Final = DROP_PARAMS_ENV_VAR if DROP_PARAMS_ENV_VAR in environ else "LITELLM_BEST_EFFORT"
     return env_flag(environ, name, logger)
+
+
+_EXCEPTION_CHAIN_MAX_DEPTH: Final = 16
+
+
+def _extended_exception_chain(chain: tuple[BaseException, ...], iteration: int) -> tuple[BaseException, ...]:
+    if len(chain) != iteration + 1:
+        return chain
+    following: Final = chain[-1].__cause__ or chain[-1].__context__
+    if following is None or following in chain:
+        return chain
+    return (*chain, following)
+
+
+def exception_chain(exception: BaseException) -> tuple[BaseException, ...]:
+    return reduce(_extended_exception_chain, range(_EXCEPTION_CHAIN_MAX_DEPTH), (exception,))
 
 
 def _is_litellm_limit_rejection(exception: BaseException) -> bool:

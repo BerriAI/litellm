@@ -42,7 +42,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from typing_extensions import Protocol, ReadOnly, Required, TypedDict, runtime_checkable
+from typing_extensions import NotRequired, Protocol, ReadOnly, Required, TypedDict, runtime_checkable
 
 from litellm._logging import verbose_logger, verbose_router_logger
 from litellm._uuid import uuid
@@ -1379,6 +1379,10 @@ class RetryAttemptRecord(TypedDict):
     model: ReadOnly[str | None]
     base_model: ReadOnly[str | None]
     exception_type: ReadOnly[str]
+    exception_cause_type: NotRequired[ReadOnly[str | None]]
+    stream_ttft_expired: NotRequired[ReadOnly[bool]]
+    llm_provider: NotRequired[ReadOnly[str | None]]
+    openai_compatible_backend: NotRequired[ReadOnly[bool | None]]
     exception_string: ReadOnly[str]
     attempted_retries: ReadOnly[int | None]
 

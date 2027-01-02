@@ -3874,6 +3874,8 @@ def _first_output_expired(attempt: StreamAttempt, seconds: float | None, cut_str
 
 def _first_output_timeout(attempt: StreamAttempt, seconds: float | None) -> litellm_exceptions.Timeout:
     from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+    from litellm.litellm_core_utils.llm_response_utils.get_api_base import deployment_server
+    from litellm.responses.bridge_check import is_openai_compatible_backend
 
     model: Final = str(attempt.kwargs.get("model", attempt.group))
     provider: Final = str(attempt.kwargs.get("custom_llm_provider") or inferred_provider(model) or "")
@@ -3882,6 +3884,8 @@ def _first_output_timeout(attempt: StreamAttempt, seconds: float | None) -> lite
     )
     timeout.stream_ttft_expired = True  # pyright: ignore[reportAttributeAccessIssue]  # router-owned expiry marker
     timeout.stream_ttft_client_side = attempt.kwargs.get("client_side_stream_ttft_timeout") is True  # pyright: ignore[reportAttributeAccessIssue]  # who chose the deadline that fired
+    sent_to: Final = deployment_server(attempt.kwargs).api_base
+    timeout.openai_compatible_backend = is_openai_compatible_backend(provider, sent_to)  # pyright: ignore[reportAttributeAccessIssue]  # whether the abandoned attempt went to a host other than OpenAI's own API
     return timeout
 
 
