@@ -4058,6 +4058,10 @@ class CachingDetails(TypedDict):
     """
     Duration for reading from cache
     """
+    cache_age: NotRequired[ReadOnly[float | None]]
+    """
+    Age of the cached entry in seconds when served from cache
+    """
 
 
 class CostBreakdown(TypedDict, total=False):

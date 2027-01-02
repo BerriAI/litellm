@@ -1,6 +1,6 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from enum import Enum
-from typing import Final, Literal, Optional, Union
+from typing import Final, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field
 from typing_extensions import NotRequired, ReadOnly, TypedDict
@@ -149,6 +149,9 @@ EMBEDDING_CACHE_FORMAT_VERSION: Final = 2
 CACHED_STREAM_EVENTS_KEY: Final = "litellm_cached_anthropic_sse_events"
 
 
+CachedPromptTokensDetails: TypeAlias = Mapping[str, object]
+
+
 class CachedEmbedding(TypedDict):
     """Type definition for cached embedding objects"""
 
@@ -157,6 +160,7 @@ class CachedEmbedding(TypedDict):
     object: ReadOnly[str | None]
     model: ReadOnly[str | None]
     prompt_tokens: ReadOnly[int | None]
-    prompt_tokens_details: ReadOnly[dict | None]
+    prompt_tokens_details: ReadOnly[CachedPromptTokensDetails | None]
     format_version: ReadOnly[int]
     litellm_model_prefix: ReadOnly[str | None]
+    timestamp: NotRequired[ReadOnly[float | None]]

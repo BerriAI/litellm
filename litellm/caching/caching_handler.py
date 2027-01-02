@@ -17,6 +17,7 @@ In each method it will call the appropriate method from caching.py
 import asyncio
 import datetime
 import inspect
+import math
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ from litellm.caching import InMemoryCache
 from litellm.caching.caching import (
     S3Cache,
     SerializedResponse,
+    cached_entry_timestamp,
     has_per_input_extra_body,
     kwargs_for_input,
     prompt_is_filled_after_the_cache_lookup,
@@ -55,7 +57,12 @@ from litellm.litellm_core_utils.logging_utils import (
 from litellm.litellm_core_utils.redact_messages import asks_for_prompt_derived_fields
 from litellm.llms.base_llm.embedding.transformation import extra_body_for_inputs
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
-from litellm.types.caching import CACHED_STREAM_EVENTS_KEY, EMBEDDING_CACHE_FORMAT_VERSION, CachedEmbedding
+from litellm.types.caching import (
+    CACHED_STREAM_EVENTS_KEY,
+    EMBEDDING_CACHE_FORMAT_VERSION,
+    CachedEmbedding,
+    CachedPromptTokensDetails,
+)
 from litellm.types.integrations.custom_logger import converted_stream_requested
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import ChatCompletionFileObject, ResponsesAPIResponse
@@ -107,6 +114,7 @@ class CacheRead:
     model: str = ""
     end_time: datetime.datetime | None = None
     model_prefix: str | None = None
+    cache_age: float | None = None
 
     @property
     def hit(self) -> bool:
@@ -472,6 +480,32 @@ def _entry_prompt_follows_key(cached_result: object) -> bool:
     return entry is not None and entry.get(CACHE_ENTRY_PROMPT_FOLLOWS_KEY) is True
 
 
+def _finite_float(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        numeric: Final = float(value)
+        if math.isfinite(numeric):
+            return numeric
+    return None
+
+
+def _cache_age_seconds(timestamp: float | None) -> float | None:
+    if timestamp is None or not math.isfinite(timestamp):
+        return None
+    age: Final = time.time() - timestamp
+    if not math.isfinite(age):
+        return None
+    return max(0.0, age)
+
+
+def _oldest_embedding_cache_age(non_null_entries: Sequence[tuple[int, CachedEmbedding]]) -> float | None:
+    if not non_null_entries:
+        return None
+    timestamps: Final[tuple[float, ...]] = tuple(
+        ts for _, cr in non_null_entries if (ts := _finite_float(cr.get("timestamp"))) is not None
+    )
+    return _cache_age_seconds(min(timestamps)) if len(timestamps) == len(non_null_entries) else None
+
+
 class _CachedEmbeddingRecord(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -480,7 +514,7 @@ class _CachedEmbeddingRecord(LiteLLMBaseModel):
     object: str | None
     model: str | None
     prompt_tokens: int | None
-    prompt_tokens_details: dict | None
+    prompt_tokens_details: CachedPromptTokensDetails | None
     format_version: int
     litellm_model_prefix: str | None = None
 
@@ -492,16 +526,38 @@ def _current_format_embedding_entry(entry: object) -> CachedEmbedding | None:
         return None
     if record.format_version != EMBEDDING_CACHE_FORMAT_VERSION:
         return None
-    cached: Final[CachedEmbedding] = {
-        "embedding": record.embedding,
-        "index": record.index,
-        "object": record.object,
-        "model": record.model,
-        "prompt_tokens": record.prompt_tokens,
-        "prompt_tokens_details": record.prompt_tokens_details,
-        "format_version": record.format_version,
-        "litellm_model_prefix": record.litellm_model_prefix,
-    }
+    raw_entry: Final = as_str_mapping(entry)
+    raw_timestamp: Final = raw_entry.get("timestamp") if raw_entry is not None else None
+    entry_timestamp: Final = cached_entry_timestamp(entry)
+    resolved_timestamp: Final = (
+        entry_timestamp
+        if entry_timestamp is not None and math.isfinite(entry_timestamp)
+        else _finite_float(raw_timestamp)
+    )
+    cached: Final[CachedEmbedding] = (
+        {
+            "embedding": record.embedding,
+            "index": record.index,
+            "object": record.object,
+            "model": record.model,
+            "prompt_tokens": record.prompt_tokens,
+            "prompt_tokens_details": record.prompt_tokens_details,
+            "format_version": record.format_version,
+            "litellm_model_prefix": record.litellm_model_prefix,
+            "timestamp": resolved_timestamp,
+        }
+        if resolved_timestamp is not None
+        else {
+            "embedding": record.embedding,
+            "index": record.index,
+            "object": record.object,
+            "model": record.model,
+            "prompt_tokens": record.prompt_tokens,
+            "prompt_tokens_details": record.prompt_tokens_details,
+            "format_version": record.format_version,
+            "litellm_model_prefix": record.litellm_model_prefix,
+        }
+    )
     return cached
 
 
@@ -545,6 +601,8 @@ def _per_input_embedding_response(
         if isinstance(request_input, str)
         else 0
     )
+    entry_timestamp: Final = _finite_float(entry.get("timestamp"))
+    cache_age: Final = _cache_age_seconds(entry_timestamp)
     return EmbeddingResponse(
         model=entry["model"] or fallback_model,
         data=[Embedding(embedding=entry["embedding"], index=0, object="embedding")],
@@ -554,7 +612,10 @@ def _per_input_embedding_response(
             total_tokens=prompt_tokens,
             prompt_tokens_details=_cached_prompt_tokens_details(entry),
         ),
-        hidden_params={"cache_hit": True},
+        hidden_params={
+            "cache_hit": True,
+            **({"cache_age": cache_age} if cache_age is not None else {}),
+        },
     )
 
 
@@ -639,6 +700,8 @@ class LLMCachingHandler:
                     args=args,
                     stored_model_prefix=read.model_prefix,
                 )
+                if read.cache_age is not None:
+                    _set_cached_hidden_param(cached_result, "cache_age", read.cache_age)
                 if not _should_defer_streaming_cache_hit_callbacks(cached_result=cached_result):
                     # LOG SUCCESS
                     self._async_log_cache_hit_on_callbacks(
@@ -721,6 +784,7 @@ class LLMCachingHandler:
         cache_check_end_time: Final = time.perf_counter()
         if _is_cache_miss(stored):
             return CacheRead(kwargs=read_kwargs, checked=True, cached_result=stored)
+        cache_age: Final = _cache_age_seconds(cached_entry_timestamp(stored))
         cached_result: Final = _without_stored_entry_fields(stored)
         verbose_logger.debug("Cache Hit!")
         end_time: Final = datetime.datetime.now()
@@ -738,6 +802,7 @@ class LLMCachingHandler:
             is_async=True,
             custom_llm_provider=custom_llm_provider,
             cache_duration_ms=(cache_check_end_time - cache_check_start_time) * 1000,
+            cache_age=cache_age,
             entry_prompt_follows_key=_entry_prompt_follows_key(stored),
         )
         return CacheRead(
@@ -747,6 +812,7 @@ class LLMCachingHandler:
             model=provider_model,
             end_time=end_time,
             model_prefix=_stored_model_prefix(stored),
+            cache_age=cache_age,
         )
 
     def hit_cache_key(self) -> object:
@@ -821,6 +887,17 @@ class LLMCachingHandler:
                     if per_input_entry and expanded_entry is None:
                         verbose_logger.debug("LiteLLM Cache: unusable per-input embedding entry, treating it as a miss")
                         return CachingHandlerResponse(cached_result=None)
+                    expanded_hidden_params: Final = (
+                        get_hidden_params(expanded_entry) if expanded_entry is not None else None
+                    )
+                    expanded_cache_age: Final = _finite_float(
+                        expanded_hidden_params.get("cache_age") if expanded_hidden_params is not None else None
+                    )
+                    cache_age: Final = (
+                        expanded_cache_age
+                        if expanded_cache_age is not None
+                        else _cache_age_seconds(cached_entry_timestamp(cached_result))
+                    )
                     stored_response: Final = (
                         _without_stored_entry_fields(cached_result) if expanded_entry is None else expanded_entry
                     )
@@ -838,6 +915,7 @@ class LLMCachingHandler:
                         original_response="",
                         is_async=False,
                         custom_llm_provider=custom_llm_provider,
+                        cache_age=cache_age,
                         entry_prompt_follows_key=_entry_prompt_follows_key(cached_result),
                     )
                     try:
@@ -859,6 +937,9 @@ class LLMCachingHandler:
                     logging_obj.model_call_details["original_response"] = str(  # rebind-ok: callbacks read it later
                         converted_result
                     )
+
+                    if cache_age is not None:
+                        _set_cached_hidden_param(converted_result, "cache_age", cache_age)
 
                     cache_hit: Final = True
                     end_time: Final = datetime.datetime.now()
@@ -923,7 +1004,7 @@ class LLMCachingHandler:
                 llm_provider=str(kwargs.get("custom_llm_provider")),
             )
 
-    def _extract_model_from_cached_results(self, non_null_list: list[tuple[int, CachedEmbedding]]) -> str | None:
+    def _extract_model_from_cached_results(self, non_null_list: Sequence[tuple[int, CachedEmbedding]]) -> str | None:
         """
         Helper method to extract the model name from cached results.
 
@@ -976,14 +1057,15 @@ class LLMCachingHandler:
         """
         embedding_all_elements_cache_hit: bool = False
         remaining_list: Final[list[EmbeddingCacheInputElement]] = []
-        non_null_list: Final = []
         kwargs_input_as_list: Final = self.handle_kwargs_input_list_or_str(kwargs)
         for idx, cr in enumerate(cached_result):
             if cr is None:
                 remaining_list.append(kwargs_input_as_list[idx])
-            else:
-                non_null_list.append((idx, cr))
+        non_null_list: Final[tuple[tuple[int, CachedEmbedding], ...]] = tuple(
+            (idx, cr) for idx, cr in enumerate(cached_result) if cr is not None
+        )
         kwargs["input"] = remaining_list
+        cache_age: Final[float | None] = _oldest_embedding_cache_age(non_null_list)
         if len(non_null_list) > 0:
             # Use the model from the first non-null cached result, fallback to kwargs if not present
             model_name = self._extract_model_from_cached_results(non_null_list)
@@ -995,6 +1077,7 @@ class LLMCachingHandler:
                 data=[None] * len(kwargs_input_as_list),
                 hidden_params={
                     "cache_hit": True,
+                    **({} if cache_age is None else {"cache_age": cache_age}),
                     **({} if model_prefix is None else {LITELLM_MODEL_PREFIX_HIDDEN_PARAM: model_prefix}),
                 },
             )
@@ -1068,6 +1151,7 @@ class LLMCachingHandler:
                 is_async=True,
                 is_embedding=True,
                 custom_llm_provider=custom_llm_provider,
+                cache_age=cache_age,
             )
             self._async_log_cache_hit_on_callbacks(
                 logging_obj=logging_obj,
@@ -1796,6 +1880,7 @@ class LLMCachingHandler:
         is_embedding: bool = False,
         custom_llm_provider: str | None = None,
         cache_duration_ms: float | None = None,
+        cache_age: float | None = None,
         entry_prompt_follows_key: bool = False,
         original_response: str | None = None,
     ):
@@ -1857,9 +1942,18 @@ class LLMCachingHandler:
 
         logging_obj.record_call_credential(request_kwargs.get("api_key"), call_headers(request_kwargs))
 
-        logging_obj.caching_details = CachingDetails(
-            cache_hit=True,
-            cache_duration_ms=cache_duration_ms,
+        resolved_cache_age: Final = _finite_float(cache_age)
+        logging_obj.caching_details = (  # rebind-ok: records cache hit metadata on the caller's logging object
+            CachingDetails(
+                cache_hit=True,
+                cache_duration_ms=cache_duration_ms,
+                cache_age=resolved_cache_age,
+            )
+            if resolved_cache_age is not None
+            else CachingDetails(
+                cache_hit=True,
+                cache_duration_ms=cache_duration_ms,
+            )
         )
 
 

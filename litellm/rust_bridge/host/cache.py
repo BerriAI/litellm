@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import weakref
 from collections.abc import AsyncIterator, Callable, Mapping
 from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # bounded cast of the served response
@@ -16,6 +17,7 @@ _RUST_RESPONSE_HEADER: Final = "x-litellm-rust"
 _HEADERS: Final = TypeAdapter(dict[str, object])
 _EVENTS: Final = TypeAdapter(list[str])
 _HITS: Final[weakref.WeakKeyDictionary[Logging, Mapping[str, object]]] = weakref.WeakKeyDictionary()
+_HIT_AGES: Final[weakref.WeakKeyDictionary[Logging, float]] = weakref.WeakKeyDictionary()
 _UNCLAMPED: Final[weakref.WeakKeyDictionary[Logging, object]] = weakref.WeakKeyDictionary()
 _STORED_AS_DELIVERED: Final[weakref.WeakSet[Logging]] = weakref.WeakSet()
 
@@ -199,13 +201,32 @@ async def _read(
         return None
     if read.model_prefix is not None:
         logging_obj.record_cached_model_prefix(read.model_prefix)
-    _remember(logging_obj, read.cached_result)
+    _remember(logging_obj, read.cached_result, cache_age=read.cache_age)
     return read.cached_result
 
 
-def _remember(logging_obj: Logging, cached: object) -> None:
+def _remember(logging_obj: Logging, cached: object, *, cache_age: float | None = None) -> None:
     if isinstance(cached, Mapping):
         _HITS[logging_obj] = _HEADERS.validate_python(cached)
+    if cache_age is not None and math.isfinite(cache_age) and cache_age >= 0.0:
+        _HIT_AGES[logging_obj] = cache_age
+    else:
+        _HIT_AGES.pop(logging_obj, None)
+
+
+def _hit_cache_age(logger: Logging) -> float | None:
+    from litellm.litellm_core_utils.core_helpers import as_str_mapping
+
+    recorded: Final = _HIT_AGES.pop(logger, None)
+    if recorded is not None and math.isfinite(recorded) and recorded >= 0.0:
+        return recorded
+    details: Final = as_str_mapping(logger.caching_details)
+    raw_age: Final = details.get("cache_age") if details is not None else None
+    if isinstance(raw_age, (int, float)) and not isinstance(raw_age, bool):
+        age: Final = float(raw_age)
+        if math.isfinite(age) and age >= 0.0:
+            return age
+    return None
 
 
 def _replace(response: object, cached: Mapping[str, object] | None) -> None:
@@ -228,6 +249,7 @@ def stream_hit(logger: Logging) -> object | None:
     )
 
     cached: Final = _HITS.pop(logger, None)
+    cache_age: Final = _hit_cache_age(logger)
     handler: Final = logger.llm_caching_handler
     if cached is None or handler is None:
         return None
@@ -237,6 +259,8 @@ def stream_hit(logger: Logging) -> object | None:
     if not isinstance(stream, CachedAnthropicMessagesStreamIterator):
         return None
     _set_cached_hidden_param(stream, "cache_key", hit_cache_key(logger))
+    if cache_age is not None:
+        _set_cached_hidden_param(stream, "cache_age", cache_age)
     return stream
 
 
@@ -273,6 +297,9 @@ def restore_hit(response: object, logger: Logging) -> None:
 
     _replace(response, _HITS.pop(logger, None))
     _set_cached_hidden_param(response, "cache_hit", True)
+    cache_age: Final = _hit_cache_age(logger)
+    if cache_age is not None:
+        _set_cached_hidden_param(response, "cache_age", cache_age)
 
 
 def hit_cache_key(logger: Logging) -> object:

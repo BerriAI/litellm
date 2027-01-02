@@ -122,6 +122,7 @@ from litellm.litellm_core_utils.cloud_storage_security import (
 )
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
+    as_str_mapping,
     attribute_or_none,
     finish_evidence_of,
     finite_cost,
@@ -3046,6 +3047,26 @@ def _is_cache_hit(litellm_logging_obj: LiteLLMLoggingObj) -> bool:
 _ANTHROPIC_MESSAGES_CALL_TYPES: Final = frozenset({CallTypes.anthropic_messages, CallTypes.aanthropic_messages})
 
 
+def _cache_age_header_value(
+    *,
+    hidden_params: Mapping[str, object],
+    logging_obj: LiteLLMLoggingObj | None,
+    use_logging_obj: bool = True,
+) -> str | None:
+    hidden_age: Final[object] = hidden_params.get("cache_age")
+    caching_details: Final = (
+        as_str_mapping(attribute_or_none(logging_obj, "caching_details"))
+        if hidden_age is None and use_logging_obj and logging_obj is not None
+        else None
+    )
+    raw_age: Final[object] = caching_details.get("cache_age") if caching_details is not None else hidden_age
+    if isinstance(raw_age, (int, float)) and not isinstance(raw_age, bool):
+        age: Final = float(raw_age)
+        if math.isfinite(age) and age >= 0.0:
+            return str(age)
+    return None
+
+
 def _anthropic_messages_cache_key_header(response_cache_key: object, logging_obj: LiteLLMLoggingObj) -> object:
     if (
         response_cache_key
@@ -3876,6 +3897,11 @@ class ProxyBaseLLMRequestProcessing:
             "x-litellm-model-id": model_id,
             "x-litellm-model-name": model_name,
             "x-litellm-cache-key": cache_key,
+            "x-litellm-cache-age": _cache_age_header_value(
+                hidden_params=hidden_params,
+                logging_obj=litellm_logging_obj,
+                use_logging_obj=read_timing_from_logging_obj,
+            ),
             "x-litellm-model-api-base": (
                 api_base.split("?")[0] if api_base else None
             ),  # don't include query params, risk of leaking sensitive info

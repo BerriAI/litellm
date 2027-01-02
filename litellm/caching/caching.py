@@ -478,6 +478,53 @@ def _with_stream_logprobs(response: Mapping[str, object], entry: Mapping[str, ob
     }
 
 
+class _TimestampedCacheValue(dict[str, object]):
+    """Cached response dict carrying the outer cache entry's storage timestamp without mutating dict keys."""
+
+    __slots__ = ("cache_entry_timestamp",)
+
+    def __init__(self, mapping: Mapping[str, object], *, cache_entry_timestamp: float) -> None:
+        super().__init__(mapping)
+        self.cache_entry_timestamp: Final[float] = cache_entry_timestamp
+
+
+def _finite_float(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        numeric: Final = float(value)
+        if math.isfinite(numeric):
+            return numeric
+    return None
+
+
+def cached_entry_timestamp(value: object) -> float | None:
+    if isinstance(value, _TimestampedCacheValue) and math.isfinite(value.cache_entry_timestamp):
+        return value.cache_entry_timestamp
+    return None
+
+
+def _wrap_cached_response_with_timestamp(response: object, entry: Mapping[str, object]) -> object:
+    unwrapped: Final[object] = _with_stored_entry_fields(response, entry)
+    timestamp: Final = _finite_float(entry.get("timestamp"))
+    unwrapped_mapping: Final = as_str_mapping(unwrapped)
+    if unwrapped_mapping is not None and timestamp is not None:
+        return _TimestampedCacheValue(unwrapped_mapping, cache_entry_timestamp=timestamp)
+    return unwrapped
+
+
+def _decode_cached_response(raw_cached_response: object) -> object:
+    if as_str_mapping(raw_cached_response) is not None:
+        return raw_cached_response
+    if not isinstance(raw_cached_response, (str, bytes, bytearray)):
+        raise TypeError(f"Unsupported cached response payload type: {type(raw_cached_response).__name__}")
+    try:
+        return _DECODED_LITERAL.validate_python(json.loads(raw_cached_response))
+    except (ValueError, TypeError):
+        literal_text: Final[str] = (
+            raw_cached_response if isinstance(raw_cached_response, str) else raw_cached_response.decode("utf-8")
+        )
+        return _DECODED_LITERAL.validate_python(ast.literal_eval(literal_text))
+
+
 def _with_stored_entry_fields(response: object, entry: Mapping[str, object]) -> object:
     fields: Final = as_str_mapping(response)
     if fields is None:
@@ -1165,23 +1212,15 @@ class Cache:
         Common get cache logic across sync + async implementations
         """
         # Check if a timestamp was stored with the cached response
-        if cached_result is not None and isinstance(cached_result, dict) and "timestamp" in cached_result:
-            if not response_cache_entry_is_fresh(cached_result, max_age):
+        entry_mapping: Final = as_str_mapping(cached_result)
+        if entry_mapping is not None and "timestamp" in entry_mapping:
+            if not response_cache_entry_is_fresh(entry_mapping, max_age):
                 return None
 
             # If the response is fresh, or there's no max-age requirement, return the cached response
             # cached_response is in `b{} convert it to ModelResponse
-            cached_response = cached_result.get("response")
-            try:
-                if isinstance(cached_response, dict):
-                    pass
-                else:
-                    cached_response = _DECODED_LITERAL.validate_python(
-                        json.loads(cached_response)
-                    )  # Convert string to dictionary
-            except Exception:
-                cached_response = _DECODED_LITERAL.validate_python(ast.literal_eval(cached_response))
-            return _with_stored_entry_fields(cached_response, cached_result)
+            cached_response: Final[object] = _decode_cached_response(entry_mapping.get("response"))
+            return _wrap_cached_response_with_timestamp(cached_response, entry_mapping)
         return cached_result
 
     _get_cache_logic = get_cache_logic
