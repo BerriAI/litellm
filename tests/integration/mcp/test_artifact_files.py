@@ -1,5 +1,6 @@
 """Publish from a remote MCP client using only a file transfer between the two tool calls."""
 
+import asyncio
 import json
 from base64 import b64encode
 from collections.abc import Iterator
@@ -11,12 +12,13 @@ from secrets import token_urlsafe
 from typing import Final
 
 import httpx
+import psycopg
 import pytest
 import yaml
 from pydantic import JsonValue
 
 from integration._support.client import JSON_OBJECT, Gateway, eventually, object_value, string_value
-from integration._support.mcp import McpCaller, Outcome
+from integration._support.mcp import JsonRpc, McpCaller, Outcome
 from integration._support.process import OwnedState, owned_proxy
 
 _TARGET: Final = {"litellm_tool_target": "litellm_artifacts"}
@@ -221,6 +223,41 @@ def test_admin_can_change_the_per_user_artifact_capacity_without_restarting(arti
                 _assert_at_capacity(outcome, 3)
 
 
+def _stage_report(owner: McpCaller) -> tuple[JsonRpc, JsonRpc]:
+    page: Final = b"<h1>Report</h1>"
+    file: Final = {"name": "report.html", "size": len(page), "sha256": sha256(page).hexdigest()}
+    manifest: Final = {**_TARGET, "files": [file]}
+    reserved: Final = owner.call(_TOOL, manifest)
+    assert reserved.ok and reserved.text, reserved.raw
+    upload: Final = JSON_OBJECT.validate_json(reserved.text)
+    staged: Final = owner.gateway.client.post(
+        string_value(upload["upload_path"]), files={"files": ("report.html", page)}
+    )
+    assert staged.status_code == 200, staged.text
+    finish: Final = {**_TARGET, "upload_id": string_value(upload["upload_id"])}
+    return manifest, finish
+
+
+def test_inline_and_staged_creates_compete_for_the_last_artifact_slot(artifact_gateway: Gateway) -> None:
+    gateway: Final = artifact_gateway
+    with gateway.scenario() as scenario:
+        admin: Final = scenario.key(user_id=scenario.user(user_role="proxy_admin"))
+        key: Final = scenario.key(user_id=scenario.user(user_role="internal_user"))
+        owner: Final = McpCaller(gateway, key, "mcp")
+        _change_capacity(gateway, admin, 1)
+        _, finish = _stage_report(owner)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            inline: Final = pool.submit(owner.call, _INLINE, _PAGE)
+            staged: Final = pool.submit(owner.call, _TOOL, finish)
+            outcomes: Final = (inline.result(), staged.result())
+        (created,) = (outcome for outcome in outcomes if outcome.ok)
+        (refused,) = (outcome for outcome in outcomes if not outcome.ok)
+        _assert_at_capacity(refused, 1)
+        artifacts: Final = _capacity_library(gateway, key)["artifacts"]
+        assert isinstance(artifacts, list)
+        assert [object_value(row)["artifact_id"] for row in artifacts] == [_artifact_id(created)]
+
+
 def test_file_publish_rechecks_the_saved_capacity_after_an_upload(artifact_gateway: Gateway) -> None:
     gateway: Final = artifact_gateway
     with gateway.scenario() as scenario:
@@ -228,17 +265,7 @@ def test_file_publish_rechecks_the_saved_capacity_after_an_upload(artifact_gatew
         owner: Final = McpCaller(gateway, scenario.key(user_id=scenario.user(user_role="internal_user")), "mcp")
         _change_capacity(gateway, admin, 2)
         first: Final = _artifact_id(owner.call(_INLINE, _PAGE))
-        page: Final = b"<h1>Report</h1>"
-        file: Final = {"name": "report.html", "size": len(page), "sha256": sha256(page).hexdigest()}
-        manifest: Final = {**_TARGET, "files": [file]}
-        reserved: Final = owner.call(_TOOL, manifest)
-        assert reserved.ok and reserved.text, reserved.raw
-        upload: Final = JSON_OBJECT.validate_json(reserved.text)
-        staged: Final = gateway.client.post(
-            string_value(upload["upload_path"]), files={"files": ("report.html", page)}
-        )
-        assert staged.status_code == 200, staged.text
-        finish: Final = {**_TARGET, "upload_id": string_value(upload["upload_id"])}
+        manifest, finish = _stage_report(owner)
 
         _change_capacity(gateway, admin, 1)
         _assert_at_capacity(owner.call(_TOOL, manifest), 1)
@@ -278,3 +305,56 @@ def test_artifact_capacity_respects_the_yaml_override(configured_artifact_gatewa
             "max_artifacts_per_user": 1,
             "managed_by_config": True,
         }
+
+
+@pytest.fixture(scope="module")
+def invalid_capacity_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    yield from _artifact_gateway(tmp_path_factory.mktemp("invalid-capacity"), configured_capacity=True)
+
+
+def test_boolean_yaml_capacity_cannot_enable_a_one_artifact_limit(invalid_capacity_gateway: Gateway) -> None:
+    gateway: Final = invalid_capacity_gateway
+    with gateway.scenario() as scenario:
+        admin: Final = scenario.key(user_id=scenario.user(user_role="proxy_admin"))
+        response: Final = gateway.request("GET", "/artifact/list", params={"scope": "library"}, key=admin)
+        assert response.status_code == 404, response.text
+
+
+@pytest.mark.asyncio
+async def test_saving_moyai_url_preserves_a_concurrent_capacity_change(
+    artifact_gateway: Gateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.moyai_endpoints import _persist_moyai_url
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import ui_settings_from_primary
+    from litellm.proxy.utils import PrismaClient, ProxyLogging
+
+    gateway: Final = artifact_gateway
+    url: Final = gateway.database_url
+    assert url is not None
+    monkeypatch.setenv("DATABASE_URL", url)
+    client: Final = PrismaClient(url, ProxyLogging(UserApiKeyCache()))
+    await client.db.connect()
+    try:
+        with gateway.scenario() as scenario, psycopg.connect(url) as admin:
+            key: Final = scenario.key(user_id=scenario.user(user_role="proxy_admin"))
+            _change_capacity(gateway, key, 2)
+            with admin.transaction():
+                admin.execute("SELECT pg_advisory_xact_lock(hashtext('ui_settings'))")
+                admin.execute("""UPDATE "LiteLLM_UISettings" SET ui_settings='{"artifact_max_per_user":1}'
+                                 WHERE id='ui_settings'""")
+                save: Final = asyncio.create_task(_persist_moyai_url(client, "https://moyai.example.com"))
+                await asyncio.to_thread(
+                    eventually,
+                    lambda: gateway.rows(
+                        "SELECT pid FROM pg_stat_activity WHERE %s::int = ANY(pg_blocking_pids(pid))",
+                        (str(admin.info.backend_pid),),
+                    ),
+                    bool,
+                )
+            await save
+            saved: Final = await ui_settings_from_primary(client)
+            assert saved["moyai_url"] == "https://moyai.example.com"
+            assert saved[_CAP] == 1
+    finally:
+        await client.db.disconnect()

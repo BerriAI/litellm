@@ -930,6 +930,16 @@ async def test_a_page_stays_where_it_was_stored_until_it_is_republished_into_the
         ({"artifacts_enabled": True, "artifact_settings": {"storage_backend": "s3"}}, None),
         ({"artifacts_enabled": True, "artifact_settings": {"storage_backnd": "s3"}}, None),
         ({"artifacts_enabled": True, "artifact_settings": {"max_artifacts_per_user": 0}}, None),
+        ({"artifacts_enabled": True, "artifact_settings": {"max_artifacts_per_user": True}}, None),
+        ({"artifacts_enabled": True, "artifact_settings": {"max_artifacts_per_user": 2.5}}, None),
+        (
+            {"artifacts_enabled": True, "artifact_settings": {"max_artifacts_per_user": 2.0}},
+            ArtifactSettings(max_artifacts_per_user=2),
+        ),
+        (
+            {"artifacts_enabled": True, "artifact_settings": {"max_artifacts_per_user": " +12 "}},
+            ArtifactSettings(max_artifacts_per_user=12),
+        ),
         (
             {"artifacts_enabled": True, "artifact_settings": {"allow_public_links": True}},
             ArtifactSettings(allow_public_links=True),

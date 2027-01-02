@@ -113,6 +113,13 @@ class ArtifactSettings(BaseModel):
     allow_public_links: bool = False
     max_artifacts_per_user: int = Field(default=200, ge=1)
 
+    @field_validator("max_artifacts_per_user", mode="before")
+    @classmethod
+    def _reject_boolean_capacity(cls, value: object) -> object:
+        if value is True or value is False:
+            raise ValueError("Artifact capacity must be a positive integer")
+        return value
+
     @property
     def capacity_managed_by_config(self) -> bool:
         return "max_artifacts_per_user" in self.model_fields_set
@@ -381,22 +388,23 @@ def _sharing_with_defaults(settings: ArtifactSettings, stored: Mapping[str, Json
     )
 
 
-def _capacity_with_default(settings: ArtifactSettings, saved: JsonValue) -> int:
-    if not settings.capacity_managed_by_config and type(saved) is int and saved > 0:
-        return saved
-    return settings.max_artifacts_per_user
-
-
-async def capacity_for(prisma_client: "PrismaClient", settings: ArtifactSettings) -> ArtifactCapacity:
-    saved: Final = (
-        None
-        if settings.capacity_managed_by_config
-        else (await _saved_artifact_settings(prisma_client)).get(ARTIFACT_CAPACITY_SETTING)
-    )
+def _capacity_with_default(settings: ArtifactSettings, stored: Mapping[str, JsonValue]) -> ArtifactCapacity:
+    saved: Final = stored.get(ARTIFACT_CAPACITY_SETTING)
     return ArtifactCapacity(
-        max_artifacts_per_user=_capacity_with_default(settings, saved),
+        max_artifacts_per_user=(
+            saved
+            if not settings.capacity_managed_by_config and type(saved) is int and saved > 0
+            else settings.max_artifacts_per_user
+        ),
         managed_by_config=settings.capacity_managed_by_config,
     )
+
+
+async def sharing_and_capacity_for(
+    prisma_client: "PrismaClient", settings: ArtifactSettings
+) -> tuple[Sharing, ArtifactCapacity]:
+    stored: Final = await _saved_artifact_settings(prisma_client)
+    return _sharing_with_defaults(settings, stored), _capacity_with_default(settings, stored)
 
 
 async def _within_limits(
@@ -908,7 +916,7 @@ async def _locked_capacity(tx: RepeatableReadTransaction, settings: ArtifactSett
         return settings.max_artifacts_per_user
     await tx.query_raw(CONFIG_PARAM_SHARED_LOCK_SQL, UI_SETTINGS_ID)
     saved: Final = await _saved_artifact_settings(_OpenTransaction(tx))
-    return _capacity_with_default(settings, saved.get(ARTIFACT_CAPACITY_SETTING))
+    return _capacity_with_default(settings, saved).max_artifacts_per_user
 
 
 async def _created(
@@ -1034,8 +1042,10 @@ async def upload_revision(
     prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, artifact_id: str | None
 ) -> datetime | Refused | None:
     if artifact_id is None:
-        capacity: Final = await capacity_for(prisma_client, settings)
-        limit: Final = capacity.max_artifacts_per_user
+        stored: Final[Mapping[str, JsonValue]] = (
+            {} if settings.capacity_managed_by_config else await _saved_artifact_settings(prisma_client)
+        )
+        limit: Final = _capacity_with_default(settings, stored).max_artifacts_per_user
         if await _table(prisma_client).count(where={"user_id": viewer.user_id}) >= limit:
             return _at_limit(limit)
         return None
@@ -1063,17 +1073,15 @@ async def prepare_publish(
     change: Final = _visibility_change(request.visibility, existing)
     team_id: Final = existing.team_id if existing is not None else viewer.key_team_id
     owner_id: Final = existing.user_id if existing is not None else viewer.user_id
-    stored_settings: Final = await _saved_artifact_settings(prisma_client)
-    (sharing,) = await _within_limits(
-        prisma_client, _sharing_with_defaults(settings, stored_settings), ((request.artifact_id, owner_id, team_id),)
-    )
+    gateway, capacity = await sharing_and_capacity_for(prisma_client, settings)
+    (sharing,) = await _within_limits(prisma_client, gateway, ((request.artifact_id, owner_id, team_id),))
     refused: Final = None if change is None else _visibility_refused(change, team_id, sharing)
     if refused is not None:
         return refused
     invited: Final = await _invited(prisma_client, request.share_with, viewer, sharing, existing)
     if isinstance(invited, Refused):
         return invited
-    limit: Final = _capacity_with_default(settings, stored_settings.get(ARTIFACT_CAPACITY_SETTING))
+    limit: Final = capacity.max_artifacts_per_user
     if existing is None and await _table(prisma_client).count(where={"user_id": viewer.user_id}) >= limit:
         return _at_limit(limit)
     artifact_id: Final = existing.artifact_id if existing is not None else str(uuid.uuid4())

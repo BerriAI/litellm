@@ -97,6 +97,8 @@ from litellm.types.proxy.management_endpoints.ui_sso import (
 if TYPE_CHECKING:
     from prisma.errors import PrismaError
 
+    from litellm.proxy.utils import PrismaClient
+
 router: Final = APIRouter()
 
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -2340,6 +2342,26 @@ async def get_ui_settings(
     )
 
 
+async def merge_ui_settings(
+    prisma_client: "PrismaClient", changes: Mapping[str, JsonValue]
+) -> tuple[Mapping[str, JsonValue], Mapping[str, JsonValue]]:
+    async with prisma_client.tx() as transaction:
+        await transaction.query_raw(CONFIG_PARAM_LOCK_SQL, UI_SETTINGS_ID)
+        settings_table: Final = cast(  # cast-ok: generated JSON columns may already be decoded by Prisma
+            "TableActions[_UiSettingsRow]", transaction.litellm_uisettings
+        )
+        row: Final = await settings_table.find_unique(where={"id": UI_SETTINGS_ID})
+        stored: Final = row.ui_settings if row is not None else None
+        existing: Final = _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else dict(stored or {})
+        ui_settings: Final = {**existing, **changes}
+        encoded: Final = json.dumps(ui_settings)
+        await settings_table.upsert(
+            where={"id": UI_SETTINGS_ID},
+            data={"create": {"id": UI_SETTINGS_ID, "ui_settings": encoded}, "update": {"ui_settings": encoded}},
+        )
+    return existing, ui_settings
+
+
 @router.patch(
     "/update/ui_settings",
     tags=["UI Settings"],
@@ -2451,25 +2473,9 @@ async def update_ui_settings(
         if capacity is not None and configured.capacity_managed_by_config:
             raise HTTPException(status_code=409, detail="This artifact setting is managed by config.")
 
-    async with prisma_client.tx() as transaction:
-        await transaction.query_raw(CONFIG_PARAM_LOCK_SQL, UI_SETTINGS_ID)
-        settings_table: Final = cast(  # cast-ok: generated JSON columns may already be decoded by Prisma
-            "TableActions[_UiSettingsRow]", transaction.litellm_uisettings
-        )
-        row: Final = await settings_table.find_unique(where={"id": UI_SETTINGS_ID})
-        stored: Final = row.ui_settings if row is not None else None
-        existing: Final = _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else dict(stored or {})
-        ui_settings: Final = {
-            **existing,
-            **incoming,
-            **domains,
-            **({} if capacity is None else {ARTIFACT_CAPACITY_SETTING: capacity}),
-        }
-        encoded: Final = json.dumps(ui_settings)
-        await settings_table.upsert(
-            where={"id": UI_SETTINGS_ID},
-            data={"create": {"id": UI_SETTINGS_ID, "ui_settings": encoded}, "update": {"ui_settings": encoded}},
-        )
+    existing, ui_settings = await merge_ui_settings(
+        prisma_client, {**incoming, **domains, **({} if capacity is None else {ARTIFACT_CAPACITY_SETTING: capacity})}
+    )
     await publish_config_change_for_object_type("litellm_uisettings")
     apply_runtime_general_settings_flags(ui_settings)
 
@@ -2483,8 +2489,8 @@ async def update_ui_settings(
         create_config_audit_log(
             param_name="ui_settings",
             action="updated",
-            before_value=existing,
-            after_value=ui_settings,
+            before_value=dict(existing),
+            after_value=dict(ui_settings),
             user_api_key_dict=user_api_key_dict,
             table_name=LitellmTableNames.UI_SETTINGS_TABLE_NAME,
         )

@@ -119,7 +119,7 @@ async def list_artifacts(
     ``next_offset`` is the ``offset`` to ask for it with."""
     prisma_client, settings = await _enabled(library=True)
     viewer: Final = await _viewer(prisma_client, user_api_key_dict)
-    sharing: Final = await service.sharing_for(prisma_client, settings)
+    sharing, capacity = await service.sharing_and_capacity_for(prisma_client, settings)
     page: Final = await service.list_visible(prisma_client, viewer, sharing, offset=offset, search=search, scope=scope)
     if isinstance(page, Refused):
         _raise_public(page)
@@ -127,7 +127,7 @@ async def list_artifacts(
     return ArtifactListResponse(
         viewer_policy=sharing.viewer_policy if can_configure else None,
         managed_viewer_fields=tuple(sorted(settings.viewer_domains.model_fields_set)) if can_configure else (),
-        artifact_capacity=await service.capacity_for(prisma_client, settings) if can_configure else None,
+        artifact_capacity=capacity if can_configure else None,
         artifacts=page.artifacts,
         has_more=page.has_more,
         next_offset=page.next_offset,

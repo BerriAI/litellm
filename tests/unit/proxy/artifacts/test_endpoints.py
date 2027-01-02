@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Final
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
@@ -133,6 +134,23 @@ def test_empty_library_recommends_object_storage_only_to_postgres_gateway_admins
     response = gateway.get("/artifact/list", params={"scope": "library"})
     assert response.status_code == 200
     assert response.json()["recommend_object_storage"] is expected
+
+
+def test_library_returns_sharing_and_capacity_from_the_same_settings_revision(gateway: _Gateway) -> None:
+    gateway.sign_in("root")
+    gateway.prisma.db.litellm_uisettings = SimpleNamespace(
+        find_unique=AsyncMock(
+            side_effect=(
+                SimpleNamespace(ui_settings={"scope_user_search_to_org": True, "artifact_max_per_user": 1}),
+                SimpleNamespace(ui_settings={"scope_user_search_to_org": False, "artifact_max_per_user": 2}),
+            )
+        )
+    )
+    library: Final = gateway.get("/artifact/list", params={"scope": "library"}).json()
+    assert (library["allow_sharing_with_everyone"], library["artifact_capacity"]["max_artifacts_per_user"]) in (
+        (False, 1),
+        (True, 2),
+    )
 
 
 @pytest.mark.asyncio
