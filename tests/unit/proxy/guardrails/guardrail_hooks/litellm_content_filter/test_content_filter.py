@@ -12,6 +12,7 @@ import importlib
 import json
 import os
 import re
+import time
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final, Literal
@@ -1974,7 +1975,7 @@ def _pii_masking_filter() -> ContentFilterGuardrail:
     )
 
 
-@pytest.mark.parametrize("escape", ["\\n", "\\r", "\\r\\n"])
+@pytest.mark.parametrize("escape", ["\\n", "\\r", "\\r\\n", "\\\\n"])
 @pytest.mark.parametrize(
     ("value", "tag"),
     [
@@ -2171,3 +2172,103 @@ async def test_prompt_holding_an_exception_phrase_is_not_scanned_for_category_ke
     as_one_line: Final = await _characters_searched(guardrail, "  ".join([line] * 40), monkeypatch)
 
     assert with_escaped_breaks <= as_one_line * 1.25
+
+
+def _gender_filter() -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="cf-gender",
+        categories=[ContentFilterCategoryConfig(category="bias_gender", enabled=True, action="BLOCK")],
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Back up the database with the RMAN tool in C:\\oracle\\rman before the upgrade",
+        "Open C:\\Users\\nmen\\notes.txt and summarize it",
+        "Restore D:\\backup\\rman tonight",
+        "Run C:\\app\\oracle\\product\\19.0.0\\dbhome_1\\bin\\rman.exe target /",
+        "Backups live in C:\\Program Files (x86)\\Oracle\\rman",
+        "Open C:\\Users\\me\\New folder\\oracle\\rman.txt",
+        "Copy it to D:\\Backup 2\\oracle\\rman",
+        "run c:\\oracle\\rman now",
+        "Run %ORACLE_HOME%\\bin\\rman.exe target /",
+        "Open \\\\fileserver\\backups\\rman now",
+        'Columns:\\tC:\\\\oracle\\\\rman',
+        "Backup paths:\\nC:\\oracle\\rman\\nD:\\backup\\rman",
+        "Tools:\\n%ORACLE_HOME%\\bin\\rman.exe",
+        "Shares:\\n\\\\fileserver\\backups\\rman",
+        'Tool result: {"backup_dir": "C:\\\\oracle\\\\rman", "status": "ok"}',
+        'Tool result: "C:\\\\logs\\\\app\\nC:\\\\oracle\\\\rman"',
+    ],
+)
+@pytest.mark.asyncio
+async def test_windows_path_folder_starting_with_n_or_r_is_not_read_as_a_line_break(text: str) -> None:
+    result: Final = await _gender_filter().apply_guardrail(
+        inputs={"texts": [text]}, request_data={"metadata": {}}, input_type="request"
+    )
+
+    assert result["texts"] == [text]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Notes:\\nman",
+        "Notes:\\nman\\",
+        "Notes:\\nman\\other",
+        "Z:\\nman",
+        "A:\\nman\\nfoo",
+        "Records:\\\\nman",
+        "C:\\oracle\\rman then Notes:\\nman",
+        '{"dir":"C:\\\\Users\\\\me","note":"\\nman"}',
+        '["C:\\Users\\me","\\nman"]',
+        'Tool result: "C:\\\\logs\\\\app\\nman"',
+        "Export:\\nC:\\data\\out.csv\\nStatus OK\\nwoman at the desk",
+        "Saved to C:\\temp Then Notes:\\nman the desk",
+        "Saved the report to C:\\temp and then\\nman the front desk",
+        "Saved to C:\\out\\data.csv in 2s\\nman",
+        "Saved to C:\\exports.\\nman",
+        "Saved to C:\\logs\\Notes:\\nman",
+        "Saved to C:\\temp,\\nman",
+        "Records:\\\\nman\\tx",
+        "Restore C:\\oracle\\rman\\n\\nman",
+        "Restore C:\\oracle\\rman\\r\\nwomen",
+    ],
+)
+@pytest.mark.asyncio
+async def test_keyword_right_after_an_escaped_line_break_is_still_blocked_next_to_paths_and_escapes(text: str) -> None:
+    with pytest.raises(HTTPException) as exc_info:
+        await _gender_filter().apply_guardrail(
+            inputs={"texts": [text]}, request_data={"metadata": {}}, input_type="request"
+        )
+
+    assert exc_info.value.detail["category"] == "bias_gender"
+
+
+@pytest.mark.parametrize("input_type", ["request", "response"])
+@pytest.mark.asyncio
+async def test_value_right_after_an_escaped_line_break_that_follows_a_windows_folder_is_masked(
+    input_type: Literal["request", "response"],
+) -> None:
+    result: Final = await _pii_masking_filter().apply_guardrail(
+        inputs={"texts": ["Records:\\nC:\\exports\\data\\n123-45-6789\\nend"]},
+        request_data={"metadata": {}},
+        input_type=input_type,
+    )
+
+    assert result["texts"] == ["Records:\\nC:\\exports\\data\\n[US_SSN_REDACTED]\\nend"]
+
+
+@pytest.mark.parametrize("separator", ["\\", "\\\\"])
+@pytest.mark.asyncio
+async def test_keyword_scan_stays_fast_on_a_long_chain_of_windows_variable_paths(separator: str) -> None:
+    text: Final = "Notes:\\n " + f"%APPDATA%{separator}-" * 2500
+    started: Final = time.perf_counter()
+    result: Final = await _gender_filter().apply_guardrail(
+        inputs={"texts": [text]}, request_data={"metadata": {}}, input_type="request"
+    )
+    elapsed: Final = time.perf_counter() - started
+
+    assert result["texts"] == [text]
+    assert elapsed < 1.0

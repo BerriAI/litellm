@@ -92,6 +92,20 @@ _JSON_ENTRIES: Final = TypeAdapter(list[object])
 GAP_WORD_TOKENIZER: Final = re.compile(r"\b\w+\b")
 SENTENCE_TERMINATORS: Final = re.compile(r"[.!?]+")
 ESCAPED_LINE_BREAK: Final = re.compile(r"\\[nr]")
+WINDOWS_PATH_NAME: Final = r"""[^\s\\"'`<>|:*?]+"""
+WINDOWS_PATH_WORD: Final = r"""[^\s\\"'`<>|:*?]*[^\s\\"'`<>|:*?.,;]"""
+WINDOWS_PATH_FOLDER: Final = (
+    rf"""(?![nr](?P=separator))(?:{WINDOWS_PATH_WORD}(?: {WINDOWS_PATH_WORD}){{1,4}}(?P=separator)(?![nr])"""
+    rf"""|{WINDOWS_PATH_WORD}(?P=separator))"""
+)
+WINDOWS_PATH_ROOT: Final = (
+    r"""(?:(?:(?<=\\[nrt])|\b)[A-Za-z]:|(?:(?<=\\[nrt])|(?<![\w%\\]))%[A-Za-z_][\w()]*%"""
+    r"""|(?:(?<=\\[nrt])|(?<![\\\w]))(?=(?P<unc>\\{1,2})(?P=unc)(?![nrt])[\w$-])(?P=unc))"""
+)
+WINDOWS_PATH: Final = re.compile(
+    rf"""{WINDOWS_PATH_ROOT}(?P<separator>\\{{1,4}})(?:{WINDOWS_PATH_FOLDER})*{WINDOWS_PATH_NAME}(?!:\\)"""
+)
+WINDOWS_PATH_HINT: Final = re.compile(r"""%\\|\\\\|:\\(?<=\b[A-Za-z]:\\)|:\\(?<=\\[nrt][A-Za-z]:\\)""")
 
 
 WORD_NUMBER_MAP: Final = {
@@ -377,9 +391,62 @@ class CategoryFileData(TypedDict, total=False):
     match_whole_words: ReadOnly[bool]
 
 
+def _is_unambiguous_path(match: re.Match[str]) -> bool:
+    return any(folder[:1] not in ("", "n", "r") for folder in match[0].split(match["separator"])[1:])
+
+
+def _path_root_start(text: str, hint: re.Match[str]) -> int:
+    match hint[0]:
+        case "%\\":
+            return text.rfind("%", 0, hint.start())
+        case "\\\\":
+            return hint.start()
+        case _:
+            return hint.start() - 1
+
+
+def _next_path_state(
+    text: str, state: tuple[int, tuple[int, int] | None], root: int
+) -> tuple[int, tuple[int, int] | None]:
+    covered_to, _ = state
+    path: Final = None if root < covered_to else WINDOWS_PATH.match(text, root)
+    if path is None:
+        return covered_to, None
+    return path.end(), path.span() if _is_unambiguous_path(path) else None
+
+
+def _windows_path_spans(text: str) -> tuple[tuple[int, int], ...]:
+    roots: Final = frozenset(map(partial(_path_root_start, text), WINDOWS_PATH_HINT.finditer(text))) - frozenset((-1,))
+    states: Final = itertools.accumulate(sorted(roots), partial(_next_path_state, text), initial=(0, None))
+    return tuple(span for _, span in states if span is not None)
+
+
+def _with_spans_as_written(text: str, unescaped: str, spans: Sequence[tuple[int, int]]) -> str:
+    bounds: Final = (0, *itertools.chain.from_iterable(spans), len(text))
+    return "".join(
+        (unescaped, text)[index % 2][start:end] for index, (start, end) in enumerate(itertools.pairwise(bounds))
+    )
+
+
 def _scan_views(text: str) -> tuple[str, ...]:
     """The text as written, then a same-length copy whose escaped line breaks are whitespace, when they differ."""
     unescaped: Final = ESCAPED_LINE_BREAK.sub(" \n", text)
+    return (text,) if unescaped == text else (text, unescaped)
+
+
+def _keyword_scan_views(text: str) -> tuple[str, ...]:
+    """
+    The views keyword, phrase and conditional category checks scan, which keep a Windows path's backslashes as written.
+
+    A keyword match rejects the whole request, so a folder like rman in C:\\oracle\\rman must not read as a line
+    break before "man". A path whose folder names all start with n or r stays ambiguous and is unescaped, and a folder
+    name holds spaces only between separators that cannot be line breaks. Masking patterns keep every view, since
+    masking a folder name costs nothing.
+    """
+    views: Final = _scan_views(text)
+    if len(views) == 1 or WINDOWS_PATH_HINT.search(text) is None:
+        return views
+    unescaped: Final = _with_spans_as_written(text, views[1], _windows_path_spans(text))
     return (text,) if unescaped == text else (text, unescaped)
 
 
@@ -1736,7 +1803,7 @@ class ContentFilterGuardrail(CustomGuardrail):
             all_exceptions.extend(category.exceptions)
 
         # Check conditional categories first
-        views: Final = _scan_views(text)
+        views: Final = _keyword_scan_views(text)
         conditional_match: Final = next(
             filter(None, (self._check_conditional_categories(view, all_exceptions) for view in views)), None
         )
