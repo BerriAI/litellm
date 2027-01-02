@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from functools import partial, reduce
 from itertools import chain, dropwhile, groupby, starmap
 from types import MappingProxyType
-from typing import Final, NoReturn, TypeAlias, TypeVar
+from typing import Final, NoReturn, TypeAlias, TypeVar, cast
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import assert_never
@@ -13,6 +13,7 @@ import litellm
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_unrendered_block_without_text
 from litellm.litellm_core_utils.prompt_templates.factory import sanitize_anthropic_tool_use_id
+from litellm.llms.anthropic.messages.utils import search_result_text
 from litellm.types.utils import TokenCountMessagesFormat
 
 _CONVERTIBLE_BLOCK_TYPES: Final = MappingProxyType(
@@ -22,7 +23,7 @@ _CONVERTIBLE_BLOCK_TYPES: Final = MappingProxyType(
     }
 )
 _SOURCED_BLOCK_TYPES: Final = frozenset({"image", "document"})
-_TOOL_RESULT_BLOCK_TYPES: Final = frozenset({"text", "image", "document"})
+_TOOL_RESULT_BLOCK_TYPES: Final = frozenset({"text", "image", "document", "search_result"})
 
 
 _JSON_MESSAGES: Final = TypeAdapter(tuple[Mapping[str, JsonValue], ...])
@@ -155,6 +156,9 @@ def tool_result_text_part(block: object) -> str | None:
             return None
         case {"type": "text"}:
             return ""
+        case {"type": "search_result"} as search_result:
+            text: Final = search_result_text(cast(Mapping[str, object], search_result))  # cast-ok: matched mapping pattern
+            return text if text else None
         case _:
             return None
 
