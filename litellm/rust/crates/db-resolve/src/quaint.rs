@@ -1,4 +1,5 @@
-//! The url quaint connects with, for a url that spells TLS in libpq's format. quaint is the connector inside
+//! The url quaint connects with, for the url an operator wrote and what the host sets on it. A url may spell
+//! TLS in libpq's format, which quaint does not read. quaint is the connector inside
 //! Prisma's Rust engines, so its format is what the Prisma client and CLI read. It reads only
 //! `sslmode=disable|prefer|require`, takes its CA from `sslcert` and verifies only under `sslaccept=strict`,
 //! so it drops libpq's `sslrootcert` and reads `verify-ca` and `verify-full` as `prefer`.
@@ -10,6 +11,91 @@ use crate::{
     source::{Key, Query, SslModeText, WrittenUrl},
     tls::SslAccept,
 };
+
+/// What a host puts on the url beside what the operator wrote.
+#[derive(Default)]
+pub struct Overlay {
+    pub config: Option<Config>,
+    /// Pairs for the keys the url leaves out.
+    pub defaults: Vec<(String, String)>,
+}
+
+/// The proxy's configuration, which wins over the url. A url read with one treats an empty value as a key it
+/// leaves out. Without one, an empty value is a value the operator pinned.
+#[derive(Default)]
+pub struct Config {
+    /// Each key with every value it takes. A key with none is removed from the url.
+    pub set: Vec<(String, Vec<String>)>,
+    /// Server timeouts in milliseconds, sent through `options` unless its first value sets them. `None` leaves
+    /// `options` alone.
+    pub session_timeouts: Option<Vec<(String, i64)>>,
+}
+
+impl Overlay {
+    fn apply(&self, written: &Query) -> Query {
+        let configured = match &self.config {
+            Some(config) => config.apply(written),
+            None => written.clone(),
+        };
+        let missing: Vec<_> = self
+            .defaults
+            .iter()
+            .filter(|(name, _)| !configured.pairs().any(|(pinned, _)| pinned == name))
+            .cloned()
+            .collect();
+        owned(configured.pairs()).chain(missing).collect()
+    }
+}
+
+impl Config {
+    fn apply(&self, written: &Query) -> Query {
+        let options: &'static str = Key::Options.into();
+        let given = || written.pairs().filter(|(_, value)| !value.is_empty());
+        let with_timeouts = self.session_timeouts.as_ref().map(|timeouts| {
+            let pinned = given().find(|(name, _)| *name == options);
+            options_with_timeouts(pinned.map_or("", |(_, value)| value), timeouts)
+        });
+        let kept = given()
+            .filter(|(name, _)| *name != options || with_timeouts.is_none())
+            .filter(|(name, _)| !self.set.iter().any(|(set, _)| set == name));
+        let timed = with_timeouts
+            .iter()
+            .filter(|value| !value.is_empty() && !self.set.iter().any(|(set, _)| set == options))
+            .map(|value| (options.to_owned(), value.clone()));
+        let set = self
+            .set
+            .iter()
+            .flat_map(|(name, values)| values.iter().map(|value| (name.clone(), value.clone())));
+        owned(kept).chain(timed).chain(set).collect()
+    }
+}
+
+fn owned<'a>(
+    pairs: impl Iterator<Item = (&'a str, &'a str)>,
+) -> impl Iterator<Item = (String, String)> {
+    pairs.map(|(name, value)| (name.to_owned(), value.to_owned()))
+}
+
+/// Postgres applies the last `-c` for a setting, so a timeout the url already sets is left out, not repeated.
+fn options_with_timeouts(pinned: &str, timeouts: &[(String, i64)]) -> String {
+    let added = timeouts
+        .iter()
+        .filter(|(name, _)| !sets(pinned, name))
+        .map(|(name, milliseconds)| format!("-c {name}={milliseconds}"));
+    std::iter::once(pinned.to_owned())
+        .filter(|pinned| !pinned.is_empty())
+        .chain(added)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether `options` sets `name` as `-c name=`, `-cname=` or `--name=`.
+fn sets(options: &str, name: &str) -> bool {
+    options
+        .match_indices(&format!("{name}="))
+        .map(|(at, _)| &options[..at])
+        .any(|before| before.ends_with("--") || before.trim_end().ends_with("-c"))
+}
 
 /// A CA file the url names, and the server a host narrows it down against.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,10 +118,6 @@ pub struct Unpinned {
 impl Unpinned {
     /// The url quaint connects with, naming one `sslcert` per entry of `root_certs` as the host resolved it.
     pub fn pin(self, sslcerts: Vec<String>) -> SecretValue {
-        let kept = self
-            .kept
-            .pairs()
-            .map(|(name, value)| (name.to_owned(), value.to_owned()));
         let sslcerts = sslcerts
             .into_iter()
             .map(|path| (Key::Sslcert.to_string(), path));
@@ -43,25 +125,35 @@ impl Unpinned {
             .added
             .iter()
             .map(|(key, value)| (key.to_string(), (*value).to_owned()));
-        let query: Query = kept.chain(sslcerts).chain(added).collect();
+        let query: Query = owned(self.kept.pairs())
+            .chain(sslcerts)
+            .chain(added)
+            .collect();
         SecretValue::new(self.url.with_query(&query).to_string())
     }
 }
 
 /// The rewrite of `url`, read from the variable `setting` names, or `None` when it asks for no libpq
-/// verification, so quaint reads it as the operator wrote it. Every `verify-*` mode becomes `require`, every
+/// verification and `overlay` changes nothing, so quaint reads it as the operator wrote it. `overlay` applies
+/// first, so a TLS key it adds is rewritten like one the url wrote. Every `verify-*` mode becomes `require`, every
 /// `sslrootcert` becomes an `sslcert` unless the url pins one, `sslaccept=strict` is added unless the url pins
 /// an `sslaccept`, and each `sslmode=verify-ca` is kept as `libpq_sslmode=verify-ca`, which quaint discards
 /// and the Rust pool reads. Every other pair keeps its value and order, and everything outside the query is kept
 /// as written, whether or not the pool can read it.
-pub fn rewrite(setting: Setting, url: &str) -> Result<Option<Unpinned>, Error> {
+pub fn rewrite(setting: Setting, url: &str, overlay: &Overlay) -> Result<Option<Unpinned>, Error> {
     let Some(url) = WrittenUrl::cut(url) else {
         return Ok(None);
     };
-    let query = Query::parse(url.query());
+    let written = Query::parse(url.query());
+    let query = overlay.apply(&written);
     let names = |key: Key| query.pairs().any(|(name, _)| name.parse() == Ok(key));
     if !query.pairs().any(|pair| libpq_check(pair).is_some()) && !names(Key::Sslrootcert) {
-        return Ok(None);
+        return Ok((query != written).then_some(Unpinned {
+            url,
+            kept: query,
+            added: Vec::new(),
+            root_certs: Vec::new(),
+        }));
     }
     let root_certs = query
         .pairs()
@@ -114,11 +206,11 @@ mod tests {
     use rstest::rstest;
     use url::{Position, Url, form_urlencoded};
 
-    use super::{RootCert, Unpinned};
+    use super::{Config, Overlay, RootCert, Unpinned};
     use crate::{Setting, source::Query, tls::Requested};
 
     fn rewrite(url: &str) -> Option<Unpinned> {
-        super::rewrite(Setting::DatabaseUrl, url).unwrap()
+        super::rewrite(Setting::DatabaseUrl, url, &Overlay::default()).unwrap()
     }
 
     fn rendered(url: &str) -> String {
@@ -272,6 +364,7 @@ mod tests {
         let refused = super::rewrite(
             Setting::DirectUrl,
             &format!("postgresql://u@{server}/x?sslrootcert=/ca.pem"),
+            &Overlay::default(),
         )
         .map(|_| ())
         .unwrap_err();
@@ -385,5 +478,156 @@ mod tests {
                     && !(key == "sslmode" && value.starts_with("verify-"))),
             "{rendered}"
         );
+    }
+
+    fn owned(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        super::owned(pairs.iter().copied()).collect()
+    }
+
+    fn overlaid(url: &str, overlay: &Overlay) -> String {
+        super::rewrite(Setting::DatabaseUrl, url, overlay)
+            .unwrap()
+            .map_or_else(
+                || url.to_owned(),
+                |unpinned| {
+                    let sslcerts = vec!["/pinned.pem".to_owned(); unpinned.root_certs.len()];
+                    unpinned.pin(sslcerts).expose().to_owned()
+                },
+            )
+    }
+
+    #[rstest]
+    #[case::replaces_every_value(
+        "?connection_limit=3&schema=s&connection_limit=4",
+        "?schema=s&connection_limit=7&pgbouncer=true"
+    )]
+    #[case::an_empty_value_is_left_out("?schema=&pgbouncer=", "?connection_limit=7&pgbouncer=true")]
+    #[case::a_pinned_default_stays("?pgbouncer=false", "?pgbouncer=false&connection_limit=7")]
+    #[case::options_are_left_alone(
+        "?options=-ca%3D1&options=-cb%3D2",
+        "?options=-ca%3D1&options=-cb%3D2&connection_limit=7&pgbouncer=true"
+    )]
+    fn the_configuration_wins_over_the_url_and_defaults_lose(
+        #[case] query: &str,
+        #[case] expected: &str,
+    ) {
+        let overlay = Overlay {
+            config: Some(Config {
+                set: vec![("connection_limit".to_owned(), vec!["7".to_owned()])],
+                session_timeouts: None,
+            }),
+            defaults: owned(&[("connection_limit", "9"), ("pgbouncer", "true")]),
+        };
+
+        assert_eq!(
+            overlaid(&format!("{BASE}{query}"), &overlay),
+            format!("{BASE}{expected}")
+        );
+    }
+
+    #[rstest]
+    #[case::missing("", "?pgbouncer=true")]
+    #[case::an_empty_value_is_pinned("?pgbouncer=&schema=", "?pgbouncer=&schema=")]
+    #[case::nothing_missing_is_left_as_written("?pgbouncer=1&a=/b$", "?pgbouncer=1&a=/b$")]
+    fn defaults_alone_keep_empty_values(#[case] query: &str, #[case] expected: &str) {
+        let overlay = Overlay {
+            config: None,
+            defaults: owned(&[("pgbouncer", "true")]),
+        };
+
+        assert_eq!(
+            overlaid(&format!("{BASE}{query}"), &overlay),
+            format!("{BASE}{expected}")
+        );
+    }
+
+    #[rstest]
+    #[case::several_hosts("postgresql://u@a:5433,b:5434/x")]
+    #[case::a_socket_and_no_host("postgresql:///x")]
+    fn the_overlay_reaches_a_url_the_pool_cannot_read(#[case] url: &str) {
+        let overlay = Overlay {
+            config: None,
+            defaults: owned(&[("pgbouncer", "true")]),
+        };
+
+        assert_eq!(overlaid(url, &overlay), format!("{url}?pgbouncer=true"));
+    }
+
+    #[test]
+    fn an_added_tls_key_is_rewritten_for_quaint() {
+        let overlay = Overlay {
+            config: None,
+            defaults: owned(&[("sslmode", "verify-full")]),
+        };
+
+        assert_eq!(
+            overlaid(&format!("{BASE}?sslrootcert=/ca.pem"), &overlay),
+            format!("{BASE}?sslmode=require&sslcert=%2Fpinned.pem&sslaccept=strict")
+        );
+    }
+
+    #[rstest]
+    #[case::a_value_replaces_the_timeouts(&["-c a=1"], &[("schema", "s"), ("options", "-c a=1")])]
+    #[case::no_value_removes_the_key(&[], &[("schema", "s")])]
+    fn options_the_configuration_sets_win_over_the_timeouts(
+        #[case] values: &[&str],
+        #[case] expected: &[(&str, &str)],
+    ) {
+        let overlay = Overlay {
+            config: Some(Config {
+                set: vec![(
+                    "options".to_owned(),
+                    values.iter().map(|value| (*value).to_owned()).collect(),
+                )],
+                session_timeouts: Some(vec![("lock_timeout".to_owned(), 200)]),
+            }),
+            defaults: Vec::new(),
+        };
+
+        let (_, pairs) = read(&overlaid(
+            &format!("{BASE}?schema=s&options=-c%20b%3D2"),
+            &overlay,
+        ));
+        assert_eq!(pairs, owned(expected));
+    }
+
+    #[rstest]
+    #[case::none_pinned(&[], "-c statement_timeout=1500 -c lock_timeout=200")]
+    #[case::kept_first(&["-c search_path=llm"], "-c search_path=llm -c statement_timeout=1500 -c lock_timeout=200")]
+    #[case::a_spaced_pin_wins(&["-c  lock_timeout=9"], "-c  lock_timeout=9 -c statement_timeout=1500")]
+    #[case::a_joined_pin_wins(&["-clock_timeout=9"], "-clock_timeout=9 -c statement_timeout=1500")]
+    #[case::a_long_pin_wins(&["--lock_timeout=9"], "--lock_timeout=9 -c statement_timeout=1500")]
+    #[case::a_longer_name_is_not_a_pin(
+        &["-c my.lock_timeout=9"],
+        "-c my.lock_timeout=9 -c statement_timeout=1500 -c lock_timeout=200"
+    )]
+    #[case::the_first_value_is_kept(
+        &["", "-c a=1", "-c b=2"],
+        "-c a=1 -c statement_timeout=1500 -c lock_timeout=200"
+    )]
+    fn session_timeouts_ride_in_options_unless_pinned(
+        #[case] pinned: &[&str],
+        #[case] expected: &str,
+    ) {
+        let written: Query = pinned
+            .iter()
+            .map(|options| ("options", (*options).to_owned()))
+            .collect();
+        let overlay = Overlay {
+            config: Some(Config {
+                set: Vec::new(),
+                session_timeouts: Some(vec![
+                    ("statement_timeout".to_owned(), 1500),
+                    ("lock_timeout".to_owned(), 200),
+                ]),
+            }),
+            defaults: Vec::new(),
+        };
+
+        let (_, pairs) = read(&overlaid(
+            &format!("{BASE}?{}", written.encoded()),
+            &overlay,
+        ));
+        assert_eq!(pairs, owned(&[("options", expected)]));
     }
 }
