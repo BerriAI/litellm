@@ -99,6 +99,9 @@ def request(
     pass_through_open: bool = False,
     from_custom_auth: bool = False,
 ) -> AuthRequest:
+    auth_enforced_pass_through: Final = RouteChecks.is_auth_enforced_pass_through_route(
+        route=route, method=method.upper() if isinstance(method, str) else None
+    )
     return AuthRequest(
         route=route,
         method=method,
@@ -108,10 +111,8 @@ def request(
         team_header=team_header(headers),
         is_llm_api_route=RouteChecks.is_llm_api_route(route=route),
         runs_inference_checks=RouteChecks.runs_inference_checks(route=route),
-        auth_enforced_pass_through=RouteChecks.is_auth_enforced_pass_through_route(
-            route=route, method=method.upper() if isinstance(method, str) else None
-        ),
-        forwarded_routes=RouteChecks.forwarded_pass_through_routes(route),
+        auth_enforced_pass_through=auth_enforced_pass_through,
+        forwarded_routes=RouteChecks.forwarded_pass_through_routes(route) if auth_enforced_pass_through else (),
         is_info_route=RouteChecks.is_info_route(route=route),
         now=time.time(),
         pass_through_open=pass_through_open,

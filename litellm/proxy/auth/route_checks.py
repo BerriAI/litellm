@@ -1,8 +1,9 @@
 import posixpath
 import re
 from collections.abc import Collection, Iterable, Mapping
-from itertools import accumulate, chain
+from itertools import accumulate, chain, pairwise, takewhile
 from typing import Final, cast
+from urllib.parse import unquote
 
 import httpx
 from fastapi import HTTPException, Request, status
@@ -152,7 +153,11 @@ _GEMINI_V1_ACTION_TEMPLATES: Final = frozenset(
 
 _KEY_ROUTE_GRANTS: Final = TypeAdapter(tuple[str, ...])
 _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES: Final = ("/watsonx", "/langfuse", "/fal_ai")
-_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS: Final = 8
+_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS: Final = 16
+_PASS_THROUGH_PATH_DECODE_BUDGET_CHARS: Final = 65536
+_QUERY_OR_FRAGMENT: Final = re.compile(r"[?#]")
+_UNGRANTABLE_ROUTE: Final = "\x00"
+_PROVIDER_PASS_THROUGH_PREFIXES: Final = tuple(f"{route}/" for route in LiteLLMRoutes.mapped_pass_through_routes.value)
 
 
 def _unclamped_subpath(subpath: str) -> str | None:
@@ -165,6 +170,54 @@ def _url_path(path: str) -> str:
         return httpx.URL("/" + path.lstrip("/")).path
     except httpx.InvalidURL:
         return path
+
+
+def _percent_decoding_rounds(path: str) -> tuple[str, ...]:
+    """
+    ``path`` and each further percent-decoding of it, up to the first round that changes nothing. A long path gets
+    fewer rounds, so the decoding work any one request can cause stays bounded.
+    """
+    affordable_rounds: Final = min(
+        _MAX_PASS_THROUGH_PATH_DECODE_ROUNDS, _PASS_THROUGH_PATH_DECODE_BUDGET_CHARS // max(len(path), 1)
+    )
+    decodings: Final = accumulate(range(affordable_rounds), lambda decoded, _: unquote(decoded), initial=path)
+    changed: Final = takewhile(lambda pair: pair[0] != pair[1], pairwise(decodings))
+    return (path, *(after for _, after in changed))
+
+
+def _readings(rounds: tuple[str, ...]) -> tuple[str, ...]:
+    """
+    Each decoding round read whole and cut at its first ``?`` or ``#``: an upstream that decodes a path it already
+    split from the query keeps a decoded ``?`` in it, while one that parses the decoded path again cuts it there.
+    """
+    return tuple(dict.fromkeys(chain.from_iterable((path, _QUERY_OR_FRAGMENT.split(path, 1)[0]) for path in rounds)))
+
+
+def _ungrantable_while_still_encoded(rounds: tuple[str, ...]) -> tuple[str, ...]:
+    """
+    A route no grant covers when the path still decodes after the last round: an upstream that keeps decoding could
+    resolve it anywhere, so neither a grant nor a deny entry can be judged on the forms checked.
+    """
+    return (_UNGRANTABLE_ROUTE,) if unquote(rounds[-1]) != rounds[-1] else ()
+
+
+def _resolved_path(path: str) -> str:
+    resolved: Final = posixpath.normpath(path)
+    return resolved + "/" if path.endswith("/") and resolved != "/" else resolved
+
+
+def _upstream_routes(route: str) -> tuple[str, ...]:
+    """
+    ``route`` as an upstream may serve it: as is and after each further percent-decoding, each also with its dot
+    segments resolved, since the forwarder leaves an escaped ``..`` in place for the upstream to decode.
+    """
+    rounds: Final = _percent_decoding_rounds(route) if "%" in route else (route,)
+    readings: Final = _readings(rounds)
+    return (
+        *readings,
+        *(_resolved_path(path) for path in readings),
+        *_ungrantable_while_still_encoded(rounds),
+    )
 
 
 def is_proxy_credential_pass_through_route(route: str) -> bool:
@@ -256,10 +309,13 @@ class RouteChecks:
 
         route_grants: Final = RouteChecks.grants_reaching_route(route=route, allowed_routes=valid_token.allowed_routes)
 
-        # explicit check for allowed routes (exact match or prefix match)
+        if RouteChecks._key_route_entries_cover(
+            forwarded_routes=RouteChecks._routes_a_key_grant_must_cover(route=route, request=request),
+            allowed_routes=route_grants,
+        ):
+            return True
+
         for allowed_route in route_grants:
-            if RouteChecks._route_matches_allowed_route(route=route, allowed_route=allowed_route):
-                return True
             if allowed_route in _METHOD_SCOPED_ROUTE_GROUPS and RouteChecks._is_method_scoped_route(
                 route, request, _METHOD_SCOPED_ROUTE_GROUPS[allowed_route]
             ):
@@ -348,11 +404,6 @@ class RouteChecks:
                         ):
                             return True
 
-        # check if wildcard pattern is allowed
-        for allowed_route in route_grants:
-            if RouteChecks.route_matches_wildcard_pattern(route=route, pattern=allowed_route):
-                return True
-
         if denied_auth_enforced_pass_through_route:
             raise RouteChecks._auth_pass_through_denied_exception(route=route)
 
@@ -370,6 +421,41 @@ class RouteChecks:
             status_code=status.HTTP_403_FORBIDDEN,
             headers={"x-litellm-error-code": "key_route_not_allowed"},
             detail=f"Virtual key is not allowed to call this route. Only allowed to call routes: {valid_token.allowed_routes}. Tried to call route: {route}",
+        )
+
+    @staticmethod
+    def _routes_a_key_grant_must_cover(route: str, request: Request | None) -> tuple[str, ...]:
+        """
+        A pass-through may forward ``route`` upstream in any decoded or resolved form, so a key's own route entries
+        must cover each of them as well as the route as sent, which is all they matched before. Any other route is
+        served as it arrived, so its own form is the only one.
+        """
+        if route.startswith(_PROVIDER_PASS_THROUGH_PREFIXES) or RouteChecks._served_by_configured_pass_through(
+            route=route, request=request
+        ):
+            return tuple(dict.fromkeys((*_upstream_routes(route), *RouteChecks.forwarded_pass_through_routes(route))))
+        return (route,)
+
+    @staticmethod
+    def _served_by_configured_pass_through(route: str, request: Request | None) -> bool:
+        if request is not None and hasattr(request, "scope") and "endpoint" in request.scope:
+            return RouteChecks._dispatched_to_configured_pass_through(request)
+        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import this module
+            InitPassThroughEndpointHelpers,
+        )
+
+        return InitPassThroughEndpointHelpers.is_registered_pass_through_route(route=route)
+
+    @staticmethod
+    def _key_route_entries_cover(forwarded_routes: Iterable[str], allowed_routes: Collection[str]) -> bool:
+        """Every route the request may reach falls under one of the key's own route entries."""
+        return all(
+            any(
+                RouteChecks._route_matches_allowed_route(route=forwarded, allowed_route=allowed_route)
+                or RouteChecks.route_matches_wildcard_pattern(route=forwarded, pattern=allowed_route)
+                for allowed_route in allowed_routes
+            )
+            for forwarded in forwarded_routes
         )
 
     @staticmethod
@@ -1007,6 +1093,8 @@ class RouteChecks:
             dict.fromkeys(
                 chain.from_iterable(
                     RouteChecks._proxy_credential_forwarded_routes(forwarded)
+                    if is_proxy_credential_pass_through_route(forwarded)
+                    else _upstream_routes(forwarded)
                     for forwarded in InitPassThroughEndpointHelpers.forwarded_routes(route)
                 )
             )
@@ -1027,18 +1115,17 @@ class RouteChecks:
         )
         if prefix is None:
             return (route,)
-        decodings: Final = tuple(
-            accumulate(
-                range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS),
-                lambda subpath, _: _url_path(subpath),
-                initial=_url_path(route[len(prefix) :]),
-            )
-        )
+        rounds: Final = _percent_decoding_rounds(_url_path(route[len(prefix) :]))
+        readings: Final = _readings(rounds)
         resolved: Final = tuple(
-            f"{prefix}/{HttpPassThroughEndpointHelpers.resolve_subpath(subpath)}" for subpath in decodings
+            f"{prefix}/{HttpPassThroughEndpointHelpers.resolve_subpath(subpath)}" for subpath in readings
         )
-        unclamped: Final = (_unclamped_subpath(subpath) for subpath in decodings)
-        return (*resolved, *(f"{prefix}/{subpath}" for subpath in unclamped if subpath is not None))
+        unclamped: Final = (_unclamped_subpath(subpath) for subpath in readings)
+        return (
+            *resolved,
+            *(f"{prefix}/{subpath}" for subpath in unclamped if subpath is not None),
+            *_ungrantable_while_still_encoded(rounds),
+        )
 
     @staticmethod
     def matching_denied_passthrough_route(

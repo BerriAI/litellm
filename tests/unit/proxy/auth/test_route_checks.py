@@ -5140,6 +5140,9 @@ def test_non_admin_trace_reads_reach_endpoint_visibility_checks(route: str) -> N
     )
 
 
+_DOT_SEGMENT_PAST_THE_DECODING_LIMIT: Final = ("%" + "25" * 70 + "2e") * 2
+_LONG_SEGMENT: Final = "a" * 20000
+
 _DENY_TEST_REGISTERED_ROUTES: Final = {
     "test-uuid-1:subpath:/svc:GET,POST": {
         "endpoint_id": "test-uuid-1",
@@ -5360,6 +5363,136 @@ def test_denied_passthrough_routes_leave_other_routes_untouched(route: str) -> N
             {"allowed_passthrough_routes": ["/svc/public"]},
             id="registered-endpoint-grant",
         ),
+        pytest.param(
+            "/svc/public/%2e%2e/admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/svc/public/%2E%2E/admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-uppercase-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/svc/public/.%2e/admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-mixed-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/svc/public/%252e%252e/admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-twice-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/svc/public%2F..%2Fadmin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-encoded-slashes",
+        ),
+        pytest.param(
+            "/svc/public/%2e%2e/%2e%2e/admin",
+            {"allowed_passthrough_routes": ["/svc"]},
+            id="registered-endpoint-grant-encoded-dot-segments-past-the-endpoint",
+        ),
+        pytest.param(
+            "/svc/x/%2e%2e/admin/users",
+            {"allowed_passthrough_routes": ["/svc"], "denied_passthrough_routes": ["/svc/admin"]},
+            id="registered-endpoint-deny-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/svc/public/%3F/%252e%252e/%252e%252e/admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-encoded-question-mark-before-twice-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/svc/public/%23/%252e%252e/%252e%252e/admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-encoded-hash-before-twice-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/svc/x/%3F/%252e%252e/%252e%252e/admin/users",
+            {"allowed_passthrough_routes": ["/svc"], "denied_passthrough_routes": ["/svc/admin"]},
+            id="registered-endpoint-deny-encoded-question-mark-before-twice-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/fal_ai/fal-ai/flux/schnell/%3F/%252e%252e/%252e%252e/%252e%252e/flux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai/fal-ai/flux/schnell"]},
+            id="fal-ai-grant-encoded-question-mark-before-twice-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/svc/public/%2525252525252525252e%2525252525252525252e/admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-dot-segments-encoded-ten-times",
+        ),
+        pytest.param(
+            "/svc/x/%2525252525252525252e%2525252525252525252e/admin/users",
+            {"allowed_passthrough_routes": ["/", "/svc"], "denied_passthrough_routes": ["/svc/admin"]},
+            id="registered-endpoint-deny-under-a-root-grant-dot-segments-encoded-ten-times",
+        ),
+        pytest.param(
+            "/fal_ai/fal-ai/x/%2525252525252525252e%2525252525252525252e/flux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux-pro"]},
+            id="fal-ai-deny-dot-segments-encoded-ten-times",
+        ),
+        pytest.param(
+            "/svc/x/%2525252525252525252e%2525252525252525252e/admin/users",
+            {"allowed_passthrough_routes": [""], "denied_passthrough_routes": ["/svc/admin"]},
+            id="registered-endpoint-deny-under-an-empty-grant-dot-segments-encoded-ten-times",
+        ),
+        pytest.param(
+            "/svc/public/%252525252525252525%25252525252525252532e%252525252525252525%25252525252525252532e/admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-nested-escape-dot-segments-encoded-ten-times",
+        ),
+        pytest.param(
+            "/svc/public/%2525252525252525252E%2525252525252525252E/admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-uppercase-dot-segments-encoded-ten-times",
+        ),
+        pytest.param(
+            "/svc/public%2525252525252525252F..%2525252525252525252Fadmin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-slashes-encoded-ten-times",
+        ),
+        pytest.param(
+            f"/svc/public/{_DOT_SEGMENT_PAST_THE_DECODING_LIMIT}/admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-dot-segments-past-the-decoding-limit",
+        ),
+        pytest.param(
+            f"/svc/x/{_DOT_SEGMENT_PAST_THE_DECODING_LIMIT}/admin/users",
+            {"allowed_passthrough_routes": ["/", "/svc"], "denied_passthrough_routes": ["/svc/admin"]},
+            id="registered-endpoint-deny-under-a-root-grant-dot-segments-past-the-decoding-limit",
+        ),
+        pytest.param(
+            f"/svc/x/{_DOT_SEGMENT_PAST_THE_DECODING_LIMIT}/admin/users",
+            {"allowed_passthrough_routes": [""], "denied_passthrough_routes": ["/svc/admin"]},
+            id="registered-endpoint-deny-under-an-empty-grant-dot-segments-past-the-decoding-limit",
+        ),
+        pytest.param(
+            f"/svc/public/{_LONG_SEGMENT}/%25252525252e%25252525252e/%25252525252e%25252525252e/admin",
+            {"allowed_passthrough_routes": ["/svc"]},
+            id="registered-endpoint-grant-long-path-still-escaped-after-its-affordable-rounds",
+        ),
+        pytest.param(
+            f"/fal_ai/fal-ai/x/{_DOT_SEGMENT_PAST_THE_DECODING_LIMIT}/flux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux-pro"]},
+            id="fal-ai-deny-dot-segments-past-the-decoding-limit",
+        ),
+        pytest.param(
+            "/svc/admin%3Fx",
+            {"allowed_passthrough_routes": ["/svc"], "denied_passthrough_routes": ["/svc/admin"]},
+            id="registered-endpoint-deny-encoded-question-mark-after-the-denied-path",
+        ),
+        pytest.param(
+            "/langfuse/api/public/projects%3Fx",
+            {"allowed_passthrough_routes": ["/langfuse"], "denied_passthrough_routes": ["/langfuse/api/public/projects"]},
+            id="langfuse-deny-encoded-question-mark-after-the-denied-path",
+        ),
+        pytest.param(
+            "/watsonx/ml/v1/text/generation%3Fx",
+            {"allowed_passthrough_routes": ["/watsonx"], "denied_passthrough_routes": ["/watsonx/ml/v1/text/generation"]},
+            id="watsonx-deny-encoded-question-mark-after-the-denied-path",
+        ),
     ],
 )
 def test_dot_segments_cannot_leave_a_pass_through_grant_or_skip_a_deny_entry(
@@ -5380,8 +5513,25 @@ def test_dot_segments_cannot_leave_a_pass_through_grant_or_skip_a_deny_entry(
     [
         ("/fal_ai/fal-ai/x/../flux/schnell", "/fal_ai/fal-ai/flux"),
         ("/svc/admin/../public/items", "/svc/public"),
+        ("/svc/public/%2e%2e/public/items", "/svc/public"),
+        ("/svc/public/items%2Fv2", "/svc/public"),
+        ("/svc/public/%2525252e%2525252e/public/items", "/svc/public"),
+        (f"/svc/public/{_LONG_SEGMENT}%20b", "/svc/public"),
+        ("/svc/public/items%25252525252525252520x", "/svc/public"),
+        ("/svc/public/file%252525252525252525252etxt", "/svc/public"),
+        ("/svc/public/%2525252525252525252e%2525252525252525252e/public/items", "/svc/public"),
     ],
-    ids=["fal-ai", "registered-endpoint"],
+    ids=[
+        "fal-ai",
+        "registered-endpoint",
+        "registered-endpoint-encoded-dot-segments",
+        "registered-endpoint-encoded-slash",
+        "registered-endpoint-dot-segments-encoded-four-times",
+        "registered-endpoint-space-encoded-ten-times",
+        "registered-endpoint-dot-in-a-name-encoded-eleven-times",
+        "registered-endpoint-dot-segments-encoded-ten-times-back-inside-the-grant",
+        "registered-endpoint-long-path-with-one-escape",
+    ],
 )
 def test_a_dot_segment_route_that_resolves_inside_the_grant_is_allowed(  # test-quality-ok: allowed path returns None, not raising is the observable
     route: str, allowed_route: str
@@ -5405,6 +5555,32 @@ def test_jwt_team_routes_grant_the_route_the_request_is_forwarded_as(route: str,
         RouteChecks.jwt_team_routes_grant_pass_through(route=route, team_allowed_routes=["/fal_ai/fal-ai/flux/*"])
         is expected
     )
+
+
+@pytest.mark.parametrize(
+    ("route", "allowed_route"),
+    [("/svc/public/", "/svc/public/"), ("/svc/public/items/", "/svc/public")],
+    ids=["grant-with-trailing-slash", "route-with-trailing-slash"],
+)
+def test_a_trailing_slash_route_keeps_matching_its_pass_through_grant(  # test-quality-ok: allowed path returns None, not raising is the observable
+    route: str, allowed_route: str
+) -> None:
+    valid_token: Final = UserAPIKeyAuth(
+        user_id="test_user",
+        user_role=LitellmUserRoles.INTERNAL_USER.value,
+        metadata={"allowed_passthrough_routes": [allowed_route]},
+    )
+
+    _check_route_with_registered_routes(route=route, valid_token=valid_token)
+
+
+@pytest.mark.parametrize(
+    ("route", "team_allowed_route"),
+    [("/svc/", "/svc/*"), ("/svc/public/items/", "/svc/public/items/")],
+    ids=["wildcard", "exact-path-with-trailing-slash"],
+)
+def test_jwt_team_routes_grant_a_trailing_slash_route(route: str, team_allowed_route: str) -> None:
+    assert RouteChecks.jwt_team_routes_grant_pass_through(route=route, team_allowed_routes=[team_allowed_route])
 
 
 def test_denied_passthrough_routes_do_not_restrict_proxy_admins() -> None:
@@ -6157,8 +6333,12 @@ def test_a_denied_passthrough_route_wins_over_a_grant_on_a_configured_pass_throu
     assert "denied_passthrough_routes" in outcome
 
 
-def test_key_allowed_routes_are_matched_against_the_path_the_pass_through_forwards():
-    route: Final = "/v1/live/public/../admin"
+@pytest.mark.parametrize(
+    "route",
+    ["/v1/live/public/../admin", "/v1/live/public/%2e%2e/admin", "/v1/live/public%2F..%2Fadmin"],
+    ids=["dot-segments", "encoded-dot-segments", "encoded-slashes"],
+)
+def test_key_allowed_routes_are_matched_against_the_path_the_pass_through_forwards(route: str):
     key: Final = UserAPIKeyAuth(
         user_id="internal_user", user_role=LitellmUserRoles.INTERNAL_USER, allowed_routes=["/v1/live/public"]
     )
@@ -6166,6 +6346,82 @@ def test_key_allowed_routes_are_matched_against_the_path_the_pass_through_forwar
     outcome: Final = _outcome_for_internal_user_key(route, _served_by_configured_pass_through(route), key, auth=False)
 
     assert outcome.startswith("401: Authentication Error, Only proxy admin")
+
+
+def _key_route_check_outcome(route: str, auth: bool) -> str:
+    key: Final = UserAPIKeyAuth(
+        user_id="internal_user",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        allowed_routes=["/v1/live/public"],
+        metadata={"allowed_passthrough_routes": ["/v1/live"]},
+    )
+    with patch(
+        "litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes",
+        _configured_pass_throughs(auth),
+    ):
+        try:
+            RouteChecks.should_call_route(
+                route=route, valid_token=key, request=_served_by_configured_pass_through(route)
+            )
+        except HTTPException as refused:
+            return f"{refused.status_code}: {refused.detail}"
+    return "allowed"
+
+
+@pytest.mark.parametrize("auth", [True, False], ids=["auth-true", "auth-unset"])
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/v1/live/public/../sessions",
+        "/v1/live/public/%2e%2e/sessions",
+        "/v1/live/public%2F..%2Fsessions",
+        "/v1/live/public%2Fsessions",
+    ],
+    ids=["dot-segments", "encoded-dot-segments", "encoded-slashes", "escaped-slash-the-upstream-may-keep"],
+)
+def test_a_key_own_allowed_routes_hold_on_every_path_a_pass_through_forwards(route: str, auth: bool):
+    outcome: Final = _key_route_check_outcome(route, auth)
+
+    assert outcome.startswith("403: Virtual key is not allowed to call this route"), outcome
+    assert outcome.endswith(f"Tried to call route: {route}")
+
+
+@pytest.mark.parametrize("auth", [True, False], ids=["auth-true", "auth-unset"])
+def test_a_key_own_allowed_routes_still_reach_the_granted_subpath(auth: bool):
+    assert _key_route_check_outcome("/v1/live/public/x", auth) == "allowed"
+
+
+def test_a_key_own_allowed_routes_hold_on_a_provider_pass_through_behind_a_root_path(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("SERVER_ROOT_PATH", "/litellm")
+    key: Final = UserAPIKeyAuth(
+        user_id="internal_user",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        allowed_routes=["/openai/v1/chat/completions"],
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        RouteChecks.should_call_route(route="/openai/v1/chat/completions/../../models", valid_token=key)
+
+    assert refused.value.status_code == 403
+
+
+def test_a_key_own_allowed_routes_match_a_builtin_route_under_a_configured_pass_through_as_it_arrived():
+    route: Final = "/v1/containers/abc%2Fdef"
+    key: Final = UserAPIKeyAuth(
+        user_id="internal_user", user_role=LitellmUserRoles.INTERNAL_USER, allowed_routes=[route]
+    )
+
+    with patch(
+        "litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes",
+        _configured_pass_throughs(auth=True),
+    ):
+        allowed: Final = RouteChecks.should_call_route(
+            route=route, valid_token=key, request=_served_by_builtin_handler(route)
+        )
+
+    assert allowed is True
 
 
 def _route_check_outcome_on_the_live_registry(route: str, request: Request, valid_token: UserAPIKeyAuth) -> str:
