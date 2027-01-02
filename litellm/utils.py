@@ -2201,8 +2201,11 @@ def _get_wrapper_num_retries(
         )
         kwargs["retry_policy"] = reset_retry_policy()
         if retry_policy_num_retries is not None:
-            num_retries = retry_policy_num_retries
+            return retry_policy_num_retries, kwargs
 
+    status_code: Final = getattr(exception, "status_code", None)
+    if isinstance(status_code, int) and not should_retry(status_code):
+        return 0, kwargs
     return num_retries, kwargs
 
 

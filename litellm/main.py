@@ -5527,10 +5527,8 @@ def completion(
             "model_group" in cast("Collection[object]", kwargs.get(k) or ())  # cast-ok: read from untyped kwargs
             for k in ("metadata", "litellm_metadata")
         )
-        if is_router_call:
+        if is_router_call or num_retries is not None:
             max_retries = 0
-        elif num_retries is not None:
-            max_retries = num_retries
         logging: Final[LiteLLMLoggingObj] = cast(LiteLLMLoggingObj, litellm_logging_obj)
         if fallbacks is not None:
             fallback_runner: Final = (
