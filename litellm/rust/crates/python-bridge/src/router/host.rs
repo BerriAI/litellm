@@ -260,6 +260,7 @@ pub(crate) enum HostCall {
         model_group_size: usize,
         shape: AttemptShape,
         refused_ids: Vec<String>,
+        free_retries: u32,
         provider_refused_window: bool,
         failover_excluded: Arc<[String]>,
         attempted_targets: Vec<FallbackTarget>,
@@ -469,6 +470,10 @@ impl HostCallResponse {
 
 /// How a driven future ended well.
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a call ends in one Finish, so boxing its response would only add an allocation per call"
+)]
 pub(crate) enum Finish {
     /// `start`: the call's response.
     Call(RouterResponse<()>),
@@ -897,6 +902,7 @@ impl RouterHost for PythonRouterHost {
             model_group_size: attempt.model_group_size,
             shape: AttemptShape::of(attempt),
             refused_ids: attempt.refused_ids.clone(),
+            free_retries: attempt.free_retries,
             provider_refused_window: attempt.provider_refused_window,
             failover_excluded: attempt.failover_excluded.clone(),
             attempted_targets: attempt.attempted_targets.clone(),

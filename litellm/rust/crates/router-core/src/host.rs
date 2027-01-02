@@ -326,6 +326,8 @@ pub struct Attempt {
     /// How many deployments `get_model_list` lists for the level's group (`model_group_size`).
     pub model_group_size: usize,
     pub refused_ids: Vec<String>,
+    /// How many of the `retry` retries took nothing from the budget.
+    pub free_retries: u32,
     pub provider_refused_window: bool,
     /// The deployments a weighted failover after this attempt never picks.
     pub failover_excluded: Arc<[String]>,

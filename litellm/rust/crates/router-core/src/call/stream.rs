@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use super::{
     Failed, FallbackChain, FallbackHop, Level, LevelFailures, Lists, Target, Tried,
     context_window_refusal, counting, ends_call, failed_in_order_levels, fallback_lookup,
-    group_members, refused_by_provider, retry_deployment_count, retry_skips,
+    group_members, refused_by_provider, retry_deployment_count, retry_skips, union_of,
 };
 use crate::{
     Call, Router, RouterStateSnapshot,
@@ -43,6 +43,8 @@ pub struct StreamOrigin {
     /// The budget the first stream retry committed to (`committed_retry_budget_for_request`).
     committed_budget: Option<u32>,
     refused_ids: Vec<String>,
+    /// The part of `attempted_retries` that took nothing from the budget, until one is committed.
+    free_retries: u32,
     provider_refused_window: bool,
     /// The targets the fallback chain tried on the way to the stream, its own included.
     attempted_targets: Vec<FallbackTarget>,
@@ -69,6 +71,7 @@ struct Document {
     /// The group a pre-routing hook selected for `group`, which the fallback lookup keys on first.
     routed: Option<String>,
     refused_ids: Vec<String>,
+    free_retries: u32,
     provider_refused_window: bool,
     failover_excluded: Vec<String>,
     attempted_targets: Vec<FallbackTarget>,
@@ -92,6 +95,7 @@ impl From<Document> for StreamOrigin {
             attempted_retries: document.attempted_retries,
             committed_budget: document.committed_budget,
             refused_ids: document.refused_ids,
+            free_retries: document.free_retries,
             provider_refused_window: document.provider_refused_window,
             attempted_targets: document.attempted_targets,
             resumes_output: document.resumes_output,
@@ -169,6 +173,7 @@ impl StreamOrigin {
             attempted_retries: attempt.retry,
             committed_budget: None,
             refused_ids: attempt.refused_ids.clone(),
+            free_retries: attempt.free_retries,
             provider_refused_window: attempt.provider_refused_window,
             attempted_targets: attempt.attempted_targets.clone(),
             resumes_output: false,
@@ -185,6 +190,9 @@ impl StreamOrigin {
         LevelFailures {
             first: self.deployment_id.clone(),
             ids: self.deployment_id.iter().cloned().collect(),
+            unsupported: Vec::new(),
+            model_refused: Vec::new(),
+            free_retries: self.free_retries,
             resumes_output: self.resumes_output,
         }
     }
@@ -485,7 +493,7 @@ impl<H: RouterHost> Call<'_, H> {
                 (c.healthy.into_iter().take(healthy).collect::<Vec<_>>(), all)
             })
             .unwrap_or_default();
-        let healthy = healthy_deployments.len();
+        let mut healthy = healthy_deployments.len();
         let mut inputs = SelectInputs {
             target_order: target.order,
             excluded_ids: target.excluded.clone(),
@@ -496,7 +504,8 @@ impl<H: RouterHost> Call<'_, H> {
             refuse_uncertain: level.refuses_uncertain(),
             ..SelectInputs::default()
         };
-        let (budget, policy_applies) = stream_retry_budget(snapshot, request, origin, failure.kind);
+        let (mut budget, policy_applies) =
+            stream_retry_budget(snapshot, request, origin, failure.kind);
         let refuses =
             |failure: &AttemptError| !policy_applies && failure.is_a("ContextWindowExceededError");
         let mut refusal = refuses(&failure).then(|| origin.to_failed(failure.clone()));
@@ -593,6 +602,24 @@ impl<H: RouterHost> Call<'_, H> {
             inputs.skipped_ids =
                 retry_skips(&[], &benched_ids, &healthy_deployments, &inputs.failed_ids);
             level.failures.record(&failed);
+            if failure.is_unsupported_openrouter_request() {
+                let known = inputs.refused_ids.len();
+                let refused = level.refused_for_the_request(&healthy_deployments);
+                inputs.refused_ids = union_of(&inputs.refused_ids, &refused);
+                if inputs.refused_ids.len() > known {
+                    budget += 1;
+                    level.failures.free_retries += 1;
+                }
+                healthy = healthy_deployments
+                    .iter()
+                    .filter(|d| !inputs.refused_ids.contains(&d.id))
+                    .count();
+                newest = failed;
+                if healthy == 0 {
+                    break;
+                }
+                continue;
+            }
             let refused = refuses(failure);
             if refused {
                 refusal = refusal.or_else(|| context_window_refusal(&failed));
@@ -736,8 +763,11 @@ fn stream_retry_budget(
         return (committed, policy_retries.is_some());
     }
     match policy_retries {
-        Some(retries) => (retries, true),
-        None => (plain_retry_budget(snapshot, request, origin), false),
+        Some(retries) => (retries + origin.free_retries, true),
+        None => (
+            plain_retry_budget(snapshot, request, origin) + origin.free_retries,
+            false,
+        ),
     }
 }
 
@@ -768,7 +798,7 @@ fn stream_can_retry(
         ];
         plain.max(granted.into_iter().flatten().max().unwrap_or(0))
     });
-    ceiling > attempted
+    ceiling + origin.free_retries > attempted
 }
 
 fn stream_can_fall_back(

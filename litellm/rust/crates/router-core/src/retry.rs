@@ -85,6 +85,9 @@ pub fn should_retry(failure: &AttemptError, ctx: RetryContext) -> bool {
     if failure.is_proxy_model_access_denial() {
         return ctx.all > 1 && ctx.healthy > 0;
     }
+    if failure.is_unsupported_openrouter_request() {
+        return ctx.healthy > 0;
+    }
     if let Some(status) = failure.status
         && !should_retry_status(status)
         && !matches!(status, 401 | 403)

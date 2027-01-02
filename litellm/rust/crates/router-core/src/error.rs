@@ -467,6 +467,27 @@ pub struct FailedPod {
     pub siblings: Arc<[String]>,
 }
 
+/// What the model itself cannot do on OpenRouter, whatever deployment of it is asked.
+const OPENROUTER_MODEL_REFUSALS: [&str; 5] = [
+    "No endpoints found that support tool use",
+    "No endpoints found that support image input",
+    "No endpoints found that support input audio",
+    "No endpoints found that support input video",
+    "No endpoints found that support the requested output modalities",
+];
+
+/// What a deployment's own settings, such as `provider.require_parameters`, or the account behind
+/// its key can also cause, so each deployment answers for itself.
+const OPENROUTER_SETTINGS_REFUSALS: [&str; 7] = [
+    "No endpoints found that can handle the requested parameters",
+    "No endpoints found that satisfy the max price",
+    "No endpoints found for the request with quantization",
+    "No endpoints found matching your data policy",
+    "No allowed providers are available",
+    "All providers have been ignored",
+    "Every candidate endpoint was removed during routing",
+];
+
 /// One failed attempt, as typed facts the retry, fallback and cooldown rules decide by.
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("the deployment call failed with {kind}")]
@@ -574,6 +595,28 @@ impl AttemptError {
                 .detail
                 .as_deref()
                 .is_some_and(litellm_standard_logging::is_proxy_model_access_denial)
+    }
+
+    /// OpenRouter has no provider of the model for what the request asks, which another deployment
+    /// may serve. `is_unsupported_openrouter_request` in `cooldown_handlers.py` reads the same
+    /// messages.
+    pub fn is_unsupported_openrouter_request(&self) -> bool {
+        self.openrouter_refused(&OPENROUTER_MODEL_REFUSALS)
+            || self.openrouter_refused(&OPENROUTER_SETTINGS_REFUSALS)
+    }
+
+    /// OpenRouter has no provider of the model for what the caller sent, which the host found the
+    /// caller asked for, so no other deployment of that model can serve it either.
+    pub fn is_refused_by_the_openrouter_model(&self) -> bool {
+        self.outside_deployment && self.openrouter_refused(&OPENROUTER_MODEL_REFUSALS)
+    }
+
+    fn openrouter_refused(&self, messages: &[&str]) -> bool {
+        self.status == Some(404)
+            && self
+                .detail
+                .as_deref()
+                .is_some_and(|detail| messages.iter().any(|message| detail.contains(message)))
     }
 
     pub fn is_retried_refusal(&self) -> bool {

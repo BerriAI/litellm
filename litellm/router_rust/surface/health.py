@@ -371,12 +371,21 @@ class RustHealthCallbacks:
             return True
         return is_caller_entra_credential_failure(deployment, defaults, details, status, exception)  # pyright: ignore[reportArgumentType]  # the status as raised
 
+    def _unsupported_openrouter_request(
+        self, exception: object, sent: Mapping[str, object], deployment_id: object
+    ) -> bool:
+        from litellm.router_utils.cooldown_handlers import is_unsupported_openrouter_request
+
+        return is_unsupported_openrouter_request(
+            self._deployment_of(deployment_id), self._resolved.default_litellm_params, sent, exception
+        )
+
     def failure_exits(
         self, exception: object, logged: Mapping[str, object], deployment_id: object, sent: Mapping[str, object]
     ) -> Mapping[str, bool]:
         """What the Python router does not hold against the deployment, for every failure it logs.
         ``outside_deployment``: ``deployment_callback_on_failure``'s early exits, counting nothing,
-        and a failure under a credential the caller ``sent``.
+        a failure under a credential the caller ``sent``, and a request OpenRouter has no provider for.
         ``caller_scoped``: ``_should_run_cooldown_logic``'s per-caller exits, counted but not cooled;
         its exits on the exception's class are router-core's (``FailureKind``)."""
         from litellm.router_utils.cooldown_handlers import (
@@ -405,6 +414,7 @@ class RustHealthCallbacks:
             )
             or is_caller_scoped_auth_failure(self._deployment_of(deployment_id), status)  # pyright: ignore[reportArgumentType]  # see above
             or self._caller_credential_failure(exception, sent, deployment_id)
+            or self._unsupported_openrouter_request(exception, sent, deployment_id)
         )
         return {
             "outside_deployment": outside,
@@ -529,7 +539,9 @@ class RustHealthCallbacks:
         deployment: Final = self._deployment_of(deployment_id)
         if is_caller_scoped_auth_failure(deployment, exception_status):  # pyright: ignore[reportArgumentType]  # see above
             return None
-        if self._caller_credential_failure(exception, kwargs, deployment_id):
+        if self._caller_credential_failure(exception, kwargs, deployment_id) or self._unsupported_openrouter_request(
+            exception, kwargs, deployment_id
+        ):
             return None
         return self._handle.report_failure(
             deployment_id,

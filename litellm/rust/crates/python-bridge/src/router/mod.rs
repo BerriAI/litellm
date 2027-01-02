@@ -1835,12 +1835,14 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
             model_group_size,
             shape,
             refused_ids,
+            free_retries,
             provider_refused_window,
             failover_excluded,
             attempted_targets,
         } => {
             dict.set_item("shape", AttemptShape::from(shape))?;
             dict.set_item("refused_ids", PyList::new(py, refused_ids)?)?;
+            dict.set_item("free_retries", free_retries)?;
             dict.set_item("provider_refused_window", provider_refused_window)?;
             dict.set_item(
                 "failover_excluded",
