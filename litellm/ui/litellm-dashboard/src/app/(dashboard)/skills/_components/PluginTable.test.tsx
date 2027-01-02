@@ -90,6 +90,17 @@ describe("PluginTable", () => {
     expect(screen.getAllByText("—")[0]).toBeInTheDocument();
   });
 
+  it("should keep tags on one line and collapse extras into a count", () => {
+    const keywords = ["moyai", "self-improvement", "retro", "automation"];
+    render(<PluginTable {...defaultProps} pluginsList={[{ ...mockPlugins[0], keywords }]} />);
+    const row = screen.getByRole("row", { name: /newer-skill/ });
+    expect(within(row).getByText("moyai")).toBeInTheDocument();
+    expect(within(row).getByText("self-improvement")).toBeInTheDocument();
+    expect(within(row).queryByText("retro")).not.toBeInTheDocument();
+    expect(within(row).getByText("+2")).toBeInTheDocument();
+    expect(within(row).getByTitle(keywords.join(", "))).toBeInTheDocument();
+  });
+
   it("should show whether the skill is public", () => {
     render(<PluginTable {...defaultProps} />);
     expect(screen.getByText("Yes")).toBeInTheDocument();
