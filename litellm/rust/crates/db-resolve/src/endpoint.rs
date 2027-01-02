@@ -189,7 +189,7 @@ fn session_options(
     (settings.into_iter().chain(configured).collect(), unsent)
 }
 
-fn fold(tokens: &[String]) -> Vec<String> {
+pub(crate) fn fold(tokens: &[String]) -> Vec<String> {
     let previous = iter::once(None).chain(tokens.iter().map(Some));
     let following = tokens.iter().skip(1).map(Some).chain(iter::once(None));
     tokens
@@ -204,7 +204,7 @@ fn fold(tokens: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn setting(token: &str) -> Option<(String, String)> {
+pub(crate) fn setting(token: &str) -> Option<(String, String)> {
     let rest = token
         .strip_prefix("-c")
         .or_else(|| token.strip_prefix("--"))?;

@@ -3,6 +3,7 @@
 
 use std::{fmt, net::Ipv6Addr};
 
+use litellm_secret_value::SecretValue;
 use percent_encoding::percent_decode_str;
 
 use crate::source::{DEFAULT_PORT, Query, encode};
@@ -106,6 +107,31 @@ impl WrittenUrl {
         }
     }
 
+    pub(crate) fn username(&self) -> String {
+        decode(self.login().0)
+    }
+
+    /// An empty password is one the url names.
+    pub(crate) fn password(&self) -> Option<SecretValue> {
+        self.written_password().map(decode).map(SecretValue::new)
+    }
+
+    pub(crate) fn written_password(&self) -> Option<&str> {
+        self.login().1
+    }
+
+    pub(crate) fn database(&self) -> String {
+        decode(self.path.trim_start_matches('/'))
+    }
+
+    fn login(&self) -> (&str, Option<&str>) {
+        let userinfo = self
+            .authority
+            .as_ref()
+            .and_then(|authority| authority.userinfo.as_deref());
+        cut_at(userinfo.unwrap_or_default(), ':')
+    }
+
     /// A url with no authority has no server to replace and stays as written.
     pub(crate) fn with_server(self, server: &str) -> Self {
         Self {
@@ -113,6 +139,13 @@ impl WrittenUrl {
                 server: server.to_owned(),
                 ..authority
             }),
+            ..self
+        }
+    }
+
+    pub(crate) fn with_authority(self, userinfo: Option<String>, server: String) -> Self {
+        Self {
+            authority: Some(Authority { userinfo, server }),
             ..self
         }
     }
@@ -200,9 +233,9 @@ pub(super) fn decode(text: &str) -> String {
 
 fn encoded_userinfo(text: &str) -> String {
     let again = |part: &str| encode(&decode(part));
-    match text.split_once(':') {
-        Some((user, password)) => format!("{}:{}", again(user), again(password)),
-        None => again(text),
+    match cut_at(text, ':') {
+        (user, Some(password)) => format!("{}:{}", again(user), again(password)),
+        (user, None) => again(user),
     }
 }
 
