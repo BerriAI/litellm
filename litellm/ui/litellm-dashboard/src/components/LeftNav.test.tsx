@@ -1,13 +1,13 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { ComponentProps } from "react";
+import type { ComponentProps, ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders } from "../../tests/test-utils";
 import { TerminologyProvider } from "@/contexts/TerminologyContext";
 import { PluginModeProvider } from "@/contexts/PluginModeContext";
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { useCloseMobileSidebarOn } from "@/components/shared/MobileSidebar";
-import LeftNav, { menuGroups, getBreadcrumb } from "./LeftNav";
+import LeftNav, { menuGroups, getBreadcrumb, visibleMenuGroups } from "./LeftNav";
 
 const Sidebar = ({ collapsed = false, ...props }: ComponentProps<typeof LeftNav> & { collapsed?: boolean }) => (
   <SidebarProvider defaultOpen={!collapsed}>
@@ -34,6 +34,7 @@ vi.mock("../utils/roles", async (importOriginal) => {
     ...actual,
     all_admin_roles: ["admin", "admin_viewer"],
     old_admin_roles: ["admin", "admin_viewer"],
+    proxyAdminTierRoles: ["admin", "admin_viewer"],
     internalUserRoles: ["internal"],
     rolesWithWriteAccess: ["admin", "internal"],
     rolesAllowedToViewWriteScopedPages: ["admin", "internal", "admin_viewer"],
@@ -379,7 +380,6 @@ describe("Sidebar (leftnav)", () => {
       "Budgets",
       "AI Hub",
       "Experimental",
-      "Settings",
     ];
 
     topLevelLabels.forEach((label) => {
@@ -412,15 +412,36 @@ describe("Sidebar (leftnav)", () => {
     });
   });
 
-  it("keeps Router Settings as a single Settings child", () => {
+  it("lists the Settings pages directly in the Settings section", () => {
+    renderWithProviders(<Sidebar {...defaultProps} />);
+    expect(screen.queryByRole("button", { name: "Settings" })).not.toBeInTheDocument();
+    ["Router Settings", "Logging & Alerts", "Admin Settings", "Lens Settings", "Cost Tracking", "UI Theme"].forEach(
+      (label) => {
+        expect(screen.getByRole("link", { name: label })).toBeVisible();
+      },
+    );
+  });
+
+  it("gives every sidebar page an admin sees its own icon, so the collapsed rail has no look-alike pairs", () => {
+    const adminContext = { userRole: "admin", isViewOnly: false, isOrgAdmin: false, isTeamAdmin: false };
+    const adminPages = visibleMenuGroups(menuGroups, adminContext).flatMap((group) => group.items);
+    const iconOf = (item: (typeof adminPages)[number]) => (item.icon as ReactElement).type;
+    const sharingAnIcon = adminPages
+      .filter((item, index) => adminPages.findIndex((other) => iconOf(other) === iconOf(item)) !== index)
+      .map((item) => item.key);
+
+    expect(sharingAnIcon).toEqual([]);
+  });
+
+  it("keeps Router Settings in a single Settings placement", () => {
     // Router Settings is admin-only, so getAvailablePages() filters it out entirely and the
     // page_utils duplicate-key guard cannot see it. Walk menuGroups directly, otherwise a
     // stray duplicate placement ships silently.
-    expect(placementsOf("router-settings")).toEqual(["SETTINGS > settings"]);
+    expect(placementsOf("router-settings")).toEqual(["SETTINGS"]);
   });
 
   it("keeps Lens Settings under Settings for admins, next to Lens for internal users, and Lens opening Lens", () => {
-    expect(placementsOf("lens-settings")).toEqual(["OBSERVABILITY", "SETTINGS > settings"]);
+    expect(placementsOf("lens-settings")).toEqual(["OBSERVABILITY", "SETTINGS"]);
     expect(placementsOf("lens")).toEqual(["OBSERVABILITY"]);
   });
 
@@ -938,7 +959,7 @@ describe("Sidebar (leftnav)", () => {
 
   it("never links a leaf to the legacy ?page= switch", () => {
     renderWithProviders(<Sidebar {...defaultProps} />);
-    for (const group of ["Agentic", "Tools", "Experimental", "Settings"]) {
+    for (const group of ["Agentic", "Tools", "Experimental"]) {
       act(() => {
         fireEvent.click(screen.getByText(group));
       });

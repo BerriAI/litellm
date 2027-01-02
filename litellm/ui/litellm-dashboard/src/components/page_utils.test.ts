@@ -53,7 +53,7 @@ describe("Page Utils - LeftNav Sync", () => {
 
     // Collect all page keys from menuGroups (excluding parent containers and pages not accessible to internal users)
     const menuPageKeys: string[] = [];
-    const excludedParents = ["tools", "experimental", "settings"];
+    const excludedParents = ["tools", "experimental"];
 
     menuGroups.forEach((group) => {
       group.items.forEach((item) => {
@@ -80,11 +80,11 @@ describe("Page Utils - LeftNav Sync", () => {
     });
   });
 
-  it("should not include parent container pages (tools, experimental, settings)", () => {
+  it("should not include parent container pages (tools, experimental)", () => {
     const availablePages = getAvailablePages();
     const availablePageKeys = availablePages.map((p) => p.page);
 
-    const excludedParents = ["tools", "experimental", "settings"];
+    const excludedParents = ["tools", "experimental"];
 
     excludedParents.forEach((parent) => {
       expect(availablePageKeys, `Parent container "${parent}" should not be in available pages`).not.toContain(parent);
@@ -106,7 +106,7 @@ describe("Page Utils - LeftNav Sync", () => {
   it("should have pageDescriptions entry for all navigable pages in menuGroups", () => {
     // Collect all page keys from menuGroups
     const menuPageKeys: string[] = [];
-    const excludedParents = ["tools", "experimental", "settings"];
+    const excludedParents = ["tools", "experimental"];
 
     menuGroups.forEach((group) => {
       group.items.forEach((item) => {
@@ -139,7 +139,7 @@ describe("Page Utils - LeftNav Sync", () => {
   it("should not have orphaned descriptions (descriptions for pages not in menuGroups)", () => {
     // Collect all page keys from menuGroups
     const menuPageKeys: string[] = [];
-    const excludedParents = ["tools", "experimental", "settings"];
+    const excludedParents = ["tools", "experimental"];
 
     menuGroups.forEach((group) => {
       group.items.forEach((item) => {
@@ -172,7 +172,7 @@ describe("Page Utils - LeftNav Sync", () => {
   it("should have proper group hierarchy for nested pages", () => {
     const availablePages = getAvailablePages();
 
-    // Find pages that should be nested (children of Tools, Experimental, Settings)
+    // Find pages that should be nested (children of Tools, Experimental)
     const nestedPages = availablePages.filter((page) => page.group.includes(" > "));
 
     // Each nested page should have parent > child format

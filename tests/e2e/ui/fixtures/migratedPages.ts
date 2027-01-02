@@ -80,7 +80,6 @@ export const MIGRATED_E2E_PAGES: Readonly<Record<string, MigratedPage>> = {
   "cost-tracking": {
     segment: "cost-tracking",
     linkName: "Cost Tracking",
-    group: "Settings",
     content: { role: "heading", name: "Cost Tracking" },
   },
   "transform-request": {
@@ -92,20 +91,17 @@ export const MIGRATED_E2E_PAGES: Readonly<Record<string, MigratedPage>> = {
   "ui-theme": {
     segment: "ui-theme",
     linkName: "UI Theme",
-    group: "Settings",
     content: { role: "heading", name: "UI Theme" },
   },
   logs: { segment: "logs", linkName: "Logs", content: { role: "tab", name: "Request Logs" } },
   "admin-panel": {
     segment: "admin-panel",
     linkName: "Admin Settings",
-    group: "Settings",
     content: { role: "heading", name: "Admin Settings" },
   },
   "logging-and-alerts": {
     segment: "logging-and-alerts",
     linkName: "Logging & Alerts",
-    group: "Settings",
     content: { role: "tab", name: "Logging Callbacks" },
   },
   "model-hub-table": {
@@ -118,7 +114,6 @@ export const MIGRATED_E2E_PAGES: Readonly<Record<string, MigratedPage>> = {
   "router-settings": {
     segment: "router-settings",
     linkName: "Router Settings",
-    group: "Settings",
     content: { role: "heading", name: "Routing Settings" },
   },
   users: { segment: "users", linkName: "Internal Users", content: { role: "tab", name: "Users" } },

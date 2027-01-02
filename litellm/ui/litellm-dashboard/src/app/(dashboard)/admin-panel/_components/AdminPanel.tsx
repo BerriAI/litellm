@@ -1,4 +1,4 @@
-import { PageContent } from "@/components/shared/Page";
+import { PageContent, PageTabs, PageTabsContent, PageTabsList, PageTabsTrigger } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components/shared/PageHeader";
 /**
  * Allow proxy admin to add other people to view global spend
@@ -10,7 +10,6 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/shared/Alert";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Info, Settings, TriangleAlert } from "lucide-react";
 import React, { useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
@@ -452,20 +451,20 @@ const AdminPanel: React.FC<AdminPanelProps> = ({ proxySettings }) => {
         </PageHeaderTitle>
         <PageHeaderDescription>{t("adminPanel.page.subtitle")}</PageHeaderDescription>
       </PageHeader>
-      <Tabs defaultValue={tabItems[0].key} className="gap-6">
-        <TabsList variant="line" className="h-auto max-w-full justify-start overflow-x-auto">
+      <PageTabs defaultValue={tabItems[0].key}>
+        <PageTabsList>
           {tabItems.map((item) => (
-            <TabsTrigger key={item.key} value={item.key} className="flex-none">
+            <PageTabsTrigger key={item.key} value={item.key}>
               {item.label}
-            </TabsTrigger>
+            </PageTabsTrigger>
           ))}
-        </TabsList>
+        </PageTabsList>
         {tabItems.map((item) => (
-          <TabsContent key={item.key} value={item.key}>
+          <PageTabsContent key={item.key} value={item.key}>
             {item.children}
-          </TabsContent>
+          </PageTabsContent>
         ))}
-      </Tabs>
+      </PageTabs>
     </PageContent>
   );
 };
