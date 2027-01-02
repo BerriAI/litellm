@@ -2339,6 +2339,7 @@ class DatabaseEndpoint:
 
 def quaint_url(url: str, setting: str, resolve_root_cert: Callable[[str, str, int], str]) -> str: ...
 def libpq_url(url: str) -> str: ...
+def pgbouncer_server_tls(url: str) -> tuple[str, str | None]: ...
 
 @final
 class RustDatabase:
@@ -2994,6 +2995,7 @@ __all__ = [
     "ocr",
     "ocr_health_check_document",
     "ocr_passthrough_response",
+    "pgbouncer_server_tls",
     "process_state_started",
     "quaint_url",
     "redis_breaker_states",
