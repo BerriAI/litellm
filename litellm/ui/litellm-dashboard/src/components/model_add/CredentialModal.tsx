@@ -288,7 +288,12 @@ export default function CredentialModal({
               )}
 
               {selection.authMethod === "claude_subscription" && (
-                <ClaudeSubscriptionCommand existingCredential={existingCredential} />
+                <>
+                  <p className="text-sm text-muted-foreground">
+                    {t("addModel.providerAuthTypes.claudeSubscription.description")}
+                  </p>
+                  <ClaudeSubscriptionCommand existingCredential={existingCredential} />
+                </>
               )}
 
               {selection.authMethod === "claude_subscription_per_user" ? (

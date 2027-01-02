@@ -19788,9 +19788,9 @@
         "description": "Use an Anthropic API key or forward the caller’s key."
       },
       "claudeSubscription": {
-        "label": "Claude subscription OAuth",
+        "label": "Claude subscription (stored token)",
         "token": "Subscription OAuth token",
-        "description": "Use your own Claude Code setup token. Turn off extra usage in Claude to prevent overage charges."
+        "description": "LiteLLM stores one Claude Code setup token, encrypted, and uses it for every caller of the models on this credential. Anthropic requires each person to sign in with their own Claude account, so use it only for your own traffic. For a team, choose $t(modelAdd.userConnectionsPanel.claudeCode). Turn off extra usage in Claude to prevent overage charges."
       },
       "sharedDeviceLogin": {
         "label": "Shared device login",
@@ -21147,8 +21147,8 @@
       "addSubmit": "Add Credential"
     },
     "userConnectionsPanel": {
-      "claudeCode": "Claude Code per user",
-      "markerHelp": "Use a name with letters, digits, underscores, or hyphens. Each user connects in Your connections and signs in to their own Claude Code client. No shared key is needed.",
+      "claudeCode": "Claude subscription (each user signs in)",
+      "markerHelp": "LiteLLM stores no Claude login for this credential. Each user chooses Connect in Your connections and signs in to Claude Code on their own computer, so their requests use their own subscription. Use a name with letters, digits, underscores, or hyphens.",
       "granted": "Gateway access enabled",
       "issueFailed": "Could not enable Claude Code access.",
       "claudeConnected": "Linked to Claude Code",
