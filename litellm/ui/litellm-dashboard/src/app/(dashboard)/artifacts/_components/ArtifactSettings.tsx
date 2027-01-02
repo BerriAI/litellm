@@ -168,7 +168,11 @@ function SettingsDialog({ policy, managed, capacity, onSaved, close }: Props & {
               min={1}
               step={1}
               value={capacityDraft}
-              onChange={(event) => setEditedCapacity(event.target.value)}
+              onChange={({ currentTarget }) =>
+                setEditedCapacity(
+                  currentTarget.valueAsNumber === capacity.max_artifacts_per_user ? undefined : currentTarget.value,
+                )
+              }
               disabled={capacity.managed_by_config}
               aria-invalid={invalidCapacity}
               aria-describedby="artifact-capacity-help"

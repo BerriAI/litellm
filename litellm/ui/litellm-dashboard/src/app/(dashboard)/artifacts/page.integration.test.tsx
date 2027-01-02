@@ -214,6 +214,14 @@ describe("Artifacts page", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     const second = first === "capacity" ? "links" : "capacity";
     const save = await edit(second);
+    if (second === "links") {
+      const capacity = screen.getByRole("spinbutton", { name: "Maximum artifacts per user" });
+      fireEvent.change(capacity, { target: { value: "" } });
+      expect(capacity).toHaveValue(null);
+      expect(save).toBeDisabled();
+      fireEvent.change(capacity, { target: { value: "201" } });
+      fireEvent.change(capacity, { target: { value: "200" } });
+    }
     refresh.resolve();
     await screen.findByText("Managed by config");
     await user.click(save);
