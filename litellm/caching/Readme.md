@@ -31,6 +31,8 @@ litellm/caching/
 
 The response cache stores embeddings per input item. A batched embeddings request with N inputs writes N keys, each holding a full vector. A batch job over unique texts gets almost no cache hits, yet it can fill a Redis instance. Once Redis reaches `maxmemory`, a `volatile-lru` policy evicts any key with a TTL, and that includes the proxy's rate limit counters, spend and budget state, and auth cache entries when they share the instance. A shorter cache TTL does not prevent this, since the cache can still fill memory before keys expire.
 
+With per-input caching, you can reuse the input list or edit returned vectors after `await litellm.aembedding(...)`. LiteLLM copies the inputs, `extra_body`, vectors and usage before returning. It passes those copies to `Cache.async_add_cache_pipeline` in the background. A default-off cache skips this work unless the request opts in.
+
 To stop caching embeddings while keeping every other default call type, exclude them:
 
 ```yaml

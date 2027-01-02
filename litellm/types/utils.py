@@ -3,6 +3,7 @@ import math
 import re
 import time
 from collections.abc import Collection, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
@@ -2675,6 +2676,13 @@ class EmbeddingResponse(OpenAIObject):
             return _ITEM_USAGE.validate_python(value)
         except ValidationError:
             return ()
+
+    def copy_for_cache(self, rows: Sequence[object]) -> "EmbeddingResponse":
+        """Keep provider metadata and missing usage intact while detaching the cache's rows and counts."""
+        result: Final = self.model_copy(update={"data": list(rows), "usage": deepcopy(self.usage)})
+        result._item_usage = deepcopy(self.item_usage)
+        result._response_headers = deepcopy(self._response_headers)
+        return result
 
     def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator

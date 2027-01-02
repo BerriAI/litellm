@@ -170,6 +170,22 @@ def _embedding_response(prompt_tokens, num_items):
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_only", [False, True], ids=["dictionary", "read-only"])
+async def test_background_embedding_write_keeps_a_dictionary_vector_after_the_caller_edits_it(read_only: bool) -> None:
+    from types import MappingProxyType
+
+    cache: Final = Cache(type="local")
+    model: Final = "text-embedding-3-small"
+    row: Final = {"embedding": [1.5, 2.5], "index": 0, "object": "embedding"}
+    response: Final = EmbeddingResponse(model=model, data=[MappingProxyType(row) if read_only else row])
+    await cache.async_add_cache_pipeline(response, model=model, input=["hello"])
+    response.data[0]["embedding"][0] = 0.0
+
+    cached: Final = await cache.async_get_cache(model=model, input="hello")
+    assert cached["embedding"] == [1.5, 2.5]
+
+
 def test_get_per_item_prompt_tokens_single_item_returns_full_value():
     cache = Cache(type=LiteLLMCacheType.LOCAL)
     result = _embedding_response(prompt_tokens=0, num_items=1)
