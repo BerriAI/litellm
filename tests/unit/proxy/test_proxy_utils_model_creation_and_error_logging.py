@@ -4759,6 +4759,158 @@ def test_a_forwarded_credential_clone_does_not_bill_its_final_timed_out_attempt_
     assert [(a.attempted_retries, a.deployment_id) for a in attempts] == [(0, "clone-of-configured")]
 
 
+def test_an_earlier_profile_attempt_keeps_its_looked_up_price_after_a_fallback_to_a_deployment_with_its_own_model_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.bedrock.application_inference_profile import FOUND_PROFILE_MODELS, FoundationModelFound
+    from litellm.proxy.utils import _billed_earlier_attempts
+
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/earlier-model-id-test"
+    sonnet: Final = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+    FOUND_PROFILE_MODELS.set_cache(
+        profile,
+        FoundationModelFound(
+            model_id="anthropic.claude-haiku-5-5", regions=frozenset({"us-east-1", "us-east-2", "us-west-2"})
+        ),
+        ttl=float("inf"),
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "opus-profile",
+                "litellm_params": {"model": f"bedrock/converse/{profile}", "aws_region_name": "us-east-1"},
+                "model_info": {"id": "dep-earlier-profile"},
+            },
+            {
+                "model_name": "sonnet-fallback",
+                "litellm_params": {"model": f"bedrock/{sonnet}", "model_id": sonnet, "aws_region_name": "us-east-1"},
+                "model_info": {"id": "dep-sonnet-fallback"},
+            },
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    usage: Final = litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24)
+
+    attempts: Final = _billed_earlier_attempts(
+        model_call_details={
+            "model": f"bedrock/{sonnet}",
+            "custom_llm_provider": "bedrock",
+            "optional_params": {"model_id": sonnet},
+        },
+        litellm_params={
+            "metadata": {
+                "attempted_retries": 0,
+                "model_info": {"id": "dep-sonnet-fallback"},
+                "previous_models": (
+                    {
+                        "deployment_id": "dep-earlier-profile",
+                        "model": f"bedrock/converse/{profile}",
+                        "base_model": None,
+                        "exception_type": "Timeout",
+                        "attempted_retries": 0,
+                    },
+                    {
+                        "deployment_id": "dep-sonnet-fallback",
+                        "model": f"bedrock/{sonnet}",
+                        "base_model": None,
+                        "exception_type": "Timeout",
+                        "attempted_retries": 0,
+                    },
+                ),
+            }
+        },
+        estimated_usage=usage,
+        base_model=None,
+        deployment_id="dep-sonnet-fallback",
+    )
+
+    copied_profile_cost, _ = litellm.cost_per_token(
+        model="us.anthropic.claude-haiku-5-5", custom_llm_provider="bedrock", prompt_tokens=24
+    )
+    assert copied_profile_cost > 0
+    assert [(a.deployment_id, a.response_cost) for a in attempts] == [
+        ("dep-earlier-profile", pytest.approx(copied_profile_cost))
+    ]
+
+
+def test_an_earlier_attempt_on_the_same_profile_arn_keeps_its_own_deployments_model_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.bedrock.application_inference_profile import FOUND_PROFILE_MODELS, FoundationModelFound
+    from litellm.proxy.utils import _billed_earlier_attempts
+
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/same-arn-model-id-test"
+    sonnet: Final = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+    FOUND_PROFILE_MODELS.set_cache(
+        profile,
+        FoundationModelFound(
+            model_id="anthropic.claude-haiku-5-5", regions=frozenset({"us-east-1", "us-east-2", "us-west-2"})
+        ),
+        ttl=float("inf"),
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "profile-plain",
+                "litellm_params": {"model": f"bedrock/converse/{profile}", "aws_region_name": "us-east-1"},
+                "model_info": {"id": "dep-same-arn-plain"},
+            },
+            {
+                "model_name": "profile-with-model-id",
+                "litellm_params": {
+                    "model": f"bedrock/converse/{profile}",
+                    "model_id": sonnet,
+                    "aws_region_name": "us-east-1",
+                },
+                "model_info": {"id": "dep-same-arn-model-id"},
+            },
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    usage: Final = litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24)
+
+    attempts: Final = _billed_earlier_attempts(
+        model_call_details={
+            "model": f"bedrock/converse/{profile}",
+            "custom_llm_provider": "bedrock",
+            "optional_params": {"model_id": sonnet},
+        },
+        litellm_params={
+            "metadata": {
+                "attempted_retries": 0,
+                "model_info": {"id": "dep-same-arn-model-id"},
+                "previous_models": (
+                    {
+                        "deployment_id": "dep-same-arn-plain",
+                        "model": f"bedrock/converse/{profile}",
+                        "base_model": None,
+                        "exception_type": "Timeout",
+                        "attempted_retries": 0,
+                    },
+                    {
+                        "deployment_id": "dep-same-arn-model-id",
+                        "model": f"bedrock/converse/{profile}",
+                        "base_model": None,
+                        "exception_type": "Timeout",
+                        "attempted_retries": 0,
+                    },
+                ),
+            }
+        },
+        estimated_usage=usage,
+        base_model=None,
+        deployment_id="dep-same-arn-model-id",
+    )
+
+    copied_profile_cost, _ = litellm.cost_per_token(
+        model="us.anthropic.claude-haiku-5-5", custom_llm_provider="bedrock", prompt_tokens=24
+    )
+    assert copied_profile_cost > 0
+    assert [(a.deployment_id, a.response_cost) for a in attempts] == [
+        ("dep-same-arn-plain", pytest.approx(copied_profile_cost))
+    ]
+
+
 def test_an_earlier_attempt_on_another_model_is_priced_at_that_models_rate_not_the_final_models(monkeypatch):
     """After a fallback hop the final attempt runs on another model group, so the records of the group
     that timed out first name their own deployment model (and its ``base_model`` when the deployment
@@ -5650,6 +5802,156 @@ def test_an_azure_deployment_is_priced_at_its_base_model_like_the_success_path()
     )
     assert expected_cost > 0
     assert lifted["response_cost"] == pytest.approx(expected_cost)
+
+
+@pytest.mark.parametrize("logged_as_its_model_group", [False, True], ids=["logged_as_the_arn", "logged_as_the_group"])
+def test_a_bedrock_profile_with_no_base_model_is_estimated_at_the_profile_its_lookup_found(
+    monkeypatch: pytest.MonkeyPatch, logged_as_its_model_group: bool
+) -> None:
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.llms.bedrock.application_inference_profile import FOUND_PROFILE_MODELS, FoundationModelFound
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/failure-estimate-test"
+    FOUND_PROFILE_MODELS.set_cache(
+        profile,
+        FoundationModelFound(
+            model_id="anthropic.claude-haiku-5-5", regions=frozenset({"us-east-1", "us-east-2", "us-west-2"})
+        ),
+        ttl=float("inf"),
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "opus-profile",
+                "litellm_params": {"model": f"bedrock/converse/{profile}", "aws_region_name": "us-east-1"},
+                "model_info": {"id": "dep-bedrock-profile"},
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    logging_obj = _dispatched_failure_logging_obj(
+        "opus-profile" if logged_as_its_model_group else f"converse/{profile}",
+        get_litellm_params(metadata={"model_group": "opus-profile", "model_info": {"id": "dep-bedrock-profile"}}),
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "bedrock"
+
+    lifted = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    copied_profile_cost, _ = litellm.cost_per_token(
+        model="us.anthropic.claude-haiku-5-5",
+        custom_llm_provider="bedrock",
+        prompt_tokens=lifted["combined_usage_object"].prompt_tokens,
+    )
+    assert copied_profile_cost > 0
+    assert lifted["response_cost"] == pytest.approx(copied_profile_cost)
+
+
+@pytest.mark.parametrize("model_id_in", ["optional_params", "litellm_params"], ids=["chat", "pass_through"])
+def test_a_failed_bedrock_profile_call_that_runs_another_model_is_not_estimated_at_the_looked_up_profile(
+    monkeypatch: pytest.MonkeyPatch, model_id_in: str
+) -> None:
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.llms.bedrock.application_inference_profile import FOUND_PROFILE_MODELS, FoundationModelFound
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/failure-model-id-test"
+    FOUND_PROFILE_MODELS.set_cache(
+        profile,
+        FoundationModelFound(
+            model_id="anthropic.claude-haiku-5-5", regions=frozenset({"us-east-1", "us-east-2", "us-west-2"})
+        ),
+        ttl=float("inf"),
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "opus-profile",
+                "litellm_params": {"model": f"bedrock/converse/{profile}", "aws_region_name": "us-east-1"},
+                "model_info": {"id": "dep-bedrock-profile-model-id"},
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    logging_obj = _dispatched_failure_logging_obj(
+        f"converse/{profile}",
+        get_litellm_params(metadata={"model_group": "opus-profile", "model_info": {"id": "dep-bedrock-profile-model-id"}}),
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "bedrock"
+    logging_obj.model_call_details[model_id_in] = {
+        **(logging_obj.model_call_details.get(model_id_in) or {}),
+        "model_id": "anthropic.claude-sonnet-4-5-20250929-v1:0",
+    }
+
+    lifted = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    copied_profile_cost, _ = litellm.cost_per_token(
+        model="us.anthropic.claude-haiku-5-5",
+        custom_llm_provider="bedrock",
+        prompt_tokens=lifted["combined_usage_object"].prompt_tokens,
+    )
+    assert copied_profile_cost > 0
+    assert lifted["response_cost"] != pytest.approx(copied_profile_cost)
+
+
+def test_a_failed_bedrock_profile_call_looked_up_through_its_own_control_plane_endpoint_is_estimated_at_that_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.llms.bedrock.application_inference_profile import claude_model_behind_profile
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/failure-endpoint-test"
+    endpoint: Final = "https://bedrock-fips.us-east-1.amazonaws.com"
+    listed: Final = [
+        {"modelArn": f"arn:aws:bedrock:{region}::foundation-model/anthropic.claude-haiku-5-5"}
+        for region in ("us-east-1", "us-east-2", "us-west-2")
+    ]
+    control_plane: Final = httpx.MockTransport(lambda request: httpx.Response(200, json={"models": listed}))
+    looked_up: Final = claude_model_behind_profile(
+        profile,
+        {
+            "aws_access_key_id": "TESTACCESSKEYID",
+            "aws_secret_access_key": "test-secret-access-key",
+            "aws_bedrock_control_plane_endpoint": endpoint,
+        },
+        client=HTTPHandler(client=httpx.Client(transport=control_plane)),
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "opus-profile",
+                "litellm_params": {
+                    "model": f"bedrock/converse/{profile}",
+                    "aws_region_name": "us-east-1",
+                    "aws_bedrock_control_plane_endpoint": endpoint,
+                },
+                "model_info": {"id": "dep-bedrock-profile-own-endpoint"},
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    logging_obj = _dispatched_failure_logging_obj(
+        f"converse/{profile}",
+        get_litellm_params(
+            metadata={"model_group": "opus-profile", "model_info": {"id": "dep-bedrock-profile-own-endpoint"}}
+        ),
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "bedrock"
+
+    lifted = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    copied_profile_cost, _ = litellm.cost_per_token(
+        model="us.anthropic.claude-haiku-5-5",
+        custom_llm_provider="bedrock",
+        prompt_tokens=lifted["combined_usage_object"].prompt_tokens,
+    )
+    assert looked_up == "anthropic.claude-haiku-5-5"
+    assert copied_profile_cost > 0
+    assert lifted["response_cost"] == pytest.approx(copied_profile_cost)
 
 
 def test_an_unmapped_base_model_falls_back_to_the_deployment_model_like_the_success_path():

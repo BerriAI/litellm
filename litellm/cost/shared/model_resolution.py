@@ -14,7 +14,7 @@ from litellm.cost.shared.model_info import base_model_info_for_cost
 from litellm.cost.shared.model_info import model_info_for_cost as cost_map_model_info
 from litellm.cost.shared.response_usage import get_response_model as _get_response_model
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
-from litellm.litellm_core_utils.core_helpers import attribute_or_none
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     declared_provider,
     resolve_model_and_provider_for_metadata,
@@ -203,6 +203,35 @@ def base_model_for_pricing(base_model: object) -> str | None:
     return base_model if isinstance(base_model, str) and not unpriced_bedrock_arn(base_model) else None
 
 
+def billed_base_model(
+    model: str | None,
+    base_model: str | None,
+    custom_llm_provider: str | None,
+    custom_pricing: bool | None,
+    invoked_model_id: str | None,
+    control_plane_endpoint: str | None,
+) -> str | None:
+    if custom_pricing is True or model is None or base_model_for_pricing(base_model) is not None:
+        return base_model
+    if get_provider_for_cost_calc(model, custom_llm_provider) != "bedrock":
+        return base_model
+    from litellm.llms.bedrock.application_inference_profile import found_profile_pricing_models
+    from litellm.llms.bedrock.common_utils import BEDROCK_CONVERSE_ROUTE_PREFIX, strip_bedrock_routing_prefix
+
+    profile: Final = strip_bedrock_routing_prefix(model)
+    if invoked_model_id is not None and strip_bedrock_routing_prefix(invoked_model_id) != profile:
+        return base_model
+    spellings: Final = (profile, f"{BEDROCK_CONVERSE_ROUTE_PREFIX}{profile}")
+    if any(_bedrock_cost_registration(name) is not None or not unpriced_bedrock_arn(name) for name in spellings):
+        return base_model
+    priced: Final = (
+        candidate
+        for candidate in found_profile_pricing_models(profile, control_plane_endpoint)
+        if _resolves_to_rates(candidate, "bedrock")
+    )
+    return next(priced, base_model)
+
+
 def base_model_pricing_provider(base_model: str, custom_llm_provider: str | None) -> str | None:
     """The provider to price an explicit base_model under, when the deployment's own provider has
     no rates for it (e.g. chatgpt/ subscription rows) but the base model's own row does"""
@@ -315,9 +344,16 @@ def invoked_model_id_for_cost(
     optional_params: object,
     logging_obj: LitellmLoggingObject | None,
 ) -> str | None:
-    recorded: Final[object] = getattr(logging_obj, "model_call_details", None)
-    return get_hidden_str_for_cost_calc(optional_params, "model_id") or get_hidden_str_for_cost_calc(
-        recorded, "model_id"
+    return get_hidden_str_for_cost_calc(optional_params, "model_id") or recorded_invoked_model_id(
+        getattr(logging_obj, "model_call_details", None)
+    )
+
+
+def recorded_invoked_model_id(model_call_details: object) -> str | None:
+    """A pass-through call keeps its deployment's ``model_id`` in ``litellm_params`` rather than its optional params."""
+    litellm_params: Final = (as_str_mapping(model_call_details) or {}).get("litellm_params")
+    return get_hidden_str_for_cost_calc(model_call_details, "model_id") or get_hidden_str_for_cost_calc(
+        litellm_params, "model_id"
     )
 
 

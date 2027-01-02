@@ -86,6 +86,9 @@ from litellm.cost.shared.model_resolution import (
     base_model_for_pricing,
     base_model_own_pricing_provider,
     base_model_pricing_provider,
+    billed_base_model,
+    get_hidden_str_for_cost_calc,
+    recorded_invoked_model_id,
 )
 from litellm.cost.shared.ptu import is_covered_by_ptu
 from litellm.cost.shared.response_usage import served_service_tier
@@ -1759,19 +1762,61 @@ def _timed_out_earlier_records(
 
 
 def _record_pricing(
-    model_call_details: Mapping[str, object], record: Mapping[str, object], base_model: str | None
+    model_call_details: Mapping[str, object],
+    record: Mapping[str, object],
+    base_model: str | None,
+    final_deployment_id: str | None,
 ) -> tuple[Mapping[str, object], str | None]:
     """The ``(model_call_details, base_model)`` to price one earlier attempt with: the record's own
     deployment model and ``base_model`` when it served a different model than the final attempt
-    (the provider is then inferred from that model), else the final attempt's."""
+    (the provider is then inferred from that model), else the final attempt's, and the ``model_id``
+    of the record's own deployment whenever that deployment is not the final attempt's."""
+    record_deployment: Final = _record_deployment_id(record)
+    attempt_details: Final = (
+        model_call_details
+        if record_deployment is not None and record_deployment == final_deployment_id
+        else _with_deployment_model_id(model_call_details, _deployment_model_id(record_deployment))
+    )
     record_model: Final = record.get("model")
     if not isinstance(record_model, str) or record_model == model_call_details.get("model"):
-        return model_call_details, base_model
+        return (model_call_details if record_deployment is None else attempt_details), base_model
     record_base_model: Final = record.get("base_model")
     return (
-        {**model_call_details, "model": record_model, "custom_llm_provider": None},
+        {**attempt_details, "model": record_model, "custom_llm_provider": None},
         record_base_model if isinstance(record_base_model, str) else None,
     )
+
+
+def _with_deployment_model_id(details: Mapping[str, object], model_id: str | None) -> Mapping[str, object]:
+    return {
+        **{key: value for key, value in details.items() if key != "model_id"},
+        "optional_params": _with_model_id(details.get("optional_params"), model_id),
+        "litellm_params": _with_model_id(details.get("litellm_params"), None),
+    }
+
+
+def _deployment_model_id(deployment_id: str | None) -> str | None:
+    return get_hidden_str_for_cost_calc(_deployment_litellm_params(deployment_id), "model_id")
+
+
+def _deployment_litellm_params(deployment_id: str | None) -> Mapping[str, object] | None:
+    from litellm.proxy.proxy_server import llm_router
+
+    deployment: Final = (
+        llm_router.registry().deployment_dict(deployment_id) if llm_router is not None and deployment_id else None
+    )
+    return None if deployment is None else _as_str_mapping(_as_str_mapping(deployment).get("litellm_params"))
+
+
+def _control_plane_endpoint(model_call_details: Mapping[str, object], deployment_id: str | None) -> str | None:
+    deployment_params: Final = _deployment_litellm_params(deployment_id)
+    params: Final = model_call_details.get("litellm_params") if deployment_params is None else deployment_params
+    return get_hidden_str_for_cost_calc(params, "aws_bedrock_control_plane_endpoint")
+
+
+def _with_model_id(optional_params: object, model_id: str | None) -> Mapping[str, object]:
+    kept: Final = {key: value for key, value in _as_str_mapping(optional_params).items() if key != "model_id"}
+    return kept if model_id is None else {**kept, "model_id": model_id}
 
 
 def _billed_earlier_attempt(
@@ -1780,8 +1825,9 @@ def _billed_earlier_attempt(
     index: int,
     estimated_usage: Usage,
     base_model: str | None,
+    final_deployment_id: str | None,
 ) -> BilledFailedAttempt:
-    pricing_details, pricing_base_model = _record_pricing(model_call_details, record, base_model)
+    pricing_details, pricing_base_model = _record_pricing(model_call_details, record, base_model, final_deployment_id)
     return BilledFailedAttempt(
         attempted_retries=_attempt_number(record, index),
         deployment_id=_record_deployment_id(record),
@@ -1852,7 +1898,7 @@ def _billed_earlier_attempts(
     connect timeout is billed too; any other failure class is not."""
     final_identity: Final = _final_attempt_identity(litellm_params, deployment_id)
     return tuple(
-        _billed_earlier_attempt(model_call_details, record, index, estimated_usage, base_model)
+        _billed_earlier_attempt(model_call_details, record, index, estimated_usage, base_model, deployment_id)
         for index, record in enumerate(_timed_out_earlier_records(litellm_params, final_identity))
     )
 
@@ -1922,8 +1968,19 @@ def _estimated_input_cost(
     model or, when the cost map cannot price that, at the logged model."""
     if _failed_attempt_is_covered_by_ptu(deployment_id, response_headers):
         return 0.0
-    priced_base_model: Final = base_model_for_pricing(base_model)
     pricing_details: Final = _routed_deployment_pricing_details(model_call_details, deployment_id)
+    provider: Final = pricing_details.get("custom_llm_provider")
+    priced_base_model: Final = base_model_for_pricing(
+        billed_base_model(
+            str(pricing_details.get("model") or "") or None,
+            base_model,
+            provider if isinstance(provider, str) else None,
+            None,
+            get_hidden_str_for_cost_calc(model_call_details.get("optional_params"), "model_id")
+            or recorded_invoked_model_id(model_call_details),
+            _control_plane_endpoint(model_call_details, deployment_id),
+        )
+    )
     query_rate: Final = (
         _input_cost_per_query(pricing_details, deployment_id, priced_base_model)
         if str(model_call_details.get("call_type")) in _RERANK_CALL_TYPES
@@ -2563,7 +2620,7 @@ def _failure_fields_to_lift(
     _row_pricing_details, _row_base_model = (
         (_model_call_details, _base_model)
         if _client_seen is None
-        else _record_pricing(_model_call_details, _client_seen, _base_model)
+        else _record_pricing(_model_call_details, _client_seen, _base_model, _deployment_id)
     )
     _usage_to_lift: Final = (
         _usage_the_success_left_unbilled(_logging_obj)
