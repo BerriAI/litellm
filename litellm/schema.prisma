@@ -636,6 +636,7 @@ model LiteLLM_MCPServerTable {
   instructions String?
   url          String?
   spec_path    String?
+  skills_url   String?
   transport    String         @default("sse")
   auth_type    String?        
   credentials  Json?          @default("{}")

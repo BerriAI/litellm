@@ -153,6 +153,7 @@ from litellm.proxy.mcp_server.legacy_callbacks import (
     has_active_mcp_request_context,
 )
 from litellm.proxy.mcp_server.lens import BuiltinLensServer, configured_lens_server
+from litellm.proxy.mcp_server.linked_skills import LinkedSkills
 from litellm.proxy.mcp_server.listed_tools import ListedToolsCache
 from litellm.proxy.mcp_server.mcp_debug import describe_upstream_http_failure, record_auth_resolution
 from litellm.proxy.mcp_server.memory_tools import (
@@ -283,6 +284,7 @@ from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.mcp import (
     DEFAULT_SUBJECT_TOKEN_TYPE,
     MCPAuth,
+    MCPSkillsUrl,
     MCPTokenEndpointAuthMethod,
     MCPUpstreamProtocol,
     without_header,
@@ -482,6 +484,7 @@ class MCPServerConfig(TypedDict, total=False):
     url: str
     spec_path: str
     skills_path: ReadOnly[str]
+    skills_url: ReadOnly[str]
     transport: MCPTransportType
     auth_type: MCPAuthType
     authentication_token: str
@@ -1875,6 +1878,7 @@ _REGISTRY_DUMP_SECRET_FIELDS: Final = frozenset(
     {
         "auth_profiles",
         "authentication_token",
+        "skills_url",
         "client_secret",
         "client_private_key",
         "id_jag_resource_client_secret",
@@ -1882,6 +1886,15 @@ _REGISTRY_DUMP_SECRET_FIELDS: Final = frozenset(
         "aws_session_token",
     }
 )
+
+
+def _config_skills_url(config: MCPServerConfig, server_name: str) -> str | None:
+    try:
+        return TypeAdapter[str | None](MCPSkillsUrl).validate_python(_mapping_value(config, "skills_url", None))
+    except ValidationError as exc:
+        raise ValueError(
+            f"Invalid config for MCP server '{server_name}': skills_url must be an http:// or https:// link."
+        ) from exc
 
 
 def _redacted_registry_dump(servers: dict[str, MCPServer]) -> dict[str, dict[str, str]]:
@@ -2433,6 +2446,7 @@ class MCPServerManager:
         per_user_token_cache: MCPPerUserTokenCache | None = None,
         discovery_clock: Callable[[], float] = time.monotonic,
         upstream_transport: httpx2.AsyncBaseTransport | None = None,
+        linked_skills: LinkedSkills | None = None,
     ):
         self._per_user_oauth_token_store = per_user_oauth_token_store or LazyPerUserOAuthTokenStore(
             self.get_mcp_server_by_id
@@ -2472,6 +2486,7 @@ class MCPServerManager:
         self._openapi_health_probes: Callable[[str], _OpenAPIHealthProbe] = lru_cache(maxsize=128)(_OpenAPIHealthProbe)
         self.config_mcp_servers: dict[str, MCPServer] = {}
         self._config_server_skills: Mapping[str, tuple[LoadedSkill, ...]] = MappingProxyType({})
+        self._linked_skills: Final = linked_skills or LinkedSkills()
         self._lens_fallback: BuiltinLensServer | None = None
         """
         eg.
@@ -3207,16 +3222,23 @@ class MCPServerManager:
         a LiteLLM_MCPServerTable row is always resolved to that row first."""
         return server_id in self.config_mcp_servers
 
-    def skills_for_server(self, server_id: str) -> tuple[LoadedSkill, ...]:
-        return () if server_id in self.registry else self._config_server_skills.get(server_id, ())
+    async def skills_for_server(self, server: MCPServer) -> tuple[LoadedSkill, ...]:
+        if server.skills_url and server.spec_path:
+            return await self._linked_skills.get(server.server_id, server.skills_url, get_server_prefix(server))
+        return () if server.server_id in self.registry else self._config_server_skills.get(server.server_id, ())
 
     async def _load_config_server_skills(
         self, server: MCPServer, server_name: str, config: MCPServerConfig
     ) -> tuple[LoadedSkill, ...]:
         skills_path: Final = _mapping_value(config, "skills_path", None)
+        error: Final = f"Invalid config for MCP server '{server_name}': "
+        if server.skills_url:
+            if skills_path is not None:
+                raise ValueError(error + "set skills_path or skills_url, not both.")
+            if not config.get("spec_path"):
+                raise ValueError(error + "skills_url requires spec_path.")
         if skills_path is None:
             return ()
-        error: Final = f"Invalid config for MCP server '{server_name}': "
         if not config.get("spec_path"):
             raise ValueError(error + "skills_path requires spec_path.")
         if not isinstance(skills_path, str) or not skills_path.strip():
@@ -3484,6 +3506,7 @@ class MCPServerManager:
                 alias=alias,
                 server_name=server_name,
                 spec_path=server_config.get("spec_path", None),
+                skills_url=_config_skills_url(server_config, server_name),
                 url=server_url,
                 command=server_config.get("command", None) or "",
                 args=server_config.get("args", None) or [],
@@ -4129,6 +4152,7 @@ class MCPServerManager:
             url=mcp_server.url,
             admin_trusted_oauth_urls=admin_trusted_oauth_urls,
             spec_path=getattr(mcp_server, "spec_path", None),
+            skills_url=mcp_server.skills_url,
             transport=cast(MCPTransportType, mcp_server.transport),
             auth_type=auth_type,
             authentication_token=auth_value,
@@ -9144,6 +9168,7 @@ class MCPServerManager:
             description=(server.mcp_info or {}).get("description") or server.description,
             url=server.url,
             spec_path=server.spec_path,
+            skills_url=server.skills_url,
             transport=server.transport,
             auth_type=server.auth_type,
             credentials=({"scopes": list(server.configured_scopes)} if server.configured_scopes else None),

@@ -60,7 +60,16 @@ _DISCOVERY: Final = frozenset(
     }
 )
 _ADDRESSES: Final = frozenset(
-    {"url", "spec_path", "issuer", "authorization_url", "token_url", "registration_url", "token_exchange_endpoint"}
+    {
+        "url",
+        "spec_path",
+        "skills_url",
+        "issuer",
+        "authorization_url",
+        "token_url",
+        "registration_url",
+        "token_exchange_endpoint",
+    }
 )
 _CONFIG_AS_STORED: Final = frozenset({"extra_headers", "audience", "subject_token_type", "token_exchange_profile"})
 _CONFIG_NAMES_ONLY: Final = frozenset({"static_headers", "env_vars"})

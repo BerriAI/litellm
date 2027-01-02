@@ -44088,6 +44088,17 @@
               ],
               "title": "Server Name"
             },
+            "skills_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Skills Url"
+            },
             "source_url": {
               "anyOf": [
                 {
@@ -46068,6 +46079,17 @@
               ],
               "title": "Server Name"
             },
+            "skills_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Skills Url"
+            },
             "source_url": {
               "anyOf": [
                 {
@@ -47143,6 +47165,17 @@
                 }
               ],
               "title": "Server Name"
+            },
+            "skills_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Skills Url"
             },
             "source_url": {
               "anyOf": [
@@ -49433,6 +49466,17 @@
               ],
               "title": "Server Name"
             },
+            "skills_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Skills Url"
+            },
             "source_url": {
               "anyOf": [
                 {
@@ -50270,6 +50314,17 @@
                 }
               ],
               "title": "Server Name"
+            },
+            "skills_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Skills Url"
             },
             "source_url": {
               "anyOf": [
@@ -52223,6 +52278,17 @@
               ],
               "title": "Server Name"
             },
+            "skills_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Skills Url"
+            },
             "source_url": {
               "anyOf": [
                 {
@@ -53118,6 +53184,17 @@
                 }
               ],
               "title": "Server Name"
+            },
+            "skills_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Skills Url"
             },
             "source_url": {
               "anyOf": [
@@ -56450,6 +56527,17 @@
                 }
               ],
               "title": "Server Name"
+            },
+            "skills_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Skills Url"
             },
             "source_url": {
               "anyOf": [

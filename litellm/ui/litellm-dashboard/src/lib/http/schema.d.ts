@@ -29146,6 +29146,8 @@ export interface components {
             server_id?: string | null;
             /** Server Name */
             server_name?: string | null;
+            /** Skills Url */
+            skills_url?: string | null;
             /** Source Url */
             source_url?: string | null;
             /** Spec Path */
@@ -41352,6 +41354,8 @@ export interface components {
             server_id: string;
             /** Server Name */
             server_name?: string | null;
+            /** Skills Url */
+            skills_url?: string | null;
             /** Source Url */
             source_url?: string | null;
             /** Spec Path */
@@ -46204,6 +46208,8 @@ export interface components {
             server_id?: string | null;
             /** Server Name */
             server_name?: string | null;
+            /** Skills Url */
+            skills_url?: string | null;
             /** Source Url */
             source_url?: string | null;
             /** Spec Path */
@@ -58143,6 +58149,8 @@ export interface components {
             server_id: string;
             /** Server Name */
             server_name?: string | null;
+            /** Skills Url */
+            skills_url?: string | null;
             /** Source Url */
             source_url?: string | null;
             /** Spec Path */

@@ -580,10 +580,10 @@ const CreateMCPServerForm: React.FC<CreateMCPServerProps> = ({
     // Clear fields that are not relevant for the selected transport
     const transportValues =
       value === "stdio"
-        ? { url: undefined, spec_path: undefined, auth_type: undefined, credentials: undefined }
+        ? { url: undefined, spec_path: undefined, skills_url: undefined, auth_type: undefined, credentials: undefined }
         : value === TRANSPORT.OPENAPI
           ? { url: undefined, command: undefined, args: undefined, env: undefined }
-          : { spec_path: undefined, command: undefined, args: undefined, env: undefined };
+          : { spec_path: undefined, skills_url: undefined, command: undefined, args: undefined, env: undefined };
 
     setFieldsValue(form, transportValues);
     if (isHeldOAuthTokenStale(allFieldsValue(form), authorizedIdentity)) {

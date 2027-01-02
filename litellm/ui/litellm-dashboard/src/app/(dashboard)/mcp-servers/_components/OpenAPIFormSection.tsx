@@ -9,6 +9,7 @@ import { requiredRule } from "@/components/common_components/formRules";
 import OpenAPIQuickPicker, { OpenAPIRegistryEntry, OpenAPIKeyTool } from "./OpenAPIQuickPicker";
 import { McpForm, resetFields, setFieldsValue } from "./mcpFormStore";
 import { textControl } from "./mcpFieldRules";
+import SkillsUrlField from "./SkillsUrlField";
 
 interface OpenAPIFormSectionProps {
   form: McpForm;
@@ -27,6 +28,7 @@ interface OpenAPIFormSectionProps {
  * Encapsulates all OpenAPI-specific form fields:
  *  - popular API quick-picker (logos)
  *  - spec URL input
+ *  - skills link input
  */
 const OpenAPIFormSection: React.FC<OpenAPIFormSectionProps> = ({
   form,
@@ -96,6 +98,7 @@ const OpenAPIFormSection: React.FC<OpenAPIFormSectionProps> = ({
           />
         )}
       </MountedFormField>
+      <SkillsUrlField />
     </>
   );
 };

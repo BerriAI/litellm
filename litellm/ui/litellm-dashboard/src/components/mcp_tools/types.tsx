@@ -462,6 +462,7 @@ export interface MCPServer {
    */
   url?: string | null;
   spec_path?: string | null;
+  skills_url?: string | null;
   transport?: string | null;
   auth_type?: string | null;
   oauth2_flow?: string | null;

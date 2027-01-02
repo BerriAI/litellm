@@ -1,12 +1,13 @@
-"""Agent Skills (SEP-2640) served from a local folder for OpenAPI-backed MCP servers."""
+"""Agent Skills (SEP-2640) served from a local folder or a link for OpenAPI-backed MCP servers."""
 
+import asyncio
 import base64
 import hashlib
 import json
 import mimetypes
 import os
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass
 from itertools import chain, islice
 from pathlib import Path
@@ -37,7 +38,7 @@ MAX_SKILL_FILES: Final = 512
 MAX_SKILL_BYTES: Final = 16 * 1024 * 1024
 _MAX_NAME_LENGTH: Final = 64
 _MAX_DESCRIPTION_LENGTH: Final = 1024
-_MANIFEST: Final = "SKILL.md"
+MANIFEST: Final = "SKILL.md"
 _NAME: Final = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _FRONTMATTER: Final = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 _FRONTMATTER_FIELDS: Final[TypeAdapter[Mapping[str, JsonValue]]] = TypeAdapter(Mapping[str, JsonValue])
@@ -92,7 +93,7 @@ class _SkillFile:
 
 
 @dataclass(frozen=True, slots=True)
-class _Rejected:
+class Rejected:
     reason: str
 
 
@@ -108,13 +109,13 @@ def _uri(*segments: str) -> str:
 
 def _walk(
     folder: Path, root: Path, path: tuple[str, ...] = (), parents: tuple[Path, ...] = ()
-) -> Iterator[_SkillFile | _Rejected]:
+) -> Iterator[_SkillFile | Rejected]:
     resolved: Final = folder.resolve()
     if not resolved.is_relative_to(root):
-        yield _Rejected(f"{'/'.join(path) or folder.name!r} links outside skills_path")
+        yield Rejected(f"{'/'.join(path) or folder.name!r} links outside skills_path")
         return
     if resolved in parents:
-        yield _Rejected(f"{'/'.join(path)!r} links back to a folder that contains it")
+        yield Rejected(f"{'/'.join(path)!r} links back to a folder that contains it")
         return
     for entry in _visible_entries(folder):
         if entry.is_dir():
@@ -127,51 +128,41 @@ def _visible_entries(folder: Path) -> tuple[Path, ...]:
     return tuple(sorted(entry for entry in folder.iterdir() if not entry.name.startswith(".")))
 
 
-def _checked_file(entry: Path, root: Path, path: tuple[str, ...]) -> _SkillFile | _Rejected:
+def _checked_file(entry: Path, root: Path, path: tuple[str, ...]) -> _SkillFile | Rejected:
     target: Final = entry.resolve()
     if not target.is_relative_to(root):
-        return _Rejected(f"{'/'.join(path)!r} links outside skills_path")
+        return Rejected(f"{'/'.join(path)!r} links outside skills_path")
     if not target.is_file():
-        return _Rejected(f"{'/'.join(path)!r} is not a regular file")
+        return Rejected(f"{'/'.join(path)!r} is not a regular file")
     return _SkillFile(path, target)
 
 
-def _parse_frontmatter(manifest: bytes, folder_name: str) -> Mapping[str, JsonValue] | _Rejected:
+def _parse_frontmatter(manifest: bytes, folder_name: str) -> Mapping[str, JsonValue] | Rejected:
     header: Final = _FRONTMATTER.match(manifest.decode("utf-8"))
     if header is None:
-        return _Rejected(f"{_MANIFEST} does not start with YAML frontmatter")
+        return Rejected(f"{MANIFEST} does not start with YAML frontmatter")
     frontmatter: Final = _FRONTMATTER_FIELDS.validate_python(yaml.safe_load(header.group(1)))
     json.dumps(frontmatter, allow_nan=False, ensure_ascii=False).encode("utf-8")
     name: Final = frontmatter.get("name")
     if not isinstance(name, str) or len(name) > _MAX_NAME_LENGTH or _NAME.fullmatch(name) is None:
-        return _Rejected("name must be lowercase letters, digits, and single hyphens, at most 64 characters")
+        return Rejected("name must be lowercase letters, digits, and single hyphens, at most 64 characters")
     if name != folder_name:
-        return _Rejected(f"name {name!r} does not match the folder name")
+        return Rejected(f"name {name!r} does not match the folder name")
     description: Final = frontmatter.get("description")
     if not isinstance(description, str) or not description.strip() or len(description) > _MAX_DESCRIPTION_LENGTH:
-        return _Rejected("description must be a non-empty string of at most 1024 characters")
+        return Rejected("description must be a non-empty string of at most 1024 characters")
     return frontmatter
 
 
-def _load_skill(folder: Path, root: Path, server_prefix: str) -> LoadedSkill | _Rejected:
-    found: Final = tuple(islice(_walk(folder, root), MAX_SKILL_FILES + 1))
-    rejected: Final = next((item for item in found if isinstance(item, _Rejected)), None)
-    if rejected is not None:
-        return rejected
-    if len(found) > MAX_SKILL_FILES:
-        return _Rejected(f"more than {MAX_SKILL_FILES} files")
-    files: Final = tuple(item for item in found if isinstance(item, _SkillFile))
-    if sum(file.target.stat().st_size for file in files) > MAX_SKILL_BYTES:
-        return _Rejected(f"more than {MAX_SKILL_BYTES} bytes in total")
-    contents: Final = MappingProxyType(
-        {_uri(server_prefix, folder.name, *file.path): file.target.read_bytes() for file in files}
-    )
-    manifest_uri: Final = _uri(server_prefix, folder.name, _MANIFEST)
+def build_skill(name: str, files: Mapping[tuple[str, ...], bytes], server_prefix: str) -> LoadedSkill | Rejected:
+    """One skill from its files, keyed by their path inside the skill folder ``name``."""
+    contents: Final = MappingProxyType({_uri(server_prefix, name, *path): content for path, content in files.items()})
+    manifest_uri: Final = _uri(server_prefix, name, MANIFEST)
     manifest: Final = contents.get(manifest_uri)
     if manifest is None:
-        return _Rejected(f"{_MANIFEST} is not a file")
-    frontmatter: Final = _parse_frontmatter(manifest, folder.name)
-    if isinstance(frontmatter, _Rejected):
+        return Rejected(f"{MANIFEST} is not a file")
+    frontmatter: Final = _parse_frontmatter(manifest, name)
+    if isinstance(frontmatter, Rejected):
         return frontmatter
     return LoadedSkill(
         entry=SkillEntry(
@@ -186,22 +177,42 @@ def _load_skill(folder: Path, root: Path, server_prefix: str) -> LoadedSkill | _
     )
 
 
+def over_limits(sizes: Collection[int]) -> Rejected | None:
+    if len(sizes) > MAX_SKILL_FILES:
+        return Rejected(f"more than {MAX_SKILL_FILES} files")
+    if sum(sizes) > MAX_SKILL_BYTES:
+        return Rejected(f"more than {MAX_SKILL_BYTES} bytes in total")
+    return None
+
+
+def _load_skill(folder: Path, root: Path, server_prefix: str) -> LoadedSkill | Rejected:
+    found: Final = tuple(islice(_walk(folder, root), MAX_SKILL_FILES + 1))
+    rejected: Final = next((item for item in found if isinstance(item, Rejected)), None)
+    if rejected is not None:
+        return rejected
+    files: Final = tuple(item for item in found if isinstance(item, _SkillFile))
+    too_large: Final = over_limits(tuple(file.target.stat().st_size for file in files))
+    if too_large is not None:
+        return too_large
+    return build_skill(folder.name, {file.path: file.target.read_bytes() for file in files}, server_prefix)
+
+
 def _try_load_skill(folder: Path, root: Path, server_prefix: str) -> LoadedSkill | None:
     try:
-        if not folder.is_dir() or not os.path.lexists(folder / _MANIFEST):
+        if not folder.is_dir() or not os.path.lexists(folder / MANIFEST):
             return None
         loaded: Final = _load_skill(folder, root, server_prefix)
     except (OSError, ValueError, RecursionError, yaml.YAMLError) as error:
-        _warn_skipped(server_prefix, folder, f"{type(error).__name__}: {error}")
+        warn_skipped(server_prefix, folder.name, f"{type(error).__name__}: {error}")
         return None
-    if isinstance(loaded, _Rejected):
-        _warn_skipped(server_prefix, folder, loaded.reason)
+    if isinstance(loaded, Rejected):
+        warn_skipped(server_prefix, folder.name, loaded.reason)
         return None
     return loaded
 
 
-def _warn_skipped(server_prefix: str, folder: Path, reason: str) -> None:
-    verbose_logger.warning("MCP server %s: skipping skill folder %r: %s", server_prefix, folder.name, reason)
+def warn_skipped(server_prefix: str, folder_name: str, reason: str) -> None:
+    verbose_logger.warning("MCP server %s: skipping skill folder %r: %s", server_prefix, folder_name, reason)
 
 
 def load_skills(folder: Path, server_prefix: str) -> tuple[LoadedSkill, ...]:
@@ -218,12 +229,12 @@ async def _visible_skills(context: OperationContext) -> tuple[_ServerSkills, ...
     servers: Final = await operations._get_allowed_mcp_servers(  # pyright: ignore[reportPrivateUsage]  # same admission as tools
         user_api_key_auth=auth, mcp_servers=mcp_servers, client_ip=client_ip
     )
+    loaded: Final = await asyncio.gather(
+        *(operations.global_mcp_server_manager.skills_for_server(server) for server in servers)
+    )
     available: Final = (
-        _ServerSkills(
-            uri_prefix=f"{_uri(get_server_prefix(server))}/",
-            skills=operations.global_mcp_server_manager.skills_for_server(server.server_id),
-        )
-        for server in servers
+        _ServerSkills(uri_prefix=f"{_uri(get_server_prefix(server))}/", skills=skills)
+        for server, skills in zip(servers, loaded, strict=True)
     )
     return tuple(server_skills for server_skills in available if server_skills.skills)
 

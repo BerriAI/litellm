@@ -78,6 +78,7 @@ export interface McpFormSnapshot extends MountedFormValues {
   readonly description?: string;
   readonly url?: string;
   readonly spec_path?: string;
+  readonly skills_url?: string;
   readonly transport?: string;
   readonly auth_type?: string;
   readonly oauth_flow_type?: string;

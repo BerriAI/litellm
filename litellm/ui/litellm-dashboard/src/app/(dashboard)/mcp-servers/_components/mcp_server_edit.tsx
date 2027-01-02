@@ -95,6 +95,7 @@ import {
   tagsControl,
   textControl,
 } from "./mcpFieldRules";
+import SkillsUrlField from "./SkillsUrlField";
 import { getSecureItem, setSecureItem } from "@/utils/secureStorage";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
 
@@ -664,6 +665,7 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
       const clearedForStdio = {
         url: undefined,
         spec_path: undefined,
+        skills_url: undefined,
         auth_type: undefined,
         credentials: undefined,
         issuer: undefined,
@@ -684,6 +686,7 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
     } else {
       setFieldsValue(form, {
         spec_path: undefined,
+        skills_url: undefined,
         command: undefined,
         args: undefined,
         env_json: undefined,
@@ -984,6 +987,7 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
                     )}
                   </MountedFormField>
                 )}
+                {isOpenAPITransport && <SkillsUrlField />}
 
                 <MountedFormField
                   label={

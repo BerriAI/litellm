@@ -28,13 +28,14 @@ _CONNECTION: Final = frozenset(
         "source_url",
     }
 )
-# Runs a program or reads a file on the gateway, or hands out a gateway or caller identity.
+# Runs a program or reads a file on the gateway, hands out a gateway or caller identity, or gives agents instructions.
 PROXY_ADMIN_ONLY: Final = frozenset(
     {
         "command",
         "args",
         "env",
         "spec_path",
+        "skills_url",
         "oauth_identity_binding",
         "token_exchange_endpoint",
         "token_exchange_profile",

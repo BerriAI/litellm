@@ -27,8 +27,8 @@ ASKS: Final = {
         CONNECTION,
     ),
     **dict.fromkeys(
-        """server_name alias transport auth_type credentials url spec_path mcp_access_groups
-        tool_name_to_display_name extra_headers static_headers env_vars command args env issuer authorization_url
+        """server_name alias transport auth_type credentials url spec_path skills_url
+        mcp_access_groups tool_name_to_display_name extra_headers static_headers env_vars command args env issuer authorization_url
         token_url registration_url oauth2_flow token_exchange_endpoint audience subject_token_type
         token_exchange_profile allow_all_keys available_on_public_internet delegate_auth_to_upstream
         oauth_passthrough dcr_bridge per_server_oauth_discovery oauth_identity_binding is_byok
@@ -156,6 +156,7 @@ def _new(**fields: object) -> NewMCPServerRequest:
     "fields",
     [
         {"spec_path": "/etc/spec.json"},
+        {"skills_url": "https://example.com/skills.zip"},
         {"auth_type": "aws_sigv4"},
         {
             "auth_type": "oauth2",

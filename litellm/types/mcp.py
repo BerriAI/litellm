@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, TypeAlias
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import ConfigDict, Field, StringConstraints
+from pydantic import BeforeValidator, ConfigDict, Field, StringConstraints
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.litellm_core_utils.url_utils import redirect_keeps_credentials
@@ -103,6 +103,22 @@ MCPAuthType = (
     ]
     | None
 )
+
+
+def validate_mcp_skills_url(value: object) -> object:
+    """A link, never a path, so that an API caller cannot point the gateway at its own disk."""
+    if not isinstance(value, str):
+        return value
+    link: Final = value.strip()
+    if not link:
+        return None
+    parsed: Final = urlsplit(link)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("skills_url must be an http:// or https:// link")
+    return link
+
+
+MCPSkillsUrl: TypeAlias = Annotated[str | None, BeforeValidator(validate_mcp_skills_url)]
 
 
 class MCPPublicServer(LiteLLMBaseModel):

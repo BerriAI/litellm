@@ -57,7 +57,7 @@ _SEEN_WITH_READ: Final = frozenset(
     rpm events approval_status submitted_by submitted_at reviewed_at review_notes""".split()
 )
 _SEEN_WITH_CONFIG_READ: Final = frozenset(
-    """url spec_path issuer authorization_url token_url registration_url token_exchange_endpoint extra_headers
+    """url spec_path skills_url issuer authorization_url token_url registration_url token_exchange_endpoint extra_headers
     audience subject_token_type token_exchange_profile static_headers env_vars""".split()
 )
 _SEEN_IN_OUR_FORM: Final = frozenset({"mcp_info", "health_check_error"})
@@ -83,6 +83,7 @@ _FILLED: Final = {
     "description": "d",
     "url": "https://host.example.com/path",
     "spec_path": "https://host.example.com/spec.json",
+    "skills_url": "https://host.example.com/skills.zip",
     "transport": "http",
     "auth_type": "oauth2",
     "credentials": {"auth_value": "c"},

@@ -14175,6 +14175,11 @@
         "description": "{{disabledMessage}}. Until then this server cannot start or be saved as stdio."
       }
     },
+    "skillsUrlField": {
+      "label": "Skills Link",
+      "tooltip": "Optional link to Agent Skills for this API. Use a GitHub folder link or a .zip link. Each skill is a folder with a SKILL.md file. MCP clients see the skills next to the tools.",
+      "invalid": "Enter a link that starts with http:// or https://"
+    },
     "openApiFormSection": {
       "specUrl": {
         "label": "OpenAPI Spec URL",
@@ -14941,6 +14946,7 @@
         "transport": "Transport:",
         "submittedBy": "Submitted by:",
         "addressHidden": "Address hidden",
+        "skillsLink": "Skills link: {{link}}",
         "addressMayBeCut": "Part of the address may be hidden. Then only a proxy admin can approve.",
         "rejectionReason": "Rejection reason: {{reason}}"
       },
