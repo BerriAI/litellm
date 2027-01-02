@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { clearTokenCookies } from "@/utils/cookieUtils";
 import * as Networking from "./networking";
 import { uiHref } from "@/utils/uiHref";
+import { registerControlPlaneProxy } from "@/lib/http/controlPlaneProxy";
 
 vi.mock("@/utils/cookieUtils", () => ({
   clearTokenCookies: vi.fn(),
@@ -503,6 +504,36 @@ describe("UI config and public endpoints", () => {
 
     const requestedUrls = mockFetch.mock.calls.map(([url]) => String(url));
     expect(requestedUrls).toContain("https://backend.example.com/v1/embeddings");
+  });
+
+  it("sends same-origin cookies on control plane UI config discovery so an authenticating edge proxy lets it through", async () => {
+    const uiConfig = { server_root_path: "", proxy_base_url: null };
+    const edge = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.credentials === "omit") throw new TypeError("Failed to fetch");
+      return Response.json(uiConfig);
+    });
+    global.fetch = edge as typeof fetch;
+    vi.stubGlobal("window", { location: { origin: "https://dashboard.example.com" } });
+    const session = {
+      prefix: "/control-plane",
+      dataplane: "east",
+      token: "session",
+      canRead: true,
+      canWrite: false,
+      expire: () => undefined,
+    };
+    const unregister = registerControlPlaneProxy(session);
+
+    try {
+      await expect(Networking.getUiConfig()).resolves.toEqual(uiConfig);
+      expect(edge).toHaveBeenCalledWith(
+        "/litellm/.well-known/litellm-ui-config",
+        expect.objectContaining({ credentials: "same-origin", redirect: "error" }),
+      );
+    } finally {
+      unregister();
+      vi.unstubAllGlobals();
+    }
   });
 });
 
