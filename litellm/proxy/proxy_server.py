@@ -233,6 +233,10 @@ from litellm.proxy.common_utils.token_count_thinking import (
     thinks,
 )
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
+from litellm.proxy.management_helpers.copied_cache_read_prices import (
+    registered_deployments,
+    warn_on_copied_cache_read_prices,
+)
 from litellm.proxy.management_helpers.model_group_custom_fields import model_group_custom_fields
 from litellm.proxy.management_helpers.model_runtime_pricing import (
     RUNTIME_PRICING_KEY,
@@ -13444,6 +13448,8 @@ class ProxyStartupEvent:
 
             # this will load all existing credentials and models on proxy startup
             await proxy_config.add_deployment(prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj)
+            if llm_router is not None:
+                warn_on_copied_cache_read_prices(registered_deployments(llm_router.registry().all()))
 
             proxy_config.start_config_sync_subscriber(
                 prisma_client=prisma_client,

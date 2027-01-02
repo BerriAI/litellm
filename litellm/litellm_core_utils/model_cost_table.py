@@ -152,6 +152,17 @@ def _due_prices(row: Mapping[str, object], now: datetime) -> Mapping[str, object
     return {name: value for name in scheduled_prices if _differs(row, name, value := updates.get(name))}
 
 
+def priced_as_of(row: Mapping[str, object], now: datetime) -> Mapping[str, object]:
+    """``row`` with the ``scheduled_pricing`` prices due at ``now`` moved onto it, as the live table bills them."""
+    due: Final = _due_prices(row, now)
+    if not due:
+        return row
+    return {
+        **{name: value for name, value in row.items() if name not in due},
+        **{name: value for name, value in due.items() if value is not None},
+    }
+
+
 def _differs(row: Mapping[str, object], name: str, value: object) -> bool:
     if value is None:
         return name in row

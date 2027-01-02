@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.model_cost_table import (
     LookupUnanswered,
     VersionCached,
     changed_in_place,
+    priced_as_of,
     publish,
     write,
 )
@@ -107,6 +108,42 @@ def test_a_scheduled_price_is_billed_and_shown_once_its_time_has_passed(
 
     with time_machine.travel(now, tick=False):
         assert (_billed(), _shown()) == (price, price)
+
+
+@pytest.mark.parametrize(
+    ("now", "expected"),
+    [
+        pytest.param(
+            _SWITCH - timedelta(hours=1),
+            {"input_cost_per_token": _PROMO, "cache_read_input_token_cost": _PROMO},
+            id="before-the-switch",
+        ),
+        pytest.param(_SWITCH, {"input_cost_per_token": _REGULAR}, id="at-the-switch"),
+        pytest.param(_SWITCH + timedelta(days=365), {"input_cost_per_token": 3.0}, id="after-a-later-switch"),
+    ],
+)
+def test_a_row_priced_as_of_a_moment_carries_only_the_scheduled_prices_due_by_then(
+    now: datetime, expected: Mapping[str, float]
+) -> None:
+    row: Final = {
+        **_row(_PROMO),
+        "cache_read_input_token_cost": _PROMO,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2026-12-01T00:00:00Z",
+                "input_cost_per_token": _REGULAR,
+                "cache_read_input_token_cost": None,
+            },
+            {"effective_at": "2027-06-01T00:00:00Z", "input_cost_per_token": 3.0},
+        ],
+    }
+
+    priced: Final = priced_as_of(row, now)
+
+    assert {
+        field: priced[field] for field in ("input_cost_per_token", "cache_read_input_token_cost") if field in priced
+    } == expected
+    assert (row["input_cost_per_token"], row["cache_read_input_token_cost"]) == (_PROMO, _PROMO)
 
 
 def test_a_price_read_before_the_switch_is_replaced_after_it() -> None:
