@@ -30,6 +30,17 @@ def _github_app_api_base(params: LiteLLM_Params) -> str | None:
     return github_app.api_base if github_app is not None else None
 
 
+def api_base_or_base_url(params: Mapping[str, object]) -> str | None:
+    return next(
+        (host for host in (params.get("api_base"), params.get("base_url")) if isinstance(host, str) and host), None
+    )
+
+
+def with_base_url_as_api_base(params: Mapping[str, object]) -> Mapping[str, object]:
+    host: Final = api_base_or_base_url(params)
+    return params if host is None else {**params, "api_base": host}
+
+
 def configured_api_base(params: LiteLLM_Params) -> str | None:
     if params.api_base:
         return params.api_base

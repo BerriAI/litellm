@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, Valid
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import XAI_API_BASE
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import api_base_or_base_url
 from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     ChatTemplateToolSection,
     chat_template_tool_section,
@@ -339,7 +340,9 @@ class XAITokenCounter(BaseTokenCounter):
                 f"No xAI API key is set for model {request_model or model}, so tokens can't be counted. "
                 "Set XAI_API_KEY in the proxy environment.",
             )
-        api_base: Final = _non_blank(credentials.get("api_base")) or get_secret_str("XAI_API_BASE") or XAI_API_BASE
+        api_base: Final = (
+            _non_blank(api_base_or_base_url(credentials)) or get_secret_str("XAI_API_BASE") or XAI_API_BASE
+        )
         client: Final = self._client or get_async_httpx_client(llm_provider=LlmProviders.XAI)
         try:
             response: Final = await client.post(  # pyright: ignore[reportUnknownMemberType]  # post takes bare dicts

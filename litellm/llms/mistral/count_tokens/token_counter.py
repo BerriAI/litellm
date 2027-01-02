@@ -16,6 +16,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
 )
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import api_base_or_base_url
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
 from litellm.llms.anthropic.count_tokens.transformation import ChatCountTranslationError
@@ -71,11 +72,10 @@ def _count_credential(
     litellm_params: Final = as_str_mapping(None if deployment is None else deployment.get("litellm_params")) or {}
     if litellm_params.get("custom_llm_provider") in ("azure", "azure_ai"):
         return None
-    raw_api_base: Final = litellm_params.get("api_base")
     raw_api_key: Final = litellm_params.get("api_key")
     deployment_key: Final = raw_api_key if isinstance(raw_api_key, str) and raw_api_key else None
     api_base, api_key = get_mistral_chat_credentials(
-        api_base=raw_api_base if isinstance(raw_api_base, str) else None, api_key=deployment_key
+        api_base=api_base_or_base_url(litellm_params), api_key=deployment_key
     )
     azure_key: Final = get_secret_str("MISTRAL_AZURE_API_KEY")
     if _is_azure_endpoint(api_base) or (bool(azure_key) and api_key == azure_key):

@@ -257,7 +257,9 @@ class ResponsesWebSocketTokenUsageProcessor(BaseTokenUsageProcessor):
 
     @staticmethod
     def create_logging_object(
-        results: Sequence[Mapping[str, object]], litellm_model_name: str | None = None
+        results: Sequence[Mapping[str, object]],
+        litellm_model_name: str | None = None,
+        upstream_model: object = None,
     ) -> LiteLLMRealtimeStreamLoggingObject:
         tier_partition: Final = ResponsesWebSocketTokenUsageProcessor.partition_results_by_service_tier(results)
         logging_object: Final = LiteLLMRealtimeStreamLoggingObject(
@@ -266,8 +268,10 @@ class ResponsesWebSocketTokenUsageProcessor(BaseTokenUsageProcessor):
             results=cast(OpenAIRealtimeStreamList, list(results)),  # cast-ok: raw WS frames, unvalidated field
             service_tier=next(iter(tier_partition)) if len(tier_partition) == 1 else None,
         )
-        if litellm_model_name is not None:
-            logging_object.hidden_params = {"litellm_model_name": litellm_model_name}
+        logging_object.hidden_params = {
+            **({} if litellm_model_name is None else {"litellm_model_name": litellm_model_name}),
+            **({"provider_response_model": upstream_model} if isinstance(upstream_model, str) else {}),
+        }
         return logging_object
 
 

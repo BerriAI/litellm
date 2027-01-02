@@ -279,6 +279,12 @@ def _azure_deployment_name(requested_model: str) -> str:
     return _AZURE_DEPLOYMENT_ROUTES.sub("", requested_model.removeprefix("azure/"), count=1)
 
 
+def _azure_twin_name(model: str | None, custom_llm_provider: str | None) -> str | None:
+    if custom_llm_provider != "azure" or model is None or not model.startswith("azure_ai/"):
+        return model
+    return f"azure/{model.removeprefix('azure_ai/')}"
+
+
 def _azure_served_model(
     completion_response: object, requested_model: str | None, custom_llm_provider: str | None
 ) -> str | None:
@@ -343,7 +349,9 @@ def select_model_name_for_cost_calc(
 
     completion_response_model: Final = _get_response_model(completion_response)
     hidden_params: Final[dict | None] = getattr(completion_response, "_hidden_params", None)
-    requested_model: Final = model or get_hidden_str_for_cost_calc(hidden_params, "litellm_model_name")
+    requested_model: Final = _azure_twin_name(
+        model or get_hidden_str_for_cost_calc(hidden_params, "litellm_model_name"), custom_llm_provider
+    )
     provider_response_model: Final = get_hidden_str_for_cost_calc(
         hidden_params, "provider_response_model"
     ) or _azure_served_model(completion_response, requested_model, custom_llm_provider)

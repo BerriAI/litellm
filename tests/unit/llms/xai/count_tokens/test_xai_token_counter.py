@@ -411,14 +411,15 @@ async def test_a_non_xai_deployment_key_and_base_are_never_sent_to_xai(
 
 
 @pytest.mark.asyncio
-async def test_an_xai_deployment_api_base_receives_the_count() -> None:
+@pytest.mark.parametrize("host_key", ["api_base", "base_url"])
+async def test_an_xai_deployment_host_receives_the_count_whichever_key_names_it(host_key: str) -> None:
     xai: Final = _XAI(_tokens(4))
 
     await _counter(xai).count_tokens(
         model_to_use="xai/grok-4.7",
         messages=HI,
         contents=None,
-        deployment={"litellm_params": {**XAI_DEPLOYMENT["litellm_params"], "api_base": "https://xai.internal/v1/"}},
+        deployment={"litellm_params": {**XAI_DEPLOYMENT["litellm_params"], host_key: "https://xai.internal/v1/"}},
     )
 
     assert str(xai.requests[0].url) == "https://xai.internal/v1/tokenize-text"

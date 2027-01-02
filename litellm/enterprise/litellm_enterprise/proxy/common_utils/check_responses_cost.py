@@ -50,6 +50,7 @@ from litellm.constants import (
     STALE_OBJECT_CLEANUP_BATCH_SIZE,
     TERMINAL_RESPONSE_STATUSES,
 )
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import configured_api_base
 from litellm.proxy.hooks.responses_id_security import decrypted_response_id
 from litellm.repositories.table_repositories import ManagedObjectRepository
 from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -228,7 +229,7 @@ class _DeploymentBaseModel(BaseModel):
 def _deployment_litellm_params(deployment: Deployment) -> Mapping[str, object]:
     from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 
-    api_base: Final = deployment.litellm_params.api_base
+    api_base: Final = configured_api_base(deployment.litellm_params)
     base_model: Final = _DeploymentBaseModel.model_validate(deployment.litellm_params, from_attributes=True).base_model
     return MappingProxyType(
         {

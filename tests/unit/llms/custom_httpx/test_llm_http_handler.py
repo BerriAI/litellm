@@ -3213,6 +3213,7 @@ def _make_compact_handler_call(signed_body, is_async):
         {"model": "openai.gpt-5.5", "input": "hi"},
     )
     provider_config.sign_request.return_value = ({"X-Signed": "1"}, signed_body)
+    provider_config.model_sent_upstream.side_effect = lambda model, _litellm_params: model
     provider_config.transform_compact_response_api_response.return_value = "ok"
 
     spec = AsyncHTTPHandler if is_async else HTTPHandler
@@ -3278,6 +3279,36 @@ def test_async_compact_handler_sends_json_when_not_signed():
     _provider_config, kwargs = _make_compact_handler_call(signed_body=None, is_async=True)
     assert kwargs.get("json") == {"model": "openai.gpt-5.5", "input": "hi"}
     assert "data" not in kwargs
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("host_key", ["api_base", "base_url"])
+def test_a_compaction_on_an_azure_base_naming_a_deployment_bills_that_deployment(
+    is_async: bool, host_key: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    usage: Final = {"input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500}
+    compacted: Final = {"id": "resp_c", "object": "response.compaction", "created_at": 1, "output": [], "usage": usage}
+    request: Final = {
+        "model": "azure/gpt-4o-mini",
+        "api_key": "azure-key",
+        "input": "hi",
+        host_key: "https://res.openai.azure.com/openai/deployments/gpt-4o",
+    }
+    with respx.mock(assert_all_called=True) as mock_router:
+        mock_router.post(url__startswith="https://res.openai.azure.com/openai/v1/responses/compact").mock(
+            return_value=httpx.Response(200, json=compacted)
+        )
+        compaction: Final = (
+            asyncio.run(litellm.acompact_responses(**request))  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs are untyped
+            if is_async
+            else litellm.compact_responses(**request)  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs are untyped
+        )
+
+    served: Final = litellm.model_cost["azure/gpt-4o"]
+    assert compaction._hidden_params["response_cost"] == pytest.approx(
+        usage["input_tokens"] * served["input_cost_per_token"] + usage["output_tokens"] * served["output_cost_per_token"]
+    )
 
 
 @pytest.mark.asyncio

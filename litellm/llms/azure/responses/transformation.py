@@ -4,10 +4,10 @@ from copy import deepcopy
 from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import httpx
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm.constants import AZURE_DEFAULT_RESPONSES_API_VERSION
@@ -75,9 +75,33 @@ def _resolve_responses_api_version(api_base: str | None, litellm_params: Mapping
     return api_version
 
 
+_DEPLOYMENT_SCOPED_PATH: Final = re.compile(r"/openai/deployments/[^/]+(?:/.*)?$")
+_DEPLOYMENT_IN_PATH: Final = re.compile(r"/openai/deployments/([^/]+)")
+
+
+class _ConfiguredBase(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore", from_attributes=True)
+
+    api_base: object = None
+    base_url: object = None
+
+
+def _deployment_named_by_base(litellm_params: object) -> str | None:
+    configured: Final = _ConfiguredBase.model_validate(litellm_params)
+    host: Final = next((h for h in (configured.api_base, configured.base_url) if isinstance(h, str) and h), None)
+    base: Final = BaseAzureLLM.resolve_azure_api_base(host)
+    named: Final = None if base is None else _DEPLOYMENT_IN_PATH.search(urlsplit(base).path)
+    return None if named is None else unquote(named.group(1))
+
+
+def _resource_level_base(api_base: str) -> str:
+    parts: Final = urlsplit(api_base)
+    return parts._replace(path=_DEPLOYMENT_SCOPED_PATH.sub("", parts.path)).geturl()
+
+
 def _v1_responses_url(api_base: str) -> httpx.URL:
     parsed_url: Final = httpx.URL(api_base)
-    path: Final = parsed_url.path.rstrip("/")
+    path: Final = _DEPLOYMENT_SCOPED_PATH.sub("", parsed_url.path).rstrip("/")
     root: Final = next(
         (
             path.removesuffix(route)
@@ -223,6 +247,9 @@ class AzureOpenAIResponsesAPIConfig(OpenAIResponsesAPIConfig):
             headers=headers,
         )
 
+    def model_sent_upstream(self, model: str, litellm_params: GenericLiteLLMParams) -> str:
+        return _deployment_named_by_base(litellm_params) or model
+
     def get_complete_url(
         self,
         api_base: str | None,
@@ -244,7 +271,8 @@ class AzureOpenAIResponsesAPIConfig(OpenAIResponsesAPIConfig):
         - A complete URL string, e.g.,
         "https://litellm8397336933.openai.azure.com/openai/responses?api-version=2024-05-01-preview"
         """
-        base: Final = BaseAzureLLM.resolve_azure_api_base(api_base)
+        configured_base: Final = BaseAzureLLM.resolve_azure_api_base(api_base)
+        base: Final = None if configured_base is None else _resource_level_base(configured_base)
         parsed_url: Final = httpx.URL(base) if base is not None else None
         resolved_api_base: Final = (
             str(parsed_url.copy_with(params=parsed_url.params.remove("api-version")))

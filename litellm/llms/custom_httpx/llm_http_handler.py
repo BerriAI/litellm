@@ -945,6 +945,20 @@ def _signed_body_kwargs(*, signed_body: bytes | None, data: dict[str, object]) -
     return {"json": data}
 
 
+def _compaction_priced_at_the_model_sent(
+    compaction: ResponsesAPIResponse,
+    provider_config: BaseResponsesAPIConfig,
+    model: str,
+    litellm_params: GenericLiteLLMParams,
+) -> ResponsesAPIResponse:
+    sent_model: Final = provider_config.model_sent_upstream(model, litellm_params)
+    if sent_model == model:
+        return compaction
+    priced: Final = compaction.model_copy()
+    priced.hidden_params = {**compaction.hidden_params, "provider_response_model": sent_model}
+    return priced
+
+
 def _response_content_type(headers: Mapping[str, str]) -> str:
     return headers.get("content-type", "")
 
@@ -6102,9 +6116,14 @@ class BaseLLMHTTPHandler:
                 provider_config=responses_api_provider_config,
             )
 
-        return responses_api_provider_config.transform_compact_response_api_response(
-            raw_response=response,
-            logging_obj=logging_obj,
+        return _compaction_priced_at_the_model_sent(
+            responses_api_provider_config.transform_compact_response_api_response(
+                raw_response=response,
+                logging_obj=logging_obj,
+            ),
+            responses_api_provider_config,
+            model,
+            litellm_params,
         )
 
     async def async_compact_response_api_handler(
@@ -6196,9 +6215,14 @@ class BaseLLMHTTPHandler:
                 provider_config=responses_api_provider_config,
             )
 
-        return responses_api_provider_config.transform_compact_response_api_response(
-            raw_response=response,
-            logging_obj=logging_obj,
+        return _compaction_priced_at_the_model_sent(
+            responses_api_provider_config.transform_compact_response_api_response(
+                raw_response=response,
+                logging_obj=logging_obj,
+            ),
+            responses_api_provider_config,
+            model,
+            litellm_params,
         )
 
     def retrieve_file(
@@ -8169,6 +8193,7 @@ class BaseLLMHTTPHandler:
         turn_usage_recorder: "ResponsesWsTurnUsageRecorder | None" = None,
         frame_guard: "ResponsesWsFrameGuard | None" = None,
         on_unfinished_turn: Callable[[], None] | None = None,
+        upstream_model: str | None = None,
         socket_model_check: "ResponsesWsModelCheck | None" = None,
         **kwargs: object,
     ) -> Exception | None:
@@ -8329,6 +8354,7 @@ class BaseLLMHTTPHandler:
                     output_guardrail_callbacks=_ws_output_guardrail_callbacks,
                     quota_callbacks=_ws_quota_callbacks,
                     authorized_model=model,
+                    upstream_model=upstream_model,
                     custom_llm_provider=custom_llm_provider,
                     request_defaults=request_defaults,
                     turn_admission=turn_admission,

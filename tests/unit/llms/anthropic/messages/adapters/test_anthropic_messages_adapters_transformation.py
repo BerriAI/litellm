@@ -7175,6 +7175,38 @@ async def test_openai_thinking_follows_the_mode_its_deployment_pins(
     }
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+@pytest.mark.parametrize("host_key", ["api_base", "base_url"])
+async def test_openai_thinking_pinned_to_chat_stays_on_chat_whichever_key_names_the_host(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, host_key: str
+) -> None:
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
+    routes: Final = {
+        "chat/completions": respx_mock.post(f"{_CHAT_ONLY_HOST}/chat/completions").mock(
+            return_value=httpx.Response(200, json=_CHAT_BRIDGE_REPLY)
+        ),
+        "responses": respx_mock.post(f"{_CHAT_ONLY_HOST}/responses").mock(
+            return_value=httpx.Response(200, json=_RETRY_REPLY)
+        ),
+    }
+
+    await litellm.anthropic.messages.acreate(
+        model=_CHAT_ONLY_MODEL,
+        api_key="fake-key",
+        max_tokens=2048,
+        thinking={"type": "enabled", "budget_tokens": 1024},
+        messages=[{"role": "user", "content": "Which city is colder?"}],
+        model_info={"mode": "chat"},
+        **{host_key: _CHAT_ONLY_HOST},
+    )
+
+    assert {endpoint: route.call_count for endpoint, route in routes.items()} == {
+        "chat/completions": 1,
+        "responses": 0,
+    }
+
+
 def _responses_sse(events: Sequence[Mapping[str, object]]) -> bytes:
     return b"".join(
         f"event: {event['type']}\ndata: {json.dumps({**event, 'sequence_number': number})}\n\n".encode()
