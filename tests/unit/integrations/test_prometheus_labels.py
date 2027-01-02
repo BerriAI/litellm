@@ -526,6 +526,25 @@ def test_route_normalization_other_dynamic_apis():
         # Batches API
         ("/v1/batches/batch_123", "/v1/batches/{batch_id}"),
         ("/v1/batches/batch_123/cancel", "/v1/batches/{batch_id}/cancel"),
+        # Stored Chat Completions API
+        ("/v1/chat/completions/chatcmpl-123", "/v1/chat/completions/{completion_id}"),
+        (
+            "/v1/chat/completions/chatcmpl-123/messages",
+            "/v1/chat/completions/{completion_id}/messages",
+        ),
+        (
+            "/openai/v1/chat/completions/chatcmpl-123",
+            "/openai/v1/chat/completions/{completion_id}",
+        ),
+        (
+            "/openai/v1/chat/completions/chatcmpl-123/messages",
+            "/openai/v1/chat/completions/{completion_id}/messages",
+        ),
+        ("/chat/completions/chatcmpl-123", "/chat/completions/{completion_id}"),
+        (
+            "/chat/completions/chatcmpl-123/messages",
+            "/chat/completions/{completion_id}/messages",
+        ),
     ]
 
     for original, expected in test_cases:

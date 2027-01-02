@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Final,
@@ -89,6 +90,10 @@ _RowT = TypeVar("_RowT", bound=ManagedResourceRow)
 _FieldSpec = tuple[str, str]  # (field_name, expected_raw_id_prefix)
 _MapKey = tuple[str, str, str]  # (provider, HTTP_METHOD, canonical_path)
 
+_RESPONSE_ID_PREFIX: Final = "resp_"
+_CHAT_COMPLETION_ID_PREFIX: Final = "chatcmpl-"
+_CHAT_COMPLETION_FILE_PURPOSE: Final = "chat_completion"
+
 # ``canonical_path`` uses ``/v1/...`` form without any ``/openai/`` prefix.
 # Both ``/openai/...`` and ``/openai_passthrough/...`` are normalised by
 # ``_canonical_path()`` before the lookup so only one set of entries is needed.
@@ -124,17 +129,31 @@ BUILTIN_OUTPUT_ID_FIELD_MAP: Final[dict[_MapKey, list[_FieldSpec]]] = {
     ],
     # --------------------------------------------------------------- responses
     ("openai", "POST", "/v1/responses"): [
-        ("id", "resp_"),
+        ("id", _RESPONSE_ID_PREFIX),
     ],
     ("openai", "GET", "/v1/responses/{response_id}"): [
-        ("id", "resp_"),
+        ("id", _RESPONSE_ID_PREFIX),
     ],
     ("openai", "DELETE", "/v1/responses/{response_id}"): [
-        ("id", "resp_"),
+        ("id", _RESPONSE_ID_PREFIX),
+    ],
+    # ------------------------------------------------- stored chat completions
+    ("openai", "POST", "/v1/chat/completions"): [
+        ("id", _CHAT_COMPLETION_ID_PREFIX),
+    ],
+    ("openai", "GET", "/v1/chat/completions/{completion_id}"): [
+        ("id", _CHAT_COMPLETION_ID_PREFIX),
+    ],
+    ("openai", "POST", "/v1/chat/completions/{completion_id}"): [
+        ("id", _CHAT_COMPLETION_ID_PREFIX),
+    ],
+    ("openai", "DELETE", "/v1/chat/completions/{completion_id}"): [
+        ("id", _CHAT_COMPLETION_ID_PREFIX),
     ],
     # ================================================================ azure
-    # Azure OpenAI exposes the same files/batches surface as OpenAI.
-    # IDs are scoped to "azure" so they are never confused with "openai" ones.
+    # Azure OpenAI exposes the same files/batches/responses/chat-completions
+    # surface as OpenAI. IDs are scoped to "azure" so they are never confused
+    # with "openai" ones.
     # ------------------------------------------------------------------ files
     ("azure", "POST", "/v1/files"): [
         ("id", "file-"),
@@ -166,21 +185,82 @@ BUILTIN_OUTPUT_ID_FIELD_MAP: Final[dict[_MapKey, list[_FieldSpec]]] = {
     ],
     # --------------------------------------------------------------- responses
     ("azure", "POST", "/v1/responses"): [
-        ("id", "resp_"),
+        ("id", _RESPONSE_ID_PREFIX),
     ],
     ("azure", "GET", "/v1/responses/{response_id}"): [
-        ("id", "resp_"),
+        ("id", _RESPONSE_ID_PREFIX),
     ],
     ("azure", "DELETE", "/v1/responses/{response_id}"): [
-        ("id", "resp_"),
+        ("id", _RESPONSE_ID_PREFIX),
+    ],
+    # ------------------------------------------------- stored chat completions
+    ("azure", "POST", "/v1/chat/completions"): [
+        ("id", _CHAT_COMPLETION_ID_PREFIX),
+    ],
+    ("azure", "GET", "/v1/chat/completions/{completion_id}"): [
+        ("id", _CHAT_COMPLETION_ID_PREFIX),
+    ],
+    ("azure", "POST", "/v1/chat/completions/{completion_id}"): [
+        ("id", _CHAT_COMPLETION_ID_PREFIX),
+    ],
+    ("azure", "DELETE", "/v1/chat/completions/{completion_id}"): [
+        ("id", _CHAT_COMPLETION_ID_PREFIX),
     ],
 }
+
+# Create routes that only persist a provider-side object when the request sets
+# ``"store": true``. When ``store`` is absent or false, responses pass through
+# untouched with no ownership row written.
+_STORE_GATED_CREATE_ROUTES: Final[frozenset[tuple[str, str]]] = frozenset(
+    {
+        ("POST", "/v1/chat/completions"),
+    }
+)
 
 # Prefixes that live in the *file* table rather than the object table.
 _FILE_PREFIXES: Final[frozenset[str]] = frozenset({"file-"})
 
-# Raw provider-ID prefixes that live in the object table (batches, responses).
-_OBJECT_PREFIXES: Final[frozenset[str]] = frozenset({"batch_", "resp_"})
+# Raw provider-ID prefixes that live in the object table (batches, responses,
+# stored chat completions).
+_OBJECT_PREFIXES: Final[frozenset[str]] = frozenset({"batch_", _RESPONSE_ID_PREFIX, _CHAT_COMPLETION_ID_PREFIX})
+
+_JSON_OBJECT_ADAPTER: Final = TypeAdapter(dict[str, JsonValue])
+
+
+def _raw_id_prefix(raw_id: str) -> str:
+    for prefix in (*_FILE_PREFIXES, *_OBJECT_PREFIXES):
+        if raw_id.startswith(prefix):
+            return prefix.rstrip("_-")
+    return raw_id.split("_", 1)[0].split("-", 1)[0]
+
+
+def _is_stored_request(request_body: Mapping[str, object] | None) -> bool:
+    return isinstance(request_body, Mapping) and request_body.get("store") is True
+
+
+def _object_purpose_for_raw_id(raw_value: str) -> str:
+    if raw_value.startswith("batch_"):
+        return "batch"
+    if raw_value.startswith(_CHAT_COMPLETION_ID_PREFIX):
+        return _CHAT_COMPLETION_FILE_PURPOSE
+    return "response"
+
+
+def _snapshot_with_request_metadata(
+    snapshot: Mapping[str, JsonValue],
+    request_body: Mapping[str, object] | None,
+) -> Mapping[str, JsonValue]:
+    if "metadata" in snapshot or not isinstance(request_body, Mapping):
+        return snapshot
+    raw_metadata: Final = request_body.get("metadata")
+    if not isinstance(raw_metadata, Mapping):
+        return snapshot
+    try:
+        validated_metadata: Final = _JSON_OBJECT_ADAPTER.validate_python(raw_metadata)
+    except ValidationError:
+        return snapshot
+    return {**snapshot, "metadata": validated_metadata}
+
 
 # Guards request-body rewriting against stack exhaustion from adversarially
 # deep payloads. Real OpenAI files/batches bodies nest only a few levels.
@@ -226,12 +306,14 @@ class _RawIdGuardBudget:
 # to the upstream provider, so each caller only sees IDs they own.
 # ---------------------------------------------------------------------------
 
-# Maps (provider, canonical_path) -> "files" | "batches"
+# Maps (provider, canonical_path) -> "files" | "batches" | "chat_completions"
 _LIST_ROUTE_TABLE: Final[dict[tuple[str, str], ResourceKind]] = {
     ("openai", "/v1/files"): "files",
     ("openai", "/v1/batches"): "batches",
+    ("openai", "/v1/chat/completions"): "chat_completions",
     ("azure", "/v1/files"): "files",
     ("azure", "/v1/batches"): "batches",
+    ("azure", "/v1/chat/completions"): "chat_completions",
 }
 
 
@@ -330,11 +412,7 @@ async def _resolve_one(
     verbose_proxy_logger.debug(
         "managed_id_rewriter: resolving managed id provider=%s raw_prefix=%s",
         provider,
-        (
-            payload.raw_provider_id.split("_", 1)[0]
-            if "_" in payload.raw_provider_id
-            else payload.raw_provider_id.split("-", 1)[0]
-        ),
+        _raw_id_prefix(payload.raw_provider_id),
     )
 
     # 1. Cross-route (cross-provider) check
@@ -602,19 +680,21 @@ async def _mint_or_reuse_object(
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
     is_create_route: bool,
+    is_delete_route: bool = False,
 ) -> str:
-    """Return an existing managed object ID (batch/response) or mint + store one."""
+    """Return an existing managed object ID (batch/response/chat completion) or mint + store one."""
     if prisma_client is None:
         return raw_id
 
     # Namespace raw_id with provider so two providers that happen to issue
-    # the same raw batch/response ID get distinct rows.  The @unique constraint
+    # the same raw batch/response/chat completion ID get distinct rows.  The @unique constraint
     # on model_object_id would otherwise cause a UniqueConstraintViolation when
     # the second provider tries to insert, silently losing the persisted mapping
     # and causing every subsequent _resolve_one for that ID to return 404.
     # This mirrors the pattern in container_endpoints/ownership.py which uses
     # f"{purpose}:{provider}:{raw_id}" for the same reason.
     namespaced_model_object_id: Final = f"passthrough:{provider}:{raw_id}"
+    raw_prefix: Final = _raw_id_prefix(raw_id)
 
     async def _reuse_existing(existing: ManagedObjectRow, refresh_snapshot: bool) -> str:
         """Resolve an already-persisted namespaced row: enforce the access
@@ -637,29 +717,37 @@ async def _mint_or_reuse_object(
             verbose_proxy_logger.debug(
                 "managed_id_rewriter: object dedup hit different owner on create; "
                 "leaving raw id unmanaged for prefix=%s",
-                raw_id.split("_", 1)[0],
+                raw_prefix,
             )
             return raw_id
-        if refresh_snapshot:
-            # Refresh the stored snapshot so DB-served list responses reflect
-            # the batch's latest state (e.g. output_file_id / error_file_id that
-            # were null at creation but populated once the batch completed).
+        if is_delete_route or refresh_snapshot:
+            # On confirmed upstream delete, remove the DB row so DB-served
+            # listings stop returning the deleted resource. On retrieve/update,
+            # refresh the stored snapshot so DB-served list responses reflect
+            # the object's latest state (e.g. output_file_id / error_file_id on
+            # a batch, or updated metadata on a stored chat completion).
             try:
-                await _object_table(prisma_client).update(
-                    where={"unified_object_id": existing.unified_object_id},
-                    data={
-                        "file_object": json.dumps(body_snapshot),
-                        "updated_by": user_api_key_dict.user_id,
-                    },
-                )
+                if is_delete_route:
+                    if body_snapshot.get("deleted") is True:
+                        await _object_table(prisma_client).delete(
+                            where={"unified_object_id": existing.unified_object_id}
+                        )
+                else:
+                    await _object_table(prisma_client).update(
+                        where={"unified_object_id": existing.unified_object_id},
+                        data={
+                            "file_object": json.dumps(body_snapshot),
+                            "updated_by": user_api_key_dict.user_id,
+                        },
+                    )
             except Exception:
                 verbose_proxy_logger.debug(
-                    "managed_id_rewriter: object snapshot refresh failed",
+                    "managed_id_rewriter: object row sync failed",
                     exc_info=True,
                 )
         verbose_proxy_logger.debug(
             "managed_id_rewriter: reusing existing managed object id for raw prefix=%s",
-            raw_id.split("_", 1)[0],
+            raw_prefix,
         )
         return existing.unified_object_id
 
@@ -674,11 +762,14 @@ async def _mint_or_reuse_object(
     if existing is not None:
         return await _reuse_existing(existing, refresh_snapshot=True)
 
+    if is_delete_route:
+        return raw_id
+
     # No existing row — mint and upsert.
     managed_id: Final = new_managed_id(provider, raw_id)
     verbose_proxy_logger.debug(
         "managed_id_rewriter: minted new managed object id for raw prefix=%s",
-        raw_id.split("_", 1)[0],
+        raw_prefix,
     )
     try:
         await _object_table(prisma_client).upsert(
@@ -722,24 +813,12 @@ async def _mint_or_reuse_object(
     return managed_id
 
 
-async def rewrite_response_ids(
+def _resolve_output_field_specs(
     provider: str,
     method: str,
     route: str,
-    body: dict[str, JsonValue],
-    user_api_key_dict: UserAPIKeyAuth,
-    prisma_client: PrismaClient | None,
-    managed_files_hook: CustomLogger | None,
-) -> dict[str, JsonValue]:
-    """
-    Mint managed IDs for raw provider values listed in
-    ``BUILTIN_OUTPUT_ID_FIELD_MAP`` and swap them into *body*.
-
-    Returns the same *body* object (unchanged) when no map entry exists for
-    this ``(provider, method, route)`` combination.
-    Returns a shallow-copy of *body* with swapped values when any field is
-    rewritten.
-    """
+    request_body: Mapping[str, object] | None,
+) -> tuple[str, Sequence[_FieldSpec]] | None:
     from litellm.proxy.auth.auth_utils import normalize_request_route
 
     # Strip passthrough prefix then normalize to get e.g. /v1/batches/{batch_id}
@@ -752,12 +831,48 @@ async def rewrite_response_ids(
             method,
             canonical,
         )
-        return body
+        return None
+    if (method, canonical) in _STORE_GATED_CREATE_ROUTES and not _is_stored_request(request_body):
+        verbose_proxy_logger.debug(
+            "managed_id_rewriter: skipping output rewrite for non-stored create provider=%s route=%s",
+            provider,
+            canonical,
+        )
+        return None
+    return canonical, field_specs
 
-    # Collection endpoints (POST /v1/batches, /v1/responses) carry no resource
-    # id in the path; everything else (retrieve / cancel / delete) does.  Only
-    # creates may degrade to a raw id on a cross-owner collision.
+
+async def rewrite_response_ids(
+    provider: str,
+    method: str,
+    route: str,
+    body: dict[str, JsonValue],
+    user_api_key_dict: UserAPIKeyAuth,
+    prisma_client: PrismaClient | None,
+    managed_files_hook: CustomLogger | None,
+    request_body: Mapping[str, object] | None = None,
+) -> dict[str, JsonValue]:
+    """
+    Mint managed IDs for raw provider values listed in
+    ``BUILTIN_OUTPUT_ID_FIELD_MAP`` and swap them into *body*.
+
+    Returns the same *body* object (unchanged) when no map entry exists for
+    this ``(provider, method, route)`` combination, or when a store-gated create
+    route (such as ``POST /v1/chat/completions``) did not request ``store: true``.
+    Returns a shallow-copy of *body* with swapped values when any field is
+    rewritten.
+    """
+    resolved: Final = _resolve_output_field_specs(provider, method, route, request_body)
+    if resolved is None:
+        return body
+    canonical, field_specs = resolved
+
+    # Collection endpoints (POST /v1/batches, /v1/responses, /v1/chat/completions)
+    # carry no resource id in the path; everything else (retrieve / update /
+    # cancel / delete) does. Only creates may degrade to a raw id on a
+    # cross-owner collision.
     is_create_route: Final = "{" not in canonical
+    is_delete_route: Final = method == "DELETE"
 
     mutated: Final = dict(body)  # shallow copy; only return if something changed
     changed = False
@@ -802,15 +917,21 @@ async def rewrite_response_ids(
         raw_value = mutated.get(field_name)
         if not isinstance(raw_value, str) or not raw_value.startswith(expected_prefix):
             continue
-        purpose = "batch" if raw_value.startswith("batch_") else "response"
+        purpose = _object_purpose_for_raw_id(raw_value)
+        snapshot: Mapping[str, JsonValue] = (
+            _snapshot_with_request_metadata(mutated, request_body)
+            if is_create_route and purpose == _CHAT_COMPLETION_FILE_PURPOSE
+            else mutated
+        )
         managed_id = await _mint_or_reuse_object(
             raw_value,
             provider,
             purpose,
-            mutated,
+            snapshot,
             user_api_key_dict,
             prisma_client,
             is_create_route,
+            is_delete_route=is_delete_route,
         )
         _record(field_name, raw_value, managed_id)
 
@@ -824,10 +945,15 @@ async def rewrite_response_ids(
     return mutated if changed else body
 
 
-_RESPONSE_ID_PREFIX: Final = "resp_"
-_STREAMED_RESPONSE_ID_SPEC: Final[_FieldSpec] = ("id", _RESPONSE_ID_PREFIX)
 _SSE_DATA_PREFIX: Final = "data:"
 _SSE_EVENT_ADAPTER: Final = TypeAdapter(Mapping[str, JsonValue])
+
+
+@dataclass(frozen=True)
+class _StreamedObjectSpec:
+    field_spec: _FieldSpec
+    file_purpose: str
+    extract: Callable[[bytes], tuple[str, Mapping[str, JsonValue]] | None]
 
 
 def _first_streamed_response(frames: bytes) -> tuple[str, Mapping[str, JsonValue]] | None:
@@ -847,8 +973,45 @@ def _first_streamed_response(frames: bytes) -> tuple[str, Mapping[str, JsonValue
     return None
 
 
+def _first_streamed_chat_completion(frames: bytes) -> tuple[str, Mapping[str, JsonValue]] | None:
+    for line in split_sse_lines(frames.decode("utf-8", errors="replace")):
+        if not line.startswith(_SSE_DATA_PREFIX):
+            continue
+        try:
+            event = _SSE_EVENT_ADAPTER.validate_json(line[len(_SSE_DATA_PREFIX) :])
+        except ValidationError:
+            continue
+        raw_id = event.get("id")
+        if isinstance(raw_id, str) and raw_id.startswith(_CHAT_COMPLETION_ID_PREFIX):
+            return raw_id, event
+    return None
+
+
+_STREAMED_OBJECT_SPECS: Final[tuple[_StreamedObjectSpec, ...]] = (
+    _StreamedObjectSpec(
+        field_spec=("id", _RESPONSE_ID_PREFIX),
+        file_purpose="response",
+        extract=_first_streamed_response,
+    ),
+    _StreamedObjectSpec(
+        field_spec=("id", _CHAT_COMPLETION_ID_PREFIX),
+        file_purpose=_CHAT_COMPLETION_FILE_PURPOSE,
+        extract=_first_streamed_chat_completion,
+    ),
+)
+
+
 class _StreamedResponseIdRewriter:
-    __slots__ = ("_is_create_route", "_pending", "_prisma_client", "_provider", "_replacement", "_user_api_key_dict")
+    __slots__ = (
+        "_is_create_route",
+        "_pending",
+        "_prisma_client",
+        "_provider",
+        "_replacement",
+        "_request_body",
+        "_spec",
+        "_user_api_key_dict",
+    )
 
     def __init__(
         self,
@@ -856,11 +1019,15 @@ class _StreamedResponseIdRewriter:
         user_api_key_dict: UserAPIKeyAuth,
         prisma_client: PrismaClient,
         is_create_route: bool,
+        spec: _StreamedObjectSpec,
+        request_body: Mapping[str, object] | None = None,
     ) -> None:
         self._provider: Final = provider
         self._user_api_key_dict: Final = user_api_key_dict
         self._prisma_client: Final = prisma_client
         self._is_create_route: Final = is_create_route
+        self._spec: Final = spec
+        self._request_body: Final = request_body
         self._pending = b""
         self._replacement: tuple[bytes, bytes] | None = None
 
@@ -878,15 +1045,20 @@ class _StreamedResponseIdRewriter:
         return self._rewrite(tail)
 
     async def _mint(self, frames: bytes) -> tuple[bytes, bytes] | None:
-        first: Final = _first_streamed_response(frames)
+        first: Final = self._spec.extract(frames)
         if first is None:
             return None
         raw_id, snapshot = first
+        stored_snapshot: Final[Mapping[str, JsonValue]] = (
+            _snapshot_with_request_metadata({**snapshot, "object": "chat.completion"}, self._request_body)
+            if self._spec.file_purpose == _CHAT_COMPLETION_FILE_PURPOSE
+            else snapshot
+        )
         managed_id: Final = await _mint_or_reuse_object(
             raw_id,
             self._provider,
-            "response",
-            snapshot,
+            self._spec.file_purpose,
+            stored_snapshot,
             self._user_api_key_dict,
             self._prisma_client,
             self._is_create_route,
@@ -907,19 +1079,27 @@ async def rewrite_streamed_response_ids(
     route: str,
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient,
+    request_body: Mapping[str, object] | None = None,
 ) -> AsyncGenerator[bytes, None]:
     """
-    Record ownership of the response object streamed back by a Responses API
-    passthrough and swap its managed id into every SSE frame, so a streamed
-    response is owned and resolved exactly like a non-streamed one.
+    Record ownership of the object streamed back by a Responses API or stored
+    Chat Completions passthrough and swap its managed id into every SSE frame,
+    so a streamed object is owned and resolved exactly like a non-streamed one.
 
-    Streams for any other ``(provider, method, route)`` are relayed untouched.
+    Streams for any other ``(provider, method, route)`` (or non-stored Chat
+    Completions) are relayed untouched.
     """
     from litellm.proxy.auth.auth_utils import normalize_request_route
 
     canonical: Final = normalize_request_route(_canonical_path(route))
+    if (method, canonical) in _STORE_GATED_CREATE_ROUTES and not _is_stored_request(request_body):
+        async for chunk in stream:
+            yield chunk
+        return
+
     field_specs: Final = BUILTIN_OUTPUT_ID_FIELD_MAP.get((provider, method, canonical), ())
-    if _STREAMED_RESPONSE_ID_SPEC not in field_specs:
+    stream_spec: Final = next((spec for spec in _STREAMED_OBJECT_SPECS if spec.field_spec in field_specs), None)
+    if stream_spec is None:
         async for chunk in stream:
             yield chunk
         return
@@ -929,6 +1109,8 @@ async def rewrite_streamed_response_ids(
         user_api_key_dict=user_api_key_dict,
         prisma_client=prisma_client,
         is_create_route="{" not in canonical,
+        spec=stream_spec,
+        request_body=request_body,
     )
     async for chunk in stream:
         rewritten_frames = await rewriter.feed(chunk)
@@ -1014,8 +1196,16 @@ async def _build_list_where_with_cursor(
         _file_table(prisma_client) if resource_kind == "files" else _object_table(prisma_client)
     )
     cursor_field: Final = "unified_file_id" if resource_kind == "files" else "unified_object_id"
+    cursor_purpose_filter: Final[PrismaWhere] = (
+        {"file_purpose": "batch"}
+        if resource_kind == "batches"
+        else {"file_purpose": _CHAT_COMPLETION_FILE_PURPOSE}
+        if resource_kind == "chat_completions"
+        else {}
+    )
+    cursor_where: Final[PrismaWhere] = {**owner_filter, cursor_field: cursor_id, **cursor_purpose_filter}
     try:
-        cursor_row: Final = await cursor_table.find_first(where={**owner_filter, cursor_field: cursor_id})
+        cursor_row: Final = await cursor_table.find_first(where=cursor_where)
         if cursor_row is not None:
             if after_id:
                 op = "lt"
@@ -1112,13 +1302,13 @@ def _serialize_file_list_item(row: ManagedFileRow) -> dict[str, JsonValue]:
     return item
 
 
-def _serialize_batch_list_item(row: ManagedObjectRow) -> dict[str, JsonValue]:
+def _serialize_object_list_item(row: ManagedObjectRow, object_type: str) -> dict[str, JsonValue]:
     item: Final[dict[str, JsonValue]] = {}
     file_object: Final = _parse_file_object(row.file_object)
     if isinstance(file_object, dict):
         item.update(file_object)
     item["id"] = row.unified_object_id  # managed ID always wins
-    item["object"] = "batch"
+    item["object"] = object_type
     return item
 
 
@@ -1187,16 +1377,18 @@ async def list_passthrough_ids_from_db(
         data = [_serialize_file_list_item(row) for row in file_page]
         first_id, last_id = _list_boundary_ids(file_page, lambda row: row.unified_file_id)
     else:
+        file_purpose: Final = "batch" if resource_kind == "batches" else _CHAT_COMPLETION_FILE_PURPOSE
+        object_type: Final = "batch" if resource_kind == "batches" else "chat.completion"
         object_page, has_more = await _fetch_provider_scoped_list_rows(
             lambda: _object_table(prisma_client),
             where,
-            {"model_object_id": {"startswith": f"passthrough:{provider}:"}, "file_purpose": "batch"},
+            {"model_object_id": {"startswith": f"passthrough:{provider}:"}, "file_purpose": file_purpose},
             "unified_object_id",
             fetch_order,
             raw_limit,
             fetch_limit,
         )
-        data = [_serialize_batch_list_item(row) for row in object_page]
+        data = [_serialize_object_list_item(row, object_type) for row in object_page]
         first_id, last_id = _list_boundary_ids(object_page, lambda row: row.unified_object_id)
 
     verbose_proxy_logger.debug(

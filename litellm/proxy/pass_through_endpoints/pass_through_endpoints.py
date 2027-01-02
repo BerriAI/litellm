@@ -2285,13 +2285,14 @@ async def pass_through_request(
             requested_query_params = None
 
         ## PASSTHROUGH MANAGED LIST (DB-only response) ##
-        # For GET /v1/files and GET /v1/batches passthrough routes, serve the
-        # listing entirely from our DB so each caller only sees their own IDs.
+        # For GET /v1/files, GET /v1/batches, and GET /v1/chat/completions
+        # passthrough routes, serve the listing entirely from our DB so each
+        # caller only sees their own IDs.
         # Admins / master-key callers see all rows.  Gated on the same
         # conditions as INPUT/OUTPUT rewrite: feature flag, provider, AND
         # the managed_files hook must be present.  Without the hook no managed
         # IDs are ever minted or stored, so the DB is empty and intercepting
-        # the list would silently hide the caller's real upstream files/batches.
+        # the list would silently hide the caller's real upstream resources.
         if (
             proxy_general_settings.get("passthrough_managed_object_ids", False)
             and _managed_id_provider is not None
@@ -2481,6 +2482,7 @@ async def pass_through_request(
                         managed_id_provider=_managed_id_provider,
                         request=request,
                         user_api_key_dict=user_api_key_dict,
+                        request_body=upstream_body,
                     ),
                     ping_interval_seconds=litellm.sse_keepalive_ping_interval_seconds,
                     upstream_headers=relay_response.headers,
@@ -2602,6 +2604,7 @@ async def pass_through_request(
                         managed_id_provider=_managed_id_provider,
                         request=request,
                         user_api_key_dict=user_api_key_dict,
+                        request_body=upstream_body,
                     ),
                     ping_interval_seconds=litellm.sse_keepalive_ping_interval_seconds,
                     upstream_headers=detected_relay_response.headers,
@@ -2741,6 +2744,7 @@ async def pass_through_request(
                     user_api_key_dict=user_api_key_dict,
                     prisma_client=_passthrough_prisma,
                     managed_files_hook=_passthrough_managed_hook,
+                    request_body=upstream_body,
                 )
                 if _new_body is not response_body:
                     response_body = _new_body
@@ -4508,6 +4512,7 @@ def _own_streamed_managed_ids(
     managed_id_provider: str | None,
     request: Request,
     user_api_key_dict: UserAPIKeyAuth,
+    request_body: Mapping[str, object] | None = None,
 ) -> AsyncGenerator[bytes, None]:
     from litellm.proxy.proxy_server import general_settings, prisma_client, proxy_logging_obj
 
@@ -4530,6 +4535,7 @@ def _own_streamed_managed_ids(
         route=get_request_route(request),
         user_api_key_dict=user_api_key_dict,
         prisma_client=prisma_client,
+        request_body=request_body,
     )
 
 

@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 SortOrder: TypeAlias = Literal["asc", "desc"]
-ResourceKind: TypeAlias = Literal["files", "batches"]
+ResourceKind: TypeAlias = Literal["files", "batches", "chat_completions"]
 
 PrismaWhereValue: TypeAlias = (
     "str | int | bool | datetime | None | Mapping[str, PrismaWhereValue] | Sequence[PrismaWhereValue]"
@@ -79,6 +79,8 @@ class ManagedObjectTable(ManagedTable[ManagedObjectRow], Protocol):
     async def update(self, *, where: PrismaWhere, data: ManagedRowData) -> ManagedObjectRow | None: ...
 
     async def upsert(self, *, where: PrismaWhere, data: Mapping[str, ManagedRowData]) -> ManagedObjectRow: ...
+
+    async def delete(self, *, where: PrismaWhere) -> ManagedObjectRow | None: ...
 
 
 @runtime_checkable

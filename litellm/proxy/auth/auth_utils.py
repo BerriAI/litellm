@@ -2367,6 +2367,14 @@ def normalize_request_route(route: str) -> str:
         (r"^(/responses)/([^/]+)(/input_items)$", r"\1/{response_id}\3"),
         (r"^(/responses)/([^/]+)(/cancel)$", r"\1/{response_id}\3"),
         (r"^(/responses)/([^/]+)$", r"\1/{response_id}"),
+        # Stored Chat Completions API
+        (
+            r"^(/(?:openai/)?v1/chat/completions)/([^/]+)(/messages)$",
+            r"\1/{completion_id}\3",
+        ),
+        (r"^(/(?:openai/)?v1/chat/completions)/([^/]+)$", r"\1/{completion_id}"),
+        (r"^(/chat/completions)/([^/]+)(/messages)$", r"\1/{completion_id}\3"),
+        (r"^(/chat/completions)/([^/]+)$", r"\1/{completion_id}"),
         # Threads API
         (
             r"^(/(?:openai/)?v1/threads)/([^/]+)(/runs)/([^/]+)(/steps)/([^/]+)$",

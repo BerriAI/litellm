@@ -3719,6 +3719,276 @@ async def test_pass_through_request_streamed_response_is_owned_by_the_caller():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("store", [True, False])
+async def test_pass_through_request_chat_completion_ownership_gated_by_store(store: bool):
+    """
+    With passthrough_managed_object_ids enabled, POST /openai/v1/chat/completions
+    mints and persists an ownership row iff ``store: true`` is requested; non-stored
+    completions pass through untouched with no DB write.
+    """
+    import litellm
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.types.llms.custom_http import httpxSpecialProvider
+
+    raw_id = "chatcmpl-0123456789abcdef"
+    upstream_json = {
+        "id": raw_id,
+        "object": "chat.completion",
+        "created": 1734320000,
+        "model": "gpt-4.1",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "secret"}, "finish_reason": "stop"}],
+    }
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=None)
+    prisma_client.db.litellm_managedobjecttable.upsert = AsyncMock(return_value=None)
+    prisma_client.db.litellm_managedfiletable.find_first = AsyncMock(return_value=None)
+
+    def transport_handler(upstream_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=upstream_json)
+
+    real_handler = get_async_httpx_client(
+        llm_provider=httpxSpecialProvider.PassThroughEndpoint,
+        params={"timeout": resolve_pass_through_request_timeout(None)},
+    )
+    cache_dict = litellm.in_memory_llm_clients_cache.cache_dict
+    cache_key = next(key for key, cached in cache_dict.items() if cached is real_handler)
+    cache_dict[cache_key] = SimpleNamespace(client=httpx.AsyncClient(transport=httpx.MockTransport(transport_handler)))
+
+    mock_proxy_logging = MagicMock()
+    mock_proxy_logging.pre_call_hook = AsyncMock(
+        side_effect=lambda user_api_key_dict, data, call_type, endpoint_type: data
+    )
+    mock_proxy_logging.post_call_failure_hook = AsyncMock()
+    mock_proxy_logging.post_call_response_headers_hook = AsyncMock(return_value={})
+    mock_proxy_logging.get_proxy_hook = MagicMock(return_value=MagicMock())
+
+    req_payload: dict[str, object] = {
+        "model": "gpt-4.1",
+        "messages": [{"role": "user", "content": "secret"}],
+    }
+    if store:
+        req_payload["store"] = True
+
+    mock_request = MagicMock(spec=Request)
+    mock_request.method = "POST"
+    mock_request.scope = {"path": "/openai/v1/chat/completions"}
+    mock_request.url = MagicMock()
+    mock_request.url.path = "/openai/v1/chat/completions"
+    mock_request.body = AsyncMock(return_value=json.dumps(req_payload).encode())
+    mock_request.headers = Headers({"content-type": "application/json"})
+    mock_request.query_params = QueryParams({})
+
+    flag_on = {"passthrough_managed_object_ids": True}
+    proxy_server_globals = (
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", mock_proxy_logging),  # test-quality-ok: read at call time
+        patch("litellm.proxy.proxy_server.general_settings", flag_on),  # test-quality-ok: read at call time
+        patch("litellm.proxy.proxy_server.prisma_client", prisma_client),  # test-quality-ok: read at call time
+    )
+
+    try:
+        with ExitStack() as stack:
+            for patched_global in proxy_server_globals:
+                stack.enter_context(patched_global)
+            response = await pass_through_request(
+                request=mock_request,
+                target="https://api.openai.com/v1/chat/completions",
+                custom_headers={},
+                user_api_key_dict=UserAPIKeyAuth(user_id="user-a", team_id="team-a"),
+                custom_llm_provider="openai",
+            )
+    finally:
+        cache_dict[cache_key] = real_handler
+
+    assert response.status_code == 200
+    body = json.loads(response.body)
+    if store:
+        prisma_client.db.litellm_managedobjecttable.upsert.assert_awaited_once()
+        created = prisma_client.db.litellm_managedobjecttable.upsert.await_args.kwargs["data"]["create"]
+        assert created["created_by"] == "user-a"
+        assert created["team_id"] == "team-a"
+        assert created["file_purpose"] == "chat_completion"
+        assert created["model_object_id"] == f"passthrough:openai:{raw_id}"
+        assert body["id"] == created["unified_object_id"]
+        assert body["id"] != raw_id
+    else:
+        prisma_client.db.litellm_managedobjecttable.upsert.assert_not_awaited()
+        assert body["id"] == raw_id
+
+
+@pytest.mark.asyncio
+async def test_pass_through_request_streamed_stored_chat_completion_is_owned_by_caller():
+    """
+    With passthrough_managed_object_ids on, a streamed POST /openai/v1/chat/completions
+    with ``store: true`` records caller ownership once and rewrites every chunk's id.
+    """
+    import litellm
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.types.llms.custom_http import httpxSpecialProvider
+
+    raw_id = "chatcmpl-stream123456"
+    upstream_body = (
+        b'data: {"id": "%s", "object": "chat.completion.chunk", "model": "gpt-4.1", "choices": []}\n\n'
+        b'data: {"id": "%s", "object": "chat.completion.chunk", "model": "gpt-4.1", "choices": []}\n\n'
+        b"data: [DONE]\n\n"
+    ) % (raw_id.encode(), raw_id.encode())
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=None)
+    prisma_client.db.litellm_managedobjecttable.upsert = AsyncMock(return_value=None)
+    prisma_client.db.litellm_managedfiletable.find_first = AsyncMock(return_value=None)
+
+    def transport_handler(upstream_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=upstream_body, headers={"content-type": "text/event-stream"})
+
+    real_handler = get_async_httpx_client(
+        llm_provider=httpxSpecialProvider.PassThroughEndpoint,
+        params={"timeout": resolve_pass_through_request_timeout(None)},
+    )
+    cache_dict = litellm.in_memory_llm_clients_cache.cache_dict
+    cache_key = next(key for key, cached in cache_dict.items() if cached is real_handler)
+    cache_dict[cache_key] = SimpleNamespace(client=httpx.AsyncClient(transport=httpx.MockTransport(transport_handler)))
+
+    mock_proxy_logging = MagicMock()
+    mock_proxy_logging.pre_call_hook = AsyncMock(
+        side_effect=lambda user_api_key_dict, data, call_type, endpoint_type: data
+    )
+    mock_proxy_logging.post_call_failure_hook = AsyncMock()
+    mock_proxy_logging.post_call_response_headers_hook = AsyncMock(return_value={})
+    mock_proxy_logging.get_proxy_hook = MagicMock(return_value=MagicMock())
+
+    mock_request = MagicMock(spec=Request)
+    mock_request.method = "POST"
+    mock_request.scope = {"path": "/openai/v1/chat/completions"}
+    mock_request.url = MagicMock()
+    mock_request.url.path = "/openai/v1/chat/completions"
+    mock_request.body = AsyncMock(
+        return_value=b'{"model": "gpt-4.1", "messages": [{"role": "user", "content": "hi"}], "stream": true, "store": true}'
+    )
+    mock_request.headers = Headers({"content-type": "application/json"})
+    mock_request.query_params = QueryParams({})
+
+    flag_on = {"passthrough_managed_object_ids": True}
+    proxy_server_globals = (
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", mock_proxy_logging),  # test-quality-ok: read at call time
+        patch("litellm.proxy.proxy_server.general_settings", flag_on),  # test-quality-ok: read at call time
+        patch("litellm.proxy.proxy_server.prisma_client", prisma_client),  # test-quality-ok: read at call time
+    )
+
+    try:
+        with ExitStack() as stack:
+            for patched_global in proxy_server_globals:
+                stack.enter_context(patched_global)
+            response = await pass_through_request(
+                request=mock_request,
+                target="https://api.openai.com/v1/chat/completions",
+                custom_headers={},
+                user_api_key_dict=UserAPIKeyAuth(user_id="user-a", team_id="team-a"),
+                custom_llm_provider="openai",
+            )
+            streamed = b"".join([chunk async for chunk in response.body_iterator])
+    finally:
+        cache_dict[cache_key] = real_handler
+
+    assert response.status_code == 200
+    prisma_client.db.litellm_managedobjecttable.upsert.assert_awaited_once()
+    created = prisma_client.db.litellm_managedobjecttable.upsert.await_args.kwargs["data"]["create"]
+    assert created["file_purpose"] == "chat_completion"
+    assert created["model_object_id"] == f"passthrough:openai:{raw_id}"
+    managed_id = created["unified_object_id"]
+    assert raw_id.encode() not in streamed
+    assert streamed == upstream_body.replace(raw_id.encode(), managed_id.encode())
+
+
+@pytest.mark.asyncio
+async def test_pass_through_request_get_chat_completions_served_from_db_without_upstream_call():
+    """
+    With passthrough_managed_object_ids on, GET /openai/v1/chat/completions is
+    served from the DB scoped to the caller and never forwarded upstream.
+    """
+    import litellm
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.proxy.pass_through_endpoints.managed_id_codec import new_managed_id
+    from litellm.types.llms.custom_http import httpxSpecialProvider
+
+    managed_id = new_managed_id("openai", "chatcmpl-owned")
+    owned_row = MagicMock()
+    owned_row.unified_object_id = managed_id
+    owned_row.created_by = "user-a"
+    owned_row.team_id = "team-a"
+    owned_row.file_purpose = "chat_completion"
+    owned_row.model_object_id = "passthrough:openai:chatcmpl-owned"
+    owned_row.file_object = {"id": "chatcmpl-owned", "object": "chat.completion", "model": "gpt-4.1"}
+
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_managedobjecttable.find_many = AsyncMock(return_value=[owned_row])
+    prisma_client.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=None)
+    prisma_client.db.litellm_managedfiletable.find_first = AsyncMock(return_value=None)
+
+    upstream_called = False
+
+    def transport_handler(upstream_request: httpx.Request) -> httpx.Response:
+        nonlocal upstream_called
+        upstream_called = True
+        return httpx.Response(500, json={"error": "should not reach upstream"})
+
+    real_handler = get_async_httpx_client(
+        llm_provider=httpxSpecialProvider.PassThroughEndpoint,
+        params={"timeout": resolve_pass_through_request_timeout(None)},
+    )
+    cache_dict = litellm.in_memory_llm_clients_cache.cache_dict
+    cache_key = next(key for key, cached in cache_dict.items() if cached is real_handler)
+    cache_dict[cache_key] = SimpleNamespace(client=httpx.AsyncClient(transport=httpx.MockTransport(transport_handler)))
+
+    mock_proxy_logging = MagicMock()
+    mock_proxy_logging.pre_call_hook = AsyncMock(
+        side_effect=lambda user_api_key_dict, data, call_type, endpoint_type: data
+    )
+    mock_proxy_logging.post_call_failure_hook = AsyncMock()
+    mock_proxy_logging.post_call_response_headers_hook = AsyncMock(return_value={})
+    mock_proxy_logging.get_proxy_hook = MagicMock(return_value=MagicMock())
+
+    mock_request = MagicMock(spec=Request)
+    mock_request.method = "GET"
+    mock_request.scope = {"path": "/openai/v1/chat/completions"}
+    mock_request.url = MagicMock()
+    mock_request.url.path = "/openai/v1/chat/completions"
+    mock_request.body = AsyncMock(return_value=b"")
+    mock_request.headers = Headers({})
+    mock_request.query_params = QueryParams({})
+
+    flag_on = {"passthrough_managed_object_ids": True}
+    proxy_server_globals = (
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", mock_proxy_logging),  # test-quality-ok: read at call time
+        patch("litellm.proxy.proxy_server.general_settings", flag_on),  # test-quality-ok: read at call time
+        patch("litellm.proxy.proxy_server.prisma_client", prisma_client),  # test-quality-ok: read at call time
+    )
+
+    try:
+        with ExitStack() as stack:
+            for patched_global in proxy_server_globals:
+                stack.enter_context(patched_global)
+            response = await pass_through_request(
+                request=mock_request,
+                target="https://api.openai.com/v1/chat/completions",
+                custom_headers={},
+                user_api_key_dict=UserAPIKeyAuth(user_id="user-a", team_id="team-a"),
+                custom_llm_provider="openai",
+            )
+    finally:
+        cache_dict[cache_key] = real_handler
+
+    assert upstream_called is False
+    assert response.status_code == 200
+    body = json.loads(response.body)
+    assert body == {
+        "object": "list",
+        "data": [{"id": managed_id, "object": "chat.completion", "model": "gpt-4.1"}],
+        "first_id": managed_id,
+        "last_id": managed_id,
+        "has_more": False,
+    }
+
+
+@pytest.mark.asyncio
 async def test_create_pass_through_endpoint():
     """
     Test creating a new pass-through endpoint
