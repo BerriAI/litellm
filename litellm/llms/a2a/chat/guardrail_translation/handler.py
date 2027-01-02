@@ -13,7 +13,7 @@ A2A Protocol Format:
 import operator
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from functools import reduce
+from functools import partial, reduce
 from itertools import accumulate, chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Optional, Protocol, runtime_checkable
@@ -35,7 +35,7 @@ from litellm.litellm_core_utils.core_helpers import (
     subscript,
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import convert_content_list_to_str
-from litellm.llms.a2a.common_utils import is_a2a_text_part, unwrap_a2a_v1_envelope
+from litellm.llms.a2a.common_utils import is_a2a_text_part, serialize_a2a_data_part, unwrap_a2a_v1_envelope
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
@@ -96,6 +96,7 @@ class _TextPart:
     parts_path: tuple[str, ...]
     index: int
     stream_key: tuple[str, ...]
+    field: str = "text"
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,15 +114,30 @@ def _part_text(part: object) -> str:
     return text if isinstance(text, str) else ""
 
 
-def _text_parts(container: object, parts_path: tuple[str, ...], stream_key: tuple[str, ...]) -> tuple[_TextPart, ...]:
+def _text_parts(
+    container: object, parts_path: tuple[str, ...], stream_key: tuple[str, ...], *, include_data: bool = True
+) -> tuple[_TextPart, ...]:
     fields: Final = as_str_mapping(container)
     parts: Final = as_object_list(fields.get("parts")) if fields is not None else None
-    texts: Final = tuple(_part_text(part) for part in parts or ())
-    return tuple(
-        _TextPart(text=text, parts_path=parts_path, index=index, stream_key=stream_key)
-        for index, text in enumerate(texts)
-        if text
-    )
+    found: list[_TextPart] = []
+    pending = [(parts_path, index, part, 0) for index, part in enumerate(parts or ())][::-1]
+    while pending:
+        path, index, part, depth = pending.pop()
+        entry = as_str_mapping(part)
+        if entry is None:
+            continue
+        if is_a2a_text_part(entry):
+            text = _part_text(entry)
+            if text:
+                found.append(_TextPart(text, path, index, stream_key))
+        elif include_data and entry.get("kind") == "data" and entry.get("data") is not None:
+            found.append(_TextPart(serialize_a2a_data_part(entry["data"]), path, index, stream_key, "data"))
+        elif depth < 9:
+            children = as_object_list(entry.get("parts")) or []
+            child_path = (*path, str(index), "parts")
+            for child_index in reversed(range(len(children))):
+                pending.append((child_path, child_index, children[child_index], depth + 1))
+    return tuple(found)
 
 
 def _artifact_key(artifact: object, fallback: str) -> tuple[str, ...]:
@@ -132,18 +148,17 @@ def _artifact_key(artifact: object, fallback: str) -> tuple[str, ...]:
 
 def _result_text_parts(result: Mapping[str, object]) -> tuple[_TextPart, ...]:
     prefix, body = unwrap_a2a_v1_envelope(result)
+    scan: Final = partial(_text_parts, include_data=not prefix or "kind" in body)
     status: Final = as_str_mapping(body.get("status"))
     artifact: Final = body.get("artifact")
     artifacts: Final = as_object_list(body.get("artifacts")) or ()
     return (
-        *_text_parts(body, (*prefix, "parts"), ("message",)),
-        *_text_parts(body.get("message"), (*prefix, "message", "parts"), ("message",)),
-        *_text_parts(artifact, (*prefix, "artifact", "parts"), _artifact_key(artifact, "")),
-        *_text_parts(
-            None if status is None else status.get("message"), (*prefix, "status", "message", "parts"), ("status",)
-        ),
+        *scan(body, (*prefix, "parts"), ("message",)),
+        *scan(body.get("message"), (*prefix, "message", "parts"), ("message",)),
+        *scan(artifact, (*prefix, "artifact", "parts"), _artifact_key(artifact, "")),
+        *scan(None if status is None else status.get("message"), (*prefix, "status", "message", "parts"), ("status",)),
         *chain.from_iterable(
-            _text_parts(artifact, (*prefix, "artifacts", str(index), "parts"), _artifact_key(artifact, str(index)))
+            scan(artifact, (*prefix, "artifacts", str(index), "parts"), _artifact_key(artifact, str(index)))
             for index, artifact in enumerate(artifacts)
         ),
     )
@@ -178,7 +193,8 @@ def _split_back(text_parts: Sequence[_TextPart], text: str) -> tuple[str, ...]:
 
 def _set_part_text(result: Mapping[str, object], text_part: _TextPart, text: str) -> None:
     parts: Final = reduce(_path_step, text_part.parts_path, result)
-    _item_assignment_target(subscript(parts, text_part.index))["text"] = text
+    if text != text_part.text:
+        _item_assignment_target(subscript(parts, text_part.index))[text_part.field] = text
 
 
 def _drop_part(result: Mapping[str, object], text_part: _TextPart) -> None:
@@ -192,7 +208,9 @@ def _rewrite_parts(targets: Sequence[tuple[Mapping[str, object], _TextPart]], te
         if text:
             _set_part_text(result, text_part, text)
     emptied: Final = (target for target, text in zip(targets, texts) if not text)
-    for result, text_part in sorted(emptied, key=lambda target: target[1].index, reverse=True):
+    for result, text_part in sorted(
+        emptied, key=lambda target: (len(target[1].parts_path), target[1].index), reverse=True
+    ):
         _drop_part(result, text_part)
 
 

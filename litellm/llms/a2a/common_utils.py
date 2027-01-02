@@ -2,6 +2,7 @@
 Common utilities for A2A (Agent-to-Agent) Protocol
 """
 
+import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Final
 
@@ -33,6 +34,13 @@ class A2AError(BaseLLMException):
 
 
 A2A_V1_STREAM_ENVELOPE_KEYS: Final = frozenset({"message", "task", "statusUpdate", "artifactUpdate"})
+
+
+def serialize_a2a_data_part(data: object) -> str:
+    try:
+        return json.dumps(data, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(data)
 
 
 def is_a2a_text_part(part: Mapping[str, object]) -> bool:
@@ -95,13 +103,16 @@ def _join_with_spaces(texts: Sequence[object]) -> str:
     raise TypeError(f"sequence item {first_bad}: expected str instance, {type(texts[first_bad]).__name__} found")
 
 
-def extract_text_from_a2a_message(message: object, depth: int = 0, max_depth: int = 10) -> str:
+def extract_text_from_a2a_message(
+    message: object, depth: int = 0, max_depth: int = 10, *, include_data: bool = True
+) -> str:
     """
     Extract text content from A2A message parts.
 
     Args:
         message: A2A message dict with 'parts' containing text parts
         depth: Current recursion depth (internal use)
+        include_data: Serialize legacy data parts unless the message uses a v1 envelope.
         max_depth: Maximum recursion depth to prevent infinite loops
 
     Returns:
@@ -117,9 +128,11 @@ def extract_text_from_a2a_message(message: object, depth: int = 0, max_depth: in
         part_fields = decoded_json_object(part)
         if is_a2a_text_part(part_fields):
             text_parts.append(part_fields.get("text", ""))
+        elif include_data and part_fields.get("kind") == "data" and part_fields.get("data") is not None:
+            text_parts.append(serialize_a2a_data_part(part_fields["data"]))
         # Handle nested parts if they exist
         elif "parts" in part_fields:
-            nested_text = extract_text_from_a2a_message(part_fields, depth + 1, max_depth)
+            nested_text = extract_text_from_a2a_message(part_fields, depth + 1, max_depth, include_data=include_data)
             if nested_text:
                 text_parts.append(nested_text)
 
@@ -140,7 +153,8 @@ def extract_text_from_a2a_response(response_dict: Mapping[str, object], max_dept
     raw_result: Final = as_str_mapping(response_dict.get("result"))
     if raw_result is None:
         return ""
-    _, result = unwrap_a2a_v1_envelope(raw_result)
+    prefix, result = unwrap_a2a_v1_envelope(raw_result)
+    include_data: Final = not prefix or "kind" in result
 
     # A2A response can have different formats:
     # 1. Direct message: {"result": {"kind": "message", "parts": [...]}}
@@ -151,29 +165,31 @@ def extract_text_from_a2a_response(response_dict: Mapping[str, object], max_dept
 
     # Check if result itself has parts (direct message)
     if "parts" in result:
-        return extract_text_from_a2a_message(result, depth=0, max_depth=max_depth)
+        return extract_text_from_a2a_message(result, depth=0, max_depth=max_depth, include_data=include_data)
 
     # Check for nested message
     message: Final = result.get("message")
     if message:
-        return extract_text_from_a2a_message(message, depth=0, max_depth=max_depth)
+        return extract_text_from_a2a_message(message, depth=0, max_depth=max_depth, include_data=include_data)
 
     # Check for streaming artifact-update (singular artifact)
     artifact: Final = result.get("artifact")
     if artifact and isinstance(artifact, dict):
-        return extract_text_from_a2a_message(artifact, depth=0, max_depth=max_depth)
+        return extract_text_from_a2a_message(artifact, depth=0, max_depth=max_depth, include_data=include_data)
 
     # Check for task status message (common in Gemini A2A agents)
     status: Final = result.get("status", {})
     if isinstance(status, dict):
         status_message: Final = status.get("message")
         if status_message:
-            return extract_text_from_a2a_message(status_message, depth=0, max_depth=max_depth)
+            return extract_text_from_a2a_message(
+                status_message, depth=0, max_depth=max_depth, include_data=include_data
+            )
 
     # Handle task result with artifacts (plural, array)
     artifacts: Final = as_object_list(result.get("artifacts"))
     if artifacts:
-        return extract_text_from_a2a_message(artifacts[0], depth=0, max_depth=max_depth)
+        return extract_text_from_a2a_message(artifacts[0], depth=0, max_depth=max_depth, include_data=include_data)
 
     return ""
 
