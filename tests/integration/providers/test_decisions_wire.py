@@ -815,6 +815,32 @@ def test_a_malformed_upstream_success_is_a_server_error_naming_the_field(
         assert _spend_row(response.headers["x-litellm-call-id"])["status"] == "failure"
 
 
+_OPENCODE: Final = _Provider(
+    "opencode", "opencode/jev-1.16", "/v1/systemone", "jev-1.16", _API_KEY, False, None, 5.94e-6
+)
+
+
+@pytest.mark.parametrize("provider", (*_PROVIDERS, _OPENCODE), ids=lambda provider: provider.name)
+def test_a_refusal_answer_is_left_out_after_one_billed_upstream_call(gateway: Gateway, provider: _Provider) -> None:
+    refused: Final[dict[str, JsonValue]] = {"type": "refusal"}
+    reply: Final[dict[str, JsonValue]] = {
+        "model": provider.body_model,
+        "answers": {"defect": _ANSWERS["defect"], "severity": refused, "confidence": refused},
+        "usage": _usage(provider),
+    }
+    with gateway.scenario() as scenario:
+        handle: Final = _register(scenario, {"result": reply, "success": True} if provider.wraps_result else reply)
+        model: Final = _deployment(scenario, handle, provider)
+        response: Final = _decide(gateway, model, num_retries=2)
+        assert response.status_code == 200, response.text
+        assert response.json()["answers"] == {"defect": _ANSWERS["defect"]}, response.text
+        (call,) = _upstream_calls(gateway, handle)
+        assert call["path"] == f"/{handle.scenario_id}{provider.path}"
+        row: Final = _spend_row(response.headers["x-litellm-call-id"])
+        assert row["status"] == "success", row
+        assert math.isclose(_number(row["spend"]), _expected_spend(provider), rel_tol=1e-9), row
+
+
 @pytest.mark.parametrize("provider", _PROVIDERS, ids=lambda provider: provider.name)
 def test_unreachable_upstream_fails_only_its_own_deployment(gateway: Gateway, provider: _Provider) -> None:
     with gateway.scenario() as scenario:

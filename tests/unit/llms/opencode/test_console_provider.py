@@ -513,6 +513,43 @@ async def test_opencode_go_systemone_uses_go_systemone_endpoint(
     assert response.answers["is_defect"].noul == 0.9
 
 
+@pytest.mark.asyncio
+async def test_systemone_refusal_answer_is_left_out_after_one_billed_call(
+    opencode_catalog: None, cost_recorder: CostRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENCODE_API_KEY", "console-key")
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "jev", "litellm_params": {"model": "opencode/jev-fixture"}}], num_retries=2
+    )
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post("https://opencode.ai/inference/systemone/v1/systemone").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "model": "jev-fixture",
+                    "answers": {"is_defect": {"type": "noul", "noul": 0.9}, "is_fraud": {"type": "refusal"}},
+                    "usage": {
+                        "input_tokens": 283,
+                        "output_tokens": 21,
+                        "cost": 0.00042,
+                        "opencode": {"billing_source": "balance", "list_cost": 0.00042},
+                    },
+                },
+            )
+        )
+        response: Final = await router.asystemone(
+            model="jev",
+            state="The package arrived broken.",
+            questions={
+                "is_defect": {"type": "noul", "instructions": "Is this a defect?"},
+                "is_fraud": {"type": "noul", "instructions": "Is this claim fraudulent?"},
+            },
+        )
+    assert route.call_count == 1
+    assert tuple(response.answers) == ("is_defect",)
+    assert await logged_cost(cost_recorder) == pytest.approx(0.00042)
+
+
 def _sse(event: Mapping[str, object]) -> str:
     return f"data: {json.dumps(event)}\n\n"
 

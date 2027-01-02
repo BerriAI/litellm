@@ -82,12 +82,15 @@ def _make_guardrail(
     )
 
 
-def _make_handler(answers: dict[str, float], status: int = 200) -> MagicMock:
+def _make_handler(answers: dict[str, float | None], status: int = 200) -> MagicMock:
     response = MagicMock()
     response.status_code = status
     response.json.return_value = {
         "model": "jev-1.13.0",
-        "answers": {qid: {"type": "noul", "noul": score} for qid, score in answers.items()},
+        "answers": {
+            qid: {"type": "refusal"} if score is None else {"type": "noul", "noul": score}
+            for qid, score in answers.items()
+        },
         "usage": {"input_tokens": 10, "output_tokens": 1},
     }
     response.text = ""
@@ -135,6 +138,25 @@ async def test_low_noul_exchange_blanked_high_kept_and_input_not_mutated():
     assert out[4] == messages[4]
     assert out[6]["content"] == "still thinking"
     assert messages == snapshot
+
+
+@pytest.mark.asyncio
+async def test_a_refused_exchange_is_kept_while_the_answered_ones_are_still_trimmed():
+    handler = _make_handler({"e0": 0.05, "e1": None})
+    guardrail = _make_guardrail(handler)
+    messages = _messages(
+        tail=[
+            *_exchange("call_1", TOOL_OUTPUT_LONG),
+            *_exchange("call_2", TOOL_OUTPUT_LONG),
+            {"role": "assistant", "content": "still thinking"},
+        ]
+    )
+
+    result = await _apply(guardrail, messages)
+
+    out = result["structured_messages"]
+    assert out[3]["content"] == DROPPED_RESULT_TEXT
+    assert out[5]["content"] == TOOL_OUTPUT_LONG
 
 
 @pytest.mark.asyncio

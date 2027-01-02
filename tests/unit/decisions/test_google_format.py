@@ -1,6 +1,7 @@
 from collections.abc import Mapping
 from typing import Final
 
+import httpx
 import pytest
 from pydantic import ValidationError
 
@@ -11,8 +12,10 @@ from litellm.decisions.google_format import (
     google_response,
     systemone_request,
 )
+from litellm.llms.base_llm.decisions.transformation import systemone_request_to_ir
 from litellm.llms.bedrock.guardrail_attachments import find_request_attachments
-from litellm.types.decisions import DecisionsResponse
+from litellm.llms.gemini.decisions.transformation import GeminiDecisionsConfig
+from litellm.types.decisions import DecisionsIRRefusal, DecisionsRequestBody, DecisionsResponse
 from litellm.types.utils import CallTypes
 
 _NOUL: Final[Mapping[str, object]] = {"type": "noul", "instructions": "Is it red?"}
@@ -100,6 +103,46 @@ def test_a_multi_select_choice_answer_keeps_its_choices_and_gets_no_single_confi
     google: Final = google_response(response)
 
     assert google["answers"]["q"] == answer
+
+
+@pytest.mark.parametrize(
+    "feedback",
+    ({}, {"prompt_feedback": {"safety_ratings": []}}, {"prompt_feedback": {"block_reason": None}}),
+    ids=("no_feedback", "feedback_without_block_reason", "null_block_reason"),
+)
+def test_a_reply_whose_every_question_was_refused_still_carries_answers_a_google_reader_accepts(
+    feedback: Mapping[str, object],
+) -> None:
+    response: Final = DecisionsResponse.model_validate(
+        {"model": "decider", "answers": {}, "usage": {"input_tokens": 9, "output_tokens": 1}, **feedback}
+    )
+    request: Final = systemone_request_to_ir(
+        DecisionsRequestBody.model_validate({"state": "text", "questions": {"q": _NOUL}})
+    )
+
+    google: Final = google_response(response)
+    read_back: Final = GeminiDecisionsConfig().transform_decisions_response(
+        "gemini-decision-2", "gemini", httpx.Response(200, json=dict(google)), request
+    )
+
+    assert google["answers"] == {}
+    assert read_back.answers == (DecisionsIRRefusal(),)
+
+
+def test_a_blocked_reply_leaves_answers_out_and_keeps_its_block_reason() -> None:
+    response: Final = DecisionsResponse.model_validate(
+        {
+            "model": "decider",
+            "answers": {},
+            "prompt_feedback": {"block_reason": "SAFETY"},
+            "usage": {"input_tokens": 9, "output_tokens": 0},
+        }
+    )
+
+    google: Final = google_response(response)
+
+    assert "answers" not in google
+    assert google["prompt_feedback"] == {"block_reason": "SAFETY"}
 
 
 @pytest.mark.parametrize(

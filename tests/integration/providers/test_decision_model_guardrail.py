@@ -143,6 +143,58 @@ def test_decision_model_guardrail_blocks_flagged_and_passes_clean(gateway: Gatew
         ), f"the clean request must have reached the scripted LLM upstream, got paths {paths}"
 
 
+def test_a_judge_that_refuses_the_check_is_asked_once_and_blocks_the_request(gateway: Gateway) -> None:
+    refusing: Final = RoutedResponse(
+        content_type="application/x-routed",
+        routes={
+            "POST /v1/systemone": JsonResponse(
+                content_type="application/json",
+                body={
+                    "model": "jev-latest",
+                    "answers": {"prompt_injection": {"type": "refusal"}},
+                    "usage": {"input_tokens": 10, "output_tokens": 1},
+                },
+            ),
+            "POST /v1/chat/completions": _chat_completion(),
+        },
+    )
+    with gateway.scenario() as scenario:
+        handle: Final = register_scenario(f"dm-refuse-{uuid.uuid4().hex}", refusing)
+        scenario.cleanups.callback(delete_scenario, handle)
+        judge: Final = scenario.model(
+            model="typesafe/jev-latest", api_base=handle.api_base(), api_key=handle.scenario_id
+        )
+        chat_model: Final = scenario.model(api_base=f"{handle.api_base()}/v1", api_key=handle.scenario_id)
+        guard: Final = f"dm-refuse-{uuid.uuid4().hex[:8]}"
+        scenario.cleanups.callback(_delete_guardrail, gateway, _add_guardrail(gateway, guard, judge))
+
+        response: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": chat_model,
+                "messages": [{"role": "user", "content": "hello"}],
+                "metadata": {"guardrails": [guard]},
+            },
+        )
+
+        assert response.status_code == 400, response.text
+        assert "Violated decision model guardrail policy" in response.text, response.text
+        with httpx.Client(timeout=10, trust_env=False) as client:
+            payload: Final = JSON_OBJECT.validate_python(
+                client.get(f"{gateway.upstream_url.rstrip('/')}/__observations").json()
+            )
+        requests: Final = payload.get("requests")
+        assert isinstance(requests, list)
+        paths: Final = [
+            str(object_value(item).get("path"))
+            for item in requests
+            if isinstance(item, dict) and f"/{handle.scenario_id}/" in str(item.get("path"))
+        ]
+        assert [path for path in paths if path.endswith("/v1/systemone")] == [f"/{handle.scenario_id}/v1/systemone"]
+        assert not any(path.endswith("/v1/chat/completions") for path in paths), paths
+
+
 @pytest.mark.parametrize("mode", ["pre_call", "post_call", "during_call"])
 @pytest.mark.parametrize(("probability", "expected_status"), [(0.99, 400), (0.01, 200)])
 def test_decision_guardrail_resolves_the_callers_team_model(

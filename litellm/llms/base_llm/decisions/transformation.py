@@ -586,17 +586,31 @@ def _normalize_answer(value: object) -> object:
     return {**answer, "legend": {str(index): label for index, label in enumerate(labels)}}
 
 
-def _normalize_systemone_response(payload: object) -> object:
+def _is_refusal(answer: object) -> bool:
+    return isinstance(answer, Mapping) and _MAPPING.validate_python(answer).get("type") == "refusal"
+
+
+def _with_answers(payload: object, answers_of: Callable[[Mapping[str, object]], Mapping[str, object]]) -> object:
     if not isinstance(payload, Mapping):
         return payload
     response: Final = _MAPPING.validate_python(payload)
     answers: Final = response.get("answers")
     if not isinstance(answers, Mapping):
         return response
-    return {
-        **response,
-        "answers": {name: _normalize_answer(answer) for name, answer in _MAPPING.validate_python(answers).items()},
-    }
+    return {**response, "answers": answers_of(_MAPPING.validate_python(answers))}
+
+
+def without_systemone_refusals(payload: object) -> object:
+    return _with_answers(
+        payload, lambda answers: {name: answer for name, answer in answers.items() if not _is_refusal(answer)}
+    )
+
+
+def _normalize_systemone_response(payload: object) -> object:
+    return _with_answers(
+        without_systemone_refusals(payload),
+        lambda answers: {name: _normalize_answer(answer) for name, answer in answers.items()},
+    )
 
 
 def _validation_detail(detail: ErrorDetails) -> str:

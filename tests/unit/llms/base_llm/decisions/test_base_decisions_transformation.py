@@ -271,6 +271,31 @@ def test_missing_or_mismatched_systemone_answers_are_refusals_left_out_of_the_re
     assert tuple(ir_to_systemone_response(parsed, ir).answers) == ("damaged",)
 
 
+@pytest.mark.parametrize("refusal", ({"type": "refusal"}, {"type": "refusal", "reason": "insufficient_evidence"}))
+@pytest.mark.parametrize("provider", ("nace", "openrouter", "fireworks_ai", "typesafe"))
+def test_a_systemone_refusal_answer_is_a_refusal_left_out_of_the_response(
+    provider: str, refusal: Mapping[str, object]
+) -> None:
+    config: Final = ProviderConfigManager.get_provider_decisions_config("drex-v2.0", LlmProviders(provider))
+    assert config is not None
+    ir: Final = systemone_request_to_ir(_SYSTEMONE_BODY.validate_python(_SYSTEMONE_REQUEST))
+    payload: Final = {
+        "model": "jev-latest",
+        "answers": {
+            "damaged": {"type": "noul", "noul": 0.95},
+            "rubric_only": refusal,
+            "action": refusal,
+            "severity": refusal,
+        },
+        "usage": {"input_tokens": 10, "output_tokens": 1},
+    }
+
+    parsed: Final = config.transform_decisions_response("drex-v2.0", provider, httpx.Response(200, json=payload), ir)
+
+    assert parsed.answers[1:] == (DecisionsIRRefusal(), DecisionsIRRefusal(), DecisionsIRRefusal())
+    assert tuple(ir_to_systemone_response(parsed, ir).answers) == ("damaged",)
+
+
 @pytest.mark.parametrize(
     ("payload", "field"),
     [
