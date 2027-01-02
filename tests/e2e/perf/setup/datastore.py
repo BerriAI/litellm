@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import re
 import threading
+import uuid
 from collections import Counter
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -24,6 +25,8 @@ from pydantic import TypeAdapter
 if TYPE_CHECKING:
     import redis
 
+    from setup.performance_test_case import SpendLogDeliverySeed
+
 Bucket = Literal["awaited", "background", "plumbing", "unclassified"]
 
 _COMMITS_QUERY: Final = "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()"
@@ -33,7 +36,50 @@ _STATEMENTS_QUERY: Final = (
     "AND userid = (SELECT usesysid FROM pg_user WHERE usename = current_user) AND queryid IS NOT NULL"
 )
 _CREATE_EXTENSION: Final = "CREATE EXTENSION IF NOT EXISTS pg_stat_statements"
+_ACCOUNTING_DELIVERY_SNAPSHOT_QUERY: Final = (
+    "SELECT COUNT(*) FILTER (WHERE state = 'pending')::bigint, "
+    "COUNT(*) FILTER (WHERE state = 'parked')::bigint, "
+    "COALESCE(EXTRACT(EPOCH FROM (NOW() AT TIME ZONE 'UTC') - MIN(created_at) FILTER (WHERE state = 'pending')), 0)::double precision "
+    'FROM "LiteLLM_SpendLogDelivery" '
+    "WHERE state IN ('pending', 'parked')"
+)
+_SEED_DELIVERIES_QUERY: Final = """
+INSERT INTO "LiteLLM_SpendLogDelivery" (
+    delivery_id,
+    request_id,
+    state,
+    accounting_payload,
+    is_batch,
+    attempts,
+    next_attempt_at,
+    applied_at,
+    created_at
+)
+SELECT
+    %s || n,
+    %s || n,
+    CASE
+        WHEN n <= %s THEN 'pending'::"AccountingDeliveryState"
+        ELSE 'applied'::"AccountingDeliveryState"
+    END,
+    '{}'::jsonb,
+    false,
+    CASE WHEN n <= %s THEN 1 ELSE 0 END,
+    CASE
+        WHEN n <= %s THEN (NOW() AT TIME ZONE 'UTC') - interval '1 minute'
+        ELSE (NOW() AT TIME ZONE 'UTC')
+    END,
+    CASE
+        WHEN n > %s THEN (NOW() AT TIME ZONE 'UTC')
+        ELSE NULL
+    END,
+    (NOW() AT TIME ZONE 'UTC') - interval '1 minute'
+FROM generate_series(1, %s) AS n
+"""
+_DELETE_SEEDED_DELIVERIES_QUERY: Final = 'DELETE FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id LIKE %s'
+_ANALYZE_DELIVERIES_QUERY: Final = 'ANALYZE "LiteLLM_SpendLogDelivery"'
 _COMMITS_ROW: Final = TypeAdapter(tuple[int])
+_ACCOUNTING_ROW: Final = TypeAdapter(tuple[int, int, float])
 _STATEMENT_ROWS: Final = TypeAdapter(list[tuple[int, int, str, float]])
 _INFO: Final = TypeAdapter(dict[str, object])
 _INT: Final = TypeAdapter(int)
@@ -204,6 +250,65 @@ def read_db_counters() -> DbCounters | None:
             for queryid, calls, query, total_ms in rows
         ),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class AccountingDeliverySnapshot:
+    pending: int
+    parked: int
+    oldest_pending_seconds: float
+
+
+def read_accounting_delivery_snapshot() -> AccountingDeliverySnapshot | None:
+    """Pending and parked row counts plus oldest pending age in `LiteLLM_SpendLogDelivery`, or None when
+    `DATABASE_URL` is unset or the table is absent on an older gateway schema."""
+    url: Final = os.environ.get("DATABASE_URL")
+    if url is None:
+        return None
+    import psycopg
+
+    try:
+        with psycopg.connect(url, autocommit=True) as conn:
+            row = conn.execute(_ACCOUNTING_DELIVERY_SNAPSHOT_QUERY).fetchone()
+    except psycopg.Error:
+        return None
+    if row is None:
+        return None
+    pending, parked, oldest_seconds = _ACCOUNTING_ROW.validate_python(row)
+    return AccountingDeliverySnapshot(pending=pending, parked=parked, oldest_pending_seconds=oldest_seconds)
+
+
+@contextmanager
+def seeded_spend_log_deliveries(seed: SpendLogDeliverySeed) -> Generator[str, None, None]:
+    """Pre-seed a synthetic backlog in `LiteLLM_SpendLogDelivery` under a unique delivery_id prefix so
+    teardown removes only this run's rows."""
+    url: Final = os.environ.get("DATABASE_URL")
+    assert url is not None, "DATABASE_URL is required to seed LiteLLM_SpendLogDelivery"
+    import psycopg
+
+    prefix: Final = f"perf-seed-delivery-{uuid.uuid4().hex[:12]}-"
+    pending_total: Final = seed.pending_retry + seed.pending_fresh
+    total: Final = pending_total + seed.applied
+    with psycopg.connect(url, autocommit=True) as conn:
+        _ = conn.execute(
+            _SEED_DELIVERIES_QUERY,
+            (
+                prefix,
+                prefix,
+                pending_total,
+                seed.pending_retry,
+                pending_total,
+                pending_total,
+                total,
+            ),
+        )
+        _ = conn.execute(_ANALYZE_DELIVERIES_QUERY)
+    try:
+        yield prefix
+    finally:
+        with psycopg.connect(url, autocommit=True) as conn:
+            _ = conn.execute(_DELETE_SEEDED_DELIVERIES_QUERY, (f"{prefix}%",))
+            _ = conn.execute(_ANALYZE_DELIVERIES_QUERY)
 
 
 def _ensure_statements_extension(url: str) -> None:

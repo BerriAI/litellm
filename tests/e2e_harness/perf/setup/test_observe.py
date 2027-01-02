@@ -7,10 +7,11 @@ import pytest
 
 from cases.large_bodies_300_users import CASE as LARGE_BODY_CASE
 from cases.small_bodies_5rps import CASE
+from cases.spend_logs_ledger_backlog_5rps import CASE as SPEND_LOGS_BACKLOG_CASE
 from memory_readings import RssCapture
-from setup.datastore import DbCounters, StatementCalls
+from setup.datastore import AccountingDeliverySnapshot, DbCounters, StatementCalls
 from setup.observe import Contributor, Observation, breakdown, evaluate, junit_properties, render
-from setup.performance_test_case import Limit
+from setup.performance_test_case import Limit, SpendLogDeliverySeed
 from setup.wire import WireRecord
 
 NO_RSS: Final = RssCapture(readings=(), failures=())
@@ -324,3 +325,40 @@ def test_breakdown_names_the_slices_behind_each_metric_and_skips_plain_gauges() 
     assert properties["perf_unexpected_status_count_breakdown"] == (
         '[{"label": "chat_completions status 500", "value": 1.0, "share": 1.0}]'
     )
+
+
+def test_accounting_delivery_metrics_report_deltas_and_breach_limits() -> None:
+    healthy: Final = Observation(
+        records=(served(0, 1.2), served(1, 1.3)),
+        mock_requests=(),
+        guardrail_calls=(),
+        rss_before=NO_RSS,
+        rss_after=NO_RSS,
+        wall_seconds=120.0,
+        db_before=DbCounters(commits=10, statements=(_key_lookup(calls=10),)),
+        db_after=DbCounters(commits=20, statements=(_key_lookup(calls=20),)),
+        accounting_before=AccountingDeliverySnapshot(pending=200_050, parked=0, oldest_pending_seconds=60.0),
+        accounting_after=AccountingDeliverySnapshot(pending=180_000, parked=0, oldest_pending_seconds=180.0),
+    )
+    rows, exceeded = evaluate(SPEND_LOGS_BACKLOG_CASE, healthy)
+    properties: Final = dict(junit_properties(rows))
+    assert exceeded == []
+    assert properties["perf_accounting_pending_delta"] == -20_050.0
+    assert properties["perf_accounting_parked_delta"] == 0.0
+    assert properties["perf_accounting_oldest_pending_seconds"] == 180.0
+
+    regressed: Final = replace(
+        healthy,
+        accounting_after=AccountingDeliverySnapshot(pending=200_900, parked=3, oldest_pending_seconds=240.0),
+    )
+    _, regressed_exceeded = evaluate(SPEND_LOGS_BACKLOG_CASE, regressed)
+    assert any("accounting_pending_delta" in message for message in regressed_exceeded)
+    assert any("accounting_parked_delta" in message for message in regressed_exceeded)
+
+
+def test_spend_log_delivery_seed_validation_rejects_empty_or_negative_counts() -> None:
+    SPEND_LOGS_BACKLOG_CASE.validate()
+    with pytest.raises(AssertionError, match="at least one row"):
+        replace(SPEND_LOGS_BACKLOG_CASE, spend_log_delivery_seed=SpendLogDeliverySeed(pending_fresh=0)).validate()
+    with pytest.raises(AssertionError, match="non-negative"):
+        replace(SPEND_LOGS_BACKLOG_CASE, spend_log_delivery_seed=SpendLogDeliverySeed(pending_fresh=-1)).validate()

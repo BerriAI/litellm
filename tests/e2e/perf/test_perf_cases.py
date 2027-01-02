@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Mapping
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from typing import Final
 
@@ -18,7 +19,13 @@ from lifecycle import ResourceManager
 from memory_readings import read_rss_everywhere
 from models import SpendLogsParams
 from proxy_client import ProxyClient
-from setup.datastore import read_db_counters, read_redis_counters, redis_monitor
+from setup.datastore import (
+    read_accounting_delivery_snapshot,
+    read_db_counters,
+    read_redis_counters,
+    redis_monitor,
+    seeded_spend_log_deliveries,
+)
 from setup.event_loop import (
     LOG_FILE_ENV,
     OPT_IN_ENV,
@@ -110,23 +117,28 @@ def test_perf_case(
     setup: Final = build_setup(case, proxy=proxy, idp=idp, resources=resources)
     _ = run_plan(case, _warmup_plan(case, plan), setup)
     _arm_mocks(mock_urls, case.mock_latency)
-    rss_before: Final = read_rss_everywhere(proxy)
-    telemetry_before: Final = read_gateway_telemetry(proxy)
-    db_before: Final = read_db_counters()
-    redis_before: Final = read_redis_counters()
-    run_started: Final = time.monotonic()
-    traffic_started_at: Final = datetime.now(tz=UTC)
-    with (
-        gateway_cpu_sampler() as cpu,
-        redis_monitor() as monitor,
-        telemetry_sampler(proxy) as telemetry,
-    ):
-        outcome: Final = run_plan(case, plan, setup)
-    run_finished: Final = time.monotonic()
-    db_after: Final = read_db_counters()
-    redis_after: Final = read_redis_counters()
-    rss_after: Final = read_rss_everywhere(proxy)
-    telemetry_after: Final = read_gateway_telemetry(proxy)
+    with ExitStack() as stack:
+        if case.spend_log_delivery_seed is not None:
+            _ = stack.enter_context(seeded_spend_log_deliveries(case.spend_log_delivery_seed))
+        rss_before: Final = read_rss_everywhere(proxy)
+        telemetry_before: Final = read_gateway_telemetry(proxy)
+        accounting_before: Final = read_accounting_delivery_snapshot()
+        db_before: Final = read_db_counters()
+        redis_before: Final = read_redis_counters()
+        run_started: Final = time.monotonic()
+        traffic_started_at: Final = datetime.now(tz=UTC)
+        with (
+            gateway_cpu_sampler() as cpu,
+            redis_monitor() as monitor,
+            telemetry_sampler(proxy) as telemetry,
+        ):
+            outcome: Final = run_plan(case, plan, setup)
+        run_finished: Final = time.monotonic()
+        db_after: Final = read_db_counters()
+        accounting_after: Final = read_accounting_delivery_snapshot()
+        redis_after: Final = read_redis_counters()
+        rss_after: Final = read_rss_everywhere(proxy)
+        telemetry_after: Final = read_gateway_telemetry(proxy)
     rss_read: Final = time.monotonic()
     assert outcome.records, f"locust wrote no records (exit {outcome.locust_exit}):\n{outcome.locust_output}"
     served_call_ids: Final = tuple(
@@ -159,6 +171,8 @@ def test_perf_case(
         ramp=case.traffic.ramp,
         cpu_series=cpu.series,
         telemetry_series=telemetry.series,
+        accounting_before=accounting_before,
+        accounting_after=accounting_after,
     )
     rows, exceeded_limits = evaluate(case, observation)
     stall_rows: Final = _event_loop_rows(case, traffic_started_at) if case.event_loop is not None else ()
