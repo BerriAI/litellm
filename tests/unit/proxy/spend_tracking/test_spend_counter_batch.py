@@ -293,8 +293,13 @@ async def test_get_current_spend_inside_the_scope_costs_one_mget_for_all_admissi
         user_spend = await ps.get_current_spend(counter_key="spend:user:user", fallback_spend=7.0)
 
     assert (key_spend, team_spend, org_spend, user_spend) == (3.0, 4.0, 5.0, 7.0)
-    assert [c for c in spend.commands if c.startswith("GET ")] == [], "the cold reseed reuses the MGET miss"
+    assert [c for c in spend.commands if c.startswith("GET spend:") and ":committed:" not in c] == [], (
+        "the cold reseed reuses the MGET miss"
+    )
     assert [c for c in spend.commands if c.startswith("MGET ")] == [f"MGET {' '.join(sorted(TOKEN_KEYS))}"]
+    assert [c for c in spend.commands if c.startswith("GET spend:committed:")] == ["GET spend:committed:user:user"], (
+        "with no DB to reseed from, only the cold user counter reads its twin"
+    )
 
 
 @pytest.mark.asyncio

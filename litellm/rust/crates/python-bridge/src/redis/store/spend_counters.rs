@@ -209,6 +209,36 @@ impl PySpendCounters {
         })
     }
 
+    /// `(counter, the spend the reset left or None)` pairs.
+    fn delete_after_reset<'py>(
+        &self,
+        py: Python<'py>,
+        resets: Vec<(PyData<SpendCounter>, Option<PyNumber>)>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let store = self.0.clone();
+        let resets: Vec<(SpendCounter, Option<Number>)> = resets
+            .into_iter()
+            .map(|(counter, left)| (counter.0, left.map(|left| left.0)))
+            .collect();
+        redis_async(py, "async_delete_cache", kind_error, async move {
+            store.delete_after_reset(&resets).await
+        })
+    }
+
+    fn committed_spend<'py>(
+        &self,
+        py: Python<'py>,
+        counter: PyData<SpendCounter>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let store = self.0.clone();
+        redis_async(py, "async_get_cache", kind_error, async move {
+            store
+                .committed_spend(&counter.0)
+                .await
+                .map(|committed| committed.map(PyNumber))
+        })
+    }
+
     fn refresh_ttl<'py>(
         &self,
         py: Python<'py>,

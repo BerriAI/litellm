@@ -1208,23 +1208,31 @@ async def _run_legacy_update_organization(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("body", "twin_after"),
+    ("body", "counter_after", "twin_after", "late_twin_seed_after"),
     [
-        ({"organization_id": "org-1", "spend": 0.0}, None),
-        ({"organization_id": "org-1", "organization_alias": "renamed"}, 7.0),
+        ({"organization_id": "org-1", "spend": 0.0}, 0.0, None, 0.0),
+        ({"organization_id": "org-1", "organization_alias": "renamed"}, 20.0, 7.0, 20.0),
     ],
 )
-async def test_legacy_update_drops_the_committed_org_spend_only_when_it_writes_the_stored_spend(
-    monkeypatch, body, twin_after
+async def test_legacy_update_resets_the_org_counter_and_drops_its_committed_spend_only_when_it_writes_the_stored_spend(
+    monkeypatch, body, counter_after, twin_after, late_twin_seed_after
 ):
     from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
-    spend: Final = FakeSpendCounters(redis=None, memory={"spend:committed:org:org-1": 7.0})
+    spend: Final = FakeSpendCounters(
+        redis={"spend:org:org-1": 20.0},
+        memory={"spend:org:org-1": 20.0, "spend:committed:org:org-1": 7.0},
+    )
     monkeypatch.setattr("litellm.proxy.proxy_server.spend_counter_store", spend.store())
 
     await _run_legacy_update_organization(monkeypatch, body=body, existing_budget_id="budget-1")
+    late_repair: Final = await spend.store().set_max("spend:org:org-1", 20.0)
+    twin_before_seed: Final = spend.memory.get("spend:committed:org:org-1")
+    late_twin_seed: Final = await spend.store().seed("spend:committed:org:org-1", 20.0, increment_if_lost=False)
 
-    assert spend.memory.get("spend:committed:org:org-1") == twin_after
+    assert late_repair == counter_after
+    assert twin_before_seed == twin_after
+    assert late_twin_seed == late_twin_seed_after
 
 
 @pytest.mark.asyncio
@@ -1591,7 +1599,7 @@ def test_organization_routes_reach_their_handler_with_enterprise_license(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_delete_organization_evicts_the_cache_of_the_keys_it_deletes(
+async def test_delete_organization_evicts_the_cache_and_spend_counters_of_the_keys_it_deletes(
     monkeypatch, rust_auth_stores: RustAuthStores
 ):
     """/organization/delete bulk-deletes the org's keys without going through /key/delete, so the
@@ -1603,7 +1611,14 @@ async def test_delete_organization_evicts_the_cache_of_the_keys_it_deletes(
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.management_endpoints.organization_endpoints import delete_organization
     from litellm.redis.stores.auth_cache import AuthObject
+    from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
+    kept_counters: Final = {"spend:key:hashed-other-key": 1.0, "spend:committed:key:hashed-other-key": 1.0}
+    spend: Final = FakeSpendCounters(
+        redis=None,
+        memory={"spend:key:hashed-org-key": 4.0, "spend:committed:key:hashed-org-key": 4.0, **kept_counters},
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.spend_counter_store", spend.store())
     doomed_cache_keys: Final = (
         AuthObject.virtual_key("hashed-org-key"),
         AuthObject.jwt_key_mapping("sub", "svc-account", None),
@@ -1658,10 +1673,12 @@ async def test_delete_organization_evicts_the_cache_of_the_keys_it_deletes(
     assert all(cache.get_cache(key=cache_key) is None for cache_key in doomed_cache_keys)
     assert all(cache.get_cache(key=cache_key) == {"retained": True} for cache_key in kept_cache_keys)
     assert jwt_table.rows == (kept_row,)
+    assert spend.memory == kept_counters
 
 
 @pytest.mark.asyncio
-async def test_delete_organization_drops_the_committed_spend_of_the_org_and_its_teams(monkeypatch):
+async def test_delete_organization_drops_the_spend_counters_of_the_org_and_its_teams(monkeypatch):
+    """An org or team recreated under a deleted one's id must start from its own row, not the old counters."""
     from litellm.proxy._types import DeleteOrganizationRequest, LitellmUserRoles, UserAPIKeyAuth
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.management_endpoints.organization_endpoints import delete_organization
@@ -1670,8 +1687,11 @@ async def test_delete_organization_drops_the_committed_spend_of_the_org_and_its_
     spend: Final = FakeSpendCounters(
         redis=None,
         memory={
+            "spend:org:org-doomed": 7.0,
+            "spend:team:team-in-org": 5.0,
             "spend:committed:org:org-doomed": 7.0,
             "spend:committed:team:team-in-org": 5.0,
+            "spend:org:org-kept": 3.0,
             "spend:committed:org:org-kept": 3.0,
             "spend:committed:team:team-elsewhere": 2.0,
         },
@@ -1700,7 +1720,11 @@ async def test_delete_organization_drops_the_committed_spend_of_the_org_and_its_
         user_api_key_dict=UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
     )
 
-    assert spend.memory == {"spend:committed:org:org-kept": 3.0, "spend:committed:team:team-elsewhere": 2.0}
+    assert spend.memory == {
+        "spend:org:org-kept": 3.0,
+        "spend:committed:org:org-kept": 3.0,
+        "spend:committed:team:team-elsewhere": 2.0,
+    }
 
 
 @pytest.mark.asyncio

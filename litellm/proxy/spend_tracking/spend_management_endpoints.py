@@ -3856,7 +3856,7 @@ async def _reset_spend_counter_page(
         spend_counter_cache.in_memory_cache.delete_cache(floor)
     await broadcast_evictions(floors)
     _ = await asyncio.gather(*(_zero_spend_counter(counter) for counter in counters))
-    await drop_committed_spend(spend_counter_store, counters)
+    await drop_committed_spend(spend_counter_store, counters, spend_after_reset=0.0)
     await broadcast_evictions(counters)
     return entity_ids[-1] if len(rows) == _RESET_COUNTER_PAGE_SIZE else None
 

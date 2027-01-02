@@ -1232,9 +1232,8 @@ async def test_customer_window_repairs_stale_redis_and_rejects_from_durable_spen
     )
     hierarchy: Final = CustomerHierarchyAuth(customer_org_id="org", scopes=(scope,))
     counter: Final = customer_window_counters(scope.key, scope.entity_id, scope.budget_limits, now=NOW)[0]
-    backend: Final = FakeSpendCounters()
+    backend: Final = FakeSpendCounters(redis={counter.counter_key: 2.0}, memory={counter.counter_key: 2.0})
     store: Final = backend.store()
-    await store.set(counter.counter_key, 2.0)
     prisma: Final = MagicMock()
     prisma.db.litellm_budgetwindowspend.find_unique = AsyncMock(
         return_value=SimpleNamespace(window_start=counter.window_start, spend=12.0)

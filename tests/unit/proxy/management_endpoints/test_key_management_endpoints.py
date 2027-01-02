@@ -6375,6 +6375,45 @@ async def test_delete_verification_tokens_leaves_unowned_cache_entries_alone_on_
     assert fake.published == [(hashed_token, None, None), (resource.key, None, None)]
 
 
+@pytest.mark.asyncio
+async def test_delete_verification_tokens_drops_the_deleted_keys_spend_counters_so_a_recreated_key_starts_fresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
+
+    raw_key: Final = "sk-" + uuid4().hex
+    hashed_token: Final = hash_token(raw_key)
+    kept_token: Final = hash_token("sk-" + uuid4().hex)
+    spend: Final = FakeSpendCounters(
+        redis={
+            f"spend:key:{hashed_token}": 14.0,
+            f"spend:committed:key:{hashed_token}": 14.0,
+            f"spend:key:{kept_token}": 3.0,
+            f"spend:committed:key:{kept_token}": 3.0,
+        }
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.spend_counter_store", spend.store())
+    _ = _install_channel(monkeypatch, Worker(UserApiKeyCache()))
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _prisma_with_key_row(_owned_key_row(hashed_token)))
+
+    await delete_verification_tokens(
+        tokens=[raw_key, f"spend:key:{kept_token}"],
+        user_api_key_cache=UserApiKeyCache(),
+        user_api_key_dict=UserAPIKeyAuth(
+            user_id="user-123", api_key="sk-owner", user_role=LitellmUserRoles.INTERNAL_USER.value
+        ),
+    )
+    recreated_seed: Final = await spend.store().seed(f"spend:key:{hashed_token}", 0.0, increment_if_lost=False)
+
+    assert recreated_seed == 0.0
+    assert spend.redis == {
+        f"spend:key:{hashed_token}": 0.0,
+        f"spend:committed:key:{hashed_token}": 0.0,
+        f"spend:key:{kept_token}": 3.0,
+        f"spend:committed:key:{kept_token}": 3.0,
+    }
+
+
 _TEAMMATE: Final = UserAPIKeyAuth(
     user_id="teammate", api_key="teammate-key", user_role=LitellmUserRoles.INTERNAL_USER.value
 )
@@ -9599,8 +9638,12 @@ async def test_update_key_spend_updates_counter(monkeypatch):
         assert spend.memory == {f"spend:key:{hashed_key}": 0.0}
         assert spend.commands == [
             f"SET spend:key:{hashed_key} 0.0 60",
-            f"DEL spend:committed:key:{hashed_key}",
+            f"SET spend:committed:key:{hashed_key} 0.0 XX",
         ]
+        late_twin_seed = await spend.store().seed(
+            f"spend:committed:key:{hashed_key}", 100.0, increment_if_lost=False
+        )
+        assert late_twin_seed == 0.0
 
 
 @pytest.mark.asyncio

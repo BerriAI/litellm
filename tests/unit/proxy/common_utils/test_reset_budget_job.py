@@ -188,6 +188,8 @@ class MockTable:
         for field, condition in where.items():
             if isinstance(condition, dict) and "gt" in condition and field != "spend":
                 rows = [row for row in rows if getattr(row, field, "") > condition["gt"]]
+            if field == "spend" and isinstance(condition, dict) and "gt" in condition:
+                rows = [row for row in rows if not hasattr(row, "spend") or row.spend > condition["gt"]]
         for field, direction in (order or {}).items():
             rows.sort(key=lambda row: getattr(row, field, ""), reverse=direction == "desc")
         return rows[:take] if take is not None else rows
@@ -743,7 +745,9 @@ def test_a_key_default_tier_expiring_resets_only_the_unlinked_customers_that_spe
             "data": {"spend": 0},
         }
     ]
-    assert counter_cache.deleted() == {"spend:end_user:customer-spruce", "spend:committed:end_user:customer-spruce"}
+    assert counter_cache.deleted() == {"spend:end_user:customer-spruce"}
+    assert counter_cache.redis is not None
+    assert "spend:committed:end_user:customer-spruce" not in counter_cache.redis
 
 
 def test_a_key_default_tier_expiring_writes_nothing_when_no_unlinked_customer_spent_through_its_keys(
@@ -779,13 +783,8 @@ def test_a_failed_key_default_lookup_after_the_commit_still_invalidates_the_link
 
     assert mock_prisma_client.db.key_customer_lookups == 2
     assert [set(deleted) for deleted in counter_cache.deletes] == [
-        {
-            "spend:end_user:customer-linked",
-            "spend:committed:end_user:customer-linked",
-            "spend:end_user:customer-spruce",
-            "spend:committed:end_user:customer-spruce",
-        },
-        {"spend:end_user:customer-linked", "spend:committed:end_user:customer-linked"},
+        {"spend:end_user:customer-linked", "spend:end_user:customer-spruce"},
+        {"spend:end_user:customer-linked"},
     ]
 
 
@@ -2546,7 +2545,61 @@ def test_reset_budget_for_keys_invalidates_redis_counter(reset_budget_job, mock_
 
     asyncio.run(reset_budget_job.reset_budget_for_litellm_keys())
 
-    assert {"spend:key:sk-abc", "spend:committed:key:sk-abc"} <= counter_cache.deleted()
+    assert "spend:key:sk-abc" in counter_cache.deleted()
+    assert counter_cache.redis is not None
+    assert "spend:committed:key:sk-abc" not in counter_cache.redis
+
+
+def test_a_repair_carrying_the_spend_from_before_a_key_budget_reset_cannot_refill_its_counter(
+    reset_budget_job, mock_prisma_client, monkeypatch
+):
+    """A second worker read the key's $100 before the scheduled reset and repairs the counter after it."""
+    counter_cache = _make_counter_invalidation_job(monkeypatch)
+    assert counter_cache.redis is not None
+    counter_cache.redis["spend:key:sk-abc"] = 100.0
+    now = datetime.now(timezone.utc)
+    mock_prisma_client.data["key"] = [
+        type(
+            "Key",
+            (),
+            {"spend": 100.0, "budget_duration": "30d", "budget_reset_at": now, "id": "key-1", "token": "sk-abc"},
+        )
+    ]
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_keys())
+    store = counter_cache.store()
+    asyncio.run(store.set_max("spend:key:sk-abc", 100.0))
+
+    assert counter_cache.redis.get("spend:key:sk-abc", 0.0) == 0.0
+
+
+def test_a_seed_that_runs_while_a_key_budget_reset_drops_its_counters_cannot_bring_the_old_spend_back(
+    reset_budget_job, mock_prisma_client, monkeypatch
+):
+    """A second worker finds the key's counter missing while the scheduled reset is still dropping the counter and
+    its twin, and seeds it from the $100 row it read before the reset."""
+    counter_cache = _make_counter_invalidation_job(monkeypatch)
+    assert counter_cache.redis is not None
+    counter_cache.redis["spend:key:sk-abc"] = 100.0
+    counter_cache.redis["spend:committed:key:sk-abc"] = 100.0
+
+    def seed_from_the_row_read_before_the_reset(_: tuple[str, ...]) -> None:
+        counter_cache.seed("spend:key:sk-abc", 100.0, increment_if_lost=False)
+
+    counter_cache.on_delete = seed_from_the_row_read_before_the_reset
+    now = datetime.now(timezone.utc)
+    mock_prisma_client.data["key"] = [
+        type(
+            "Key",
+            (),
+            {"spend": 100.0, "budget_duration": "30d", "budget_reset_at": now, "id": "key-1", "token": "sk-abc"},
+        )
+    ]
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_keys())
+    next_read = asyncio.run(counter_cache.store().seed("spend:key:sk-abc", 0.0, increment_if_lost=False))
+
+    assert next_read == 0.0
 
 
 def _expired_key_row() -> object:
@@ -2863,6 +2916,36 @@ def test_budget_table_reset_invalidates_counters_and_management_cache(
     assert cache_keys <= deleted
 
 
+@pytest.mark.parametrize(
+    "table_attr, linked_row, counter_key",
+    [
+        ("litellm_verificationtoken", type("Key", (), {"token": "sk-pending", "spend": 0.0}), "spend:key:sk-pending"),
+        (
+            "litellm_organizationtable",
+            type("Org", (), {"organization_id": "org-pending", "spend": 0.0}),
+            "spend:org:org-pending",
+        ),
+    ],
+    ids=["key", "org"],
+)
+def test_budget_table_reset_reaches_a_linked_row_whose_charges_have_not_reached_its_stored_spend(
+    reset_budget_job, mock_prisma_client, monkeypatch, table_attr, linked_row, counter_key
+):
+    """A key or org that spent its budget right before the reset still stores 0 while its charges wait on the
+    batched DB write, with its counter and committed twin holding them, so the reset has to reach those too."""
+    counter_cache = _make_counter_invalidation_job(monkeypatch)
+    assert counter_cache.redis is not None
+    twin_key = counter_key.replace("spend:", "spend:committed:", 1)
+    counter_cache.redis.update({counter_key: 7.0, twin_key: 7.0})
+    mock_prisma_client.data["budget"] = [_budget_row(budget_id="budget-1")]
+    getattr(mock_prisma_client.db, table_attr).set_find_many_results([linked_row])
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert counter_key in counter_cache.deleted()
+    assert counter_cache.redis[twin_key] == 0.0
+
+
 def test_budget_table_reset_invalidates_every_tag_not_just_the_first(reset_budget_job, mock_prisma_client, monkeypatch):
     """When several tags share the expiring tier, all of them are evicted."""
     counter_cache = _make_counter_invalidation_job(monkeypatch)
@@ -2940,9 +3023,9 @@ def test_enduser_invalidation_is_paged_and_batched(reset_budget_job, mock_prisma
     assert counter_cache.user_api_key_cache.async_delete_cache_keys.await_count == 6
 
     invalidated: Final = counter_cache.deleted()
-    assert invalidated == {f"spend:end_user:cust-{i:06d}" for i in range(population)} | {
-        f"spend:committed:end_user:cust-{i:06d}" for i in range(population)
-    }
+    assert invalidated == {f"spend:end_user:cust-{i:06d}" for i in range(population)}
+    assert counter_cache.redis is not None
+    assert not any(key.startswith("spend:committed:") for key in counter_cache.redis)
     evicted: Final = {
         key for call in counter_cache.user_api_key_cache.async_delete_cache_keys.await_args_list for key in call.args[0]
     }
@@ -5412,7 +5495,7 @@ def test_reset_deletes_spend_counter_instead_of_seeding(reset_budget_job, mock_p
 
     assert "spend:user:carol" in counter_cache.deleted()
     assert counter_cache.memory == {}
-    assert [command for command in counter_cache.commands if command.startswith("SET ")] == []
+    assert [command for command in counter_cache.commands if command.startswith("SET spend:user:")] == []
 
 
 @pytest.mark.asyncio

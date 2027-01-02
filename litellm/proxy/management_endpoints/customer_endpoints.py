@@ -883,7 +883,7 @@ async def delete_end_user(
             for counter_key in counter_keys:
                 await invalidate_spend_counter(counter_key=counter_key)
                 await set_spend_counter_with_floor_and_broadcast(counter_key=counter_key, value=0.0)
-            await drop_committed_spend(spend_counter_store, counter_keys)
+            await drop_committed_spend(spend_counter_store, counter_keys, spend_after_reset=0.0)
 
             return DeleteCustomersResponse(
                 deleted_customers=response,

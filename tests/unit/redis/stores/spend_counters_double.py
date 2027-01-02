@@ -45,6 +45,13 @@ def _native_store_takes_twin(twin: str) -> bool:
     return scope in _TWIN_SCOPES and not (scope in _WINDOWED_SCOPES and separator and window)
 
 
+def _committed_twin(counter: str) -> str | None:
+    twin: Final = counter.removeprefix("spend:")
+    if twin.startswith("committed:") or not _native_store_takes_twin(twin):
+        return None
+    return f"spend:committed:{twin}"
+
+
 def _check(counter: str) -> None:
     if not counter.startswith("spend:"):
         raise ValueError(f"{counter!r} is not a spend counter")
@@ -70,7 +77,9 @@ class DeclaredRead:
 class FakeSpendCounters:
     """``redis`` is None for a worker without Redis, and ``redis_default`` answers reads of a key it lacks. ``fail``
     makes every Redis call fail with ``failure``, ``fail_pipelines`` only the increment pipelines and ``failing`` only
-    the named writes ("set", "set_max", "delete")."""
+    the named writes ("set", "set_max", "delete"). A reset (``set``, ``delete_after_reset``) fences its counters at the
+    spend it left, which caps ``set_max`` and ``seed`` (or holds ``set_max`` off when that spend is unknown) until
+    ``lift_fences``, as the native store's fence does until it expires."""
 
     redis: dict[str, object] | None = field(default_factory=dict)
     memory: dict[str, float] = field(default_factory=dict)
@@ -82,6 +91,7 @@ class FakeSpendCounters:
     redis_default: float | None = None
     redis_ttl: float = 60
     committed_ttl: float | None = None
+    fenced: dict[str, float | None] = field(default_factory=dict)
     batch_reads: bool = True
     read_hook: Callable[[str], Awaitable[None]] | None = None
     on_delete: Callable[[tuple[str, ...]], None] | None = None
@@ -102,6 +112,9 @@ class FakeSpendCounters:
 
     def set_committed_ttl(self, ttl_seconds: float, /) -> None:
         self.committed_ttl = ttl_seconds
+
+    def lift_fences(self) -> None:
+        self.fenced.clear()
 
     def attach(self, client: RedisClient, /) -> bool:
         if self.redis is not None:
@@ -177,17 +190,26 @@ class FakeSpendCounters:
 
     def set_max(self, counter: str, spend: float) -> asyncio.Future[float | None]:
         _check(counter)
-        if self.memory.get(counter) is None or self.memory[counter] < spend:
-            self.memory[counter] = spend
+        if self.redis is None or self.fail or "set_max" in self.failing:
+            if self.memory.get(counter) is None or self.memory[counter] < spend:
+                self.memory[counter] = spend
         if self.redis is None:
             return _done(None)
         if self.fail or "set_max" in self.failing:
             return _failed(unavailable(self.failure))
         self.commands.append(f"SETMAX {counter} {spend}")
         current: Final = self.redis.get(counter)
-        if current is None or current < spend:
-            self.redis[counter] = spend
-        return _done(float(self.redis[counter]))
+        cap: Final = self.fenced.get(counter, spend)
+        if counter not in self.fenced or cap is not None:
+            capped: Final = spend if cap is None else min(spend, cap)
+            if current is None or current < capped:
+                self.redis[counter] = capped
+        stored: Final = self.redis.get(counter)
+        if stored is None:
+            self.memory.pop(counter, None)
+            return _done(None)
+        self.memory[counter] = float(stored)
+        return _done(float(stored))
 
     def seed(self, counter: str, spend: float, *, increment_if_lost: bool) -> asyncio.Future[float]:
         _check(counter)
@@ -199,7 +221,11 @@ class FakeSpendCounters:
         if self.fail:
             return _failed(unavailable(self.failure))
         self.commands.append(f"SETNX {counter} {spend}")
-        current: Final = self.redis.setdefault(counter, spend)
+        cap: Final = self.fenced.get(counter)
+        row: Final = spend if cap is None else min(spend, cap)
+        twin: Final = _committed_twin(counter)
+        committed: Final = None if twin is None else self.redis.get(twin)
+        current: Final = self.redis.setdefault(counter, row if committed is None else max(row, float(committed)))
         self.memory[counter] = float(current)
         return _done(float(current))
 
@@ -211,6 +237,7 @@ class FakeSpendCounters:
         if self.fail or "set" in self.failing:
             return _failed(unavailable(self.failure))
         self.commands.append(f"SET {counter} {spend} {ttl_seconds}")
+        self.fenced[counter] = spend
         self.redis[counter] = spend
         return _done(None)
 
@@ -233,6 +260,33 @@ class FakeSpendCounters:
         for counter in counters:
             self.redis.pop(counter, None)
         return _done(None)
+
+    def committed_spend(self, counter: str) -> asyncio.Future[float | None]:
+        _check(counter)
+        twin: Final = _committed_twin(counter)
+        if twin is None or self.redis is None:
+            return _done(None)
+        if self.fail:
+            return _failed(unavailable(self.failure))
+        self.commands.append(f"GET {twin}")
+        pending: Final = self.redis.get(twin)
+        return _done(None if pending is None else float(pending))
+
+    def delete_after_reset(self, resets: Sequence[tuple[str, float | None]]) -> asyncio.Future[None]:
+        if self.redis is not None and not self.fail and "delete" not in self.failing:
+            self.fenced.update(resets)
+        if self.redis is None or self.fail or "delete" in self.failing:
+            return self.delete(tuple(counter for counter, _ in resets))
+        twins: Final = {
+            counter: left for counter, left in resets if counter.startswith("spend:committed:") and left is not None
+        }
+        for counter, left in twins.items():
+            _check(counter)
+            self.memory.pop(counter, None)
+            self.commands.append(f"SET {counter} {left} XX")
+        self.redis.update({counter: left for counter, left in twins.items() if counter in self.redis})
+        dropped: Final = tuple(counter for counter, _ in resets if counter not in twins)
+        return self.delete(dropped) if dropped else _done(None)
 
     def refresh_ttl(self, counter: str) -> asyncio.Future[bool]:
         _check(counter)

@@ -3,8 +3,9 @@
 //! The counter is read from Redis first, since every pod charges it there, and from this process's
 //! memory only when Redis cannot answer, as memory holds only this pod's charges. A clean Redis miss
 //! is a cold counter, seeded once from its row under the counter's seed lock (`SET NX`, so one pod
-//! wins). For a cold counter with no row, a read answers the spend the caller's plan read and
-//! writes nothing, as `get_current_spend` does.
+//! wins), and no lower than its committed twin, whose charges can still be waiting on a batched DB
+//! write. For a cold counter with no row, a read answers the larger of the spend the caller's plan
+//! read and its twin, and writes nothing, as `get_current_spend` does.
 //!
 //! A counter Redis reloaded from an older snapshot reads below the spend its caller already knows
 //! of, so a read under the budget that is below that spend is held to its row's spend as a floor,
@@ -67,7 +68,10 @@ impl SpendReader {
             None => match self.seed(counter).await {
                 Seed::Warm(current) => current,
                 Seed::FromRow { spend, seeded } => seeded.map_or(spend, Number::as_f64),
-                Seed::NoRow => fallback_spend,
+                Seed::NoRow => self
+                    .committed_spend(counter)
+                    .await
+                    .map_or(fallback_spend, |committed| committed.max(fallback_spend)),
             },
         };
         if max_budget.is_none_or(|max_budget| current >= max_budget) || fallback_spend <= current {
@@ -86,6 +90,11 @@ impl SpendReader {
     async fn read_cached_spend(&self, counter: &SpendCounter) -> Option<f64> {
         let read = self.store.read(counter).await.ok()?;
         read.value().map(Number::as_f64)
+    }
+
+    async fn committed_spend(&self, counter: &SpendCounter) -> Option<f64> {
+        let committed = self.store.committed_spend(counter).await.ok()?;
+        committed.map(Number::as_f64)
     }
 
     /// `SpendCounterReseed.coalesced`: seeds a cold counter from its row under the counter's seed
@@ -259,9 +268,11 @@ mod tests {
             .map(Number::as_f64)
     }
 
+    /// A counter another pod already holds `spend` in, written the way a pod seeds one, so no
+    /// spend reset's fence comes with it.
     async fn held(store: &SpendCounters, counter: &SpendCounter, spend: f64) {
         store
-            .set(counter, Number::Float(spend), None)
+            .seed(counter, Number::Float(spend), LostSeed::ReturnSeed)
             .await
             .unwrap();
     }
@@ -320,6 +331,28 @@ mod tests {
             ),
             (fallback_spend, None, None)
         );
+    }
+
+    /// An end user's counter, or one whose row could not be read, expired while its charges still
+    /// wait on a batched DB write: the read answers its committed twin, and still writes nothing.
+    #[rstest]
+    #[case::an_end_user(end_user(), Some(1.0))]
+    #[case::a_team_whose_row_could_not_be_read(team(), None)]
+    #[tokio::test]
+    async fn a_cold_counter_without_a_row_answers_no_lower_than_its_committed_twin(
+        #[future] server: RedisServer,
+        #[case] counter: SpendCounter,
+        #[case] row: Option<f64>,
+    ) {
+        let server = server.await;
+        let store = store(&server);
+        let twin = SpendCounter::Committed(Box::new(counter.clone()));
+        held(&store, &twin, 9.0).await;
+        let reader = SpendReader::new(store.clone(), Rows::holding(&counter, row));
+
+        let read = reader.current(&counter, 1.0, Some(5.0)).await;
+
+        assert_eq!((read, in_redis(&server, &counter).await), (9.0, None));
     }
 
     #[rstest]

@@ -16,6 +16,7 @@ from litellm.integrations.prometheus import PrometheusLogger
 from litellm.proxy.spend_tracking.committed_spend import (
     bind_committed_admission_counters,
     drop_committed_spend,
+    drop_deleted_spend,
     read_admission_committed_spend,
     read_committed_budget_spend,
     seed_committed_spend,
@@ -244,31 +245,73 @@ async def test_admission_read_without_redis_reads_the_in_memory_twin():
     assert committed.key == 1.5
 
 
-def test_no_committed_counter_is_bound_without_a_prometheus_logger():
+@pytest.mark.parametrize(
+    ("redis_counters", "prometheus", "bound_twins"),
+    [
+        (False, False, frozenset()),
+        (True, False, frozenset({"spend:committed:key:hashed"})),
+        (False, True, frozenset({"spend:committed:key:hashed"})),
+    ],
+    ids=["neither", "redis_holds_the_counters", "prometheus_logger"],
+)
+def test_committed_counters_are_bound_while_redis_holds_the_counters_or_a_prometheus_logger_is_registered(
+    monkeypatch: pytest.MonkeyPatch, redis_counters: bool, prometheus: bool, bound_twins: frozenset[str]
+):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(
+        proxy_server, "spend_counter_store", FakeSpendCounters(redis={} if redis_counters else None).store()
+    )
+    monkeypatch.setattr(litellm, "callbacks", [MagicMock(spec=PrometheusLogger)] if prometheus else [])
+
     with spend_counter_batch_scope(FakeSpendCounters(redis={}).store()):
         bind_committed_admission_counters(UserAPIKeyAuth(token="hashed"), end_user_id=None)
         batch: Final = active_spend_counter_batch()
         assert batch is not None
         bound: Final = batch.counter_keys
 
-    assert bound == frozenset()
+    assert bound == bound_twins
 
 
 @pytest.mark.asyncio
-async def test_drop_removes_the_twin_and_leaves_the_enforcement_counter(has_redis: bool):
+async def test_drop_resets_the_twin_to_the_stored_spend_and_leaves_the_enforcement_counter(has_redis: bool):
+    """Redis keeps the twin at the spend the write left, so the charges that follow count from there; memory alone
+    just forgets it."""
     store: Final = _spend_counters(has_redis, {"spend:committed:org:o1": 5.0, "spend:org:o1": 5.0}).store()
     counter_keys: Final = EntitySpendCounterKeys(org="spend:org:o1")
 
-    await drop_committed_spend(store, ("spend:org:o1",))
+    await drop_committed_spend(store, ("spend:org:o1",), spend_after_reset=0.5)
 
-    assert (await read_committed_budget_spend(store, counter_keys)).org is None
+    assert (await read_committed_budget_spend(store, counter_keys)).org == (0.5 if has_redis else None)
     assert (await store.read("spend:org:o1"))[0] == 5.0
+
+
+@pytest.mark.asyncio
+async def test_a_twin_seed_that_read_the_row_before_the_drop_comes_down_to_the_spend_it_left():
+    store: Final = FakeSpendCounters(redis={"spend:committed:org:o1": 20.0}).store()
+
+    await drop_committed_spend(store, ("spend:org:o1",), spend_after_reset=2.0)
+    seeded: Final = await store.seed("spend:committed:org:o1", 20.0, increment_if_lost=False)
+
+    assert seeded == 2.0
+
+
+@pytest.mark.asyncio
+async def test_a_repair_landing_after_a_delete_cannot_refill_the_deleted_entitys_counter():
+    spend: Final = FakeSpendCounters(redis={"spend:team:t1": 7.0, "spend:committed:team:t1": 7.0})
+    store: Final = spend.store()
+
+    await drop_deleted_spend(store, ("spend:team:t1",))
+    late_repair: Final = await store.set_max("spend:team:t1", 7.0)
+
+    assert late_repair is None
+    assert spend.redis == {"spend:committed:team:t1": 0.0}
 
 
 @pytest.mark.asyncio
 async def test_a_failed_drop_never_fails_the_write_that_already_committed():
     spend: Final = FakeSpendCounters(redis={"spend:committed:org:o1": 5.0}, failing=frozenset({"delete"}))
 
-    await drop_committed_spend(spend.store(), ("spend:org:o1",))
+    await drop_committed_spend(spend.store(), ("spend:org:o1",), spend_after_reset=0.0)
 
     assert spend.deleted() == frozenset({"spend:committed:org:o1"})

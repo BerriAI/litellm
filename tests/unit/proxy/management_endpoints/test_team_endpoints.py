@@ -5838,8 +5838,8 @@ async def test_team_member_delete_cleans_verification_tokens(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("rust_auth_stores")
-async def test_team_member_delete_writes_deleted_audit_log_for_member_keys(
-    mock_db_client, mock_admin_auth
+async def test_team_member_delete_writes_deleted_audit_log_and_drops_spend_counters_for_member_keys(
+    mock_db_client, mock_admin_auth, monkeypatch
 ):
     from litellm.proxy._types import (
         LiteLLM_VerificationToken,
@@ -5847,7 +5847,13 @@ async def test_team_member_delete_writes_deleted_audit_log_for_member_keys(
         TeamMemberDeleteRequest,
     )
     from litellm.proxy.management_endpoints.team_endpoints import team_member_delete
+    from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
+    spend: Final = FakeSpendCounters(
+        redis=None,
+        memory={"spend:key:hashed-member-key": 2.0, "spend:committed:key:hashed-member-key": 2.0},
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.spend_counter_store", spend.store())
     test_team_id = "team-del-audit-123"
     test_user_id = "user-audit@example.com"
     member_key = LiteLLM_VerificationToken(token="hashed-member-key", team_id=test_team_id, user_id=test_user_id)
@@ -5920,6 +5926,7 @@ async def test_team_member_delete_writes_deleted_audit_log_for_member_keys(
     assert audit_row.object_id == member_key.token
     assert audit_row.changed_by
     assert json.loads(audit_row.before_value)["token"] == member_key.token
+    assert spend.memory == {}
 
 
 @pytest.mark.asyncio
@@ -10056,24 +10063,47 @@ async def test_delete_validated_team_rows_deletes_only_the_keys_its_rostered_mem
 
 
 @pytest.mark.asyncio
-async def test_delete_validated_team_rows_drops_the_committed_spend_of_the_teams_it_deleted(
+async def test_delete_validated_team_rows_drops_the_spend_counters_of_the_teams_and_member_keys_it_deleted(
     monkeypatch,
     disable_audit_logging_for_mocked_team,
 ):
     from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
+    kept: Final = {
+        "spend:team:team-kept": 3.0,
+        "spend:committed:team:team-kept": 3.0,
+        "spend:key:hashed-outsider": 1.0,
+        "spend:committed:key:hashed-outsider": 1.0,
+    }
     spend: Final = FakeSpendCounters(
-        redis=None, memory={"spend:committed:team:team-doomed": 7.0, "spend:committed:team:team-kept": 3.0}
+        redis=None,
+        memory={
+            "spend:team:team-doomed": 7.0,
+            "spend:committed:team:team-doomed": 7.0,
+            "spend:key:hashed-member": 2.0,
+            "spend:committed:key:hashed-member": 2.0,
+            **kept,
+        },
     )
     monkeypatch.setattr("litellm.proxy.proxy_server.spend_counter_store", spend.store())
-    team = LiteLLM_TeamTable(team_id="team-doomed", members_with_roles=[], metadata={}, model_max_budget={}, model_spend={})
+    team = LiteLLM_TeamTable(
+        team_id="team-doomed",
+        members_with_roles=[Member(user_id="member-1", role="user")],
+        metadata={},
+        model_max_budget={},
+        model_spend={},
+    )
+    team_keys: Final = tuple(
+        LiteLLM_VerificationToken(token=token, team_id="team-doomed", user_id=user_id)
+        for token, user_id in (("hashed-member", "member-1"), ("hashed-outsider", "admin-made"))
+    )
     mock_prisma_client = AsyncMock()
     mock_prisma_client.db.litellm_teammembership.delete_many = AsyncMock()
     mock_access_group_tx_cm = MagicMock()
     mock_access_group_tx_cm.__aenter__ = AsyncMock(return_value=AsyncMock())
     mock_access_group_tx_cm.__aexit__ = AsyncMock(return_value=False)
     mock_prisma_client.db.tx = MagicMock(return_value=mock_access_group_tx_cm)
-    _wire_team_delete_tx(mock_prisma_client, locked_teams=(team,), team_keys=())
+    _wire_team_delete_tx(mock_prisma_client, locked_teams=(team,), team_keys=team_keys)
     monkeypatch.setattr("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin")
 
     await delete_validated_team_rows(
@@ -10083,7 +10113,7 @@ async def test_delete_validated_team_rows_drops_the_committed_spend_of_the_teams
         litellm_changed_by=None,
     )
 
-    assert spend.memory == {"spend:committed:team:team-kept": 3.0}
+    assert spend.memory == kept
 
 
 @pytest.mark.asyncio

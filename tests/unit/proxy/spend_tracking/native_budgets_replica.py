@@ -49,7 +49,8 @@ def refused_redis_client() -> RedisClient:
     return client
 
 
-SET_MAX_SCRIPT_MARKER: Final = "tonumber(cur) < tonumber(ARGV[1])"
+SET_MAX_SCRIPT_MARKER: Final = "tonumber(cur) < tonumber(spend)"
+_FENCE_HOLDS_ALL: Final = "-"
 _INFO_SERVER_TEXT: Final = b"# Server\r\nredis_version:7.4.0\r\n"
 _INFO_SERVER_REPLY: Final = b"$%d\r\n%s\r\n" % (len(_INFO_SERVER_TEXT), _INFO_SERVER_TEXT)
 # The client's connection setup, which no test counts among the commands it sends
@@ -79,6 +80,7 @@ class RespRedis:
     expires_at: dict[str, float] = field(default_factory=dict)
     refresh_attempts: int = 0
     refresh_count: int = 0
+    text: dict[str, str] = field(default_factory=dict)
 
     def get(self, key: str) -> float | None:
         self._evict(key)
@@ -99,16 +101,25 @@ class RespRedis:
         return previous[:2] != ("INCRBYFLOAT", key)
 
     def _set(self, key: str, value: str, options: Sequence[str]) -> bytes:
-        if "NX" in (option.upper() for option in options) and key in self.values:
+        if "NX" in (option.upper() for option in options) and (key in self.values or key in self.text):
             return b"$-1\r\n"
-        self._store(key, float(value))
+        if value == _FENCE_HOLDS_ALL:
+            self.text[key] = value
+        else:
+            self._store(key, float(value))
         return b"+OK\r\n"
 
-    def _set_max(self, key: str, spend: str) -> bytes:
+    def _set_max(self, keys: Sequence[str], spend: str) -> bytes:
+        key: Final = keys[0]
         current: Final = self.values.get(key)
-        if current is None or current < float(spend):
-            self._store(key, float(spend))
-            return _bulk(float(spend))
+        fences: Final = keys[1:]
+        if any(self.text.get(fence) == _FENCE_HOLDS_ALL for fence in fences):
+            return _bulk(current)
+        caps: Final = tuple(self.values[fence] for fence in fences if fence in self.values)
+        target: Final = min((float(spend), *caps))
+        if current is None or current < target:
+            self._store(key, target)
+            return _bulk(target)
         return _bulk(current)
 
     def _refused_once(self, command: tuple[str, ...]) -> bool:
@@ -141,6 +152,9 @@ class RespRedis:
         if name.upper() in self.failing or self._refused_once(command):
             return b"-ERR refused by the test\r\n"
         match name.upper():
+            case "GET" if args[0] in self.text:
+                encoded: Final = self.text[args[0]].encode()
+                return b"$%d\r\n%s\r\n" % (len(encoded), encoded)
             case "GET":
                 return _bulk(self.values.get(args[0]))
             case "MGET":
@@ -152,13 +166,16 @@ class RespRedis:
                     del self.values[args[0]]
                 return _bulk(total)
             case "DEL":
+                for key in args:
+                    _ = self.text.pop(key, None)
                 return b":%d\r\n" % sum(self.values.pop(key, None) is not None for key in args)
             case "EXPIRE":
                 return self._expire(args[0])
             case "SET":
                 return self._set(args[0], args[1], args[2:])
             case "EVAL" if SET_MAX_SCRIPT_MARKER in args[0]:
-                return self._set_max(args[2], args[3])
+                key_count: Final = int(args[1])
+                return self._set_max(args[2 : 2 + key_count], args[2 + key_count])
             case "EVAL":
                 return b"-ERR script not emulated by the test\r\n"
             case _:

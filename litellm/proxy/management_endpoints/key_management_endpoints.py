@@ -233,7 +233,7 @@ from litellm.proxy.mcp_server.outbound_credentials.sso_assertion_store import (
 )
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.search_endpoints.search_tool_registry import rotate_search_tools_master_key
-from litellm.proxy.spend_tracking.committed_spend import committed_spend_key
+from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend, drop_deleted_key_spend
 from litellm.proxy.spend_tracking.spend_tracking_utils import (  # noqa: F401  # legacy module exports
     _is_master_key,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     is_master_key,
@@ -5051,7 +5051,7 @@ async def update_key_fn(
         )
 
         if data.spend is not None:
-            from litellm.proxy.proxy_server import invalidate_spend_counter, spend_counter_store
+            from litellm.proxy.proxy_server import spend_counter_store
 
             counter_key: Final = key_counter(hash_token_if_needed(key))
             try:
@@ -5063,7 +5063,7 @@ async def update_key_fn(
                     counter_key,
                     redis_err,
                 )
-            await invalidate_spend_counter(counter_key=committed_spend_key(counter_key))
+            await drop_committed_spend(spend_counter_store, (counter_key,), spend_after_reset=data.spend)
 
         asyncio.create_task(
             KeyManagementEventHooks.async_key_updated_hook(
@@ -6715,7 +6715,7 @@ async def delete_verification_tokens(
                 - List of keys being deleted, this contains information about the key_alias, token, and user_id being deleted,
                 this is passed down to the KeyManagementEventHooks to delete the keys from the secret manager and handle audit logs
     """
-    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, spend_counter_store
 
     failed_tokens: list[object] = []
     try:
@@ -6808,6 +6808,7 @@ async def delete_verification_tokens(
     await PrismaChatStore(prisma_client).delete_for_principals(
         key_hashes=tuple(token for key in authorized_keys if (token := key.token) is not None)
     )
+    await drop_deleted_key_spend(spend_counter_store, (key.token for key in authorized_keys if key.token is not None))
 
     # After credential invalidation, so a failure here can never keep a deleted key alive.
     for deleted_key in authorized_keys:
@@ -8017,10 +8018,10 @@ async def reset_key_spend_fn(
     try:
         from litellm.proxy.proxy_server import (
             hash_token,
-            invalidate_spend_counter,
             prisma_client,
             proxy_logging_obj,
             set_spend_counter_with_floor_and_broadcast,
+            spend_counter_store,
             user_api_key_cache,
         )
 
@@ -8073,7 +8074,7 @@ async def reset_key_spend_fn(
         # pre-reset value.
         _counter_key: Final = key_counter(hashed_api_key)
         await set_spend_counter_with_floor_and_broadcast(counter_key=_counter_key, value=reset_to)
-        await invalidate_spend_counter(counter_key=committed_spend_key(_counter_key))
+        await drop_committed_spend(spend_counter_store, (_counter_key,), spend_after_reset=reset_to)
         await _reset_key_budget_windows(
             prisma_client=prisma_client,
             hashed_api_key=hashed_api_key,

@@ -256,6 +256,7 @@ from litellm.router_strategy.auto_router.auto_router_tuning_baseline import (
     snapshot_tuning_baselines,
     tuning_limit_violation,
 )
+from litellm.rust_bridge._rust import RedisStoreError
 from litellm.rust_bridge.catalog import NATIVE_MESSAGES_TARGETS, Target
 from litellm.types.caching import EXACT_CACHE_SCOPE_PARAM, ExactCacheScope
 from litellm.types.utils import (
@@ -3818,7 +3819,17 @@ async def _read_spend_counter_estimate(counter_key: str, fallback_spend: float) 
         return db_spend, True
 
     # 4. Caller-supplied fallback (DB unavailable).
-    return fallback_spend, False
+    committed: Final = await _committed_spend_floor(counter_key)
+    return (fallback_spend if committed is None else max(fallback_spend, committed)), False
+
+
+async def _committed_spend_floor(counter_key: str) -> float | None:
+    """A counter with no row to reseed from (an end user, or a failed DB read) still has its charges-only twin,
+    which outlives the batched DB write the fallback spend is still missing."""
+    try:
+        return await spend_counter_store.committed_spend(counter_key)
+    except RedisStoreError:
+        return None
 
 
 async def increment_spend_counters(
@@ -4215,6 +4226,13 @@ async def invalidate_spend_counter(counter_key: str) -> None:
 
 
 _invalidate_spend_counter: Final = invalidate_spend_counter
+
+
+@with_service_target(SPEND_COUNTERS_TARGET)
+async def drop_spend_counter_after_reset(counter_key: str, spend_after_reset: float) -> None:
+    forget_spend_counter(counter_key)
+    with contextlib.suppress(Exception):
+        await spend_counter_store.delete_after_reset(((counter_key, spend_after_reset),))
 
 
 @with_service_target(SPEND_COUNTERS_TARGET)

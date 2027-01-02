@@ -21,8 +21,8 @@ const HOST_MODULE: &str = "litellm.rust_bridge.host.cache_invalidation";
 
 /// The auth cache invalidation channel: publishes in the background, and while started applies
 /// every message to the Rust auth cache and spend counters, then hands it to the host for the
-/// caches still in Python (`python_caches`, held opaquely). The subscription ends at `stop` or when
-/// this is dropped.
+/// caches still in Python (`python_caches`, held opaquely). The spend counters broadcast every
+/// reset Redis refuses on it. The subscription ends at `stop` or when this is dropped.
 #[pyclass(frozen, name = "RustCacheInvalidation")]
 pub(crate) struct RustCacheInvalidation {
     channel: CacheInvalidation,
@@ -45,12 +45,16 @@ impl RustCacheInvalidation {
         spend_counters: PyRef<'_, PySpendCounters>,
         python_caches: Py<PyAny>,
     ) -> PyResult<Self> {
+        let channel = CacheInvalidation::new(
+            client.client.clone(),
+            namespace,
+            litellm_host_python::runtime_handle()?,
+        );
+        spend_counters
+            .0
+            .broadcast_refused_resets_on(channel.clone());
         Ok(Self {
-            channel: CacheInvalidation::new(
-                client.client.clone(),
-                namespace,
-                litellm_host_python::runtime_handle()?,
-            ),
+            channel,
             auth_cache: auth_cache.0.clone(),
             spend_counters: spend_counters.0.clone(),
             apply_python: Arc::new(py.import(HOST_MODULE)?.getattr("apply")?.unbind()),

@@ -650,9 +650,16 @@ async def test_added_members_link_the_team_member_budget_when_the_team_names_one
 
 
 @pytest.mark.asyncio
-async def test_removed_members_lose_their_team_keys_and_every_cache_entry_for_them(
-    rust_auth_stores: RustAuthStores,
+async def test_removed_members_lose_their_team_keys_and_every_cache_entry_and_spend_counter_for_them(
+    rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch
 ):
+    from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
+
+    kept_counters: Final = {"spend:key:k-alice": 1.0, "spend:committed:key:k-alice": 1.0}
+    spend: Final = FakeSpendCounters(
+        redis=None, memory={"spend:key:k-bob": 2.0, "spend:committed:key:k-bob": 2.0, **kept_counters}
+    )
+    monkeypatch.setattr(proxy_server, "spend_counter_store", spend.store())
     prisma = _FakePrisma(
         users=[_user("alice", TEAM), _user("bob", TEAM, "t2")],
         teams=[_team(_member("alice"), _member("bob"))],
@@ -685,6 +692,7 @@ async def test_removed_members_lose_their_team_keys_and_every_cache_entry_for_th
         cache.get_cache(AuthObject.user("bob")),
     ) == (None, None, None)
     assert cache.get_cache(AuthObject.virtual_key("k-alice")) is not None
+    assert spend.memory == kept_counters
 
 
 def _install_channel(monkeypatch: pytest.MonkeyPatch, handle: FakeChannel) -> None:

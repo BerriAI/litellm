@@ -110,6 +110,7 @@ from litellm.repositories.unit_of_work import (
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
+from litellm.rust_bridge._rust import RedisStoreError
 from litellm.types.services import ServiceTypes
 
 if TYPE_CHECKING:
@@ -194,6 +195,7 @@ class _RowReset(Generic[_RowT]):
 
 
 _LINKED_KEYS_WHERE: Final[Mapping[str, object]] = MappingProxyType({"budget_duration": None, "spend": {"gt": 0}})
+_LINKED_KEY_COUNTERS_WHERE: Final[Mapping[str, object]] = MappingProxyType({"budget_duration": None})
 _SPENT_ROWS_WHERE: Final[Mapping[str, object]] = MappingProxyType({"spend": {"gt": 0}})
 
 
@@ -343,6 +345,11 @@ def _project_counter_key(row: _ProjectRow) -> str:
 
 def _project_cache_keys(row: _ProjectRow) -> tuple[str, ...]:
     return (AuthObject.project(row.project_id).key,)
+
+
+def _enduser_spend_after_reset() -> float | None:
+    """An end user's reset zeroes its spend, unless rollover carries part of it, which the page does not track."""
+    return None if _rollover_enabled() else 0.0
 
 
 def _enduser_counter_key(row: _EndUserRow) -> str:
@@ -623,7 +630,7 @@ class _BudgetCascadeFailed:
 
 _EMPTY_CASCADE: Final = _BudgetCascade()
 
-_InvalidatedCache = Literal["spend counter", "user_api_key_cache"]
+_InvalidatedCache = Literal["user_api_key_cache"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -945,22 +952,37 @@ class ResetBudgetJob:
 
     @staticmethod
     @with_service_target(SPEND_COUNTERS_TARGET)
-    async def _invalidate_spend_counter(counter_key: str) -> None:
+    async def _invalidate_spend_counter(counter_key: str, spend_after_reset: float) -> None:
         """Drop a spend counter so the next read reseeds from the committed DB
         row, the only value that includes increments that raced the reset.
+        ``spend_after_reset`` caps a repair or reseed that read the row before
+        the reset, so it cannot bring the pre-reset spend back. The twin goes
+        first, since a counter reseeded between the two drops would take its
+        pre-reset spend.
 
         Call AFTER the DB write commits. Clearing Redis before the DB
         commit opens a window where get_current_spend reads 0 from Redis
         while the DB still holds the pre-reset value, allowing bypass.
         """
+        await ResetBudgetJob._drop_after_reset(
+            tuple((twin, spend_after_reset) for twin in committed_spend_keys((counter_key,)))
+        )
+        await ResetBudgetJob._drop_after_reset(((counter_key, spend_after_reset),))
+
+    @staticmethod
+    @with_service_target(SPEND_COUNTERS_TARGET)
+    async def _drop_after_reset(resets: Sequence[tuple[str, float | None]]) -> None:
+        """One drop of the reset's counters or of their twins, so a failure of one still sends the other."""
+        if not resets:
+            return
         from litellm.proxy.proxy_server import spend_counter_store
 
         try:
-            await spend_counter_store.delete((counter_key, *committed_spend_keys((counter_key,))))
-        except Exception as e:
+            await spend_counter_store.delete_after_reset(resets)
+        except RedisStoreError as e:
             verbose_proxy_logger.warning(
-                "Failed to reset spend counter %s in Redis: %s. Budget may be over-enforced until counter expires.",
-                counter_key,
+                "Failed to reset %d spend counter entries in Redis: %s. Budgets may be over-enforced until they expire.",
+                len(resets),
                 e,
             )
 
@@ -997,12 +1019,27 @@ class ResetBudgetJob:
             )
 
     @staticmethod
-    async def _invalidate_caches(counter_keys: Sequence[str], cache_keys: Sequence[str]) -> None:
+    async def _invalidate_caches(counter_resets: Sequence[tuple[str, float | None]], cache_keys: Sequence[str]) -> None:
         """Batch twin of ``_invalidate_spend_counter`` and
         ``_invalidate_user_api_key_cache_entry``, after the commit like both:
-        one round trip per chunk where a tier's dependents are unbounded."""
-        await ResetBudgetJob._invalidate_cache("spend counter", counter_keys)
+        one round trip per chunk where a tier's dependents are unbounded. Each
+        counter comes with the spend its reset left, None when the page does
+        not know it."""
+        await ResetBudgetJob._drop_reset_spend_counters(counter_resets)
         await ResetBudgetJob._invalidate_cache("user_api_key_cache", cache_keys)
+
+    @staticmethod
+    async def _drop_reset_spend_counters(counter_resets: Sequence[tuple[str, float | None]]) -> None:
+        """The spend counter share of a batch, awaited separately so a failure
+        still leaves the management cache invalidated."""
+        twins: Final = tuple(
+            chain.from_iterable(
+                ((twin, spend_after_reset) for twin in committed_spend_keys((counter_key,)))
+                for counter_key, spend_after_reset in counter_resets
+            )
+        )
+        await ResetBudgetJob._drop_after_reset(twins)
+        await ResetBudgetJob._drop_after_reset(counter_resets)
 
     @staticmethod
     async def _invalidate_cache(cache: _InvalidatedCache, keys: Sequence[str]) -> None:
@@ -1011,11 +1048,9 @@ class ResetBudgetJob:
         if not keys:
             return
         try:
-            from litellm.proxy.proxy_server import spend_counter_store, user_api_key_cache
+            from litellm.proxy.proxy_server import user_api_key_cache
 
             match cache:
-                case "spend counter":
-                    await spend_counter_store.delete((*keys, *committed_spend_keys(keys)))
                 case "user_api_key_cache":
                     await user_api_key_cache.async_delete_cache_keys(keys)
                 case _:
@@ -1034,8 +1069,10 @@ class ResetBudgetJob:
         where: Mapping[str, object],
         log_subject: str,
     ) -> tuple[_RowT, ...]:
-        """Read the rows the cascade will zero, so their counters can be
-        invalidated once the transaction commits."""
+        """Read the rows whose counters the cascade resets once the transaction
+        commits. Keys and orgs are read whatever their stored spend, since one
+        whose charges still wait on the batched DB write stores 0 while its
+        counter and committed twin hold them."""
         try:
             return tuple(
                 await self._with_db_retry(
@@ -1142,7 +1179,7 @@ class ResetBudgetJob:
             return _EndUserWalk(cursor=None, invalidated=reached)
         reset_rows: Final = await self._rows_to_invalidate(rows, cascade)
         await self._invalidate_caches(
-            counter_keys=tuple(_enduser_counter_key(row) for row in reset_rows),
+            counter_resets=tuple((_enduser_counter_key(row), _enduser_spend_after_reset()) for row in reset_rows),
             cache_keys=tuple(key for row in reset_rows for key in _enduser_cache_keys(row)),
         )
         walked: Final = reached + len(reset_rows)
@@ -1250,12 +1287,12 @@ class ResetBudgetJob:
         )
         keys: Final[tuple[_KeyRow, ...]] = await self._fetch_linked_rows(
             table=VerificationTokenRepository(self.prisma_client).table,
-            where=_budget_link_where(budget_ids, _LINKED_KEYS_WHERE),
+            where=_budget_link_where(budget_ids, _LINKED_KEY_COUNTERS_WHERE),
             log_subject="keys",
         )
         orgs: Final[tuple[_OrgRow, ...]] = await self._fetch_linked_rows(
             table=OrganizationRepository(self.prisma_client).table,
-            where=_budget_link_where(budget_ids, _SPENT_ROWS_WHERE),
+            where=_budget_link_where(budget_ids),
             log_subject="orgs",
         )
         tags: Final[tuple[_TagRow, ...]] = await self._fetch_linked_rows(
@@ -1383,7 +1420,7 @@ class ResetBudgetJob:
                 reason="reset_budget_write_endusers_failure",
             )
             await self._invalidate_caches(
-                counter_keys=tuple(_enduser_counter_key(row) for row in reset_rows),
+                counter_resets=tuple((_enduser_counter_key(row), _enduser_spend_after_reset()) for row in reset_rows),
                 cache_keys=tuple(chain.from_iterable(_enduser_cache_keys(row) for row in reset_rows)),
             )
         walked: Final = reached + len(reset_rows)
@@ -1545,7 +1582,7 @@ class ResetBudgetJob:
 
     async def _invalidate_budget_cascade_caches(self, cascade: _BudgetCascade) -> None:
         await self._invalidate_caches(
-            counter_keys=tuple(counter_key for counter_key, _ in cascade.counter_resets),
+            counter_resets=cascade.counter_resets,
             cache_keys=cascade.cache_keys,
         )
         await self._evict_on_every_worker((*cascade.customer_org_alias_keys, *cascade.member_credit_cache_keys))
@@ -1833,7 +1870,7 @@ class ResetBudgetJob:
                     for k in updated_keys:
                         token = k.row.token
                         if token:
-                            await self._invalidate_spend_counter(key_counter(str(token)))
+                            await self._invalidate_spend_counter(key_counter(str(token)), float(k.row.spend or 0.0))
 
             end_time = time.time()
             outcome: Final = _ChunkOutcome(
@@ -1953,7 +1990,7 @@ class ResetBudgetJob:
                     for u in updated_users:
                         user_id = u.row.user_id
                         if user_id:
-                            await self._invalidate_spend_counter(user_counter(str(user_id)))
+                            await self._invalidate_spend_counter(user_counter(str(user_id)), float(u.row.spend or 0.0))
                         if user_id == LITELLM_PROXY_BUDGET_NAME:
                             await self._invalidate_global_proxy_spend_cache()
                     await self._evict_on_every_worker(
@@ -2077,7 +2114,7 @@ class ResetBudgetJob:
                     for t in updated_teams:
                         team_id = t.row.team_id
                         if team_id:
-                            await self._invalidate_spend_counter(team_counter(str(team_id)))
+                            await self._invalidate_spend_counter(team_counter(str(team_id)), float(t.row.spend or 0.0))
 
             end_time = time.time()
             outcome: Final = _ChunkOutcome(

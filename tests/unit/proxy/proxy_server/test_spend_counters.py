@@ -289,6 +289,23 @@ async def test_get_current_spend_end_user_floor_admits_after_a_reset_on_a_stale_
 
 
 @pytest.mark.asyncio
+async def test_get_current_spend_cold_end_user_counter_answers_no_lower_than_its_committed_twin(monkeypatch):
+    """An end user's counter expired while its charges still wait on the batched DB write, so the end-user object
+    behind fallback_spend is missing them, and the charges-only twin still holds them."""
+    spend: Final = _spend_counters(monkeypatch, redis={"spend:committed:end_user:customer-42": 12.0})
+    monkeypatch.setattr(ps, "prisma_client", _make_prisma_with_end_user_row(spend=2.0))
+
+    result: Final = await ps.get_current_spend(
+        counter_key="spend:end_user:customer-42",
+        fallback_spend=2.0,
+        max_budget=10.0,
+    )
+
+    assert result == 12.0
+    assert "spend:end_user:customer-42" not in spend.redis
+
+
+@pytest.mark.asyncio
 async def test_get_current_spend_end_user_floor_repairs_a_stale_low_counter(monkeypatch):
     """After a Redis restart the end-user counter can sit below the recorded spend;
     the row wins and the shared counter is raised so other workers stop admitting on

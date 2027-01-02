@@ -1,6 +1,9 @@
 mod support;
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use futures_util::{StreamExt, stream::BoxStream};
 use litellm_circuit_breaker::{Breaker, Config, Failure, State};
@@ -10,11 +13,11 @@ use litellm_redis_store::{
     Number,
     auth_cache::{AuthCache, AuthObject, Settings},
     cache_invalidation::{self, CacheInvalidation, Invalidation, channel},
-    spend_counters::{SpendCounter, SpendCounters},
+    spend_counters::{RESET_FENCE_TTL, SpendCounter, SpendCounters},
 };
 use litellm_redis_testing::{RedisDeployment, RedisServer, TcpProxy, Topology, eventually};
 use rstest::rstest;
-use support::{connect, connect_guarded, connect_observed, connect_port};
+use support::{connect, connect_guarded, connect_observed, connect_port, remote};
 use tokio::runtime::Handle;
 
 fn set(cache_key: &str, value: Number, ttl: Option<Number>) -> Invalidation {
@@ -262,7 +265,7 @@ async fn a_redis_that_never_answers_drops_publishes_past_the_waiting_cap_and_bou
 #[tokio::test]
 async fn a_set_for_a_key_that_is_no_spend_counter_writes_nothing(#[case] outside: &str) {
     let auth_cache = AuthCache::new(None, Settings::default());
-    let spend_counters = SpendCounters::new(None);
+    let spend_counters = Arc::new(SpendCounters::new(None));
     let team = AuthObject::Team("t1".to_owned());
     auth_cache
         .set_local(&team, Value::from("cached"), None)
@@ -285,7 +288,7 @@ async fn a_set_for_a_key_that_is_no_spend_counter_writes_nothing(#[case] outside
 #[tokio::test]
 async fn a_spend_reset_sets_the_floor_a_counter_is_repaired_to_and_an_eviction_drops_it() {
     let auth_cache = AuthCache::new(None, Settings::default());
-    let spend_counters = SpendCounters::new(None);
+    let spend_counters = Arc::new(SpendCounters::new(None));
     let counter = SpendCounter::Team {
         team_id: "t".to_owned(),
         window: None,
@@ -321,7 +324,7 @@ async fn a_spend_reset_sets_the_floor_a_counter_is_repaired_to_and_an_eviction_d
 #[tokio::test]
 async fn an_eviction_drops_this_workers_copies_and_a_set_writes_only_spend_counters() {
     let auth_cache = AuthCache::new(None, Settings::default());
-    let spend_counters = SpendCounters::new(None);
+    let spend_counters = Arc::new(SpendCounters::new(None));
     let team = AuthObject::Team("t1".to_owned());
     let counter = SpendCounter::Key {
         token: "abc".to_owned(),
@@ -356,4 +359,108 @@ async fn an_eviction_drops_this_workers_copies_and_a_set_writes_only_spend_count
     assert_eq!(auth_cache.get_local(&team).unwrap(), None);
     assert_eq!(auth_cache.len_local().unwrap(), (0, 0));
     assert_eq!(spend_counters.get_local(&counter).unwrap(), None);
+}
+
+async fn arrived_besides(
+    received: &mut BoxStream<'static, Invalidation>,
+    probe: &str,
+) -> Option<Invalidation> {
+    loop {
+        match arrived(received).await {
+            Some(invalidation) if invalidation.cache_key() == probe => {}
+            other => return other,
+        }
+    }
+}
+
+async fn refuse_writes(deployment: &RedisDeployment, refused: bool) {
+    let replicas = if refused { "1" } else { "0" };
+    deployment
+        .cli_on_every_node(&["CONFIG", "SET", "min-replicas-to-write", replicas])
+        .await
+        .unwrap();
+}
+
+fn team(id: &str) -> SpendCounter {
+    SpendCounter::Team {
+        team_id: id.to_owned(),
+        window: None,
+    }
+}
+
+/// A worker whose spend reset Redis refused broadcasts it, since Redis still takes the publish, so
+/// another worker can send it again if this one dies before Redis takes writes.
+#[tokio::test]
+async fn a_spend_reset_redis_refused_is_broadcast_to_every_worker() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let channel = CacheInvalidation::new(connect(&deployment), None, Handle::current());
+    let mut received = channel.subscribe();
+    eventually(async || {
+        assert!(channel.publish(&evict("subscribed")));
+        arrived(&mut received).await
+    })
+    .await;
+    let pod = Arc::new(SpendCounters::new(Some(remote(connect(&deployment)))));
+    pod.broadcast_refused_resets_on(channel.clone());
+    let [set_back, dropped] = [team("set"), team("dropped")];
+
+    refuse_writes(&deployment, true).await;
+    let refused = [
+        pod.set(&set_back, Number::Float(0.5), None).await.is_err(),
+        pod.delete_after_reset(&[(dropped.clone(), None)])
+            .await
+            .is_err(),
+    ];
+    let broadcasts = [
+        arrived_besides(&mut received, "subscribed").await,
+        arrived_besides(&mut received, "subscribed").await,
+    ];
+    refuse_writes(&deployment, false).await;
+
+    assert_eq!(refused, [true, true]);
+    assert_eq!(
+        broadcasts,
+        [
+            Some(set(
+                &set_back.resend_key(),
+                Number::Float(0.5),
+                Some(Number::Float(RESET_FENCE_TTL.as_secs_f64()))
+            )),
+            Some(evict(&dropped.resend_key())),
+        ]
+    );
+}
+
+/// The worker that sent a reset Redis refused can die before Redis takes writes again, so a worker
+/// that heard its broadcast sends the reset itself: the counter is dropped once Redis takes writes.
+#[tokio::test]
+async fn a_worker_that_hears_a_refused_reset_sends_it_once_redis_takes_writes() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let raw = connect(&deployment);
+    let auth_cache = AuthCache::new(None, Settings::default());
+    let other_worker = Arc::new(SpendCounters::new(Some(remote(connect(&deployment)))));
+    let counter = team("t");
+    other_worker
+        .increment(&counter, Number::Float(20.0))
+        .await
+        .unwrap();
+
+    refuse_writes(&deployment, true).await;
+    cache_invalidation::apply(
+        &set(&counter.resend_key(), Number::Float(0.0), None),
+        &auth_cache,
+        &other_worker,
+    );
+    refuse_writes(&deployment, false).await;
+
+    eventually(async || {
+        raw.send(litellm_redis_client::commands::get::<String>(
+            &counter.key(),
+        ))
+        .await
+        .unwrap()
+        .is_none()
+        .then_some(())
+    })
+    .await;
 }

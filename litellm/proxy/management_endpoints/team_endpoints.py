@@ -259,7 +259,7 @@ from litellm.proxy.management_helpers.utils import (
     budget_windows_json,
     management_endpoint_wrapper,
 )
-from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
+from litellm.proxy.spend_tracking.committed_spend import drop_deleted_key_spend, drop_deleted_spend
 from litellm.proxy.spend_tracking.spend_log_api_key_scope import spend_log_api_keys_for_teams
 from litellm.proxy.utils import (
     PrismaClient,
@@ -4623,6 +4623,9 @@ async def _team_member_delete(
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
     )
+    from litellm.proxy.proxy_server import spend_counter_store
+
+    await drop_deleted_key_spend(spend_counter_store, (key.token for key in keys_to_delete))
     await evict_and_broadcast(cache_keys=jwt_mapping_cache_keys, user_api_key_cache=user_api_key_cache)
     await evict_and_broadcast(cache_keys=tuple(sorted(user_ids_to_delete)), user_api_key_cache=user_api_key_cache)
     for user_id in sorted(user_ids_to_delete):
@@ -5483,7 +5486,7 @@ async def delete_validated_team_rows(
         await sync_team_access_group_membership(prisma_client=prisma_client, team_id=deleted_team.team_id)
 
     deleted_team_ids: Final = tuple(team.team_id for team in locked)
-    await drop_committed_spend(spend_counter_store, tuple(team_counter(team_id) for team_id in deleted_team_ids))
+    await drop_deleted_spend(spend_counter_store, tuple(team_counter(team_id) for team_id in deleted_team_ids))
     return DeletedTeams(team_ids=deleted_team_ids)
 
 
@@ -5646,6 +5649,9 @@ async def _invalidate_deleted_key_cache(
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
     )
+    from litellm.proxy.proxy_server import spend_counter_store
+
+    await drop_deleted_key_spend(spend_counter_store, (key.token for key in keys))
 
 
 async def _invalidate_deleted_team_cache(

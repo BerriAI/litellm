@@ -352,7 +352,7 @@ async def test_a_deleted_customer_recreated_under_the_same_id_is_admitted_while_
         await _check_budget_of_new_customer("cust-stays")
     assert exc_info.value.current_cost == 3.0
     assert spend_counters.redis is not None
-    assert "spend:committed:end_user:cust-gone" not in spend_counters.redis
+    assert spend_counters.redis["spend:committed:end_user:cust-gone"] == 0.0
     assert spend_counters.redis["spend:committed:end_user:cust-stays"] == 3.0
 
 

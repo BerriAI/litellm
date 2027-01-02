@@ -158,6 +158,18 @@ class SpendCounterStore:
         await self._handle.delete(counters)
 
     @with_service_target(SPEND_COUNTERS_TARGET)
+    async def delete_after_reset(self, resets: Sequence[tuple[str, float | None]]) -> None:
+        """``delete`` for a spend reset, given each counter with the spend the reset left (None when unknown). Each
+        counter is fenced in Redis first, so a repair or seed that read the spend from before the reset rises no
+        higher than that spend, or not at all when it is unknown."""
+        await self._handle.delete_after_reset(resets)
+
+    @with_service_target(SPEND_COUNTERS_TARGET)
+    async def committed_spend(self, counter: str) -> float | None:
+        """What the counter's committed twin holds in Redis, None for a counter with no twin or without Redis."""
+        return await self._handle.committed_spend(counter)
+
+    @with_service_target(SPEND_COUNTERS_TARGET)
     async def refresh_ttl(self, counter: str) -> bool:
         return await self._handle.refresh_ttl(counter)
 

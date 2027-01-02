@@ -58,6 +58,7 @@ from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
     JWTMappingRow,
 )
 from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores
+from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
 client = TestClient(app)
 
@@ -3239,9 +3240,15 @@ async def test_bulk_user_spend_reset_clears_every_users_spend_counters(
         "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",
         new_callable=mocker.AsyncMock,
     )
-    invalidated: Final = mocker.patch(  # test-quality-ok: observe the spend counter boundary
-        "litellm.proxy.proxy_server.invalidate_spend_counter", new_callable=mocker.AsyncMock
+    spend: Final = FakeSpendCounters(
+        redis=dict(
+            chain.from_iterable(
+                ((f"spend:user:{user.user_id}", 50.0), (f"spend:committed:user:{user.user_id}", 50.0))
+                for user in saved_users
+            )
+        )
     )
+    mocker.patch("litellm.proxy.proxy_server.spend_counter_store", spend.store())
 
     response: Final = await bulk_user_update(
         data=BulkUpdateUserRequest(all_users=True, user_updates=user_updates),
@@ -3249,12 +3256,11 @@ async def test_bulk_user_spend_reset_clears_every_users_spend_counters(
         litellm_changed_by=None,
     )
 
+    late_repairs: Final = [await spend.store().set_max(f"spend:user:{user.user_id}", 50.0) for user in saved_users]
+
     assert response.successful_updates == len(saved_users)
-    assert sorted(call.kwargs["counter_key"] for call in invalidated.await_args_list) == sorted(
-        chain.from_iterable(
-            (f"spend:user:{user.user_id}", f"spend:committed:user:{user.user_id}") for user in saved_users
-        )
-    )
+    assert late_repairs == [0.0 for _ in saved_users]
+    assert [spend.redis[f"spend:committed:user:{user.user_id}"] for user in saved_users] == [0.0 for _ in saved_users]
 
 
 @pytest.mark.asyncio
@@ -5475,9 +5481,9 @@ async def test_ghsa_wvg4_proxy_admin_can_update_user_budget(mocker):
 
 
 @pytest.mark.asyncio
-async def test_admin_user_update_spend_invalidates_counter(mocker):
-    """A direct /user/update spend change must invalidate the cross-pod
-    spend counter so enforcement re-reads the new DB value."""
+async def test_admin_user_update_spend_reaches_the_counter_that_a_late_repair_cannot_raise_past(mocker):
+    """A direct /user/update spend change must reach the cross-pod spend counter: a worker that read the old
+    spend cannot write it back, and a charge in flight lands on top of the new spend."""
     from litellm.proxy.management_endpoints.internal_user_endpoints import (
         _update_single_user_helper,
     )
@@ -5491,10 +5497,10 @@ async def test_admin_user_update_spend_invalidates_counter(mocker):
     mock_prisma_client.jsonify_object = mocker.MagicMock(side_effect=lambda x: x)
     mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
     mocker.patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin")
-    mock_invalidate = mocker.patch(
-        "litellm.proxy.proxy_server.invalidate_spend_counter",
-        new=mocker.AsyncMock(),
+    spend = FakeSpendCounters(
+        redis={"spend:user:target-user": 50.0, "spend:committed:user:target-user": 50.0}
     )
+    mocker.patch("litellm.proxy.proxy_server.spend_counter_store", spend.store())
 
     # Use a negative spend: this also implicitly validates that negative spend
     # is allowed, which is desirable. Admins may grant an entity extra
@@ -5505,10 +5511,51 @@ async def test_admin_user_update_spend_invalidates_counter(mocker):
     admin_caller = UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN)
 
     await _update_single_user_helper(user_request=user_request, user_api_key_dict=admin_caller)
-    assert [call.kwargs["counter_key"] for call in mock_invalidate.await_args_list] == [
-        "spend:user:target-user",
-        "spend:committed:user:target-user",
-    ]
+    late_repair = await spend.store().set_max("spend:user:target-user", 50.0)
+    charge_in_flight = await spend.store().increment("spend:user:target-user", 1.0)
+    late_twin_seed = await spend.store().seed("spend:committed:user:target-user", 50.0, increment_if_lost=False)
+
+    assert late_repair == -25.0
+    assert charge_in_flight == -24.0
+    assert late_twin_seed == -25.0
+
+
+@pytest.mark.asyncio
+async def test_admin_user_update_spend_cannot_be_undone_by_a_seed_that_runs_between_the_counter_and_twin_drops(
+    mocker,
+):
+    """Another worker finds the user's counter missing while the edit is still dropping its counter and twin, and
+    seeds it from the row it read before the edit: the counter must not come back at the old spend."""
+    from litellm.proxy.management_endpoints.internal_user_endpoints import (
+        _update_single_user_helper,
+    )
+
+    mock_prisma_client = mocker.MagicMock()
+    existing_user = mocker.MagicMock()
+    existing_user.model_dump.return_value = {"user_id": "target-user", "spend": 50.0}
+    existing_user.user_id = "target-user"
+    mock_prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=existing_user)
+    mock_prisma_client.update_data = mocker.AsyncMock(return_value={"user_id": "target-user", "spend": 0.0})
+    mock_prisma_client.jsonify_object = mocker.MagicMock(side_effect=lambda x: x)
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+    mocker.patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin")
+
+    def seed_from_the_row_read_before_the_edit(_: tuple[str, ...]) -> None:
+        spend.seed("spend:user:target-user", 50.0, increment_if_lost=False)
+
+    spend = FakeSpendCounters(
+        redis={"spend:user:target-user": 50.0, "spend:committed:user:target-user": 50.0},
+        on_delete=seed_from_the_row_read_before_the_edit,
+    )
+    mocker.patch("litellm.proxy.proxy_server.spend_counter_store", spend.store())
+
+    await _update_single_user_helper(
+        user_request=UpdateUserRequest(user_id="target-user", spend=0),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+    next_read = await spend.store().seed("spend:user:target-user", 0.0, increment_if_lost=False)
+
+    assert next_read == 0.0
 
 
 @pytest.mark.asyncio
@@ -5528,10 +5575,8 @@ async def test_user_update_rejects_non_finite_spend(mocker):
     mock_prisma_client.update_data = mocker.AsyncMock()
     mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
     mocker.patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin")
-    mock_invalidate = mocker.patch(
-        "litellm.proxy.proxy_server.invalidate_spend_counter",
-        new=mocker.AsyncMock(),
-    )
+    spend = FakeSpendCounters(redis={"spend:user:target-user": 50.0})
+    mocker.patch("litellm.proxy.proxy_server.spend_counter_store", spend.store())
 
     user_request = UpdateUserRequest(user_id="target-user", spend=float("nan"))
     admin_caller = UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN)
@@ -5540,7 +5585,7 @@ async def test_user_update_rejects_non_finite_spend(mocker):
         await _update_single_user_helper(user_request=user_request, user_api_key_dict=admin_caller)
     assert exc.value.status_code == 400
     mock_prisma_client.update_data.assert_not_called()
-    mock_invalidate.assert_not_awaited()
+    assert spend.redis == {"spend:user:target-user": 50.0}
 
 
 @pytest.mark.asyncio
@@ -5872,10 +5917,7 @@ def _object_permission_mocks(mocker, existing_object_permission_id=None):
     mock_prisma_client.jsonify_object = mocker.MagicMock(side_effect=lambda x: x)
     mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
     mocker.patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin")
-    mocker.patch(
-        "litellm.proxy.proxy_server.invalidate_spend_counter",
-        new=mocker.AsyncMock(),
-    )
+    mocker.patch("litellm.proxy.proxy_server.spend_counter_store", FakeSpendCounters().store())
     return mock_prisma_client
 
 

@@ -48,7 +48,7 @@ from litellm.proxy.management_helpers.access_group_team_sync import (
     TEAM_ADVISORY_LOCK_SQL,
     USER_ROWS_LOCK_SQL,
 )
-from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
+from litellm.proxy.spend_tracking.committed_spend import drop_deleted_key_spend, drop_deleted_spend
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.spend_counters import user_counter
 from litellm.repositories.table_repositories import (
@@ -391,6 +391,9 @@ async def bulk_remove_team_members(
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
     )
+    from litellm.proxy.proxy_server import spend_counter_store
+
+    await drop_deleted_key_spend(spend_counter_store, removal.deleted_key_tokens)
     await evict_and_broadcast(cache_keys=removal.jwt_mapping_cache_keys, user_api_key_cache=user_api_key_cache)
     _emit_team_members_metric(removal.team)
 
@@ -629,7 +632,8 @@ async def _after_users_deleted(
     await evict_and_broadcast(cache_keys=sorted(user_ids), user_api_key_cache=user_api_key_cache)
     from litellm.proxy.proxy_server import spend_counter_store
 
-    await drop_committed_spend(spend_counter_store, tuple(user_counter(user_id) for user_id in sorted(user_ids)))
+    await drop_deleted_key_spend(spend_counter_store, deletion.deleted_key_tokens)
+    await drop_deleted_spend(spend_counter_store, tuple(user_counter(user_id) for user_id in sorted(user_ids)))
     for removal in deletion.removals.values():
         _emit_team_members_metric(removal.team)
 

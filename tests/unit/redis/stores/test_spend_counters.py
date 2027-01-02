@@ -1,4 +1,6 @@
+import asyncio
 import json
+from collections.abc import Sequence
 from typing import Final
 
 import pytest
@@ -188,6 +190,33 @@ def test_redis_attaches_once_keeping_memory_and_its_ttl_is_the_lease_the_store_r
     assert store.has_redis
     assert store.redis_ttl == 30
     assert store.get_local(team_counter("team-a")) == 4.5
+
+
+@pytest.mark.asyncio
+async def test_lease_renewals_resets_and_twin_reads_run_under_the_spend_counters_target() -> None:
+    """Traces and service metrics group these Redis calls by the target they run under."""
+    targets: Final[list[str | None]] = []
+
+    class Recording(FakeSpendCounters):
+        def refresh_ttl(self, counter: str) -> asyncio.Future[bool]:
+            targets.append(current_service_target())
+            return super().refresh_ttl(counter)
+
+        def delete_after_reset(self, resets: Sequence[tuple[str, float | None]]) -> asyncio.Future[None]:
+            targets.append(current_service_target())
+            return super().delete_after_reset(resets)
+
+        def committed_spend(self, counter: str) -> asyncio.Future[float | None]:
+            targets.append(current_service_target())
+            return super().committed_spend(counter)
+
+    store: Final = Recording(redis={}).store()
+
+    await store.refresh_ttl("spend:key:k")
+    await store.delete_after_reset((("spend:key:k", 0.0),))
+    await store.committed_spend("spend:key:k")
+
+    assert targets == [SPEND_COUNTERS_TARGET, SPEND_COUNTERS_TARGET, SPEND_COUNTERS_TARGET]
 
 
 @pytest.mark.asyncio

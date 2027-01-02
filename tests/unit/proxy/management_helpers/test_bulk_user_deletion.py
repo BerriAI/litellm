@@ -753,11 +753,17 @@ async def _delete_through_scim_or_user_delete(prisma: _FakePrisma, user_ids: Seq
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("delete", [_delete, _delete_through_scim_or_user_delete])
-async def test_user_deletes_drop_the_committed_spend_of_the_users_they_deleted(
+async def test_user_deletes_drop_the_spend_counters_of_the_users_they_deleted(
     delete: Callable[[_FakePrisma, Sequence[str]], Awaitable[object]], mocker: MockerFixture
 ) -> None:
     spend: Final = FakeSpendCounters(
-        redis=None, memory={"spend:committed:user:u1": 7.0, "spend:committed:user:keep": 3.0}
+        redis=None,
+        memory={
+            "spend:user:u1": 7.0,
+            "spend:committed:user:u1": 7.0,
+            "spend:user:keep": 3.0,
+            "spend:committed:user:keep": 3.0,
+        },
     )
     mocker.patch(
         "litellm.proxy.proxy_server.spend_counter_store", spend.store()
@@ -767,7 +773,30 @@ async def test_user_deletes_drop_the_committed_spend_of_the_users_they_deleted(
     _ = await delete(prisma, ["u1"])
 
     assert sorted(prisma.db.litellm_usertable.rows) == ["keep"]
-    assert spend.memory == {"spend:committed:user:keep": 3.0}
+    assert spend.memory == {"spend:user:keep": 3.0, "spend:committed:user:keep": 3.0}
+
+
+@pytest.mark.asyncio
+async def test_bulk_user_delete_drops_the_spend_counters_of_the_keys_it_deleted(
+    mocker: MockerFixture, rust_auth_stores: RustAuthStores
+) -> None:
+    kept: Final = {"spend:key:keep-key": 1.0, "spend:committed:key:keep-key": 1.0}
+    spend: Final = FakeSpendCounters(
+        redis=None,
+        memory={"spend:key:personal-key": 2.0, "spend:committed:key:personal-key": 2.0, **kept},
+    )
+    mocker.patch(
+        "litellm.proxy.proxy_server.spend_counter_store", spend.store()
+    )  # test-quality-ok: substitute the spend counter dependency
+    prisma: Final = _FakePrisma(
+        users=[_user("u1"), _user("keep")],
+        tokens=[{"token": "personal-key", "user_id": "u1"}, {"token": "keep-key", "user_id": "keep"}],
+    )
+
+    _ = await _delete(prisma, ["u1"])
+
+    assert [t["token"] for t in prisma.db.litellm_verificationtoken.rows] == ["keep-key"]
+    assert spend.memory == kept
 
 
 @pytest.mark.asyncio

@@ -263,6 +263,28 @@ pub fn set_nx(key: &str, value: impl ToSingleRedisArg, ttl: Duration) -> Command
     )
 }
 
+/// `SET ... EX ... XX`: writes the key only where it already exists. `true` when it did.
+pub fn set_xx(key: &str, value: impl ToSingleRedisArg, ttl: Duration) -> Command<bool> {
+    let value = value.to_redis_args().concat();
+    Command::new(
+        Operation::Command("SET"),
+        vec![key.to_owned()],
+        true,
+        move |keys| {
+            Plan::Commands(vec![
+                redis::cmd("SET")
+                    .arg(single(keys))
+                    .arg(value)
+                    .arg("EX")
+                    .arg(ttl.as_secs())
+                    .arg("XX")
+                    .to_owned(),
+            ])
+        },
+        |value| decode::<Option<String>>(value).map(|reply| reply.is_some()),
+    )
+}
+
 /// One multi-key `DEL`, no round trip for no keys. Pipelined, every key must share a hash slot.
 pub fn del(keys: &[&str]) -> Command<usize> {
     Command::new(
