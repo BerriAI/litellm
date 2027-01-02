@@ -252,7 +252,7 @@ class OpenAITextCompletion(BaseLLM):
         client: OpenAI | None = None,
         organization: str | None = None,
         litellm_params: Mapping[str, object] | None = None,
-    ):
+    ) -> CustomStreamWrapper:
         openai_client: Final = (
             client
             if client is not None
@@ -267,46 +267,15 @@ class OpenAITextCompletion(BaseLLM):
             )
         )
 
-        try:
-            raw_response: Final = openai_client.completions.with_raw_response.create(**data)
-            response: Final = raw_response.parse()
-        except Exception as e:
-            status_code = getattr(e, "status_code", 500)
-            error_headers = getattr(e, "headers", None)
-            error_text = getattr(e, "text", str(e))
-            error_response: object = getattr(e, "response", None)
-            if error_headers is None and error_response:
-                error_headers = getattr(error_response, "headers", None)
-            raise OpenAIError(
-                status_code=status_code,
-                message=error_text,
-                response=upstream_error_response(e),
-                headers=error_headers,
-                body=upstream_error_body(e),
-            )
-        streamwrapper: Final = CustomStreamWrapper(
+        raw_response: Final = openai_client.completions.with_raw_response.create(**data)
+        response: Final = raw_response.parse()
+        return CustomStreamWrapper(
             completion_stream=response,
             model=model,
             custom_llm_provider="text-completion-openai",
             logging_obj=logging_obj,
             stream_options=data.get("stream_options", None),
         )
-
-        try:
-            for chunk in streamwrapper:
-                yield chunk
-        except Exception as e:
-            status_code = getattr(e, "status_code", 500)
-            error_headers = getattr(e, "headers", None)
-            error_text = getattr(e, "text", str(e))
-            error_response = getattr(e, "response", None)
-            if error_headers is None and error_response:
-                error_headers = getattr(error_response, "headers", None)
-            raise OpenAIError(
-                status_code=status_code, message=error_text, headers=error_headers, body=upstream_error_body(e)
-            )
-        finally:
-            streamwrapper.close()
 
     async def async_streaming(
         self,
@@ -322,7 +291,7 @@ class OpenAITextCompletion(BaseLLM):
         client: AsyncOpenAI | None = None,
         organization: str | None = None,
         litellm_params: Mapping[str, object] | None = None,
-    ):
+    ) -> CustomStreamWrapper:
         openai_client: Final = (
             client
             if client is not None
@@ -339,24 +308,10 @@ class OpenAITextCompletion(BaseLLM):
 
         raw_response: Final = await openai_client.completions.with_raw_response.create(**data)
         response: Final = raw_response.parse()
-        streamwrapper: Final = CustomStreamWrapper(
+        return CustomStreamWrapper(
             completion_stream=response,
             model=model,
             custom_llm_provider="text-completion-openai",
             logging_obj=logging_obj,
             stream_options=data.get("stream_options", None),
         )
-
-        try:
-            async for transformed_chunk in streamwrapper:
-                yield transformed_chunk
-        except Exception as e:
-            status_code: Final = getattr(e, "status_code", 500)
-            error_headers = getattr(e, "headers", None)
-            error_text: Final = getattr(e, "text", str(e))
-            error_response: Final[object] = getattr(e, "response", None)
-            if error_headers is None and error_response:
-                error_headers = getattr(error_response, "headers", None)
-            raise OpenAIError(
-                status_code=status_code, message=error_text, headers=error_headers, body=upstream_error_body(e)
-            )
