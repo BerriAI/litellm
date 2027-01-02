@@ -60,14 +60,6 @@ pub const RESET_FENCE_TTL: Duration = Duration::from_secs(30);
 
 const RESET_FENCE: &str = "reset_fence";
 
-/// `INCRBYFLOAT` that leaves a standing expiry alone, for a charge that must not renew a committed
-/// twin. A missing twin stays missing, so the next read seeds it from its row, and the charge
-/// answers what the twin would have held.
-const CHARGE_KEEPING_EXPIRY: &str = concat!(
-    "if redis.call('EXISTS', KEYS[1]) == 0 then return ARGV[1] end ",
-    "return redis.call('INCRBYFLOAT', KEYS[1], ARGV[1])"
-);
-
 /// Sets a committed twin to `ARGV[1]` for `ARGV[3]` seconds, unless a charge renewed it since its
 /// TTL read `ARGV[2]`.
 const REPAIR_TWIN: &str = concat!(
@@ -469,11 +461,10 @@ impl SpendCounters {
         true
     }
 
-    /// A charge's `INCRBYFLOAT` with `expiry`. On a committed twin this worker does not vouch for
-    /// (see [`writers::Writers::judge`]) the charge leaves the expiry alone and never creates the
-    /// twin, so it cannot renew a twin whose every writer stopped nor stand in for its row, and
-    /// starts judging the twin's writers, so the worker's later charges renew it once one is known
-    /// to run.
+    /// A charge's `INCRBYFLOAT` with `expiry`. A committed twin this worker does not vouch for
+    /// (see [`writers::Writers::judge`]) has the charge held back until a writer of the twin is
+    /// known to run, so it cannot renew a twin whose every writer stopped, nor go with it once the
+    /// twin is dropped or repaired.
     fn charge(
         &self,
         client: &RedisClient,
@@ -483,12 +474,14 @@ impl SpendCounters {
         runtime: &Handle,
     ) -> Command<f64> {
         let key = counter.stored_key();
-        let (Expiry::Refresh(ttl) | Expiry::KeepExisting(ttl)) = expiry;
-        if !matches!(counter, SpendCounter::Committed(_)) || self.writers.vouches_for(&key) {
+        if !matches!(counter, SpendCounter::Committed(_)) {
             return commands::incr_by_float(&key, amount.into(), Some(expiry));
         }
-        self.writers.start_judging(client, &key, ttl, runtime);
-        commands::eval_source(CHARGE_KEEPING_EXPIRY, &[&key], to_str(&amount.to_value()))
+        if self.writers.vouches_for(&key) {
+            return self.writers.charge(client, &key, amount, expiry);
+        }
+        let (Expiry::Refresh(ttl) | Expiry::KeepExisting(ttl)) = expiry;
+        self.writers.hold_back(client, &key, amount, ttl, runtime)
     }
 
     /// `_repair_stale_spend_counter`: raise Redis to `spend`, never lowering it nor past a standing
@@ -578,7 +571,7 @@ impl SpendCounters {
                 self.writers.keep_beating(client, &Handle::current());
             }
         })?;
-        if matches!(counter, SpendCounter::Committed(_)) {
+        if won && matches!(counter, SpendCounter::Committed(_)) {
             self.writers.vouch(&key, ttl);
         }
         let cap = match fence {
@@ -669,7 +662,7 @@ impl SpendCounters {
         let Some(remote) = self.cache.redis().get() else {
             return Ok(());
         };
-        self.writers.beat(&remote.client).await
+        self.writers.heartbeat(&remote.client).await
     }
 
     /// A worker charging a committed twin keeps a heartbeat in Redis while it runs, so a twin whose
@@ -754,6 +747,7 @@ impl SpendCounters {
         ttl: Option<Duration>,
     ) -> Result<(), Error> {
         self.cache.memory().set(&counter.stored_key(), spend, ttl)?;
+        self.writers.drop_held(&counter.stored_key());
         let Some(remote) = self.cache.redis().get() else {
             return Ok(());
         };
@@ -786,6 +780,7 @@ impl SpendCounters {
     ) -> Result<(), Error> {
         for (counter, _) in counters {
             self.cache.memory().delete(&counter.stored_key())?;
+            self.writers.drop_held(&counter.stored_key());
         }
         let Some(remote) = self.cache.redis().get() else {
             return Ok(());
