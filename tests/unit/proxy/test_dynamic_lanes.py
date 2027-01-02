@@ -13,7 +13,6 @@ from litellm.proxy.dynamic_lanes import LanePool, lane_routes
     "bad",
     [
         {"backend": "other"},
-        {"backend": "redis"},
         {"levels": {"premium": 0}},
         {"weights": {"team": "missing"}},
         {"default_weight": "unknown"},
@@ -149,13 +148,14 @@ async def test_local_continuous_backlog_rotates_weighted_shares():
     assert users.count("first") == 9
 
 
-def test_local_requires_single_worker(monkeypatch):
+def test_redis_requires_explicit_selection(monkeypatch):
     config: Final = {"name": "shared", "models": ["a"], "slots": 2}
     monkeypatch.setenv("NUM_WORKERS", "1")
     assert lane_routes([config])["a"].backend == "local"
     monkeypatch.setenv("NUM_WORKERS", "2")
     with pytest.raises(ValueError, match="one worker"):
         lane_routes([config])
+    assert lane_routes([{**config, "backend": "redis"}])["a"].backend == "redis"
     assert not lane_routes(None)
 
 

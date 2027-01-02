@@ -1,20 +1,26 @@
 """Weighted admission for chat aliases sharing one inference pool."""
 
 import asyncio
+import hashlib
 import hmac
 import os
 import ssl
 import time
+import uuid
 from collections import Counter
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from itertools import chain
 from typing import Annotated, Final, Literal, TypeAlias
 
+import anyio
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, model_validator
+from redis.exceptions import RedisError
 
+from litellm._logging import verbose_proxy_logger
+from litellm.caching.redis_cache import RedisCache, RedisCircuitBreakerOpenError
 from litellm.proxy._types import UserAPIKeyAuth
 
 Weight: TypeAlias = Annotated[int, Field(strict=True, ge=1, le=100)]
@@ -114,7 +120,7 @@ class LanePool(BaseModel):
     name: Name
     models: Sequence[Name] = Field(min_length=1)
     slots: int = Field(ge=1, le=256)
-    backend: Literal["local"] = "local"
+    backend: Literal["local", "redis"] = "local"
     _state: _LocalState = PrivateAttr(default_factory=_LocalState)
     max_waiting: int = Field(default=64, ge=1, le=256)
     max_waiting_per_caller: int = Field(default=32, ge=1, le=256)
@@ -151,7 +157,11 @@ class LanePool(BaseModel):
             "key": (auth.api_key, auth.key_alias),
         }[self.group_by]
         source: Final = f"{self.group_by}:{identity or ''}".encode()
-        token: Final = hmac.digest(self._state.salt, source, "sha256").hex()
+        token: Final = (
+            hmac.digest(self._state.salt, source, "sha256").hex()
+            if self.backend == "local"
+            else hashlib.sha256(source).hexdigest()
+        )
         weight: Final = self.weights.get(label or "", self.default_weight) if identity else self.default_weight
         return token, self.levels[weight] if isinstance(weight, str) else weight
 
@@ -161,8 +171,8 @@ _POOLS: Final = TypeAdapter(list[LanePool])
 
 def lane_routes(settings: object, previous: Mapping[str, LanePool] | None = None) -> Mapping[str, LanePool]:
     pools: Final = _POOLS.validate_python([] if settings is None else settings, strict=True)
-    if pools and os.getenv("NUM_WORKERS", "1") != "1":
-        raise ValueError("Local dynamic lane allocation requires one worker.")
+    if any(pool.backend == "local" for pool in pools) and os.getenv("NUM_WORKERS", "1") != "1":
+        raise ValueError("Local dynamic lane allocation requires one worker. Select backend: redis for shared pools.")
     routes: Final = dict(chain.from_iterable(dict.fromkeys(pool.models, pool).items() for pool in pools))
     if len(routes) != sum(len(pool.models) for pool in pools) or len({p.name for p in pools}) != len(pools):
         raise ValueError("Dynamic lane pool names and model aliases must be unique")
@@ -174,6 +184,204 @@ def lane_routes(settings: object, previous: Mapping[str, LanePool] | None = None
             elif old.busy:
                 raise ValueError("Drain busy dynamic lane pools before changing configuration")
     return routes
+
+
+_LEASE_MS: Final = 60000
+_SCRIPT: Final = """
+local live, queue, service, pulses = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
+local op, ticket, flow = ARGV[1], ARGV[2], ARGV[3]
+local slots, bound, per_flow = tonumber(ARGV[4]), tonumber(ARGV[5]), tonumber(ARGV[6])
+local lease, timeout = tonumber(ARGV[7]), tonumber(ARGV[8])
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
+redis.call('ZREMRANGEBYSCORE', live, '-inf', now)
+if op == 'renew' then
+    if not redis.call('ZSCORE', live, ticket) then return -1 end
+    redis.call('ZADD', live, now + lease * 1000, ticket)
+    redis.call('PEXPIRE', live, lease + 1000)
+    return 1
+end
+for _, stale in ipairs(redis.call('ZRANGEBYSCORE', pulses, '-inf', now)) do
+    redis.call('ZREM', queue, stale)
+end
+redis.call('ZREMRANGEBYSCORE', pulses, '-inf', now)
+redis.call('ZREMRANGEBYSCORE', queue, '-inf', now - timeout * 1000)
+if redis.call('ZCARD', queue) == 0 then redis.call('DEL', service, pulses) end
+if op == 'drop' then
+    redis.call('ZREM', live, ticket)
+    redis.call('ZREM', pulses, ticket)
+    redis.call('ZREM', queue, ticket)
+    if redis.call('ZCARD', queue) == 0 then redis.call('DEL', service) end
+    return 1
+end
+if redis.call('ZSCORE', live, ticket) then return 1 end
+local function owner(item) return string.sub(item, 1, 64) end
+if op == 'join' and not redis.call('ZSCORE', queue, ticket) then
+    if redis.call('ZCARD', queue) >= bound then return -1 end
+    local count = 0
+    for _, item in ipairs(redis.call('ZRANGE', queue, 0, -1)) do
+        if owner(item) == flow then count = count + 1 end
+    end
+    if count >= per_flow then return -1 end
+    redis.call('ZADD', queue, now, ticket)
+    redis.call('PEXPIRE', queue, timeout + 1000)
+elseif not redis.call('ZSCORE', queue, ticket) then
+    return -1
+end
+redis.call('ZADD', pulses, now + 3000000, ticket)
+redis.call('PEXPIRE', pulses, timeout + 4000)
+if redis.call('ZCARD', live) >= slots then return 0 end
+local running = {}
+for _, item in ipairs(redis.call('ZRANGE', live, 0, -1)) do
+    local id = owner(item)
+    running[id] = (running[id] or 0) + 1
+end
+local head = redis.call('ZRANGE', queue, 0, 0, 'WITHSCORES')
+local aged = now - tonumber(head[2]) >= timeout * 500
+local heads, weights, scores, minimum = {}, {}, {}, nil
+local available, total = slots - redis.call('ZCARD', live), 0
+for _, item in ipairs(redis.call('ZRANGE', queue, 0, -1)) do
+    local id = owner(item)
+    if not weights[id] then
+        heads[#heads + 1] = item
+        weights[id] = tonumber(string.match(item, ':(%d+):'))
+        total = total + weights[id]
+        local previous = redis.call('HGET', service, id)
+        if previous then
+            scores[id] = tonumber(previous)
+            minimum = math.min(minimum or scores[id], scores[id])
+        end
+        available = available + (running[id] or 0)
+    end
+end
+-- Fill whole shares first. Rotate fractional seats by weighted service.
+local winner, best, served
+for _, item in ipairs(heads) do
+    local id = owner(item)
+    local target = available * weights[id]
+    local used = (running[id] or 0) * total
+    local deficit = math.max(0, math.floor((target - used) / total))
+    local work = scores[id] or minimum or 0
+    if aged or (used < target and
+        (not winner or deficit > best or (deficit == best and work < served))) then
+        winner, best, served = item, deficit, work
+        if aged then break end
+    end
+end
+if winner ~= ticket then return 0 end
+redis.call('ZREM', pulses, ticket)
+redis.call('ZREM', queue, ticket)
+redis.call('ZADD', live, now + lease * 1000, ticket)
+redis.call('PEXPIRE', live, lease + 1000)
+if redis.call('ZCARD', queue) == 0 then
+    redis.call('DEL', service)
+else
+    for _, id in ipairs(redis.call('HKEYS', service)) do
+        if not weights[id] then redis.call('HDEL', service, id) end
+    end
+    for id, _ in pairs(weights) do
+        if not scores[id] then redis.call('HSET', service, id, minimum or 0) end
+    end
+    redis.call('HINCRBYFLOAT', service, flow, 1 / weights[flow])
+    redis.call('PEXPIRE', service, timeout + 1000)
+end
+return 1
+"""
+
+Operation: TypeAlias = Callable[[str], Awaitable[int]]
+
+
+async def _wait(change: Operation, seconds: int, request: Request) -> None:
+    deadline: Final = time.monotonic() + seconds
+    if await request.is_disconnected():
+        raise HTTPException(499, "Client disconnected before admission")
+    result: Final = await change("join")
+    if result == 1:
+        return
+    if result == 0:
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+            if await request.is_disconnected():
+                raise HTTPException(499, "Client disconnected while waiting for a lane")
+            polled = await change("poll")
+            if polled == 1:
+                return
+            if polled < 0:
+                break
+    raise _overloaded()
+
+
+_COORDINATION_ERRORS: Final = (RedisError, RedisCircuitBreakerOpenError, asyncio.TimeoutError, OSError, RuntimeError)
+
+
+async def _next_confirmation(change: Operation, confirmed: float) -> float | None:
+    await asyncio.sleep(_LEASE_MS / 3000)
+    while time.monotonic() - confirmed < _LEASE_MS / 1000 - 5:
+        started = time.monotonic()
+        try:
+            return started if await change("renew") == 1 else None
+        except _COORDINATION_ERRORS:
+            await asyncio.sleep(1)
+    return None
+
+
+async def _renew(change: Operation, owner: asyncio.Task[object]) -> None:
+    confirmation = time.monotonic()  # rebind-ok: each heartbeat sets a new lease deadline
+    while (renewed := await _next_confirmation(change, confirmation)) is not None:
+        confirmation = renewed
+    verbose_proxy_logger.error("Lost dynamic lane lease, cancelling request")
+    owner.cancel()
+
+
+@asynccontextmanager
+async def admission(
+    pool: LanePool, auth: UserAPIKeyAuth, cache: RedisCache, request: Request
+) -> AsyncGenerator[None, None]:
+    flow, weight = pool.caller(auth)
+    ticket: Final = f"{flow}:{weight}:{uuid.uuid4().hex}"
+    tag: Final = hashlib.sha256(pool.name.encode()).hexdigest()
+    fields: Final = ("live", "queue", "service", "pulses")
+    keys: Final = tuple(f"dla:v1:{{{tag}}}:{name}" for name in fields)
+    run: Final = cache.async_register_script(_SCRIPT)
+
+    async def change(op: str) -> int:
+        args: Final = (
+            op,
+            ticket,
+            flow,
+            pool.slots,
+            pool.max_waiting,
+            pool.max_waiting_per_caller,
+            _LEASE_MS,
+            pool.wait_seconds * 1000,
+        )
+        result: Final = await asyncio.wait_for(run(keys, args), timeout=2)
+        if type(result) is not int:
+            raise RuntimeError("Unexpected lane coordination response")
+        return result
+
+    scope: Final = _SCOPE.get()
+    owner: Final = scope[1] if scope is not None else asyncio.current_task()
+    if owner is None:
+        raise RuntimeError("Admission requires a request task")
+    try:
+        try:
+            await _wait(change, pool.wait_seconds, request)
+        except _COORDINATION_ERRORS as exc:
+            raise HTTPException(503, "Inference admission unavailable") from exc
+        heartbeat: Final = asyncio.create_task(_renew(change, owner))
+        try:
+            yield
+        finally:
+            heartbeat.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(heartbeat, return_exceptions=True)
+    finally:
+        with anyio.CancelScope(shield=True):
+            try:
+                await change("drop")
+            except _COORDINATION_ERRORS:
+                verbose_proxy_logger.warning("Dynamic lane cleanup failed, waiting for expiry")
 
 
 _SCOPE: Final[ContextVar[tuple[AsyncExitStack, asyncio.Task[object]] | None]] = ContextVar("lane_scope", default=None)
@@ -197,10 +405,17 @@ async def lane_scope() -> AsyncIterator[None]:
 
 
 async def admit_chat(request: Request, model: object, auth: UserAPIKeyAuth, routes: Mapping[str, LanePool]) -> None:
+    from litellm.proxy.proxy_server import redis_usage_cache
+
     scope: Final = _SCOPE.get()
     if scope is None or not isinstance(model, str):
         return
     pool: Final = routes.get(model)
     if pool is None:
         return
-    await scope[0].enter_async_context(pool.local_admission(auth, request))
+    if pool.backend == "local":
+        await scope[0].enter_async_context(pool.local_admission(auth, request))
+        return
+    if redis_usage_cache is None:
+        raise HTTPException(503, "Inference admission requires coordination Redis")
+    await scope[0].enter_async_context(admission(pool, auth, redis_usage_cache, request))
