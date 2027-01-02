@@ -190,14 +190,16 @@ async def get_persisted_coordination_redis_settings() -> dict[str, object] | Non
 async def _current_coordination_redis_settings() -> dict[str, object] | None:
     """The coordination_redis block the proxy would boot with.
 
-    The persisted row wins over the yaml-loaded config state because startup
-    applies the DB `general_settings` row over the file config.
+    When config.yaml declares general_settings.coordination_redis, the file
+    owns it and any persisted DB row is ignored. Otherwise the persisted row
+    wins over the file state.
     """
     from litellm.proxy.proxy_server import proxy_config
 
-    persisted: Final = await get_persisted_coordination_redis_settings()
-    if persisted is not None:
-        return persisted
+    if proxy_config.settings.owned_by_config(_COORDINATION_REDIS_KEY) is not True:
+        persisted: Final = await get_persisted_coordination_redis_settings()
+        if persisted is not None:
+            return persisted
 
     config_state: Final = _SETTINGS_ADAPTER.validate_python(proxy_config.get_config_state())
     general_settings: Final = config_state.get(_GENERAL_SETTINGS_PARAM_NAME)

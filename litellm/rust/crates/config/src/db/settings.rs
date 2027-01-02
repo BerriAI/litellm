@@ -15,9 +15,9 @@
 //!   reads from the `LiteLLM_UISettings` table instead. Those keys come from the `ui_settings` column
 //!   of that table, which the file still wins over
 //! - `litellm_settings` takes only the keys a stored row changes in the proxy
-//! - `general_settings.coordination_redis` is the stored block when it names a connection target,
-//!   over the file's, as `init_coordination_redis_from_db` applies it after the file's. A stored
-//!   block that names none is dropped
+//! - `general_settings.coordination_redis` follows the same file-wins rule, except a stored block
+//!   that names no connection target is dropped rather than filling an unset key or shadowing the
+//!   file's block
 //! - `general_settings.pass_through_endpoints` is the stored endpoints followed by each file
 //!   endpoint whose `path` no stored endpoint has
 //! - `environment_variables` drops `LITELLM_ENABLE_MCP_STDIO` in any case, and adds each stored
@@ -248,8 +248,11 @@ fn merge_stored_section(
     }
     if section == Section::GeneralSettings {
         let key = Value::String(COORDINATION_REDIS.into());
-        if let Some(saved) = stored.remove(&key).filter(names_redis_target) {
-            merged.insert(key, saved);
+        if stored
+            .get(&key)
+            .is_some_and(|saved| !names_redis_target(saved))
+        {
+            stored.remove(&key);
         }
     }
     let mut shadowed = Vec::new();
@@ -368,10 +371,16 @@ mod tests {
         "general_settings: {completion_model: null}",
         &[(Section::GeneralSettings, "completion_model")]
     )]
-    #[case::a_saved_coordination_redis_wins_over_the_file(
+    #[case::file_coordination_redis_wins_over_saved(
         "general_settings: {coordination_redis: {host: file}}",
         r#"{"general_settings": {"coordination_redis": {"host": "saved"}}}"#,
-        "general_settings: {coordination_redis: {host: saved}}",
+        "general_settings: {coordination_redis: {host: file}}",
+        &[(Section::GeneralSettings, "coordination_redis")]
+    )]
+    #[case::a_saved_coordination_redis_fills_when_file_omits_it(
+        "general_settings: {completion_model: file-model}",
+        r#"{"general_settings": {"coordination_redis": {"host": "saved"}}}"#,
+        "general_settings: {completion_model: file-model, coordination_redis: {host: saved}}",
         &[]
     )]
     #[case::a_saved_coordination_redis_without_a_target_is_dropped(
