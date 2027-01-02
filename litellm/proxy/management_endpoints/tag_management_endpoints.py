@@ -15,7 +15,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime, timedelta
 from itertools import chain
-from typing import TYPE_CHECKING, Final, Protocol, TypedDict, overload, runtime_checkable
+from typing import TYPE_CHECKING, Annotated, Final, Protocol, TypedDict, overload, runtime_checkable
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import ConfigDict, TypeAdapter
@@ -720,13 +720,14 @@ async def list_tags(
         None,
         description="Optional end date (YYYY-MM-DD). Must be given with start_date.",
     ),
-    limit: int | None = Query(
-        None,
-        description="Number of dynamic tags to return, highest spend first. Omit to return every dynamic tag. "
-        "Stored tags are always returned.",
-        ge=1,
-        le=constants.USAGE_TOP_TAGS_MAX,
-    ),
+    limit: Annotated[
+        int,
+        Query(
+            description="Number of dynamic tags to return, highest spend first. Stored tags are always returned.",
+            ge=1,
+            le=constants.USAGE_TOP_TAGS_MAX,
+        ),
+    ] = constants.USAGE_TOP_TAGS_DEFAULT,
 ):
     """
     List the available tags with their budget information.
@@ -760,9 +761,7 @@ async def list_tags(
             where=dynamic_tag_where,
             min={"created_at": True},
             max={"updated_at": True},
-            order=None
-            if limit is None
-            else [{"_sum": {"spend": "desc"}}, {"_sum": {"api_requests": "desc"}}, {"tag": "asc"}],
+            order=[{"_sum": {"spend": "desc"}}, {"_sum": {"api_requests": "desc"}}, {"tag": "asc"}],
             take=limit,
         )
 
