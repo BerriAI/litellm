@@ -234,8 +234,8 @@ class DecisionsRequestBody(_DecisionsRequestFields):
         DecisionsAssets | None,
         Field(
             description=(
-                "TypeSafe, Eevo and Bivia only. Images keyed by a reference string. Write the reference in state, "
-                "instructions or criteria where the image belongs"
+                "TypeSafe, Eevo, Bivia and Azure AI decision models. Images keyed by a reference string. Write the "
+                "reference in state, instructions or criteria where the image belongs"
             )
         ),
     ] = None
@@ -251,9 +251,9 @@ class DecisionsFormRequest(_DecisionsRequestFields):
         Mapping[DecisionsAssetReference, DecisionsUploadedAsset | DecisionsAsset] | None,
         Field(
             description=(
-                "TypeSafe, Eevo and Bivia only. Images keyed by a reference string, each sent as the multipart part "
-                "its `part` names or inline. Write the reference in state, instructions or criteria where the image "
-                "belongs"
+                "TypeSafe, Eevo, Bivia and Azure AI decision models. Images keyed by a reference string, each sent as "
+                "the multipart part its `part` names or inline. Write the reference in state, instructions or "
+                "criteria where the image belongs"
             )
         ),
     ] = None
