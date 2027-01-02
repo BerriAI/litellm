@@ -1803,12 +1803,23 @@ class MCPOAuthAuthorizationURLRequest(LiteLLMPydanticObjectBase):
         min_length=43, max_length=128, description="RFC 7636 S256 challenge for the code verifier the app keeps."
     )
     scope: str | None = None
+    client_id: str | None = Field(
+        default=None,
+        min_length=1,
+        description="The OAuth client the app registered for itself, for a server that stores no client.",
+    )
 
 
 class MCPOAuthAuthorizationURL(LiteLLMPydanticObjectBase):
     model_config = ConfigDict(frozen=True)
 
     authorization_url: str
+    callback_url: str = Field(
+        description=(
+            "Where the identity provider sends the browser after consent. It is built from PROXY_BASE_URL, or from "
+            "the host the app called when that is unset, so the app should check the browser can reach it."
+        )
+    )
 
 
 class MCPOAuthUserCredentialStatus(LiteLLMPydanticObjectBase):

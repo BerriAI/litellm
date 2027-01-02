@@ -149,7 +149,7 @@ from litellm.types.mcp import MCPAuth, MCPCredentials
 from litellm.types.mcp_server.mcp_server_manager import MCPServer, MCPTokenEndpointAuthMethod
 
 if TYPE_CHECKING:
-    from litellm.proxy._types import LiteLLM_MCPServerTable
+    from litellm.proxy._types import LiteLLM_MCPServerTable, UserAPIKeyAuth
     from litellm.proxy.mcp_server.db import OAuthCredentialPayload
 
 # TTL cache for upstream OAuth metadata fetched from pass-through MCP servers.
@@ -1474,6 +1474,7 @@ async def _store_oauth_state_server_side(relay_state: str, encoded_state: str) -
 @dataclass(frozen=True, slots=True)
 class _UpstreamAuthorization:
     url: str
+    callback_url: str
     relay_state: str = ""
     state_cookie: str | None = None
 
@@ -1501,7 +1502,7 @@ async def authorize_with_server(
         response_type=response_type,
         scope=scope,
         ephemeral_dcr_client=ephemeral_dcr_client,
-        browser_carries_state=True,
+        credential_user_id=None,
     )
     if isinstance(started, RedirectResponse):
         return started
@@ -1518,13 +1519,26 @@ async def upstream_authorization_url(
     redirect_uri: str,
     state: str,
     code_challenge: str,
+    caller: "UserAPIKeyAuth",
     scope: str | None = None,
     ephemeral_dcr_client: "EphemeralDcrClient | None" = None,
-) -> str:
+) -> "_UpstreamAuthorization":
     """Start the flow for a caller that holds a gateway credential and sends the person's browser
     straight to the identity provider. The browser never visits this gateway before ``/callback``,
     so the sealed state is kept server side instead of in a browser cookie, and the caller is the
-    one that must tie the returned ``state`` to the browser session that started the sign-in."""
+    one that must tie the returned ``state`` to the browser session that started the sign-in.
+
+    ``caller`` is the identity the route already admitted, so the person is the same one whichever
+    header carried the key, and never the one a session cookie on the request names."""
+    denied: Final = HTTPException(
+        status_code=403,
+        detail={
+            "error": "access_denied",
+            "error_description": "this credential cannot start an OAuth sign-in for this MCP server",
+        },
+    )
+    if not caller.user_id or not await can_store_oauth_credential(request, caller, mcp_server.server_id):
+        raise denied
     started: Final = await _start_upstream_authorization(
         request=request,
         mcp_server=mcp_server,
@@ -1536,24 +1550,11 @@ async def upstream_authorization_url(
         response_type="code",
         scope=scope,
         ephemeral_dcr_client=ephemeral_dcr_client,
-        browser_carries_state=False,
+        credential_user_id=caller.user_id,
     )
     if isinstance(started, RedirectResponse):
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "error": "access_denied",
-                "error_description": "this credential cannot start an OAuth sign-in for this MCP server",
-            },
-        )
-    return started.url
-
-
-async def _credential_user_or_denial(
-    request: Request, mcp_server: MCPServer, redirect_uri: str, state: str
-) -> str | RedirectResponse:
-    user_id: Final = await authorize_oauth_credential_request(request, mcp_server.server_id)
-    return user_id or _bridge_access_denied_redirect(redirect_uri, state, mcp_server)
+        raise denied
+    return started
 
 
 async def _start_upstream_authorization(
@@ -1568,8 +1569,11 @@ async def _start_upstream_authorization(
     response_type: str | None,
     scope: str | None,
     ephemeral_dcr_client: "EphemeralDcrClient | None",
-    browser_carries_state: bool,
+    credential_user_id: str | None,
 ) -> "RedirectResponse | _UpstreamAuthorization":
+    """``credential_user_id`` is the person an already-admitted gateway credential names. When it is
+    set the browser has not visited this gateway, so nothing is read from or written to its cookies."""
+    browser_carries_state: Final = credential_user_id is None
     raise_if_not_oauth2(mcp_server)
     resolved_server: Final = await _server_with_oauth_endpoints(mcp_server, _register_flow_needed_endpoint)
     if not oauth_client_registration_matches(
@@ -1616,7 +1620,11 @@ async def _start_upstream_authorization(
                 response_type=response_type,
                 scope=scope,
             )
-            return relayed if browser_carries_state else _UpstreamAuthorization(url=relayed.headers["location"])
+            return (
+                relayed
+                if browser_carries_state
+                else _UpstreamAuthorization(url=relayed.headers["location"], callback_url=redirect_uri)
+            )
 
     # Trusted redirect_uri: same-origin, loopback, or ops-allowlisted.
     # The URI is encrypted into the OAuth state and decoded on
@@ -1630,10 +1638,8 @@ async def _start_upstream_authorization(
     # Seal the authenticated caller into state so the token exchange cannot select another credential owner.
     litellm_user_id: str | None = None
     if enforce_binding or (resolved_server.is_dcr_bridge and resolved_server.is_oauth_delegate):
-        subject: Final = (
-            await _resolve_oauth_authorization_user(request, resolved_server, redirect_uri, state, enforce_binding)
-            if browser_carries_state
-            else await _credential_user_or_denial(request, resolved_server, redirect_uri, state)
+        subject: Final = credential_user_id or await _resolve_oauth_authorization_user(
+            request, resolved_server, redirect_uri, state, enforce_binding
         )
         if isinstance(subject, RedirectResponse):
             return subject
@@ -1645,7 +1651,9 @@ async def _start_upstream_authorization(
         scope or (" ".join(resolved_server.scopes) if resolved_server.scopes else None),
     )
     scope_choices, scope_user_id = (
-        await _managed_authorization_scope(request, resolved_server, initial_scope, litellm_user_id)
+        await _managed_authorization_scope(
+            request, resolved_server, initial_scope, litellm_user_id or credential_user_id
+        )
         if managed_per_user
         else ((initial_scope,), None)
     )
@@ -1702,6 +1710,7 @@ async def _start_upstream_authorization(
     }
     return _UpstreamAuthorization(
         url=build_upstream_authorize_url(resolved_server.effective_authorization_url, params),
+        callback_url=params["redirect_uri"],
         relay_state=relay_state,
         state_cookie=state_cookie,
     )

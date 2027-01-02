@@ -18029,20 +18029,37 @@ def _authorization_url_server():
     return _cimd_oauth_server().model_copy(update={"client_id": "stored-client", "scopes": ["tools.read"]})
 
 
+def _authorization_url_caller(monkeypatch: pytest.MonkeyPatch, user_id: str | None = "key-user-1", allowed: bool = True):
+    """The identity the route admitted, with the credential-write policy answering ``allowed`` for it."""
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    caller: Final = UserAPIKeyAuth(user_id=user_id)
+
+    async def policy(_request: object, auth: object, _server_id: str) -> bool:
+        return allowed and auth is caller
+
+    monkeypatch.setattr(endpoints, "can_store_oauth_credential", policy)
+    return caller
+
+
 async def _authorization_url_without_a_browser(monkeypatch: pytest.MonkeyPatch, redis: object, state: str) -> str:
     from litellm.proxy import proxy_server
     from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
     monkeypatch.setattr(proxy_server, "redis_usage_cache", redis)
-    return await endpoints.upstream_authorization_url(
+    started: Final = await endpoints.upstream_authorization_url(
         _callback_request_with_cookies(),
         _authorization_url_server(),
         "stored-client",
         "https://proxy.example.com/app/callback",
         state,
         "c" * 43,
+        _authorization_url_caller(monkeypatch),
     )
+    assert started.callback_url == "https://proxy.example.com/callback"
+    return started.url
 
 
 @pytest.mark.asyncio
@@ -18134,6 +18151,7 @@ async def test_authorization_url_rejects_an_untrusted_redirect_uri(monkeypatch: 
             "https://attacker.example.net/steal",
             "app-state-bound-to-its-browser-session",
             "c" * 43,
+            _authorization_url_caller(monkeypatch),
         )
 
     assert refused.value.status_code == 400
@@ -18141,9 +18159,13 @@ async def test_authorization_url_rejects_an_untrusted_redirect_uri(monkeypatch: 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("credential_user", ["sso-user-42", None], ids=["credential-admitted", "credential-refused"])
-async def test_authorization_url_binds_a_user_bound_server_to_the_request_credential_and_never_the_session_cookie(
-    monkeypatch: pytest.MonkeyPatch, credential_user: str | None
+@pytest.mark.parametrize(
+    ("user_id", "allowed"),
+    [("sso-user-42", True), ("sso-user-42", False), (None, True)],
+    ids=["credential-admitted", "credential-may-not-store", "credential-names-no-user"],
+)
+async def test_authorization_url_binds_a_user_bound_server_to_the_admitted_caller_and_never_the_session_cookie(
+    monkeypatch: pytest.MonkeyPatch, user_id: str | None, allowed: bool
 ) -> None:
     from urllib.parse import parse_qs, urlsplit
 
@@ -18155,17 +18177,18 @@ async def test_authorization_url_binds_a_user_bound_server_to_the_request_creden
     monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
     monkeypatch.setattr(proxy_server, "redis_usage_cache", redis)
     server: Final = _bridge_server(auth_type=MCPAuth.oauth_delegate, client_id="admin-client", registration_url=None)
+    # The request carries another person's dashboard session and no key header this module reads,
+    # as when the app sent its key in a custom ``litellm_key_header_name`` header.
     request: Final = _bridge_mock_request(_browser_session_cookie(monkeypatch, "another-signed-in-user"))
+    caller: Final = _authorization_url_caller(monkeypatch, user_id, allowed)
 
     async def start() -> str:
-        with patch.object(
-            endpoints, "authorize_oauth_credential_request", new=AsyncMock(return_value=credential_user)
-        ):
-            return await endpoints.upstream_authorization_url(
-                request, server, "ignored", "http://127.0.0.1:60108/callback", "app-state-0123456789", "c" * 43
-            )
+        started: Final = await endpoints.upstream_authorization_url(
+            request, server, "ignored", "http://127.0.0.1:60108/callback", "app-state-0123456789", "c" * 43, caller
+        )
+        return started.url
 
-    if credential_user is None:
+    if user_id is None or not allowed:
         with pytest.raises(HTTPException) as refused:
             await start()
         assert refused.value.status_code == 403
@@ -18179,3 +18202,40 @@ async def test_authorization_url_binds_a_user_bound_server_to_the_request_creden
     assert "/sso/key/generate" not in url
     assert next(iter(redis.store)).endswith(parse_qs(urlsplit(url).query)["state"][0])
     assert endpoints.decode_state_hash(sealed)["litellm_user_id"] == "sso-user-42"
+
+
+@pytest.mark.asyncio
+async def test_authorization_url_keeps_scopes_for_the_admitted_caller_and_not_the_session_cookie_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import db as mcp_db
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    redis: Final = _SingleUseAsyncRedis()
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", redis)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    looked_up: Final[list[str]] = []
+
+    async def read(_prisma: object, user_id: str, _server_id: str, *, include_invalidated: bool = False) -> None:
+        looked_up.append(user_id)
+
+    monkeypatch.setattr(mcp_db, "get_user_oauth_credential", read)
+    cookie: Final = _browser_session_cookie(monkeypatch, "another-signed-in-user")
+
+    await endpoints.upstream_authorization_url(
+        _callback_request_with_cookies({"token": cookie}),
+        _authorization_url_server(),
+        "stored-client",
+        "https://proxy.example.com/app/callback",
+        "app-state-bound-to-its-browser-session",
+        "c" * 43,
+        _authorization_url_caller(monkeypatch, "key-user-1"),
+    )
+
+    sealed: Final = endpoints._unseal_oauth_state_from_redis(str(next(iter(redis.store.values()))[0]))
+    assert sealed is not None
+    assert looked_up == ["key-user-1"]
+    assert endpoints.decode_state_hash(sealed)["scope_user_id"] == "key-user-1"
+

@@ -2994,20 +2994,20 @@ if MCP_AVAILABLE:
             )
         async with _oauth_server_operation(server_id, user_api_key_dict, request=request) as mcp_server:
             resolved_client_id, ephemeral_dcr_client = await _authorize_client(
-                request, mcp_server, None, payload.redirect_uri, payload.code_challenge, "S256"
+                request, mcp_server, payload.client_id, payload.redirect_uri, payload.code_challenge, "S256"
             )
-            return MCPOAuthAuthorizationURL(
-                authorization_url=await upstream_authorization_url(
-                    request=request,
-                    mcp_server=mcp_server,
-                    client_id=resolved_client_id,
-                    redirect_uri=payload.redirect_uri,
-                    state=payload.state,
-                    code_challenge=payload.code_challenge,
-                    scope=payload.scope,
-                    ephemeral_dcr_client=ephemeral_dcr_client,
-                )
+            started: Final = await upstream_authorization_url(
+                request=request,
+                mcp_server=mcp_server,
+                client_id=resolved_client_id,
+                redirect_uri=payload.redirect_uri,
+                state=payload.state,
+                code_challenge=payload.code_challenge,
+                caller=user_api_key_dict,
+                scope=payload.scope,
+                ephemeral_dcr_client=ephemeral_dcr_client,
             )
+            return MCPOAuthAuthorizationURL(authorization_url=started.url, callback_url=started.callback_url)
 
     @router.post(
         "/server/oauth/{server_id}/token",
