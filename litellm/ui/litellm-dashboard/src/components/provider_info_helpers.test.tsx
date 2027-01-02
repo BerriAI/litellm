@@ -296,6 +296,7 @@ describe("provider_info_helpers", () => {
         Providers.AUTO_ROUTER,
         Providers.Bespoke,
         Providers.Bivia,
+        Providers.Sqwish,
         Providers.BYTEZ,
         Providers.CLARIFAI,
         Providers.Cognition,
@@ -506,6 +507,7 @@ describe("provider_info_helpers", () => {
       [Providers.Bespoke, "bespoke/nimble"],
       [Providers.Eevo, "eevo/eevo-1"],
       [Providers.Bivia, "bivia/dec-1"],
+      [Providers.Sqwish, "sqwish/kettei-fat"],
     ])("should return the %s decisions model placeholder", (provider, placeholder) => {
       expect(getPlaceholder(provider)).toBe(placeholder);
     });

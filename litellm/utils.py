@@ -12030,9 +12030,10 @@ class ProviderConfigManager:
             }[provider]()
         if provider == LlmProviders.TYPESAFE:
             return litellm.TypeSafeDecisionsConfig()
-        if provider in (LlmProviders.NACE, LlmProviders.VERTEX_AI):
+        if provider in (LlmProviders.NACE, LlmProviders.SQWISH, LlmProviders.VERTEX_AI):
             return {
                 LlmProviders.NACE: litellm.NaceDecisionsConfig,
+                LlmProviders.SQWISH: litellm.SqwishDecisionsConfig,
                 LlmProviders.VERTEX_AI: litellm.VertexAIDecisionsConfig.for_model,
             }[provider](model=model)
         if provider == LlmProviders.OPENROUTER:
