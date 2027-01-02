@@ -209,6 +209,11 @@ def test_classify_billable(path: str, expected: Tuple[BillableCategory, str]):
         "/v1/files",
         # tokenization helper, not an inference call
         "/v1/messages/count_tokens",
+        "/bedrock/model/anthropic.claude-sonnet-4-6/count-tokens",
+        "/bedrock/model/anthropic.claude-sonnet-4-6/count_tokens",
+        "/anthropic/v1/messages/count_tokens",
+        "/vertex_ai/v1/projects/p/locations/us-central1/publishers/google/models/gemini-pro:countTokens",
+        "/openai/v1/responses/input_tokens",
         # OpenAI Assistants thread messages write no SpendLogs row
         "/v1/threads/thread_abc123/messages",
         "/threads/thread_abc123/messages",

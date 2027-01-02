@@ -61,6 +61,9 @@ const LLM_ROUTE_EXACT: [&str; 7] = [
 
 /// Counts only an index search, `/opensearch/{index}/_search`, never document writes or lookups.
 const OPENSEARCH: &str = "/opensearch";
+const TOKEN_COUNT_SEGMENTS: [&str; 2] = ["count_tokens", "count-tokens"];
+const TOKEN_COUNT_ACTION: &str = "countTokens";
+const RESPONSES_INPUT_TOKENS: &str = "/responses/input_tokens";
 
 /// `LiteLLMRoutes.mapped_pass_through_routes` without `/langfuse`, which forwards observability
 /// traffic rather than inference, and `/opensearch`, which counts only an index search. A path
@@ -328,10 +331,23 @@ fn a2a_route(path: &str) -> Option<&'static str> {
     .then_some("/a2a")
 }
 
+/// A token count runs no inference, so a path ending in `count-tokens`, `count_tokens`,
+/// `:countTokens` or `/responses/input_tokens` never counts, as `/v1/messages/count_tokens` never did.
+fn is_token_count(path: &str) -> bool {
+    let segment = path.rsplit('/').next().unwrap_or(path);
+    let (operation, action) = segment.split_once(':').unwrap_or((segment, ""));
+    TOKEN_COUNT_SEGMENTS.contains(&operation)
+        || action == TOKEN_COUNT_ACTION
+        || path.ends_with(RESPONSES_INPUT_TOKENS)
+}
+
 fn llm_route(path: &str) -> Option<&'static str> {
     if let Some(rest) = below(path, OPENSEARCH) {
         let index_search = rest.strip_suffix("/_search").is_some_and(is_segment);
         return index_search.then_some(OPENSEARCH);
+    }
+    if is_token_count(path) {
+        return None;
     }
     LLM_ROUTE_EXACT
         .into_iter()
@@ -423,6 +439,22 @@ mod tests {
         Some((Category::Llm, "/bedrock"))
     )]
     #[case::bare_passthrough_prefix("/bedrock", None)]
+    #[case::bedrock_count_tokens("/bedrock/model/claude/count-tokens", None)]
+    #[case::bedrock_count_tokens_underscore("/bedrock/model/claude/count_tokens", None)]
+    #[case::anthropic_passthrough_count_tokens("/anthropic/v1/messages/count_tokens", None)]
+    #[case::vertex_passthrough_count_tokens(
+        "/vertex_ai/v1/projects/p/locations/us-central1/publishers/google/models/gemini-pro:countTokens",
+        None
+    )]
+    #[case::gemini_native_count_tokens("/v1beta/models/gemini-pro:countTokens", None)]
+    #[case::messages_count_tokens("/v1/messages/count_tokens", None)]
+    #[case::openai_prefix_input_tokens("/openai/v1/responses/input_tokens", None)]
+    #[case::openrouter_passthrough_input_tokens("/openrouter/v1/responses/input_tokens", None)]
+    #[case::responses_still_count("/openai/v1/responses", Some((Category::Llm, "/responses")))]
+    #[case::bedrock_model_named_like_a_count(
+        "/bedrock/model/count-tokens-model/invoke",
+        Some((Category::Llm, "/bedrock"))
+    )]
     #[case::provider_scoped_file_upload("/azure/v1/files", None)]
     #[case::provider_scoped_batch_create("/azure/v1/batches", None)]
     #[case::provider_scoped_batch_cancel("/openai/v1/batches/batch_abc/cancel", None)]

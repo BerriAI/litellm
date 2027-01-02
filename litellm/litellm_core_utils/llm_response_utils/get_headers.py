@@ -29,7 +29,7 @@ def provider_request_id_headers(headers: Mapping[str, object] | None) -> httpx.H
     return httpx.Headers(request_id_headers) if request_id_headers else None
 
 
-def get_response_headers(_response_headers: Mapping[str, str] | None = None) -> dict:
+def get_response_headers(_response_headers: Mapping[str, str] | None = None) -> dict[str, str]:
     """
 
     Sets the Appropriate OpenAI headers for the response and forward all headers as llm_provider-{header}

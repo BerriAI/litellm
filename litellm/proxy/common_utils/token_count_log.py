@@ -4,7 +4,7 @@ from asyncio import CancelledError
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, TypeVar
+from typing import Final, Literal, TypeVar
 
 from fastapi import HTTPException, Request, Response, status
 
@@ -128,9 +128,10 @@ async def logged_provider_token_count(
     request_model: str,
     model_id: str | None,
     model_used: Callable[[], str],
+    input_tokens_key: Literal["input_tokens", "inputTokens"] = "input_tokens",
 ) -> _ProviderCount:
     def provider_fields(counted: _ProviderCount) -> _CountFields:
-        input_tokens: Final = counted.get("input_tokens")
+        input_tokens: Final = counted.get(input_tokens_key)
         return _CountFields(
             model_used=model_used(),
             input_tokens=input_tokens if isinstance(input_tokens, int) and not isinstance(input_tokens, bool) else None,

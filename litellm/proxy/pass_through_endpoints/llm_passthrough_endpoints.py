@@ -75,6 +75,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
     attribute_or_none,
+    error_status_code,
     require_get,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
@@ -1817,7 +1818,10 @@ def _bedrock_error_response(error: Exception, handled: HTTPException) -> Respons
     type."""
     if not isinstance(error, httpx.HTTPStatusError) or not is_provider_error(error):
         return None
-    upstream: Final = error.response
+    return _aws_error_reply(error.response, handled.headers)
+
+
+def _aws_error_reply(upstream: httpx.Response, headers: Mapping[str, str] | None) -> Response | None:
     if AWS_ERROR_TYPE_HEADER not in upstream.headers:
         return None
     passed_through: Final = {
@@ -1826,7 +1830,7 @@ def _bedrock_error_response(error: Exception, handled: HTTPException) -> Respons
     return Response(
         content=redact_aws_sigv4_echoes(upstream.text),
         status_code=upstream.status_code,
-        headers={**(handled.headers or {}), **passed_through},
+        headers={**(headers or {}), **passed_through},
     )
 
 
@@ -1966,7 +1970,7 @@ async def handle_bedrock_count_tokens(
     fastapi_response: Response,
     user_api_key_dict: UserAPIKeyAuth,
     request_body: dict[str, object],
-) -> Mapping[str, object]:
+) -> Mapping[str, object] | Response:
     """
     Handle AWS Bedrock CountTokens API requests.
 
@@ -1976,16 +1980,59 @@ async def handle_bedrock_count_tokens(
     """
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get(LITELLM_CALL_ID_HEADER))
     return await answered_with_litellm_call_id(
-        _bedrock_count_tokens(request, user_api_key_dict, request_body, litellm_call_id),
+        _bedrock_count_tokens(endpoint, request, user_api_key_dict, request_body, litellm_call_id),
         litellm_call_id,
         request,
         fastapi_response,
     )
 
 
+_BEDROCK_COUNT_TOKENS_PROVIDERS: Final = frozenset((LlmProviders.BEDROCK.value, LlmProviders.BEDROCK_MANTLE.value))
+_BEDROCK_RUNTIME_COUNT_TOKENS_PROVIDERS: Final = frozenset((LlmProviders.BEDROCK.value,))
+
+
+def _is_bedrock_count_tokens_deployment(deployment: Mapping[str, object], providers: frozenset[str]) -> bool:
+    litellm_params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+    model: Final = litellm_params.get("model")
+    custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
+    if not isinstance(model, str):
+        return False
+    try:
+        return (
+            resolve_model_and_provider_for_metadata(
+                model, custom_llm_provider if isinstance(custom_llm_provider, str) else None
+            )[1]
+            in providers
+        )
+    except litellm.BadRequestError:
+        return False
+
+
+def _routing_refusal_status(error: Exception) -> int:
+    return int(proxy_exception_status_code(str(error), str(error_status_code(error, 400))))
+
+
+def is_bedrock_native_count_tokens_body(request_body: Mapping[str, object]) -> bool:
+    return isinstance(request_body.get("input"), dict)
+
+
+def bedrock_count_tokens_path_model(endpoint: str) -> str | None:
+    if "model" not in endpoint.split("/"):
+        return None
+    try:
+        model: Final = extract_model_from_bedrock_endpoint(endpoint)
+    except ValueError:
+        return None
+    return model if model and model not in BEDROCK_ENDPOINT_ACTIONS else None
+
+
 async def _bedrock_count_tokens(
-    request: Request, user_api_key_dict: UserAPIKeyAuth, request_body: dict[str, object], litellm_call_id: str
-) -> Mapping[str, object]:
+    endpoint: str,
+    request: Request,
+    user_api_key_dict: UserAPIKeyAuth,
+    request_body: dict[str, object],
+    litellm_call_id: str,
+) -> Mapping[str, object] | Response:
     from litellm.llms.bedrock.common_utils import (
         BedrockError,
         get_bedrock_base_model,
@@ -2002,12 +2049,21 @@ async def _bedrock_count_tokens(
     from litellm.proxy.litellm_pre_call_utils import request_routing_metadata
     from litellm.proxy.proxy_server import route_count
 
+    native_count: Final = is_bedrock_native_count_tokens_body(request_body)
+    model: Final = (
+        bedrock_count_tokens_path_model(endpoint) if native_count else _optional_str(request_body.get("model"))
+    )
     try:
-        # Extract model from request body
-        model: Final = _optional_str(request_body.get("model"))
         if not model:
             raise rejected_token_count(
-                HTTPException(status_code=400, detail={"error": "Model is required in request body"}),
+                HTTPException(
+                    status_code=400,
+                    detail={
+                        "error": "Model is required in the request path"
+                        if native_count
+                        else "Model is required in request body"
+                    },
+                ),
                 litellm_call_id,
                 None,
             )
@@ -2015,12 +2071,48 @@ async def _bedrock_count_tokens(
         route: Final = await route_count(
             model, None, user_api_key_dict, request_routing_metadata(request, request_body, user_api_key_dict)
         )
-        deployment: Final = route.usable_deployment()
-        if route.miss is not None and (deployment is None or not isinstance(route.miss, _ROUTING_CAPACITY_MISSES)):
+        routed_deployment: Final = route.usable_deployment()
+        if route.miss is not None and (
+            routed_deployment is None or not isinstance(route.miss, _ROUTING_CAPACITY_MISSES)
+        ):
             raise rejected_token_count(
                 HTTPException(
-                    status_code=int(proxy_exception_status_code(str(route.miss), "400")),
-                    detail={"error": str(route.miss)},
+                    status_code=_routing_refusal_status(route.miss),
+                    detail={"error": redact_internal_details_from_client_message(str(route.miss))},
+                ),
+                litellm_call_id,
+                model,
+            )
+        providers: Final = _BEDROCK_RUNTIME_COUNT_TOKENS_PROVIDERS if native_count else _BEDROCK_COUNT_TOKENS_PROVIDERS
+        try:
+            deployment: Final = (
+                None
+                if routed_deployment is None
+                else await route.usable_deployment_where(
+                    partial(_is_bedrock_count_tokens_deployment, providers=providers)
+                )
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            verbose_proxy_logger.exception("A routing callback refused the Bedrock count fallback: %s", e)
+            raise rejected_token_count(
+                HTTPException(
+                    status_code=_routing_refusal_status(e),
+                    detail={"error": redact_internal_details_from_client_message(str(e))},
+                ),
+                litellm_call_id,
+                model,
+            ) from e
+        if routed_deployment is not None and deployment is None:
+            raise rejected_token_count(
+                HTTPException(
+                    status_code=400,
+                    detail={
+                        "error": f"{model} has no bedrock/ deployment this key may use, so Bedrock cannot count this request"
+                        if native_count
+                        else f"{model} has no Bedrock deployment this key may use, so Bedrock cannot count its tokens"
+                    },
                 ),
                 litellm_call_id,
                 model,
@@ -2055,6 +2147,11 @@ async def _bedrock_count_tokens(
             if path_region is not None and litellm_params.get("aws_region_name") is None
             else litellm_params
         )
+        bedrock_count: Final = (
+            BedrockCountTokensHandler().handle_native_count_tokens_request
+            if native_count
+            else BedrockCountTokensHandler().handle_count_tokens_request
+        )
         counted: Final = (
             BedrockMantleCountTokensHandler().handle_count_tokens_request(
                 request_data=request_body,
@@ -2062,7 +2159,7 @@ async def _bedrock_count_tokens(
                 resolved_model=get_bedrock_base_model(counted_model),
             )
             if mantle_count
-            else BedrockCountTokensHandler().handle_count_tokens_request(
+            else bedrock_count(
                 request_data=request_body,
                 litellm_params=litellm_params,
                 resolved_model=resolved_model,
@@ -2074,6 +2171,7 @@ async def _bedrock_count_tokens(
             request_model=model,
             model_id=deployment_model_id(deployment),
             model_used=partial(BedrockCountTokensHandler.count_tokens_model_id, counted_model),
+            input_tokens_key="inputTokens" if native_count else "input_tokens",
         )
 
     except BedrockError as e:
@@ -2090,19 +2188,26 @@ async def _bedrock_count_tokens(
         from litellm.litellm_core_utils.llm_response_utils.get_headers import get_response_headers
 
         provider_headers: Final = e.response.headers
+        forwarded_headers: Final = get_response_headers(provider_headers) if provider_headers else None
+        aws_error: Final = _aws_error_reply(e.response, forwarded_headers) if native_count else None
+        if aws_error is not None:
+            return aws_error
         raise HTTPException(
             status_code=e.status_code,
-            detail={"error": e.message},
-            headers=get_response_headers(provider_headers) if provider_headers else None,
+            detail={"error": redact_internal_details_from_client_message(e.message)},
+            headers=forwarded_headers,
         )
     except HTTPException:
         # Re-raise HTTP exceptions as-is
         raise
     except ProxyException as e:
-        raise rejected_token_count(e, litellm_call_id, _optional_str(request_body.get("model")))
+        raise rejected_token_count(e, litellm_call_id, model)
     except Exception as e:
         verbose_proxy_logger.error("Error in handle_bedrock_count_tokens: %s", e)
-        raise HTTPException(status_code=500, detail={"error": f"CountTokens processing error: {e}"})
+        raise HTTPException(
+            status_code=500,
+            detail={"error": redact_internal_details_from_client_message(f"CountTokens processing error: {e}")},
+        )
 
 
 async def bedrock_llm_proxy_route(
