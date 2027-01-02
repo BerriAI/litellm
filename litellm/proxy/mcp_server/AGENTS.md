@@ -42,6 +42,7 @@ litellm/proxy/mcp_server/
   auth_profile_store.py      # save and show a server's accounts for the server endpoints
   rest_endpoints.py          # proxy REST facade for listing/calling MCP tools   [PR7: 7-arm only — pass identity + inbound token down instead of mcp_auth_header]
   openapi_to_mcp_generator.py# OpenAPI spec to MCP tool generation
+  skills.py                  # Agent Skills served from an OpenAPI-backed server's skills_path folder
   sampling_handler.py        # MCP sampling to LiteLLM completion flow
   elicitation_handler.py     # MCP elicitation relay flow
   semantic_tool_filter.py    # semantic filtering of available MCP tools

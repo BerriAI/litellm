@@ -18,6 +18,7 @@ from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
 from litellm.proxy.mcp_server.capabilities import (
     GATEWAY_OPERATIONS,
     REVISION_SUPPORT,
+    SKILLS,
     TRANSLATION_PAIRS,
     GatewayVersionPolicy,
     build_discovery,
@@ -260,3 +261,19 @@ def test_enabled_gateway_operations_only_drop_the_disabled_capability() -> None:
     remaining: Final = enabled_gateway_operations(frozenset({"resources"}))
     assert {"tools/list", "tools/call", "prompts/list", "prompts/get"} <= remaining
     assert not any(operation.startswith("resources/") for operation in remaining)
+
+
+@pytest.mark.parametrize("revision", tuple(REVISION_SUPPORT))
+def test_skills_extension_is_only_offered_on_the_modern_revision(revision: str) -> None:
+    offered: Final = frozenset({SKILLS})
+    result: Final = build_discovery(
+        configured=tuple(REVISION_SUPPORT),
+        revision=revision,
+        transport=MCPTransport.http,
+        authorized_operations=GATEWAY_OPERATIONS,
+        upstream_versions=frozenset(REVISION_SUPPORT),
+        capabilities=ServerCapabilities(resources=ResourcesCapability(), extensions={SKILLS: {}}),
+        client_extensions=offered,
+        upstream_extensions=offered,
+    )
+    assert result.capabilities.extensions == ({SKILLS: {}} if revision == "2026-07-28" else None)

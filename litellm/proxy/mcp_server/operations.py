@@ -97,6 +97,7 @@ from litellm.proxy.mcp_server.byok_credential_cache import (
     get_cached_byok_credential,
 )
 from litellm.proxy.mcp_server.capabilities import (
+    SKILLS,
     build_discovery,
     configured_versions,
     disabled_capabilities,
@@ -166,6 +167,7 @@ from litellm.proxy.mcp_server.result_conversion import (
     to_call_tool_result,
     url_elicitation_as_error_result,
 )
+from litellm.proxy.mcp_server.skills import caller_has_skills, read_skill_file
 from litellm.proxy.mcp_server.stdio_gate import is_mcp_stdio_blocked
 from litellm.proxy.mcp_server.tool_catalog_guard import record_mcp_guardrail_evaluations
 from litellm.proxy.mcp_server.tool_registry import (
@@ -4439,6 +4441,9 @@ async def _execute_read_resource(
         _reject_mcp_proxy_operation()
     if "resources" in disabled_capabilities():
         _reject_disabled_capability("resources")
+    skill_file: Final = await read_skill_file(context, params.uri)
+    if skill_file is not None:
+        return skill_file
     (
         user_api_key_auth,
         mcp_auth_header,
@@ -4665,6 +4670,7 @@ class GatewayOperations:
                         await asyncio.gather(*tasks, return_exceptions=True)
                     finally:
                         _mcp_server_admission_memo.reset(memo_token)
+                extensions: Final = frozenset({SKILLS}) if await caller_has_skills(context) else frozenset[str]()
                 return build_discovery(
                     configured=configured_versions(),
                     revision=context.protocol_version or "2025-11-25",
@@ -4692,9 +4698,13 @@ class GatewayOperations:
                                 or (isinstance(result, ListResourceTemplatesResult) and result.resource_templates)
                                 for result in results
                             )
+                            or extensions
                             else None
                         ),
+                        extensions={extension: {} for extension in extensions},
                     ),
+                    client_extensions=extensions,
+                    upstream_extensions=extensions,
                 )
             case AuthorizedToolCall():
                 auth, token, _servers, server_headers, oauth_headers, headers, _client_ip = context.legacy_auth()
