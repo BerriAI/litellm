@@ -105019,9 +105019,7 @@
         "supports_vision": false,
         "reasoning_effort_levels": [
             "low",
-            "medium",
             "high",
-            "xhigh",
             "max"
         ]
     },
