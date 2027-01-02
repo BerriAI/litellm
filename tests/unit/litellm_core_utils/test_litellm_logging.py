@@ -11847,6 +11847,32 @@ async def test_a_native_messages_reply_that_rescues_a_blocked_bridged_one_logs_i
     assert [usage.prompt_tokens for usage, _ in logging_obj.failed_attempts_owed_on_success] == [9]
 
 
+def test_a_blocked_reply_the_router_carried_is_owed_once_when_its_fallback_starts_its_own_rounds() -> None:
+    from litellm.llms.anthropic.messages.native.mcp_round_billing import RoundBilling
+    from litellm.router_utils.fallback_event_handlers import carry_superseded_attempt_usage
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.defer_async_logging = True
+    blocked_rounds: Final = Usage(prompt_tokens=900, completion_tokens=200, total_tokens=1100)
+    logging_obj.record_every_round_usage(blocked_rounds, False)
+    logging_obj.record_route_cost(0.5)
+    _schedule_async_success_logging(
+        logging_obj, ModelResponse(model="gemini-2.5-flash", usage=blocked_rounds), now, now, False
+    )
+
+    carry_superseded_attempt_usage({"litellm_logging_obj": logging_obj}, content_policy_fallback=True)
+    RoundBilling.of(logging_obj).start()
+
+    assert [(usage.prompt_tokens, cost) for usage, cost in logging_obj.failed_attempts_owed_on_success] == [(900, 0.5)]
+    assert [(usage.prompt_tokens, cost) for usage, cost in logging_obj.model_call_details["failed_attempts_usage"]] == [
+        (900, 0.5)
+    ]
+
+
 def _messages_call_after_a_discarded_reply(
     *, route_cost: float | None, content_policy_fallback: bool
 ) -> LitellmLogging:
@@ -11895,6 +11921,51 @@ def test_the_route_price_of_a_discarded_reply_does_not_price_the_answer_that_rep
 
     assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == [0.5]
     assert logging_obj.response_cost_calculator(result=answer) != 0.5
+
+
+def test_a_one_round_answer_after_a_fallback_logs_its_own_tokens_not_the_rounds_of_the_attempt_it_replaced() -> None:
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.record_every_round_usage(Usage(prompt_tokens=900, completion_tokens=200, total_tokens=1100), False)
+
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+    logging_obj._success_handler_helper_fn(
+        result=_upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}, "msg_fallback")
+    )
+
+    payload: Final = logging_obj.model_call_details["standard_logging_object"]
+    assert (payload["prompt_tokens"], payload["completion_tokens"]) == (12, 7)
+
+
+def test_a_row_billed_across_paid_rounds_reads_cache_hit_like_a_one_round_row() -> None:
+    def prepared(every_round: bool) -> object:
+        logging_obj = LitellmLogging(
+            model="claude-haiku-5-5",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=False,
+            call_type="anthropic_messages",
+            start_time=time.time(),
+            litellm_call_id=f"rounds-cache-hit-{every_round}",
+            function_id=f"rounds-cache-hit-{every_round}",
+        )
+        logging_obj.update_environment_variables(
+            model="claude-haiku-5-5",
+            user="",
+            optional_params={},
+            litellm_params={"metadata": {}},
+            custom_llm_provider="anthropic",
+        )
+        if every_round:
+            logging_obj.record_every_round_usage(Usage(prompt_tokens=24, completion_tokens=14, total_tokens=38), False)
+        cost = logging_obj.prepare_response_cost(
+            _upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}, "msg_rounds"),
+            datetime.datetime.now(datetime.timezone.utc),
+        )
+        assert cost is not None
+        return cost.payload["cache_hit"]
+
+    assert prepared(every_round=True) == prepared(every_round=False)
 
 
 def _upstream_messages_reply(usage: Mapping[str, object], message_id: str | None = None) -> dict[str, object]:
@@ -19958,6 +20029,20 @@ async def test_a_recovered_attempt_bills_a_failed_agentic_follow_up_but_not_a_fa
 
     assert own_cost > 0
     assert after_a_dropped_stream == pytest.approx(own_cost)
+    assert after_a_failed_follow_up == pytest.approx(own_cost + _FAILED_ATTEMPT[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fixed_margin", [0.25, -0.01], ids=["fee", "discount"])
+async def test_a_recovered_attempt_adds_a_failed_follow_ups_cost_whatever_the_sign_of_the_fixed_margin(
+    monkeypatch: pytest.MonkeyPatch, fixed_margin: float
+) -> None:
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": fixed_margin}})
+    own_cost: Final = await _success_row_cost_after_a_failed_attempt(lambda logging_obj: None)
+    after_a_failed_follow_up: Final = await _success_row_cost_after_a_failed_attempt(
+        lambda logging_obj: logging_obj.record_served_rounds_for_failure((_FAILED_ATTEMPT,))
+    )
+
     assert after_a_failed_follow_up == pytest.approx(own_cost + _FAILED_ATTEMPT[1])
 
 

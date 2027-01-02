@@ -10,6 +10,7 @@ import pytest
 from pydantic import TypeAdapter
 
 import litellm
+from litellm._internal_context import round_of_its_parent_row
 from litellm.integrations.argilla import ArgillaLogger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -36,6 +37,7 @@ pytestmark = pytest.mark.requires_rust_extension
 _OBJECT: Final = TypeAdapter(dict[str, object])
 _HEADERS: Final = TypeAdapter(dict[str, str])
 _MESSAGE_LIST: Final = TypeAdapter(list[dict[str, object]])
+_NESTED_MAX_TOKENS: Final = 321
 _CARD_PROMPT: Final = ({"role": "user", "content": "my card is 4111 1111 1111 1111"},)
 
 
@@ -110,6 +112,32 @@ async def test_failure_events_carry_the_error_raised_to_the_caller(server: Recor
     assert_served_natively(server)
     assert isinstance(events[0].kwargs, dict)
     assert events[0].kwargs["exception"] is raised.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested_call_id", [CALL_ID, "round-call-id"], ids=["own-call-id", "reuses-the-rounds-call-id"])
+async def test_inside_a_round_only_the_rounds_own_call_leaves_its_success_to_the_parent_row(
+    server: RecordingServer, nested_call_id: str
+) -> None:
+    recorder: Final = RecordingLogger()
+    parent_row: Final = Logging(
+        model=REQUEST["model"],
+        messages=[],
+        stream=False,
+        start_time=datetime.now(),
+        call_type="anthropic_messages",
+        litellm_call_id="round-call-id",
+        function_id="round-call-id",
+    )
+
+    with rebound(litellm, "callbacks", [recorder]):
+        with round_of_its_parent_row(parent_row):
+            rounds_own: Final = await call(server, litellm_call_id="round-call-id", litellm_logging_obj=parent_row)
+            nested: Final = await call(server, litellm_call_id=nested_call_id, max_tokens=_NESTED_MAX_TOKENS)
+        success: Final = await recorder.wait_for_async("async_log_success_event")
+
+    assert_served_natively(server, rounds_own, nested)
+    assert [_OBJECT.validate_python(event.kwargs)["max_tokens"] for event in success] == [_NESTED_MAX_TOKENS]
 
 
 @pytest.mark.asyncio

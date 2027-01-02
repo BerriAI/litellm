@@ -10,6 +10,7 @@ from typing import Final, TypeVar
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._internal_context import (
+    a_round_of_its_parent_row,
     applying_global_retries,
     billed_separately,
     internal_sub_call,
@@ -204,7 +205,7 @@ def _converted_stream_replay(
         return response
     if not isinstance(response, ModelResponse) or not isinstance(logging_obj, LiteLLMLoggingObject):
         return None
-    every_round: Final = _price_of_every_round(response)
+    every_round: Final = price_of_every_round(response)
     if every_round is not None:
         logging_obj.record_every_round_breakdown(every_round.cost_breakdown)
     routing_prefix: Final = f"{custom_llm_provider}/"
@@ -407,8 +408,10 @@ def _billed_with_the_round_it_follows(
         and isinstance(logging_obj, LiteLLMLoggingObject)
     ):
         return follow_up
-    if logging_obj.bridged_chat_request is None:
-        return _billed_as_one_request(round_served, follow_up, logging_obj) if plan.bills_every_round else follow_up
+    if logging_obj.bridged_chat_request is None and plan.bills_every_round:
+        return _billed_as_one_request(round_served, follow_up, logging_obj)
+    if logging_obj.bridged_chat_request is None and not a_round_of_its_parent_row(logging_obj):
+        return follow_up
     if not (is_internal_call.get() or logging_obj.unpark_success_log()):
         return follow_up
     return _billed_with_every_round(round_served, follow_up, logging_obj)
@@ -460,7 +463,7 @@ def billed_responses_follow_up(
 
 
 def replay_billed_for_every_round(replay: _Replay, billed: object, logging_obj: object) -> _Replay:
-    every_round: Final = _price_of_every_round(billed) if isinstance(billed, ResponsesAPIResponse) else None
+    every_round: Final = price_of_every_round(billed) if isinstance(billed, ResponsesAPIResponse) else None
     if every_round is None or every_round.cost is None or not isinstance(logging_obj, LiteLLMLoggingObject):
         return replay
     terminal: Final[object] = getattr(getattr(replay, "completed_response", None), "response", None)
@@ -483,13 +486,13 @@ def _without_litellm_bill_on_usage(response: ResponsesAPIResponse) -> ResponsesA
     return unstamped
 
 
-def _price_of_every_round(response: ModelResponse | ResponsesAPIResponse) -> UncachedPrice | None:
+def price_of_every_round(response: ModelResponse | ResponsesAPIResponse) -> UncachedPrice | None:
     every_round: Final = (get_hidden_params(response) or {}).get(_PRICE_OF_EVERY_ROUND)
     return every_round if isinstance(every_round, UncachedPrice) else None
 
 
 def _price_of_round(round_response: _Round, logging_obj: LiteLLMLoggingObject) -> UncachedPrice:
-    every_round: Final = _price_of_every_round(round_response)
+    every_round: Final = price_of_every_round(round_response)
     if every_round is not None:
         return every_round
     return SERVED_FROM_CACHE if served_from_cache(round_response) else logging_obj.uncached_price(round_response)

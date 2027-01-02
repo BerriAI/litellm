@@ -333,7 +333,7 @@ fn redact(
     Ok(redacted.unbind())
 }
 
-/// Proxy-internal calls skip the legacy success fan-out.
-pub fn is_internal_call(py: Python<'_>) -> PyResult<bool> {
-    Wrapper::IsInternalCall.call(py, ())?.extract()
+/// Calls their parent row logs and bills skip the legacy fan-out, decided from the call's logger.
+pub fn is_internal_call(py: Python<'_>, logger: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Wrapper::IsInternalCall.call(py, (logger,))?.extract()
 }

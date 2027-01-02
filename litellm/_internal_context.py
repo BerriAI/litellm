@@ -12,7 +12,7 @@ from contextlib import contextmanager, suppress
 from contextvars import Context, ContextVar, Token
 from datetime import datetime, timezone
 from functools import wraps
-from typing import TYPE_CHECKING, Final, Literal, ParamSpec, TypeVar, cast
+from typing import TYPE_CHECKING, Final, Literal, ParamSpec, Protocol, TypeVar, cast
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -51,6 +51,8 @@ _nested_tool_call_failure: Final[ContextVar[Literal["marks_request_span", "spare
 
 _request_parent_otel_span: Final[ContextVar[Span | None]] = ContextVar("request_parent_otel_span", default=None)
 
+_round_of_parent_row: Final[ContextVar[object | None]] = ContextVar("round_of_parent_row", default=None)
+
 _service_call_requests: Final[ContextVar[tuple[Context, ...]]] = ContextVar("service_call_requests", default=())
 
 
@@ -79,11 +81,13 @@ def internal_sub_call(parent_request_id: str | None = None) -> Generator[None]:
     """A nested call the parent call logs and bills, so the parent must fold this call's cost into its own."""
     token: Final = is_internal_call.set(True)
     parent_token: Final = internal_parent_request_id.set(parent_request_id or internal_parent_request_id.get())
+    round_token: Final = _round_of_parent_row.set(None)
     try:
         yield
     finally:
         is_internal_call.reset(token)
         internal_parent_request_id.reset(parent_token)
+        _round_of_parent_row.reset(round_token)
 
 
 @contextmanager
@@ -96,6 +100,36 @@ def billed_separately() -> Generator[None]:
     finally:
         is_internal_call.reset(token)
         internal_parent_request_id.reset(parent_token)
+
+
+class ParentRowLogger(Protocol):
+    @property
+    def litellm_call_id(self) -> str: ...
+
+
+@contextmanager
+def round_of_its_parent_row(parent_logger: ParentRowLogger) -> Generator[None]:
+    """A model call the parent row bills as one of its rounds, made on the parent row's own logger, while an agentic
+    loop inside it bills its own calls."""
+    with internal_sub_call(parent_logger.litellm_call_id):
+        token: Final = _round_of_parent_row.set(parent_logger)
+        try:
+            yield
+        finally:
+            _round_of_parent_row.reset(token)
+
+
+def a_round_of_its_parent_row(logger: object) -> bool:
+    """This call runs on the logger of the parent row that bills it, as one round of that row."""
+    round_logger: Final = _round_of_parent_row.get()
+    return is_internal_call.get() and round_logger is not None and round_logger is logger
+
+
+def logged_by_its_parent(logger: object) -> bool:
+    """Inside a round only the round's own call, made on the parent row's logger, is logged by that row. Any other call
+    it makes logs itself, even one that reuses the request's call id on a logger of its own."""
+    round_logger: Final = _round_of_parent_row.get()
+    return is_internal_call.get() and (round_logger is None or round_logger is logger)
 
 
 @contextmanager

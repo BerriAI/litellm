@@ -13,12 +13,15 @@ from types import MappingProxyType
 from typing import Final, NamedTuple
 
 from litellm._logging import verbose_logger
+from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
 from litellm.llms.anthropic.messages.native.mcp_gateway_calls import (
     content_blocks,
     surfaced_call,
     surfaced_result,
 )
+from litellm.llms.anthropic.messages.native.mcp_round_billing import BilledRounds, RoundBilling
 from litellm.responses.mcp.request_context import MCPRequestContext
+from litellm.types.integrations.custom_logger import converted_stream_requested
 from litellm.types.llms.anthropic import (
     AnthropicMessagesTool,
     AnthropicMessagesToolResultParam,
@@ -127,8 +130,23 @@ def _get_stop_reason(response: AnthropicMessagesResponse) -> str | None:
     return stop_reason if isinstance(stop_reason, str) else None
 
 
+async def _messages_round(
+    call: Awaitable[AnthropicMessagesResponse | Iterator[bytes] | AsyncIterator[object]],
+) -> AnthropicMessagesResponse:
+    response: Final = await call
+    if isinstance(response, dict):
+        return response
+    if isinstance(response, FakeAnthropicMessagesStreamIterator):
+        return response.response
+    raise TypeError("A non-streaming MCP tool loop round returned a stream")
+
+
 def _requests_stream(kwargs: Mapping[str, object]) -> bool:
     return bool(kwargs.get("stream", False))
+
+
+def _client_awaits_stream(kwargs: Mapping[str, object]) -> bool:
+    return _requests_stream(kwargs) or (converted_stream_requested(kwargs) and not kwargs.get("_agentic_loop_depth"))
 
 
 def _tool_result_block(result: Mapping[str, object]) -> AnthropicMessagesToolResultParam:
@@ -209,6 +227,7 @@ async def anthropic_messages_with_mcp(
         mcp_tools_with_litellm_proxy=mcp_references
     )
     stream: Final = _requests_stream(kwargs)
+    client_awaits_stream: Final = _client_awaits_stream(kwargs)
     kwargs.pop("stream", None)
 
     base_call_args: Final[Mapping[str, object]] = {
@@ -233,6 +252,8 @@ async def anthropic_messages_with_mcp(
         if classified_here
         else base_call_args
     )
+    billing: Final = RoundBilling.of(kwargs.get("litellm_logging_obj"))
+    billing.start()
 
     async def run_gateway_calls(tool_calls: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
         return await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
@@ -251,61 +272,55 @@ async def anthropic_messages_with_mcp(
             request_logging_obj=kwargs.get("litellm_logging_obj"),
         )
 
-    working_messages: Sequence[Mapping[str, object]] = messages
-    response: AnthropicMessagesResponse = await _AnthropicMessagesCall(fn=litellm.anthropic_messages).fn(
-        messages=list(working_messages), stream=False, **loop_call_args
-    )
-
-    for _ in range(MAX_MCP_TOOL_USE_ITERATIONS):
-        if _get_stop_reason(response) != "tool_use":
-            break
-
-        tool_use_blocks = _extract_tool_use_blocks(response)
-        if not tool_use_blocks:
-            break
-
-        if not all(_is_gateway_tool_use(block, gateway_tool_names) for block in tool_use_blocks):
-            break
-
-        tool_results = await run_gateway_calls(tool_use_blocks)
-
-        # Every tool call was skipped, so there is nothing to feed back; a
-        # tool_result message with empty content is rejected by Anthropic.
-        if not tool_results:
-            break
-
-        working_messages = (
-            *working_messages,
-            {"role": "assistant", "content": list(content_blocks(response))},
-            _build_tool_result_message(tool_results),
-        )
-        response = await _AnthropicMessagesCall(fn=litellm.anthropic_messages).fn(
-            messages=list(working_messages), stream=False, **loop_call_args
-        )
-    else:
-        verbose_logger.warning(
-            "MCP tool loop hit its %s iteration cap for model %s; returning the last response",
-            MAX_MCP_TOOL_USE_ITERATIONS,
-            model,
+    def model_round(round_messages: Sequence[Mapping[str, object]]) -> Awaitable[BilledRounds]:
+        return billing.round(
+            _messages_round(
+                _AnthropicMessagesCall(fn=litellm.anthropic_messages).fn(
+                    messages=list(round_messages), stream=False, **loop_call_args
+                )
+            )
         )
 
-    gateway_calls_in_turn: Final = _gateway_calls_in_a_turn_for_the_client(response, gateway_tool_names)
-    handed_back: Final = _turn_for_the_client(
-        response,
-        tuple(_gateway_calls_from_earlier_rounds(working_messages[len(messages) :], tool_server_map)),
-        _build_tool_result_message(await run_gateway_calls(gateway_calls_in_turn) if gateway_calls_in_turn else ()),
-        gateway_tool_names,
-        tool_server_map,
-    )
-    client_response: Final = (
-        await with_safeguard_results(handed_back, request_safeguards_evaluator(kwargs, working_messages))
-        if classified_here
-        else handed_back
-    )
-    if stream:
-        from litellm.llms.anthropic.messages.native.fake_stream_iterator import (
-            FakeAnthropicMessagesStreamIterator,
-        )
+    async def tool_loop(
+        billed: BilledRounds, round_messages: Sequence[Mapping[str, object]], iterations_left: int
+    ) -> tuple[BilledRounds, Sequence[Mapping[str, object]]]:
+        if _get_stop_reason(billed.response) != "tool_use":
+            return billed, round_messages
+        tool_use_blocks: Final = _extract_tool_use_blocks(billed.response)
+        if not tool_use_blocks or not all(_is_gateway_tool_use(block, gateway_tool_names) for block in tool_use_blocks):
+            return billed, round_messages
+        if iterations_left == 0:
+            verbose_logger.warning(
+                "MCP tool loop hit its %s iteration cap for model %s; returning the last response",
+                MAX_MCP_TOOL_USE_ITERATIONS,
+                model,
+            )
+            return billed, round_messages
+        with billing.billed_on_failure(billed):
+            tool_results: Final = await run_gateway_calls(tool_use_blocks)
+            if not tool_results:
+                return billed, round_messages
+            next_messages: Final = (
+                *round_messages,
+                {"role": "assistant", "content": list(content_blocks(billed.response))},
+                _build_tool_result_message(tool_results),
+            )
+            later: Final = await model_round(next_messages)
+        return await tool_loop(billed.then(later), next_messages, iterations_left - 1)
 
-        return FakeAnthropicMessagesStreamIterator(client_response)
-    return client_response
+    billed, final_messages = await tool_loop(await model_round(messages), tuple(messages), MAX_MCP_TOOL_USE_ITERATIONS)
+    with billing.billed_on_failure(billed):
+        gateway_calls_in_turn: Final = _gateway_calls_in_a_turn_for_the_client(billed.response, gateway_tool_names)
+        handed_back: Final = _turn_for_the_client(
+            billed.response,
+            tuple(_gateway_calls_from_earlier_rounds(final_messages[len(messages) :], tool_server_map)),
+            _build_tool_result_message(await run_gateway_calls(gateway_calls_in_turn) if gateway_calls_in_turn else ()),
+            gateway_tool_names,
+            tool_server_map,
+        )
+        client_response: Final = (
+            await with_safeguard_results(handed_back, request_safeguards_evaluator(kwargs, final_messages))
+            if classified_here
+            else handed_back
+        )
+    return billing.finish(billed, client_response, client_awaits_stream)
