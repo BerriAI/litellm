@@ -318,6 +318,11 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     mcp_passthrough_team_id: str | None = Field(default=None, exclude=True, repr=False)
     mcp_authorization_is_admission_credential: bool = Field(default=False, exclude=True)
     mcp_toolset_id: str | None = Field(default=None, exclude=True)
+    # Server names or aliases the caller's x-litellm-mcp-server-exclude header removed from this
+    # request. A RESTRICTION applied at the single exit of the allowed-server resolution, so list,
+    # search and call all see the same set. Set only by MCP admission from the request header and
+    # stripped from validated input so the field keeps one owner.
+    mcp_excluded_server_names: tuple[str, ...] | None = Field(default=None, exclude=True)
     authenticated_by_custom_auth: bool = Field(default=False, exclude=True)
     impersonated_by: str | None = Field(default=None, exclude=True)
     via_oauth2_introspection: bool = Field(default=False, exclude=True)
@@ -397,6 +402,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values.pop("mcp_passthrough_team_id", None)
         values.pop("mcp_authorization_is_admission_credential", None)
         values.pop("mcp_toolset_id", None)
+        values.pop("mcp_excluded_server_names", None)
         values.pop("via_oauth2_introspection", None)
         values.pop("via_trusted_header", None)
         values.pop("via_virtual_key", None)

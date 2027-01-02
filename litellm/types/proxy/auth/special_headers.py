@@ -13,6 +13,7 @@ class SpecialHeaders(enum.Enum):
     claude_connection = "x-litellm-claude-connection-token"
     mcp_auth = "x-mcp-auth"
     mcp_servers = "x-mcp-servers"
+    mcp_servers_exclude = "x-litellm-mcp-server-exclude"
     mcp_access_groups = "x-mcp-access-groups"
 
     @classmethod

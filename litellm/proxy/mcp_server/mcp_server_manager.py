@@ -4483,13 +4483,37 @@ class MCPServerManager:
         1. If object_permission.mcp_servers is explicitly set, use it (even for admins)
         2. If admin, not bound to a real team, and no object_permission, return all servers
         3. Otherwise, use standard permission checks
+
+        Servers the request excluded by name are removed last, so an exclusion wins over
+        every grant and over the x-mcp-servers header, which filters this result.
         """
         allowed: Final = await self._get_allowed_mcp_servers_unfiltered(
             user_api_key_auth,
             access=access,
             general_settings=general_settings,
         )
-        return list(self._filter_native_tools_for_caller(allowed, user_api_key_auth))
+        return list(
+            self._drop_excluded_servers(
+                self._filter_native_tools_for_caller(allowed, user_api_key_auth), user_api_key_auth
+            )
+        )
+
+    def _drop_excluded_servers(
+        self, server_ids: Sequence[str], user_api_key_auth: UserAPIKeyAuth | None
+    ) -> tuple[str, ...]:
+        excluded: Final = user_api_key_auth.mcp_excluded_server_names if user_api_key_auth else None
+        if not excluded:
+            return tuple(server_ids)
+        registry: Final = self.get_registry()
+
+        def _is_excluded(server_id: str) -> bool:
+            server: Final = registry.get(server_id)
+            return any(
+                name.lower() == server_id.lower() or (server is not None and server_answers_to(server, name))
+                for name in excluded
+            )
+
+        return tuple(server_id for server_id in server_ids if not _is_excluded(server_id))
 
     async def _get_allowed_mcp_servers_unfiltered(
         self,
